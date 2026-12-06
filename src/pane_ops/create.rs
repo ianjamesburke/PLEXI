@@ -800,8 +800,10 @@ pub(crate) fn restore_view_pane_in_profile(
             let resolved = crate::app::registry::resolve_plugin_dir(plugin_dir)?;
             check_saved_owner(manifest_id, &resolved)?;
             let config = python_launch_config(&resolved)?;
-            let (mut runtime, permissions) =
-                profile_admission(profile_dir).start_live_plugin(&resolved, |admitted| {
+            let (mut runtime, permissions) = profile_admission(profile_dir).start_live_plugin(
+                &resolved,
+                &workspace_root,
+                |admitted| {
                     build_python_runtime(
                         admitted,
                         config,
@@ -811,7 +813,8 @@ pub(crate) fn restore_view_pane_in_profile(
                         args.clone(),
                         theme,
                     )
-                })?;
+                },
+            )?;
             let plugin_id = runtime.origin().owner().to_string();
             if let Some(installed) = &resolved.installed {
                 runtime.failures.set_plugin_name(&installed.manifest.name);
@@ -922,21 +925,26 @@ pub(crate) fn restore_view_pane_in_profile(
             // An installed plugin re-addresses the state a fresh launch uses
             // (stint 0678); a bare component starts in memory, as it does
             // when first opened.
-            let mut store = match &resolved.installed {
-                Some(installed) => StateStore::installed(
-                    profile_dir,
-                    installed,
-                    &workspace_root,
-                    context_root,
-                )
-                .map_err(|e| format!("open wasm state for {manifest_id}: {e}"))?,
-                None => StateStore::ephemeral(),
-            };
-            let snapshot = store.snapshot();
-            let app = profile_admission(profile_dir).start_live_plugin(&resolved, |admitted| {
-                WasmView::load_with_grants(admitted, store, required_grants)
-                    .map_err(|e| format!("load {}: {e}", wasm_path.display()))
-            })?;
+            let (app, snapshot) = profile_admission(profile_dir).start_live_plugin(
+                &resolved,
+                &workspace_root,
+                |admitted| {
+                    let mut store = match &resolved.installed {
+                        Some(installed) => StateStore::installed(
+                            profile_dir,
+                            installed,
+                            &workspace_root,
+                            context_root,
+                        )
+                        .map_err(|e| format!("open wasm state for {manifest_id}: {e}"))?,
+                        None => StateStore::ephemeral(),
+                    };
+                    let snapshot = store.snapshot();
+                    let app = WasmView::load_with_grants(admitted, store, required_grants)
+                        .map_err(|e| format!("load {}: {e}", wasm_path.display()))?;
+                    Ok((app, snapshot))
+                },
+            )?;
             let pane = WasmPane::new(app, Box::new(SysinfoStats::new()))
                 .with_remembered_capabilities(
                     workspace_root.clone(),
@@ -944,8 +952,7 @@ pub(crate) fn restore_view_pane_in_profile(
                     remembered_grants,
                     remembered_blocks,
                 );
-            let mut live =
-                LiveWasmPane::new(pane, manifest_id, snapshot, args.clone());
+            let mut live = LiveWasmPane::new(pane, manifest_id, snapshot, args.clone());
             live.set_pane_id(pane_id);
             live.set_context_id(context_id);
             let name = saved_name
@@ -1358,6 +1365,7 @@ impl PlexiApp {
         }
         let app = crate::host::plugin_admission::PluginAdmission::current().start_live_plugin(
             &resolved,
+            workspace_root,
             |admitted| {
                 // The reviewed imports are recorded only once the component
                 // has instantiated, before the start releases the admission
@@ -1395,7 +1403,6 @@ impl PlexiApp {
     fn open_python_wasm_view_pane(
         &mut self,
         target_win: usize,
-        opened: crate::host::plugin_admission::OpenedBy,
         resolved: crate::app::registry::ResolvedPlugin,
         workspace_root: PathBuf,
         layout: Option<&str>,
@@ -1411,7 +1418,7 @@ impl PlexiApp {
         let colors = self.colors;
         let profile_dir = crate::config::config_dir();
         let (mut runtime, permissions) = crate::host::plugin_admission::PluginAdmission::current()
-            .start_opened(opened, &resolved, |admitted| {
+            .start_live_plugin(&resolved, &workspace_root, |admitted| {
                 build_python_runtime(
                     admitted,
                     config,
@@ -1623,7 +1630,6 @@ impl PlexiApp {
     fn open_installed_wasm_view_pane(
         &mut self,
         target_win: usize,
-        opened: crate::host::plugin_admission::OpenedBy,
         installed: crate::app::registry::InstalledPlugin,
         workspace_root: PathBuf,
         layout: Option<&str>,
@@ -1633,16 +1639,15 @@ impl PlexiApp {
         let context_root = self
             .context_root_for(self.windows[target_win].context_id)
             .ok_or_else(|| "launch context not found".to_string())?;
-        let (loaded, snapshot) =
-            Self::load_installed_wasm(opened, &installed, &workspace_root, || {
-                crate::host::wasm_state::StateStore::installed(
-                    &crate::config::config_dir(),
-                    &installed,
-                    &workspace_root,
-                    &context_root,
-                )
-                .map_err(|e| format!("open wasm state for {plugin_id}: {e}"))
-            })?;
+        let (loaded, snapshot) = Self::load_installed_wasm(&installed, &workspace_root, || {
+            crate::host::wasm_state::StateStore::installed(
+                &crate::config::config_dir(),
+                &installed,
+                &workspace_root,
+                &context_root,
+            )
+            .map_err(|e| format!("open wasm state for {plugin_id}: {e}"))
+        })?;
         self.open_wasm_view_instance(WasmViewInstanceSpec {
             target_win,
             plugin_id: &plugin_id,
@@ -1657,7 +1662,6 @@ impl PlexiApp {
     }
 
     fn load_installed_wasm(
-        opened: crate::host::plugin_admission::OpenedBy,
         installed: &crate::app::registry::InstalledPlugin,
         workspace_root: &std::path::Path,
         state: impl FnOnce() -> Result<crate::host::wasm_state::StateStore, String>,
@@ -1698,16 +1702,16 @@ impl PlexiApp {
             ));
         }
         let config_dir = crate::config::config_dir();
-        let mut store = state()?;
-        let snapshot = store.snapshot();
         // Capability rows are planned inside the admitted start and written
         // only once the component starts, so a refused or failed start keeps
         // none (stint 1733).
-        let (app, permissions, remembered_grants, remembered_blocks) =
-            crate::host::plugin_admission::PluginAdmission::current().start_opened(
-                opened,
+        let (app, snapshot, permissions, remembered_grants, remembered_blocks) =
+            crate::host::plugin_admission::PluginAdmission::current().start_live_plugin(
                 &resolved,
+                workspace_root,
                 |admitted| {
+                    let mut store = state()?;
+                    let snapshot = store.snapshot();
                     let (mut permissions, mut mints) = wasm_manifest_permissions(
                         &config_dir,
                         &plugin_id,
@@ -1746,7 +1750,13 @@ impl PlexiApp {
                         Ok(())
                     })
                     .map_err(|e| format!("load {}: {e}", installed.bin_path.display()))?;
-                    Ok((app, permissions, remembered_grants, remembered_blocks))
+                    Ok((
+                        app,
+                        snapshot,
+                        permissions,
+                        remembered_grants,
+                        remembered_blocks,
+                    ))
                 },
             )?;
         let permission_store =
@@ -1794,6 +1804,7 @@ impl PlexiApp {
             .and_then(|resolved| {
                 crate::host::plugin_admission::PluginAdmission::current().start_live_plugin(
                     &resolved,
+                    &view_pane.workspace_root,
                     |admitted| {
                         runtime
                             .relaunch(admitted)
@@ -1853,7 +1864,6 @@ impl PlexiApp {
         ),
         String,
     > {
-        use crate::host::plugin_admission::OpenedBy;
         use crate::host::wasm_pane::{LiveWasmPane, SysinfoStats, WasmPane};
 
         let origin = runtime.origin();
@@ -1869,12 +1879,7 @@ impl PlexiApp {
                 .installed
                 .as_ref()
                 .ok_or("The plugin manifest is missing.")?;
-            let opened = if origin.is_bundled() {
-                OpenedBy::Id
-            } else {
-                OpenedBy::Path
-            };
-            Self::load_installed_wasm(opened, installed, workspace_root, || Ok(state))?
+            Self::load_installed_wasm(installed, workspace_root, || Ok(state))?
         } else {
             let snapshot = state.snapshot();
             let loaded =
@@ -3958,7 +3963,6 @@ impl PlexiApp {
                     .unwrap_or_else(|| cwd.clone());
                 self.open_installed_wasm_view_pane(
                     target_win,
-                    crate::host::plugin_admission::OpenedBy::Id,
                     installed.clone(),
                     workspace_root,
                     hint.as_deref(),
@@ -3978,7 +3982,6 @@ impl PlexiApp {
                 // granted; its parsed manifest drives the launch (stint 1733).
                 self.open_python_wasm_view_pane(
                     target_win,
-                    crate::host::plugin_admission::OpenedBy::Id,
                     resolve_owned_plugin_dir(&installed.plugin_dir, id)?,
                     workspace_root,
                     hint.as_deref(),
@@ -4227,7 +4230,6 @@ impl PlexiApp {
         if installed.manifest.manifest_type == crate::app::registry::ManifestType::Wasm {
             let pane_id = self.open_installed_wasm_view_pane(
                 self.active_window,
-                crate::host::plugin_admission::OpenedBy::Path,
                 installed,
                 workspace_root,
                 layout_hint.as_deref(),
@@ -4241,7 +4243,6 @@ impl PlexiApp {
             return self
                 .open_python_wasm_view_pane(
                     self.active_window,
-                    crate::host::plugin_admission::OpenedBy::Path,
                     resolved,
                     workspace_root,
                     layout_hint.as_deref(),
@@ -5309,9 +5310,9 @@ mod tests {
         let _experiments =
             crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
         let mut h = HostHarness::new();
-        let apps = tempfile::tempdir().expect("apps");
-        let plugin_dir = apps.path().join("sysmon");
-        std::fs::create_dir(&plugin_dir).expect("plugin dir");
+        let apps = h.profile_dir().join("plugins");
+        let plugin_dir = apps.join("com.plexi.sysmon");
+        std::fs::create_dir_all(&plugin_dir).expect("plugin dir");
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut manifest =
             std::fs::read_to_string(root.join("plugins/wasm-poc/sysmon/manifest.toml"))
@@ -5330,8 +5331,9 @@ mod tests {
             manifest = manifest.replace("capabilities = [\"timer\"]", "capabilities = []");
         }
         std::fs::write(plugin_dir.join("manifest.toml"), manifest).expect("manifest");
-        h.trust_plugin_folder(apps.path());
-        let registry = PluginRegistry::load_with_global(apps.path(), apps.path());
+        crate::host::plugin_admission::PluginAdmission::current()
+            .allow_copy_for_test("com.plexi.sysmon", &plugin_dir);
+        let registry = PluginRegistry::load_with_global(&h.workspace_root(), &apps);
         let installed = registry
             .get("com.plexi.sysmon")
             .expect("installed sysmon")
@@ -5339,14 +5341,7 @@ mod tests {
         let workspace_root = h.workspace_root();
         let pane_id = h
             .app
-            .open_installed_wasm_view_pane(
-                0,
-                crate::host::plugin_admission::OpenedBy::Id,
-                installed,
-                workspace_root,
-                None,
-                Vec::new(),
-            )
+            .open_installed_wasm_view_pane(0, installed, workspace_root, None, Vec::new())
             .expect("launch without timer consent");
         let view = h.app.windows[0]
             .panes
@@ -5392,21 +5387,25 @@ mod tests {
         let _experiments =
             crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
         let mut h = HostHarness::new();
-        let apps = tempfile::tempdir().expect("apps");
-        let plugin_dir = apps.path().join("sysmon");
-        std::fs::create_dir(&plugin_dir).expect("plugin dir");
+        let apps = h.profile_dir().join("plugins");
+        let plugin_dir = apps.join("com.plexi.sysmon");
+        std::fs::create_dir_all(&plugin_dir).expect("plugin dir");
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let manifest = std::fs::read_to_string(root.join("plugins/wasm-poc/sysmon/manifest.toml"))
             .expect("sysmon manifest")
-            .replace("../../../target/wasm32-wasip1/release/sysmon.wasm", "sysmon.wasm");
+            .replace(
+                "../../../target/wasm32-wasip1/release/sysmon.wasm",
+                "sysmon.wasm",
+            );
         std::fs::write(plugin_dir.join("manifest.toml"), manifest).expect("manifest");
         std::fs::copy(
             root.join("tests/wasm-fixtures/sysmon.wasm"),
             plugin_dir.join("sysmon.wasm"),
         )
         .expect("installed entry");
-        h.trust_plugin_folder(apps.path());
-        let installed = PluginRegistry::load_with_global(apps.path(), apps.path())
+        crate::host::plugin_admission::PluginAdmission::current()
+            .allow_copy_for_test("com.plexi.sysmon", &plugin_dir);
+        let installed = PluginRegistry::load_with_global(&h.workspace_root(), &apps)
             .get("com.plexi.sysmon")
             .expect("installed sysmon")
             .clone();
@@ -5422,14 +5421,7 @@ mod tests {
         std::fs::write(&old, original).unwrap();
 
         h.app
-            .open_installed_wasm_view_pane(
-                0,
-                crate::host::plugin_admission::OpenedBy::Id,
-                installed,
-                workspace_root,
-                None,
-                Vec::new(),
-            )
+            .open_installed_wasm_view_pane(0, installed, workspace_root, None, Vec::new())
             .expect("launch");
 
         let new = crate::config::shared_dir().join("plugin_states/com.plexi.sysmon.json");

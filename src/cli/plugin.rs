@@ -773,7 +773,9 @@ pub fn plugin_uninstall(id: &str, assume_yes: bool) -> i32 {
         );
     }
     if !assume_yes {
-        eprint!("Remove plugin '{id}'? [y/N]: ");
+        let destination = target_root.join(id);
+        let directory = crate::host::guest_text::shown(&destination.to_string_lossy());
+        eprint!("Remove plugin '{id}' at {directory}? [y/N]: ");
         let _ = io::stderr().flush();
         let mut answer = String::new();
         if io::stdin().read_line(&mut answer).is_err() {
@@ -3792,6 +3794,51 @@ mod skipped_plugin_tests {
     #[test]
     fn plugin_uninstall_reports_skip_reason() {
         assert_skipped("plugin_uninstall");
+    }
+
+    #[test]
+    fn plugin_uninstall_prompt_names_the_directory_it_will_remove() {
+        const CHILD: &str = "PLEXI_TEST_UNINSTALL_PROMPT_PROFILE";
+        const ID: &str = "test.uninstall-prompt";
+        if let Some(profile) = std::env::var_os(CHILD) {
+            let _profile = crate::config::set_test_profile_dir(profile.into());
+            assert_eq!(super::plugin_uninstall(ID, false), 1, "EOF declines");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let plugin = profile.join("plugins").join(ID);
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("manifest.toml"),
+            format!(
+                "schema_version = 2\n[plugin]\nid = \"{ID}\"\nname = \"Remove Me\"\nversion = \"0.1.0\"\n[runtime]\nkind = \"python\"\nentry = \"main.py\"\n[[contributes.views]]\nid = \"{ID}.main\"\ndefault = true\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(plugin.join("main.py"), "").unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::plugin::skipped_plugin_tests::plugin_uninstall_prompt_names_the_directory_it_will_remove",
+                "--nocapture",
+            ])
+            .env(CHILD, &profile)
+            .env("HOME", tmp.path())
+            .current_dir(tmp.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = crate::app::registry::wait_for_home_lookup_test(child);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(&format!("Remove plugin '{ID}' at {}?", plugin.display())),
+            "{stderr}"
+        );
+        assert!(plugin.is_dir(), "declining keeps the plugin");
     }
     #[test]
     fn plugin_info_reports_skip_reason() {

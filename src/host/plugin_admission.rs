@@ -13,10 +13,9 @@
 //!   copy built into this binary (the packager's file selection); otherwise it
 //!   is refused with a reinstall hint. Other profile installs need one Allow
 //!   in the Plexi window, keyed to the plugin id in this profile.
-//! - Anything else runs when the person trusted the folder holding the plugin
-//!   (a standalone component's own folder). An explicit path launch from a
-//!   trusted folder may run a plugin with a bundled id, in its own pane only:
-//!   discovery never lets a workspace own a bundled id (`reserved_id`).
+//! - Other plugins need trust for the folder holding them (a standalone
+//!   component's own folder). Folder trust cannot override a bundled id, an
+//!   occupied profile slot, or a different owner discovered in the workspace.
 //!
 //! The allow is NOT content binding: later edits, reinstalls, `.pyc` files and
 //! lazy imports run under it. Binding to the bytes a guest executes needs an
@@ -29,7 +28,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::app::registry::{ManifestType, ResolvedPlugin};
+use crate::app::registry::{ManifestType, PluginRegistry, RegistrySource, ResolvedPlugin};
 use crate::broker::gate::{AdmitRequest, PermissionMonitor, PluginStartDecision};
 use crate::broker::principal::Principal;
 use crate::broker::{ActorScope, TargetType};
@@ -48,6 +47,13 @@ pub(crate) enum Refusal {
     RemoteSource { source: String },
     /// A workspace or path tree that reuses the id of a bundled plugin.
     ShadowsBundled { id: String, dir: PathBuf },
+    /// Another tree owns this id in the profile or workspace registry.
+    IdOwned {
+        id: String,
+        owner_dir: PathBuf,
+        dir: PathBuf,
+        source: RegistrySource,
+    },
     /// A local install that would replace a bundled plugin with other files.
     InstallOverBundled { id: String, dir: PathBuf },
     /// A profile install the person has not allowed.
@@ -85,16 +91,36 @@ impl std::fmt::Display for Refusal {
                 shown(id),
                 dir.display()
             ),
+            Self::IdOwned {
+                id,
+                owner_dir,
+                dir,
+                source: RegistrySource::Global,
+            } => write!(
+                f,
+                "{} was not loaded: '{}' belongs to the plugin installed at {}. Remove this \
+                 copy or uninstall the installed plugin. To run it as its own plugin, change \
+                 [plugin] id and the prefix of every contributes.views and contributes.commands \
+                 id in its manifest.toml.",
+                shown(&dir.to_string_lossy()),
+                shown(id),
+                shown(&owner_dir.to_string_lossy())
+            ),
+            Self::IdOwned { id, owner_dir, dir, .. } => write!(
+                f,
+                "'{}' is owned by the workspace plugin at {}. Open it by id, or change [plugin] id to run {}.",
+                shown(id),
+                shown(&owner_dir.to_string_lossy()),
+                shown(&dir.to_string_lossy())
+            ),
             Self::InstallOverBundled { id, dir } => write!(
                 f,
                 "refused to install {} as '{}': that id or its install folder belongs to a \
                  plugin bundled with Plexi (ids differing only in case share a folder on \
                  macOS) and these files differ from it, so nothing was changed. Change [plugin] id in \
-                 its manifest.toml, or develop it in place with `{} view open {}`.",
+                 its manifest.toml.",
                 dir.display(),
-                shown(id),
-                crate::cli::setup::cli_name(),
-                dir.display()
+                shown(id)
             ),
             Self::NotAllowed { id, dir, .. } => write!(
                 f,
@@ -313,10 +339,7 @@ impl GuestOrigin {
         self.basis == Basis::Bundled
     }
 
-    /// Whether this guest may act under its declared id: the bundled copy,
-    /// or any plugin whose id is not reserved for a bundled one. A folder
-    /// copy declaring a bundled id runs in its own pane but never speaks as
-    /// the bundled plugin.
+    /// Only the verified bundled copy can act under a reserved id.
     pub(crate) fn owns_declared_id(&self) -> bool {
         self.is_bundled() || !crate::cli::install_host::is_bundled_plugin_id(&self.owner)
     }
@@ -501,16 +524,6 @@ fn mint<'start>(
     }
 }
 
-/// How a launch named its plugin (stint 1733).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OpenedBy {
-    /// By plugin or view id: a bundled id means the bundled copy.
-    Id,
-    /// By an explicit folder or component path: a development copy may
-    /// declare a bundled id and runs in its own pane.
-    Path,
-}
-
 /// The admission check for one profile.
 #[derive(Debug, Clone)]
 pub(crate) struct PluginAdmission {
@@ -549,9 +562,78 @@ impl PluginAdmission {
     pub(crate) fn start_live_plugin<T>(
         &self,
         plugin: &ResolvedPlugin,
+        workspace_root: &Path,
         start: impl FnOnce(AdmittedPlugin<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let subject = match self.subject_for(plugin) {
+        let plugins = self.plugins_folder();
+        let subject = Self::subject_for(plugin, &plugins).and_then(|subject| {
+            if subject.is_none() {
+                return Ok(None);
+            }
+            reserved_id(&plugin.owner, &plugin.root)?;
+            let slot = plugins.join(&plugin.owner);
+            if plugin.root == slot {
+                return Ok(subject);
+            }
+            // Occupancy reserves the slot even if the entry is a dangling link,
+            // unless the slot loads as another id: case-insensitive volumes
+            // open `plugins/foo` for `plugins/Foo`. An id too long to name a
+            // slot has no profile owner.
+            let slot_owner = match std::fs::symlink_metadata(&slot) {
+                Ok(meta) => Ok(match crate::app::registry::resolve_plugin_dir(&slot) {
+                    Ok(resolved) if resolved.owner != plugin.owner => None,
+                    // A real directory is compared by its resolved root, which
+                    // keeps its on-disk spelling; a link never owns its target.
+                    Ok(resolved) if meta.is_dir() => Some(resolved.root),
+                    _ => Some(slot.clone()),
+                }),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            };
+            let (owner_dir, source) = match slot_owner {
+                Ok(Some(owner_dir)) => (owner_dir, RegistrySource::Global),
+                Ok(None) => {
+                    // Discover now so a registry owner added since the last
+                    // scan also reserves its id on restore and reload.
+                    let registry = PluginRegistry::load_with_global(workspace_root, &plugins);
+                    let Some(owner) = registry.get(&plugin.owner) else {
+                        return Ok(subject);
+                    };
+                    (
+                        crate::platform::path::canonical_or_self(&owner.plugin_dir),
+                        owner.source,
+                    )
+                }
+                Err(error) => {
+                    return Err(Refusal::NotAPlugin {
+                        id: plugin.owner.clone(),
+                        dir: plugin.root.clone(),
+                        error: format!(
+                            "cannot inspect profile install slot {}: {error}",
+                            shown(&slot.to_string_lossy())
+                        ),
+                    });
+                }
+            };
+            if plugin.root == owner_dir {
+                Ok(subject)
+            } else {
+                Err(Refusal::IdOwned {
+                    id: plugin.owner.clone(),
+                    owner_dir,
+                    dir: plugin.root.clone(),
+                    source,
+                })
+            }
+        });
+        let subject = match subject {
             Ok(Some(subject)) => subject,
             Ok(None) => return start(mint(plugin, Basis::Bundled, None)),
             Err(refusal) => {
@@ -568,7 +650,6 @@ impl PluginAdmission {
             return Err(refusal.to_string());
         };
         let principal = subject.principal();
-        let plugins = self.plugins_folder();
         let disclosure = subject.disclosure();
         let basis = match subject {
             Subject::Copy { .. } => Basis::ProfileAllow,
@@ -593,69 +674,17 @@ impl PluginAdmission {
         }
     }
 
-    /// Start `plugin` the way it was opened: see [`Self::start_opened_by_id`].
-    pub(crate) fn start_opened<T>(
-        &self,
-        opened: OpenedBy,
-        plugin: &ResolvedPlugin,
-        start: impl FnOnce(AdmittedPlugin<'_>) -> Result<T, String>,
-    ) -> Result<T, String> {
-        match opened {
-            OpenedBy::Id => self.start_opened_by_id(plugin, start),
-            OpenedBy::Path => self.start_live_plugin(plugin, start),
-        }
-    }
-
-    /// [`Self::start_live_plugin`] for an open by plugin id (Cmd+P, `view
-    /// open <id>`, a contributed view). A bundled id opened by id names the
-    /// bundled plugin, so it starts only as the verified bundled copy: a link
-    /// or other tree at its install root is refused, never admitted by folder
-    /// trust under the bundled name (stint 1733). Explicit path opens of a
-    /// development copy use [`Self::start_live_plugin`].
-    pub(crate) fn start_opened_by_id<T>(
-        &self,
-        plugin: &ResolvedPlugin,
-        start: impl FnOnce(AdmittedPlugin<'_>) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let bundled_id = crate::cli::install_host::is_bundled_plugin_id(&plugin.owner);
-        let not_bundled = || {
-            let refusal = Refusal::ShadowsBundled {
-                id: plugin.owner.clone(),
-                dir: plugin.root.clone(),
-            };
-            log::info!("plugin_admission: refused id open: {refusal}");
-            Err(refusal.to_string())
-        };
-        if bundled_id {
-            match self.subject_for(plugin) {
-                Ok(None) => {}
-                Ok(Some(_)) => return not_bundled(),
-                Err(refusal) => {
-                    log::info!("plugin_admission: refused: {refusal}");
-                    return Err(refusal.to_string());
-                }
-            }
-        }
-        self.start_live_plugin(plugin, |admitted| {
-            if bundled_id && !admitted.origin.is_bundled() {
-                return not_bundled();
-            }
-            start(admitted)
-        })
-    }
-
     /// What `plugin` needs: nothing (`None`: a verified bundle), the profile
     /// Allow for its id (a profile install root), or trust for the folder
     /// holding it (anywhere else).
-    fn subject_for(&self, plugin: &ResolvedPlugin) -> Result<Option<Subject>, Refusal> {
-        let plugins = self.plugins_folder();
-        if !plugin.root.starts_with(&plugins) {
+    fn subject_for(plugin: &ResolvedPlugin, plugins: &Path) -> Result<Option<Subject>, Refusal> {
+        if !plugin.root.starts_with(plugins) {
             return Ok(Some(Subject::Folder {
                 id: plugin.owner.clone(),
                 folder: plugin.trust_folder(),
             }));
         }
-        if plugin.standalone || plugin.root.parent() != Some(plugins.as_path()) {
+        if plugin.standalone || plugin.root.parent() != Some(plugins) {
             return Err(Refusal::NotAPlugin {
                 id: plugin.owner.clone(),
                 dir: plugin.root.clone(),
