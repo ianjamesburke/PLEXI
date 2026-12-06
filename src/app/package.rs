@@ -533,13 +533,13 @@ fn scan_native_bypass_patterns(
         return Ok(());
     }
 
-    // Keep the legacy checks for paths outside the image. Inside it, review
-    // every captured source file and require the reviewed bytes to match.
+    // Review every captured source file and require the reviewed bytes to
+    // match. Any other listed file keeps the legacy unhashed check.
     let legacy_paths = files.iter().map(|(path, _)| path.as_path()).filter(|path| {
-        image.is_none()
-            || path
-                .to_str()
-                .is_some_and(|name| is_outside_image(path, name))
+        !image.is_some_and(|image| {
+            path.to_str()
+                .is_some_and(|name| image.files.contains_key(name))
+        })
     });
     let image_paths = image
         .into_iter()
@@ -1525,6 +1525,32 @@ mod tests {
         let socket = dir.join("sock");
         let _listener = UnixListener::bind(&socket).unwrap();
         assert!(image_digest(dir).unwrap_err().to_string().contains("sock"));
+    }
+
+    #[test]
+    fn image_install_reviews_source_under_directories_named_like_host_metadata() {
+        for name in [PACKAGE_TOML, "installed_version.txt", ".DS_Store", ".git"] {
+            let root = TempDir::new().unwrap();
+            let dir = root.path();
+            write_plugin(dir, "image", "");
+            fs::create_dir(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join("helper.py"), "import subprocess\n").unwrap();
+            assert!(
+                matches!(
+                    validate_dir(dir),
+                    Err(PackageError::BypassReviewRequired { .. })
+                ),
+                "validate_dir accepted {name}/helper.py"
+            );
+            let image = read_package_image(dir).unwrap();
+            assert!(
+                matches!(
+                    image.validate_install(dir),
+                    Err(PackageError::BypassReviewRequired { .. })
+                ),
+                "install review skipped {name}/helper.py"
+            );
+        }
     }
 
     #[test]
