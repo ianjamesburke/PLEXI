@@ -30,8 +30,8 @@ use crate::app::view_trait::ViewCommand;
 use crate::app::view_trait::{KeyDisposition, View, ViewRenderContext};
 use crate::broker::gate::{AssistantGrantSave, AssistantGrantWrite, AssistantRevoke};
 use crate::broker::{
-    ActorScope, ActorType, Decision, GrantDuration, GrantSource, GrantStore, PermissionRequest,
-    TargetType,
+    ActorScope, ActorType, Decision, ExactBinding, GrantDuration, GrantSource, GrantStore,
+    PermissionRequest, TargetType,
 };
 #[cfg(test)]
 use crate::broker::{GrantRecord, ResourceScope};
@@ -1093,39 +1093,26 @@ impl AssistantView {
         app
     }
 
-    /// Re-create timeline subscriptions for every persisted `Allow` grant on
-    /// an event stream — same semantics as `AgentHost::attach`'s seeded
-    /// grants. Runs on pane open so subscriptions survive restarts.
+    /// Re-admit stream subscriptions on pane open so remembered decisions
+    /// can restore delivery without prompting.
     fn resubscribe_granted_streams(&mut self) {
-        let targets: Vec<String> = self
-            .grants()
-            .records()
-            .iter()
-            .filter(|r| {
-                r.actor.kind() == ActorType::Agent
-                    && r.actor.id() == ASSISTANT_ACTOR_ID
-                    && r.target_type == TargetType::PluginEventStream
-                    && r.decision == Decision::Allow
-            })
-            .map(|r| r.target_id.clone())
-            .collect();
+        let principal =
+            crate::broker::principal::Principal::agent(ASSISTANT_ACTOR_ID).expect("named agent");
+        let targets = self.monitor.inspect_subscription_targets(
+            &principal,
+            ActorScope::User,
+            &self.workspace_root,
+        );
         for target in targets {
             let Some((app, event)) = target.split_once("::") else {
                 log::warn!("assistant: malformed event-stream grant target '{target}' — skipping");
                 continue;
             };
-            let (app, event) = (app.to_string(), event.to_string());
             if event.trim() == "*" {
                 log::info!("assistant: legacy grant '{target}' names no stream; not restored");
                 continue;
             }
-            if self.event_stream_decision(&app, &event) != Decision::Allow {
-                log::info!(
-                    "assistant: persisted subscription '{target}' withheld by permission posture"
-                );
-                continue;
-            }
-            self.subscribe_stream(&app, &event);
+            self.subscribe_stream(app, event);
         }
         log::info!(
             "assistant: event-stream discovery — {} persisted subscription(s) restored",
@@ -1384,7 +1371,7 @@ impl AssistantView {
             Some(&self.workspace_root),
         );
         let posture = self.active_posture();
-        self.grants().evaluate(&req, Some(&posture))
+        self.monitor.inspect(req, Some(&posture)).decision
     }
 
     /// Evaluate one plugin connector tool for the assistant actor.
@@ -1402,18 +1389,17 @@ impl AssistantView {
     }
 
     fn event_stream_decision(&self, app: &str, event: &str) -> Decision {
-        let event_names = vec![event.to_string()];
         let posture = self.active_posture();
-        crate::host::event_subscriptions::evaluate_subscription(
-            &self.grants(),
-            Some(&posture),
-            Some(&self.workspace_root),
-            app,
+        let binding = ExactBinding::event_stream(
             &crate::broker::principal::Principal::agent(ASSISTANT_ACTOR_ID).expect("named agent"),
             ActorScope::User,
-            Some(self.monitor.session_id()),
-            &event_names,
-        )
+            &format!("{app}::{event}"),
+            &self.workspace_root,
+            None,
+        );
+        self.monitor
+            .inspect(PermissionRequest::exact(&binding), Some(&posture))
+            .decision
     }
 
     /// Test-only seam onto the real connector-tool visibility path

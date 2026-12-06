@@ -1328,9 +1328,8 @@ impl AgentHost {
     /// Attach an agent: register it as an `ActorType::Agent` actor and create
     /// broker-gated subscriptions for its requested event streams. Every
     /// event target (`plugin_event_stream:<plugin>::<event>`) must evaluate to a
-    /// persisted user `Allow`; anything else (including posture-only allows)
-    /// is refused — subscriptions always need an explicit user grant. The
-    /// agent is attached either way; without subscriptions it sees nothing.
+    /// current stored `Allow`. The agent attaches even without any grants,
+    /// and subscriptions require admitted coverage for every stream.
     pub fn attach(&mut self, def: AgentDefinition) {
         let Some(principal) = crate::broker::principal::Principal::agent(&def.id) else {
             log::info!("agent: refused reserved requester id");
@@ -1349,7 +1348,7 @@ impl AgentHost {
                 &sub.app,
                 &principal,
                 ActorScope::User,
-                None,
+                Some(self.monitor.session_id()),
                 &sub.events,
                 false,
             ) {
@@ -1541,10 +1540,7 @@ impl AgentHost {
                     &tool.name,
                     Some(&self.workspace_root),
                 );
-                let decision = self
-                    .monitor
-                    .grant_store()
-                    .evaluate(&req, Some(&agent.def.posture));
+                let decision = self.monitor.inspect(req, Some(&agent.def.posture)).decision;
                 if decision == Decision::Deny {
                     log::info!(
                         "agent[{}]: tool '{}' withheld from turn (deny)",
@@ -2499,9 +2495,9 @@ default_tier = "low"
                 ActorScope::User,
                 &format!("chess::{event}"),
                 ws.path(),
-                GrantDuration::Always,
-                GrantSource::User,
-                None,
+                GrantDuration::Session,
+                GrantSource::Session,
+                Some(host.monitor.session_id().to_string()),
             );
             if event == "move.played" {
                 played = Some(grant.grant_id.clone());
@@ -2509,7 +2505,11 @@ default_tier = "low"
             host.monitor.seed_grants_for_test([grant], TestGrantSeed::Live);
         }
         host.reload_workspace(Some(ws.path().to_path_buf()), 1);
-        assert_eq!(host.agents[0].subscription_ids.len(), 1);
+        assert_eq!(
+            host.agents[0].subscription_ids.len(),
+            1,
+            "the agent can attach streams granted in the current monitor session"
+        );
         let emit = || {
             timeline
                 .lock()

@@ -17,14 +17,25 @@ use super::consent::{CoveredDecision, DecisionEvidence};
 use super::staged::{Persist, Unsaved};
 use super::{
     insert_row, revoke_rows, upsert_capability_row, ActorScope, ActorType, Decision, ExactBinding,
-    GrantDuration, GrantRecord, GrantSource, GrantStore, PermissionRequest, ResourceScope,
-    TargetType,
+    GrantDuration, GrantRecord, GrantSource, GrantStore, InspectionReason, PermissionInspection,
+    PermissionRequest, ResourceScope, TargetType,
 };
 
 const SCHEMA: u32 = 1;
-use super::principal::{PanePrincipal, RecordOwner};
+use super::principal::{PanePrincipal, Principal, RecordOwner};
 
 pub(crate) const ALWAYS_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// A standing grant in a delegation ceiling. A child cannot outlive the
+/// decision or the run the delegator holds it under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CeilingRow {
+    pub(crate) tool: String,
+    pub(crate) decision: Decision,
+    pub(crate) duration: GrantDuration,
+    pub(crate) expires_at: Option<i64>,
+    pub(crate) bound_run: Option<String>,
+}
 
 /// One Assistant decision and the evidence that covers it.
 pub(crate) struct AssistantGrantWrite<'a, 'e> {
@@ -1575,6 +1586,121 @@ impl PermissionMonitor {
 
     pub(crate) fn grant_store(&self) -> impl std::ops::Deref<Target = GrantStore> + '_ {
         self.store()
+    }
+
+    /// Explain the policy for a prospective use in this monitor's session.
+    /// Inspection leaves expiry cleanup, prompts, claims and permits to admission.
+    pub(crate) fn inspect(
+        &self,
+        mut request: PermissionRequest,
+        posture: Option<&super::PermissionPosture>,
+    ) -> PermissionInspection {
+        if request
+            .workspace_root
+            .as_ref()
+            .is_none_or(|workspace| workspace.as_os_str().is_empty())
+        {
+            return PermissionInspection {
+                decision: Decision::Deny,
+                reason: InspectionReason::MissingWorkspace,
+                expires_at: None,
+            };
+        }
+        request.session_id = Some(self.session_id.clone());
+        request.operation_id.clear();
+        self.store().inspect_at(&request, posture, self.now_secs())
+    }
+
+    /// Find exact stream targets with an applicable allow row. The caller
+    /// must still admit the subscription, including any applicable blocks.
+    pub(crate) fn inspect_subscription_targets(
+        &self,
+        principal: &Principal,
+        actor_scope: ActorScope,
+        workspace: &Path,
+    ) -> Vec<String> {
+        let now = self.now_secs();
+        let workspace = crate::platform::path::canonical_or_self(workspace);
+        self.store()
+            .records()
+            .iter()
+            .filter(|row| {
+                row.actor.kind() == principal.actor_type()
+                    && row.actor.id() == principal.actor_id()
+                    && row.workspace_root.as_deref() == Some(workspace.as_path())
+                    && row.target_type == TargetType::PluginEventStream
+                    && row.decision == Decision::Allow
+                    && !row.target_id.starts_with("publish:")
+                    && !row.consumed
+                    && row.duration_admissible()
+            })
+            .filter_map(|row| {
+                let binding = ExactBinding::event_stream(
+                    principal,
+                    actor_scope,
+                    &row.target_id,
+                    &workspace,
+                    Some(self.session_id.clone()),
+                );
+                row.matches(&PermissionRequest::exact(&binding), now)
+                    .then(|| row.target_id.clone())
+            })
+            .collect()
+    }
+
+    /// Project the live standing decisions a principal can delegate in this
+    /// workspace and run. A Once grant cannot become a child's grant.
+    pub(crate) fn inspect_delegation_ceiling(
+        &self,
+        workspace: &Path,
+        principal: &Principal,
+        requester: Option<&PanePrincipal>,
+        run: Option<&str>,
+    ) -> Vec<CeilingRow> {
+        let now = self.now_secs();
+        self.store()
+            .records()
+            .iter()
+            .filter(|rec| {
+                if rec.actor.principal().is_none()
+                    || matches!(
+                        rec.run_requester_pane,
+                        Some(super::RunRequester::LegacyNumber(_))
+                    )
+                    || rec.consumed
+                    || rec.duration == GrantDuration::Once
+                    || rec.target_id.is_empty()
+                    || !rec.duration_admissible()
+                    || rec.expires_at.is_some_and(|expiry| now >= expiry)
+                    || rec.workspace_root.as_deref() != Some(workspace)
+                    || (rec.duration == GrantDuration::Session
+                        && rec.session_id.as_deref() != Some(self.session_id()))
+                {
+                    return false;
+                }
+                if let Some(bound) = rec.bound_run() {
+                    if Some(bound) != run {
+                        return false;
+                    }
+                    if let Some(super::RunRequester::Pane(owner)) = &rec.run_requester_pane {
+                        if requester != Some(owner) {
+                            return false;
+                        }
+                        if matches!(principal, Principal::Pane(_)) {
+                            return true;
+                        }
+                    }
+                }
+                rec.actor.kind() == principal.actor_type() && rec.actor.id() == principal.actor_id()
+            })
+            .map(|rec| CeilingRow {
+                tool: rec.target_id.clone(),
+                decision: rec.decision,
+                duration: rec.duration,
+                expires_at: rec.expires_at,
+                bound_run: rec.bound_run().map(str::to_string),
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -7709,6 +7835,103 @@ mod tests {
     const TEST_HOST: &crate::broker::custody::HostProcess =
         &crate::broker::custody::HostProcess::for_test();
     use std::time::Duration;
+
+    #[test]
+    fn discovery_leaves_once_pending_audit_and_files_unchanged() {
+        let profile = tempfile::tempdir().unwrap();
+        let monitor = PermissionMonitor::open_profile(profile.path()).unwrap();
+        let args = r#"{"game_id":"game-1"}"#;
+        let once = binding(&fingerprint_args(args).unwrap());
+        let ask = ExactBinding {
+            target_id: "chess.other".into(),
+            ..once.clone()
+        };
+        let now = monitor.now_secs();
+        let expiry = now + 3_600;
+        let mut row = GrantRecord::from_binding(
+            &once,
+            Decision::Allow,
+            GrantDuration::Once,
+            GrantSource::Session,
+            "discovery-once",
+        );
+        row.expires_at = Some(expiry);
+        let blocked = ExactBinding {
+            target_id: "chess.blocked".into(),
+            ..once.clone()
+        };
+        let deny = GrantRecord::from_binding(
+            &blocked,
+            Decision::Deny,
+            GrantDuration::Always,
+            GrantSource::Managed,
+            "discovery-deny",
+        );
+        monitor.seed_grants_for_test([row, deny], TestGrantSeed::Seal);
+        let pending = pending_of(admit_of(&monitor, &ask, args));
+        let paths = [
+            profile.path().join("grants.toml"),
+            profile.path().join("permission-audit.jsonl"),
+            queue_path(profile.path()),
+        ];
+        let files_before = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+        let once_request = PermissionRequest::exact(&once);
+        let ask_request = PermissionRequest::exact(&ask);
+        let blocked_request = PermissionRequest::exact(&blocked);
+        let inspect = |request: &PermissionRequest| monitor.inspect(request.clone(), None);
+        let audit_before = monitor.audit_mem.lock().unwrap().len();
+        for _ in 0..2 {
+            assert_eq!(
+                inspect(&once_request),
+                PermissionInspection {
+                    decision: Decision::Allow,
+                    reason: InspectionReason::StoredDecision,
+                    expires_at: Some(expiry),
+                }
+            );
+            assert_eq!(inspect(&ask_request).decision, Decision::Ask);
+            assert_eq!(inspect(&ask_request).reason, InspectionReason::NoCoverage);
+            assert_eq!(inspect(&blocked_request).decision, Decision::Deny);
+            assert_eq!(
+                inspect(&blocked_request).reason,
+                InspectionReason::ManagedDecision
+            );
+        }
+        monitor.set_now_for_test(expiry);
+        assert_eq!(
+            inspect(&once_request).decision,
+            Decision::Ask,
+            "discovery uses broker time"
+        );
+        let store = monitor.store();
+        let row = store
+            .records()
+            .iter()
+            .find(|row| row.grant_id == "discovery-once")
+            .unwrap();
+        assert!(!row.consumed);
+        assert!(row.bound_operation_id.is_none());
+        drop(store);
+        let pending_requests = monitor.pending.lock().unwrap();
+        assert_eq!(pending_requests.len(), 1);
+        assert_eq!(pending_requests[0].id, pending);
+        drop(pending_requests);
+        let queue = monitor.needs_you.lock().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert!(queue.contains_key(&pending));
+        assert_eq!(monitor.audit_mem.lock().unwrap().len(), audit_before);
+        assert_eq!(
+            paths.each_ref().map(|path| std::fs::read(path).unwrap()),
+            files_before,
+        );
+        drop(queue);
+
+        monitor.set_now_for_test(now);
+        assert!(monitor
+            .admit_questions(vec![once_request.clone()], None)
+            .is_ok());
+        assert_eq!(inspect(&once_request).decision, Decision::Ask);
+    }
 
     #[test]
     fn a_secret_click_reserves_one_claim_for_the_call_that_filed_it() {

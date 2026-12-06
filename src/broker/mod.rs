@@ -91,6 +91,25 @@ pub enum Decision {
     Deny,
 }
 
+/// The basis for a read-only permission answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InspectionReason {
+    ManagedDecision,
+    StoredDecision,
+    Posture,
+    NoCoverage,
+    MissingWorkspace,
+    RetiredRequester,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PermissionInspection {
+    pub(crate) decision: Decision,
+    pub(crate) reason: InspectionReason,
+    /// Expiry of the matching row that explains this answer, if any.
+    pub(crate) expires_at: Option<i64>,
+}
+
 impl Decision {
     /// The one ordering of decisions by how much they permit: deny < ask <
     /// allow (stint 1285).
@@ -1503,17 +1522,28 @@ impl GrantStore {
         posture: Option<&PermissionPosture>,
         now: i64,
     ) -> Decision {
-        let decision = self.decide(req, posture, now, |_| true);
+        let inspected = self.inspect_at(req, posture, now);
         log::info!(
-            "broker: {:?} '{}' -> {:?}:'{}' (ws={:?}) = {}",
+            "broker: {:?} '{}' -> {:?}:'{}' (ws={:?}) = {} ({:?}, expires_at={:?})",
             req.actor_type,
             req.actor_id,
             req.target_type,
             req.target_id,
             req.workspace_root,
-            decision.as_str()
+            inspected.decision.as_str(),
+            inspected.reason,
+            inspected.expires_at,
         );
-        decision
+        inspected.decision
+    }
+
+    pub(super) fn inspect_at(
+        &self,
+        req: &PermissionRequest,
+        posture: Option<&PermissionPosture>,
+        now: i64,
+    ) -> PermissionInspection {
+        self.decide(req, posture, now, |_| true)
     }
 
     /// [`Self::evaluate_at`] at a permit's commit (stint 1716): the same
@@ -1528,6 +1558,7 @@ impl GrantStore {
         self.decide(req, posture, now, |r| {
             r.duration != GrantDuration::Once || r.consumed
         })
+        .decision
     }
 
     /// The first unclaimed once allow that answers `req`, claimed for
@@ -1552,14 +1583,22 @@ impl GrantStore {
         posture: Option<&PermissionPosture>,
         now: i64,
         counts: impl Fn(&GrantRecord) -> bool,
-    ) -> Decision {
+    ) -> PermissionInspection {
+        use InspectionReason::{
+            ManagedDecision, NoCoverage, Posture, RetiredRequester, StoredDecision,
+        };
+
         if (req.actor_type == ActorType::Pane && self.retired_panes.contains(&req.actor_id))
             || req
                 .agent_run
                 .as_ref()
                 .is_some_and(|run| self.ensure_owner_active(&run.requester).is_err())
         {
-            return Decision::Deny;
+            return PermissionInspection {
+                decision: Decision::Deny,
+                reason: RetiredRequester,
+                expires_at: None,
+            };
         }
         let matching: Vec<&GrantRecord> = self
             .file
@@ -1580,38 +1619,51 @@ impl GrantStore {
             })
             .collect();
 
-        let has = |decision: Decision, managed: bool| {
+        let stored = |decision| {
             matching
                 .iter()
-                .any(|r| r.decision == decision && (r.source == GrantSource::Managed) == managed)
+                .filter(|r| r.decision == decision)
+                .max_by_key(|r| {
+                    (
+                        r.source == GrantSource::Managed,
+                        r.expires_at.is_none(),
+                        r.expires_at,
+                    )
+                })
+                .map(|r| PermissionInspection {
+                    decision,
+                    reason: if r.source == GrantSource::Managed {
+                        ManagedDecision
+                    } else {
+                        StoredDecision
+                    },
+                    expires_at: r.expires_at,
+                })
         };
-
-        if has(Decision::Deny, true) // 2. managed deny
-            || has(Decision::Deny, false) // 3. user/workspace/session deny
-            || posture.is_some_and(|p| PermissionPosture::lists_contain(&p.deny, &req.target_id))
-        // 4. actor deny
+        if let Some(denial) = stored(Decision::Deny) {
+            return denial;
+        }
+        let (decision, reason) = if posture
+            .is_some_and(|p| PermissionPosture::lists_contain(&p.deny, &req.target_id))
         {
-            Decision::Deny
-        } else if has(Decision::Ask, true) // 5. managed ask
-            || has(Decision::Ask, false)
-        // 6. user/workspace/session ask
-        {
-            Decision::Ask
-        } else if has(Decision::Allow, true) || has(Decision::Allow, false) {
-            // Persisted/session exact allows authorize, including over actor `ask` posture.
-            Decision::Allow
-        } else if posture.is_some_and(|p| PermissionPosture::lists_contain(&p.ask, &req.target_id))
-        // 7. actor ask
-        {
-            Decision::Ask
+            (Decision::Deny, Posture)
+        } else if let Some(answer) = stored(Decision::Ask).or_else(|| stored(Decision::Allow)) {
+            // Exact grant coverage answers an actor's ask posture.
+            return answer;
+        } else if posture.is_some_and(|p| PermissionPosture::lists_contain(&p.ask, &req.target_id)) {
+            (Decision::Ask, Posture)
         } else if posture.is_some_and(|p| p.default_posture == Decision::Deny)
             && !posture.is_some_and(|p| PermissionPosture::lists_contain(&p.allow, &req.target_id))
-            && !posture.is_some_and(|p| PermissionPosture::lists_contain(&p.ask, &req.target_id))
         {
-            Decision::Deny
+            (Decision::Deny, Posture)
         } else {
             // Posture allow and an Allow default are not authorization.
-            Decision::Ask
+            (Decision::Ask, NoCoverage)
+        };
+        PermissionInspection {
+            decision,
+            reason,
+            expires_at: None,
         }
     }
 
