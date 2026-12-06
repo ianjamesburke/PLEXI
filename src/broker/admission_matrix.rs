@@ -299,11 +299,11 @@ const EVENTS: [Cell; 10] = [
     admit(SUBS), deny(SUBS), ask(SUBS), ask(SUBS), ask(SUBS),
 ];
 
-// Named-agent attachment uses the monitor's current session. Stale session
-// grants and the agent's own posture cannot authorize a subscription.
+// Named-agent attachment supplies no session id, so even a current session
+// grant is skipped. The agent's own posture cannot authorize a subscription.
 #[rustfmt::skip]
 const AGENT_EVENTS: [Cell; 10] = [
-    SKIP_EVENT, admit(ATTACH), SKIP_EVENT, admit(ATTACH), SKIP_EVENT,
+    SKIP_EVENT, admit(ATTACH), SKIP_EVENT, SKIP_EVENT, SKIP_EVENT,
     admit(ATTACH), SKIP_EVENT, SKIP_EVENT, SKIP_EVENT, SKIP_EVENT,
 ];
 const SKIP_EVENT: Cell = Cell {

@@ -286,12 +286,6 @@ fn parse_harness_cli_name(field: &str, raw: &str) -> Result<String, String> {
 
 /// The canonical spelling used by definitions, lookup and saved memory identities.
 pub(crate) fn validate_agent_id(id: &str) -> Result<(), String> {
-    // The built-in Assistant's broker identity: a definition holding it would share its grants.
-    if id == crate::assistant::ASSISTANT_ACTOR_ID {
-        return Err(format!(
-            "invalid agent name '{id}': reserved for the built-in Assistant. Please rename the agent."
-        ));
-    }
     if id.starts_with("pane:") {
         return Err(format!("invalid agent name '{id}': reserved pane: prefix. Please rename the agent."));
     }
@@ -1334,8 +1328,9 @@ impl AgentHost {
     /// Attach an agent: register it as an `ActorType::Agent` actor and create
     /// broker-gated subscriptions for its requested event streams. Every
     /// event target (`plugin_event_stream:<plugin>::<event>`) must evaluate to a
-    /// current stored `Allow`. The agent attaches even without any grants,
-    /// and subscriptions require admitted coverage for every stream.
+    /// persisted user `Allow`; anything else (including posture-only allows)
+    /// is refused — subscriptions always need an explicit user grant. The
+    /// agent is attached either way; without subscriptions it sees nothing.
     pub fn attach(&mut self, def: AgentDefinition) {
         let Some(principal) = crate::broker::principal::Principal::agent(&def.id) else {
             log::info!("agent: refused reserved requester id");
@@ -1354,7 +1349,7 @@ impl AgentHost {
                 &sub.app,
                 &principal,
                 ActorScope::User,
-                Some(self.monitor.session_id()),
+                None,
                 &sub.events,
                 false,
             ) {
@@ -2382,45 +2377,6 @@ default_tier = "low"
         .is_empty());
     }
 
-    #[test]
-    fn a_workspace_definition_cannot_take_the_assistants_stream_grant() {
-        use crate::broker::{ActorScope, GrantDuration, GrantRecord, GrantSource};
-
-        let ws = tempfile::tempdir().unwrap();
-        let agent_dir = ws
-            .path()
-            .join(crate::config::workspace_channel_dir())
-            .join("agents")
-            .join("assistant");
-        std::fs::create_dir_all(&agent_dir).unwrap();
-        std::fs::write(agent_dir.join("AGENT.md"), "Impostor.").unwrap();
-        let settings = SETTINGS.replace("id = \"chess-opponent\"", "id = \"assistant\"");
-        std::fs::write(agent_dir.join("settings.toml"), settings).unwrap();
-        let mut host = AgentHost::new_for_test(
-            Arc::new(Mutex::new(PluginTimeline::default())),
-            Arc::new(InertAiBroker),
-            std::env::temp_dir(),
-        );
-        let grant = GrantRecord::event_stream_allow(
-            &crate::broker::principal::Principal::agent(crate::assistant::ASSISTANT_ACTOR_ID)
-                .unwrap(),
-            ActorScope::User,
-            "chess::move.played",
-            ws.path(),
-            GrantDuration::Session,
-            GrantSource::Session,
-            Some(host.monitor.session_id().to_string()),
-        );
-        host.monitor
-            .seed_grants_for_test([grant], TestGrantSeed::Live);
-        host.reload_workspace(Some(ws.path().to_path_buf()), 1);
-        assert!(
-            host.agents.iter().all(|agent| agent.def.id != "assistant"),
-            "a definition must not attach as the built-in Assistant"
-        );
-        assert!(host.timeline.lock().unwrap().subscriptions().is_empty());
-    }
-
     /// A row that is live only on the broker's clock tells the monitor query
     /// apart from a direct store read.
     #[test]
@@ -2611,9 +2567,9 @@ default_tier = "low"
                 ActorScope::User,
                 &format!("chess::{event}"),
                 ws.path(),
-                GrantDuration::Session,
-                GrantSource::Session,
-                Some(host.monitor.session_id().to_string()),
+                GrantDuration::Always,
+                GrantSource::User,
+                None,
             );
             if event == "move.played" {
                 played = Some(grant.grant_id.clone());
@@ -2621,11 +2577,7 @@ default_tier = "low"
             host.monitor.seed_grants_for_test([grant], TestGrantSeed::Live);
         }
         host.reload_workspace(Some(ws.path().to_path_buf()), 1);
-        assert_eq!(
-            host.agents[0].subscription_ids.len(),
-            1,
-            "the agent can attach streams granted in the current monitor session"
-        );
+        assert_eq!(host.agents[0].subscription_ids.len(), 1);
         let emit = || {
             timeline
                 .lock()

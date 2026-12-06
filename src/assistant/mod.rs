@@ -104,7 +104,7 @@ use crate::app::assistant_host_tools::HOST_TOOL_NET_FETCH;
 
 /// Broker identity for the Assistant: actor id at the permission tiers,
 /// `agent:assistant` as the `ToolDispatcher` caller id (Phase C convention).
-pub(crate) const ASSISTANT_ACTOR_ID: &str = "assistant";
+const ASSISTANT_ACTOR_ID: &str = "assistant";
 
 /// The Assistant's own persona. It used to be the agent registry's built-in
 /// `default`; that name now resolves to the workspace's launchable Pi agent, so
