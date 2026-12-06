@@ -1305,9 +1305,10 @@ pub enum HostRequest {
         /// is written on first save. Its parent directory must exist.
         #[serde(default, skip_serializing_if = "is_false")]
         create: bool,
-        /// Open only in a pane: when the target would go to the macOS default
-        /// app, would be launched or run, or is a package such as an `.app`,
-        /// open nothing and refuse with `not_pane_handled`.
+        /// Open only in a pane: the answer is a pane showing the target, or
+        /// `not_pane_handled` with nothing opened (the macOS default app, a
+        /// launch type, HTML, a package, or any other refusal except
+        /// `placement_conflict`).
         #[serde(default, skip_serializing_if = "is_false")]
         pane_only: bool,
         response_file: String,

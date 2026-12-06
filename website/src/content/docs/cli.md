@@ -111,7 +111,7 @@ Example: plexi open --create notes/today.md
 | `--from` | string | no | Place the new pane relative to this pane id or name instead of the calling pane. It does not change what PATH means |
 | `--no-focus` | flag | no | Open without moving focus |
 | `--create` | flag | no | Open a missing file as a new document without asking; it is written on first save. The parent directory must exist |
-| `--pane-only` | flag | no | Open only in a pane. A file the macOS default app would open, a file macOS would launch or run, and a package such as an `.app` open nothing and exit 4 (not_pane_handled) |
+| `--pane-only` | flag | no | Open only in a pane: show the file in a pane (exit 0), or open nothing and exit 4 (not_pane_handled) for anything else, such as a file for the macOS default app, one macOS would launch or run, HTML, a package such as an `.app`, or any refusal other than placement_conflict |
 
 ## `plexi file`
 
@@ -171,7 +171,7 @@ Example: plexi open --create notes/today.md
 | `--from` | string | no | Place the new pane relative to this pane id or name instead of the calling pane. It does not change what PATH means |
 | `--no-focus` | flag | no | Open without moving focus |
 | `--create` | flag | no | Open a missing file as a new document without asking; it is written on first save. The parent directory must exist |
-| `--pane-only` | flag | no | Open only in a pane. A file the macOS default app would open, a file macOS would launch or run, and a package such as an `.app` open nothing and exit 4 (not_pane_handled) |
+| `--pane-only` | flag | no | Open only in a pane: show the file in a pane (exit 0), or open nothing and exit 4 (not_pane_handled) for anything else, such as a file for the macOS default app, one macOS would launch or run, HTML, a package such as an `.app`, or any refusal other than placement_conflict |
 
 ## `plexi lease`
 

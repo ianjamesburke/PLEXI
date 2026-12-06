@@ -1109,41 +1109,85 @@ fn pane_only_opens_a_pane_or_declines_without_the_os_opener() {
         assert_eq!(pane_count(&h), before, "{path}");
     }
     let reply = pane_only(&mut h, "missing.md");
-    assert_eq!(reply["error_code"], "not_found", "{reply}");
+    assert_eq!(reply["error_code"], "not_pane_handled", "{reply}");
 }
 
-/// A PDF with no NUL byte passes the UTF-8 content sample, but its declared
-/// type is not text: plain `plexi open` gives it to the OS default app, and
-/// `--pane-only` declines it. A UTF-16 `.txt` the editor cannot load is
-/// declined by `--pane-only` before any pane shows.
+fn send_pane_only(h: &mut HostHarness, mut open: Open<'_>, pid: u32) -> serde_json::Value {
+    open.pane_only = true;
+    open.send(h, &[pid])
+}
+
+/// `--pane-only` is total: a pane showing the file, or `not_pane_handled`
+/// with nothing left on screen. Only a placement conflict keeps its code.
 #[test]
-fn a_text_looking_pdf_and_an_unloadable_text_file_are_not_pane_handled() {
+fn pane_only_answers_a_pane_or_not_pane_handled() {
     let (mut h, caller, pid) = caller();
     let root = h.workspace_root();
-    std::fs::write(root.join("paper.pdf"), ASCII_PDF).unwrap();
     let utf16: Vec<u8> = [0xFF, 0xFE]
         .into_iter()
         .chain("h\u{e9}llo".encode_utf16().flat_map(u16::to_le_bytes))
         .collect();
     std::fs::write(root.join("notes.txt"), utf16).unwrap();
-    crate::app::canvas_bindings::set_test_opener(Some("/usr/bin/true"));
+    std::fs::write(root.join("report.html"), "<html><body>hi</body></html>").unwrap();
+    std::fs::write(root.join("open.md"), "# open").unwrap();
+    crate::app::canvas_bindings::set_test_opener(Some("/nonexistent/plexi-opener"));
+
+    // A fresh UTF-16 file the editor cannot load: declined, no pane left.
     let before = pane_count(&h);
-    let reply = Open::new("paper.pdf", &root, caller).send(&mut h, &[pid]);
-    assert_eq!(reply["matched_by"], "os_default", "{reply}");
-    for path in ["paper.pdf", "notes.txt"] {
-        let mut open = Open::new(path, &root, caller);
-        open.pane_only = true;
-        let reply = open.send(&mut h, &[pid]);
-        assert_eq!(reply["error_code"], "not_pane_handled", "{path}: {reply}");
-    }
-    assert_eq!(pane_count(&h), before, "no pane opened");
+    let reply = send_pane_only(&mut h, Open::new("notes.txt", &root, caller), pid);
+    assert_eq!(reply["error_code"], "not_pane_handled", "{reply}");
+    assert!(
+        reply["error"].as_str().unwrap().contains("load_failed"),
+        "{reply}"
+    );
+    assert_eq!(pane_count(&h), before);
+
+    // HTML renders in the browser, as macOS `open` does.
+    let reply = send_pane_only(&mut h, Open::new("report.html", &root, caller), pid);
+    assert_eq!(reply["error_code"], "not_pane_handled", "{reply}");
+
+    // A stale anchor.
+    let mut stale = Open::new("open.md", &root, caller);
+    stale.from = Some(9_999);
+    let reply = send_pane_only(&mut h, stale, pid);
+    assert_eq!(reply["error_code"], "not_pane_handled", "{reply}");
+
+    // An editor that already shows the file is reused; asking it for a new
+    // placement stays a placement conflict.
+    let opened = Open::new("open.md", &root, caller).send(&mut h, &[pid]);
+    assert_eq!(opened["status"], "opened", "{opened}");
+    let reply = send_pane_only(&mut h, Open::new("open.md", &root, caller), pid);
+    assert_eq!(reply["status"], "reused", "{reply}");
+    assert_eq!(reply["pane_id"], opened["pane_id"], "{reply}");
+    let mut right = Open::new("open.md", &root, caller);
+    right.placement = Some(OpenPlacement::Right);
+    let reply = send_pane_only(&mut h, right, pid);
+    assert_eq!(reply["error_code"], "placement_conflict", "{reply}");
 }
 
-/// A valid one-page PDF made only of printable ASCII.
-const ASCII_PDF: &str = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
-2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
-3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 72 72]>>endobj\n\
-trailer<</Root 1 0 R>>\n%%EOF\n";
+/// An existing editor whose load failed is left as it is; `--pane-only`
+/// declines instead of reporting it.
+#[test]
+fn pane_only_declines_a_file_whose_editor_failed_to_load() {
+    let (mut h, caller, pid) = caller();
+    let root = h.workspace_root();
+    let path = root.join("latin1.txt");
+    std::fs::write(&path, [b'c', b'a', b'f', 0xe9]).unwrap();
+    h.focus_pane(caller);
+    h.app
+        .launch_view_by_id_with_layout(
+            "text-editor",
+            Some("split_h".into()),
+            &[path.canonicalize().unwrap().display().to_string()],
+            None,
+        )
+        .unwrap();
+    let before = pane_count(&h);
+    let reply = send_pane_only(&mut h, Open::new("latin1.txt", &root, caller), pid);
+    assert_eq!(reply["error_code"], "not_pane_handled", "{reply}");
+    assert!(reply.get("pane_id").is_none(), "{reply}");
+    assert_eq!(pane_count(&h), before, "the failed editor stays");
+}
 
 /// Finding 6: `--tab --no-focus` leaves the caller's tab showing.
 #[test]

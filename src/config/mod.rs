@@ -2092,6 +2092,12 @@ fn config_dir_name() -> String {
     workspace_channel_dir()
 }
 
+/// Whether `name` is a channel profile directory name: `.plexi` or
+/// `.plexi-<channel>`.
+pub(crate) fn is_profile_dir_name(name: &str) -> bool {
+    name == ".plexi" || name.starts_with(".plexi-")
+}
+
 #[cfg(test)]
 fn assert_test_profile_is_isolated(dir: &str) {
     let is_real_profile = matches!(

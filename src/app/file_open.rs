@@ -426,12 +426,7 @@ pub(crate) fn classify_open_target(
     if crate::app::text_editor_view::is_text_editable_ext(&lowercase_extension(target)) {
         return classified(OpenHandler::TextEditor, MatchedBy::Extension);
     }
-    let sniffed = if declared_non_text(target) {
-        Ok(false)
-    } else {
-        sample_is_text(target)
-    };
-    match sniffed {
+    match sample_is_text(target) {
         Ok(true) => classified(OpenHandler::TextEditor, MatchedBy::Content),
         Ok(false) => {
             refuse_launch_type(target)?;
@@ -506,36 +501,28 @@ pub(crate) fn refuse_launch_type(target: &Path) -> Result<(), FileOpenError> {
 }
 
 /// `--pane-only`: keep `classified` only when it puts `target` in a pane and
-/// macOS `open` would show the target rather than launch or run it. Anything
-/// else is `not_pane_handled`, so the caller hands it to the OS opener itself.
-fn require_pane(
-    target: &Path,
-    classified: Result<Classified, FileOpenError>,
-) -> Result<Classified, FileOpenError> {
-    let reason = match classified {
-        Err(FileOpenError::LaunchTypeRefused { kind, type_id, .. }) => {
-            format!("it is a {kind} ({type_id}) that macOS launches or runs")
+/// macOS `open` would show the target there too: not the OS default app, a
+/// package, something macOS launches or runs, or HTML (macOS renders it in
+/// the browser). Anything else is `not_pane_handled`.
+fn require_pane(target: &Path, classified: Classified) -> Result<Classified, FileOpenError> {
+    let reason = match &classified.handler {
+        OpenHandler::System => {
+            "no Plexi view claims it; the macOS default app opens it".to_string()
         }
-        Err(error) => return Err(error),
-        Ok(Classified {
-            handler: OpenHandler::System,
-            ..
-        }) => "no Plexi view claims it; the macOS default app opens it".to_string(),
-        Ok(classified) if classified.handler == OpenHandler::Explorer => {
-            match conforms_to(target, true, PACKAGE) {
-                Ok(false) => return Ok(classified),
-                Ok(true) => {
-                    "it is a package (an app or bundle) that macOS opens as one item".into()
-                }
-                Err(reason) => format!("its type is unreadable: {reason}"),
-            }
-        }
-        Ok(classified) => match content_type_launch_kind(target) {
-            Ok(None) => return Ok(classified),
-            Ok(Some((SOURCE_SCRIPT, ..))) => return Ok(classified),
-            Ok(Some((_, kind, type_id))) => {
+        OpenHandler::Explorer => match conforms_to(target, true, PACKAGE) {
+            Ok(false) => return Ok(classified),
+            Ok(true) => "it is a package (an app or bundle) that macOS opens as one item".into(),
+            Err(reason) => format!("its type is unreadable: {reason}"),
+        },
+        _ => match content_type_launch_kind(target) {
+            Ok(Some((launch_id, kind, type_id))) if launch_id != SOURCE_SCRIPT => {
                 format!("it is a {kind} ({type_id}) that macOS launches or runs")
             }
+            Ok(_) => match conforms_to(target, false, HTML) {
+                Ok(false) => return Ok(classified),
+                Ok(true) => "it is HTML, which macOS renders in the browser".into(),
+                Err(reason) => format!("its type is unreadable: {reason}"),
+            },
             Err(reason) => format!("its type is unreadable: {reason}"),
         },
     };
@@ -548,6 +535,9 @@ fn require_pane(
         reason,
     })
 }
+
+/// HTML: macOS `open` renders it in the browser.
+const HTML: &str = "public.html";
 
 /// A directory macOS treats as one item: `.app`, `.bundle`, `.framework`.
 const PACKAGE: &str = "com.apple.package";
@@ -566,20 +556,6 @@ fn content_type_launch_kind(
         }
         Ok(None)
     })
-}
-
-/// The platform names a specific type for `target` that is not text (a PDF,
-/// a property list), so a text-looking content sample must not claim it. A
-/// dynamic type (unknown extension) or plain `public.data` (no extension)
-/// says nothing, and the sample decides.
-fn declared_non_text(target: &Path) -> bool {
-    with_content_type(target, false, |content_type| {
-        if content_type.isDynamic() || content_type.identifier().to_string() == "public.data" {
-            return Ok(false);
-        }
-        Ok(!conforms(content_type, "public.text")?)
-    })
-    .unwrap_or(false)
 }
 
 /// Whether the item at `target` conforms to the UTType `type_id`.
@@ -690,7 +666,7 @@ fn prepare_open_for(request: OpenRequest, allow_manifest_fallback: bool) -> Prep
             matched_by: MatchedBy::Created,
         })
     } else if pane_only {
-        require_pane(&target, classify_open_target(&target, &associations))
+        classify_open_target(&target, &associations).and_then(|c| require_pane(&target, c))
     } else {
         classify_open_target(&target, &associations)
     };
@@ -862,7 +838,8 @@ fn sample_is_text(target: &Path) -> Result<bool, FileOpenError> {
             path: target.to_path_buf(),
             reason: error.to_string(),
         })?;
-    if sample.contains(&0) {
+    // A PDF can be all printable ASCII; it is still a PDF.
+    if sample.contains(&0) || sample.starts_with(b"%PDF-") {
         return Ok(false);
     }
     Ok(match std::str::from_utf8(&sample) {
@@ -928,8 +905,30 @@ struct Delivered {
     pane_id: Option<PaneId>,
 }
 
+/// `--pane-only` is total: a pane shows the file, or `not_pane_handled`
+/// hands it to macOS `open`. Every other refusal becomes that decline, with
+/// its own code in the reason; a placement conflict stays, since the caller
+/// asked for a placement the open file cannot take.
+fn pane_only_refusal(error: FileOpenError, path: &str, pane_only: bool) -> FileOpenError {
+    match error {
+        FileOpenError::NotPaneHandled { .. } | FileOpenError::PlacementConflict { .. } => error,
+        error if pane_only => {
+            log::info!(
+                "{OPERATION_ID}: pane-only declined path={path:?}: {}: {error}",
+                error.code()
+            );
+            FileOpenError::NotPaneHandled {
+                path: PathBuf::from(path),
+                reason: format!("{}: {error}", error.code()),
+            }
+        }
+        error => error,
+    }
+}
+
 impl CliOpen {
     fn reply(&self, reply: Result<serde_json::Value, FileOpenError>) {
+        let reply = reply.map_err(|error| pane_only_refusal(error, &self.path, self.pane_only));
         let reply = reply.unwrap_or_else(|error| {
             log::info!(
                 "{OPERATION_ID}: refused path={:?} cwd={:?} caller={} from={:?} error_code={} error={error}",
@@ -971,6 +970,7 @@ impl PlexiApp {
         let (anchor, context_id) = match self.file_open_anchor(request.from_pane_id, origin) {
             Ok(anchor) => anchor,
             Err(error) => {
+                let error = pane_only_refusal(error, request.path, request.pane_only);
                 log::info!(
                     "{OPERATION_ID}: refused path={:?} cwd={:?} caller={} from={:?} error_code={} error={error}",
                     request.path, request.cwd, origin.class(), request.from_pane_id, error.code()
@@ -1340,19 +1340,6 @@ impl PlexiApp {
         // The receipt names the target, so it must have an exact string form.
         handler_arg(&target, "the receipt")?;
         if let Some(denial) = self.scope_denial(&root, &target) {
-            // No pane may show it, so the pane `open` hands it to macOS
-            // `open`, which the caller could run directly anyway.
-            if cli.pane_only {
-                log::info!(
-                    "{OPERATION_ID}: pane-only declined {} outside root {}",
-                    target.display(),
-                    root.display()
-                );
-                return Err(FileOpenError::NotPaneHandled {
-                    path: target,
-                    reason: format!("it {denial}"),
-                });
-            }
             return Err(FileOpenError::OutsideAuthority {
                 root,
                 path: target,
@@ -1395,43 +1382,15 @@ impl PlexiApp {
             placement,
             path,
             caller,
-            pane_only,
             ..
         } = cli;
-        // `--pane-only`: a file the pane cannot load (UTF-16 text, an
-        // unreadable body) is macOS `open`'s to try, before any pane shows.
-        let not_loadable = |reason: String| {
-            log::info!(
-                "{OPERATION_ID}: pane-only declined {}: {reason}",
-                target.display()
-            );
-            FileOpenError::NotPaneHandled {
-                path: target.clone(),
-                reason,
-            }
-        };
-        if let Some(Err(error)) = text.as_ref().map(|read| &read.read).filter(|_| *pane_only) {
-            return Err(not_loadable(format!(
-                "the text editor cannot load it: {error}"
-            )));
-        }
-        let delivered = match self.deliver_file_open(
+        let delivered = self.deliver_file_open(
             cli,
             &target,
             &handler,
             matched_by == MatchedBy::Created,
             text.map(|read| (cwd, read)),
-        ) {
-            Err(FileOpenError::LoadFailed {
-                handler,
-                reason,
-                pane: None,
-                ..
-            }) if *pane_only => {
-                return Err(not_loadable(format!("{handler} cannot load it: {reason}")))
-            }
-            delivered => delivered?,
-        };
+        )?;
         let focused = delivered
             .pane_id
             .is_some_and(|pane| self.pane_is_shown_focused(pane));
@@ -2288,5 +2247,38 @@ mod tests {
         let programs: Vec<&str> = opens.iter().map(|(program, _)| program.as_str()).collect();
         assert_eq!(programs, ["/usr/bin/open"; 3]);
         assert_eq!(opens[2].1, ["https://example.com"]);
+    }
+
+    /// The content decides text; a platform type never vetoes it. Only a PDF
+    /// signature overrides a text-looking sample.
+    #[test]
+    fn content_decides_text_except_a_pdf_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf =
+            "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n";
+        let plist =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict/></plist>\n";
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let text = (OpenHandler::TextEditor, MatchedBy::Content);
+        let os = (OpenHandler::System, MatchedBy::OsDefault);
+        for (name, body, (handler, matched_by)) in [
+            ("deps.edn", "{:paths [\"src\"]}\n", text.clone()),
+            ("go.mod", "module example.com/x\n\ngo 1.22\n", text.clone()),
+            ("server.pem", pem, text.clone()),
+            ("Info.plist", plist, text.clone()),
+            ("paper.pdf", pdf, os.clone()),
+            ("paper", pdf, os.clone()),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            assert_eq!(
+                classify_open_target(&path, &OpenAssociations::default()).unwrap(),
+                Classified {
+                    handler,
+                    matched_by
+                },
+                "{name}"
+            );
+        }
     }
 }

@@ -1940,9 +1940,10 @@ pub struct FileOpenArgs {
     /// first save. The parent directory must exist.
     #[arg(long)]
     pub create: bool,
-    /// Open only in a pane. A file the macOS default app would open, a file
-    /// macOS would launch or run, and a package such as an `.app` open
-    /// nothing and exit 4 (not_pane_handled)
+    /// Open only in a pane: show the file in a pane (exit 0), or open nothing
+    /// and exit 4 (not_pane_handled) for anything else, such as a file for the
+    /// macOS default app, one macOS would launch or run, HTML, a package such
+    /// as an `.app`, or any refusal other than placement_conflict
     #[arg(long, conflicts_with = "create")]
     pub pane_only: bool,
 }

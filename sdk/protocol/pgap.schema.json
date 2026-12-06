@@ -3192,7 +3192,7 @@
               "type": "boolean"
             },
             "pane_only": {
-              "description": "Open only in a pane: when the target would go to the macOS default\napp, would be launched or run, or is a package such as an `.app`,\nopen nothing and refuse with `not_pane_handled`.",
+              "description": "Open only in a pane: the answer is a pane showing the target, or\n`not_pane_handled` with nothing opened (the macOS default app, a\nlaunch type, HTML, a package, or any other refusal except\n`placement_conflict`).",
               "type": "boolean"
             },
             "path": {

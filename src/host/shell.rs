@@ -839,7 +839,7 @@ fn is_open_shim_dir(dir: &Path) -> bool {
         && parts
             .next()
             .and_then(|profile| profile.to_str())
-            .is_some_and(|profile| profile.starts_with(".plexi"))
+            .is_some_and(crate::config::is_profile_dir_name)
 }
 
 /// `path` without any Plexi `open` shim directory. A host started from an
@@ -1539,6 +1539,12 @@ mod tests {
             without_open_shim_dirs(&format!("{beta}:{dir}:/usr/bin:/x/shell-integration/bin")),
             "/usr/bin:/x/shell-integration/bin",
             "every channel's shim dir goes; a look-alike outside a profile stays"
+        );
+        assert_eq!(
+            without_open_shim_dirs(
+                "/p/.plexiglass/shell-integration/bin:/p/.plexi/shell-integration/bin"
+            ),
+            "/p/.plexiglass/shell-integration/bin"
         );
         let written = ensure_open_shim().unwrap();
         assert_eq!(written, open_shim_dir().join("open"));

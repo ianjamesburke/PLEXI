@@ -135,10 +135,12 @@ fn interactive() -> bool {
 
 /// Whether a refusal is worth a "Create it?" question: the host said the
 /// file is missing and creating it would work, a person is at the terminal,
-/// and `--create` was not already tried.
+/// `--create` was not already tried, and `--pane-only` (which never creates)
+/// was not given.
 fn offers_create(args: &FileOpenArgs, refusal: &super::reply::Refusal, interactive: bool) -> bool {
     interactive
         && !args.create
+        && !args.pane_only
         && refusal.code.as_deref() == Some("not_found")
         && refusal.fields["can_create"] == true
 }
@@ -312,6 +314,11 @@ mod tests {
         assert!(!offers_create(&flagged, &creatable, true), "already tried");
         assert!(!offers_create(&plain, &missing_parent, true));
         assert!(!offers_create(&plain, &outside, true));
+        let pane_only = parse(&["plexi", "open", "--pane-only", "x"]).unwrap();
+        assert!(
+            !offers_create(&pane_only, &creatable, true),
+            "pane-only never creates"
+        );
     }
 
     #[test]
