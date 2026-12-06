@@ -1129,6 +1129,11 @@ fn pane_only_answers_a_pane_or_not_pane_handled() {
         .collect();
     std::fs::write(root.join("notes.txt"), utf16).unwrap();
     std::fs::write(root.join("report.html"), "<html><body>hi</body></html>").unwrap();
+    std::fs::write(
+        root.join("report.xhtml"),
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>hi</body></html>",
+    )
+    .unwrap();
     std::fs::write(root.join("open.md"), "# open").unwrap();
     crate::app::canvas_bindings::set_test_opener(Some("/nonexistent/plexi-opener"));
 
@@ -1142,9 +1147,11 @@ fn pane_only_answers_a_pane_or_not_pane_handled() {
     );
     assert_eq!(pane_count(&h), before);
 
-    // HTML renders in the browser, as macOS `open` does.
-    let reply = send_pane_only(&mut h, Open::new("report.html", &root, caller), pid);
-    assert_eq!(reply["error_code"], "not_pane_handled", "{reply}");
+    // HTML and XHTML render in the browser, as macOS `open` does.
+    for page in ["report.html", "report.xhtml"] {
+        let reply = send_pane_only(&mut h, Open::new(page, &root, caller), pid);
+        assert_eq!(reply["error_code"], "not_pane_handled", "{page}: {reply}");
+    }
 
     // A stale anchor.
     let mut stale = Open::new("open.md", &root, caller);

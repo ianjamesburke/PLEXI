@@ -518,7 +518,9 @@ fn require_pane(target: &Path, classified: Classified) -> Result<Classified, Fil
             Ok(Some((launch_id, kind, type_id))) if launch_id != SOURCE_SCRIPT => {
                 format!("it is a {kind} ({type_id}) that macOS launches or runs")
             }
-            Ok(_) => match conforms_to(target, false, HTML) {
+            Ok(_) => match HTML.iter().try_fold(false, |html, id| {
+                Ok::<_, String>(html || conforms_to(target, false, id)?)
+            }) {
                 Ok(false) => return Ok(classified),
                 Ok(true) => "it is HTML, which macOS renders in the browser".into(),
                 Err(reason) => format!("its type is unreadable: {reason}"),
@@ -536,8 +538,8 @@ fn require_pane(target: &Path, classified: Classified) -> Result<Classified, Fil
     })
 }
 
-/// HTML: macOS `open` renders it in the browser.
-const HTML: &str = "public.html";
+/// HTML and XHTML: macOS `open` renders them in the browser.
+const HTML: [&str; 2] = ["public.html", "public.xhtml"];
 
 /// A directory macOS treats as one item: `.app`, `.bundle`, `.framework`.
 const PACKAGE: &str = "com.apple.package";
@@ -838,8 +840,12 @@ fn sample_is_text(target: &Path) -> Result<bool, FileOpenError> {
             path: target.to_path_buf(),
             reason: error.to_string(),
         })?;
-    // A PDF can be all printable ASCII; it is still a PDF.
-    if sample.contains(&0) || sample.starts_with(b"%PDF-") {
+    // A PDF can be all printable ASCII; it is still a PDF. The PDF spec
+    // allows bytes before the header within the first 1024.
+    let pdf_header = sample[..sample.len().min(1024)]
+        .windows(5)
+        .any(|window| window == b"%PDF-");
+    if sample.contains(&0) || pdf_header {
         return Ok(false);
     }
     Ok(match std::str::from_utf8(&sample) {
@@ -2259,6 +2265,7 @@ mod tests {
         let plist =
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict/></plist>\n";
         let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let (leading_newline, leading_junk) = (format!("\n{pdf}"), format!("junk bytes\r\n{pdf}"));
         let text = (OpenHandler::TextEditor, MatchedBy::Content);
         let os = (OpenHandler::System, MatchedBy::OsDefault);
         for (name, body, (handler, matched_by)) in [
@@ -2268,6 +2275,8 @@ mod tests {
             ("Info.plist", plist, text.clone()),
             ("paper.pdf", pdf, os.clone()),
             ("paper", pdf, os.clone()),
+            ("leading-newline.pdf", &leading_newline, os.clone()),
+            ("leading-junk.pdf", &leading_junk, os.clone()),
         ] {
             let path = dir.path().join(name);
             std::fs::write(&path, body).unwrap();
