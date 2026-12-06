@@ -1,4 +1,4 @@
-import { DEFAULT_MODEL_MODES, modesFromConfig, registerModelModes } from "../src/model-modes.ts";
+import { modesFromConfig, registerModelModes } from "../src/model-modes.ts";
 import {
   detectAttachment,
   verifyLiveIdentity,
@@ -8,8 +8,9 @@ import { PlexiCliClient, type ExecRunner } from "../src/cli-client.ts";
 import { PlexiEventSubscriber } from "../src/events.ts";
 import {
   markPiPlexiPackageActive,
-  migrateLegacyPiHook,
-  PlexiLifecycleReporter,
+  registerPiLifecycle,
+  sendPiHook,
+  type PiHookPayload,
   resolveSessionIdFromContext,
 } from "../src/lifecycle.ts";
 import { buildAgentTools, buildPlexiTools } from "../src/tools.ts";
@@ -20,27 +21,30 @@ export interface PiPlexiExtensionOptions {
   env?: Record<string, string | undefined>;
   runner?: ExecRunner;
   checkSocketExists?: (path: string) => boolean;
-  homeDir?: string;
+  reportHook?: (payload: PiHookPayload) => Promise<void>;
 }
 
 export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
   return function registerPiPlexi(pi: any) {
+    // Pi resolves virtual models before session_start. Claim early registration
+    // on Pi's runtime-local event bus so reload and session replacement can rebind.
+    const claimEvent = "plexi:claim-extension";
+    let claimed = false;
+    pi.events?.emit(claimEvent, () => { claimed = true; });
+    if (claimed) return;
+    pi.events?.on(claimEvent, (claim: () => void) => claim());
     const modelModes = registerModelModes(pi);
     markPiPlexiPackageActive();
-    migrateLegacyPiHook({ homeDir: options.homeDir });
 
     let attachConfig: AttachConfig = detectAttachment(options.env ?? process.env, {
       checkSocketExists: options.checkSocketExists,
     });
     const client = new PlexiCliClient(attachConfig, options.runner);
-    let warnedModelConfig = false;
-    const refreshModelModes = async () => {
-      const result = await client.getModelModes();
+    const modelModesReady = client.getModelModes().then((result) => {
       const modes = result.ok ? modesFromConfig(result.data) : undefined;
-      if (modes) { modelModes.setModes(modes); warnedModelConfig = false; }
-      else { modelModes.setModes([...DEFAULT_MODEL_MODES]); if (!warnedModelConfig) { warnedModelConfig = true; console.warn(`[pi-plexi] model mode config unavailable; using built-in defaults (${result.error || "invalid models config"})`); } }
-    };
-    void refreshModelModes();
+      if (modes) modelModes.setModes(modes);
+      else console.warn(`[pi-plexi] model mode config unavailable; using built-in defaults (${result.error || "invalid models config"})`);
+    });
     let lastContext: any = undefined;
 
     const refreshUi = async (ctx?: any) => {
@@ -58,74 +62,76 @@ export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
         }
       },
     });
-    const lifecycle = new PlexiLifecycleReporter(client);
+    let active = false;
 
-    const tools = buildPlexiTools({
-      client,
-      events,
-      lifecycle,
-      onUiRefresh: refreshUi,
-    });
-    for (const tool of tools) {
-      pi.registerTool(tool);
-    }
+    const registerCommands = () => {
+      modelModes.registerCommands();
+      pi.registerCommand?.("plexi-status", {
+        description: "Refresh and display the live Plexi workspace overview and widget.",
+        handler: async (_args: string, ctx: any) => {
+          lastContext = ctx;
+          const sid = resolveSessionIdFromContext(ctx);
+          const snapshot = await client.fetchWorkspaceOverview(sid);
+          applyWorkspaceUi(ctx, snapshot, events.getRecentEvents(5));
+          ctx?.ui?.notify?.(
+            snapshot.attached
+              ? `Plexi attached (${snapshot.channel}) · pane #${snapshot.paneId} · ${snapshot.appTools.length} app tools`
+              : `Plexi detached: ${snapshot.reason || snapshot.status}`,
+            snapshot.attached ? "info" : "warning",
+          );
+        },
+      });
 
-    pi.registerCommand?.("plexi-status", {
-      description: "Refresh and display the live Plexi workspace overview and widget.",
-      handler: async (_args: string, ctx: any) => {
-        lastContext = ctx;
-        const sid = resolveSessionIdFromContext(ctx);
-        const snapshot = await client.fetchWorkspaceOverview(sid);
-        applyWorkspaceUi(ctx, snapshot, events.getRecentEvents(5));
-        ctx?.ui?.notify?.(
-          snapshot.attached
-            ? `Plexi attached (${snapshot.channel}) · pane #${snapshot.paneId} · ${snapshot.appTools.length} app tools`
-            : `Plexi detached: ${snapshot.reason || snapshot.status}`,
-          snapshot.attached ? "info" : "warning",
-        );
-      },
-    });
+      pi.registerCommand?.("plexi-reconcile", {
+        description: "Reconcile open and resolved Needs you items and continuations for this session.",
+        handler: async (_args: string, ctx: any) => {
+          lastContext = ctx;
+          const sid = resolveSessionIdFromContext(ctx);
+          const res = await client.reconcileNeedsYou({
+            sessionId: sid,
+            paneId: client.getAttachConfig().paneId,
+            contextId: client.getAttachConfig().contextId,
+          });
+          await refreshUi(ctx);
+          const contCount = res.data?.continuations?.length ?? 0;
+          const itemCount = res.data?.items?.length ?? 0;
+          ctx?.ui?.notify?.(
+            `Reconciled ${itemCount} Needs-you item(s) and ${contCount} continuation(s).`,
+            "info",
+          );
+        },
+      });
 
-    pi.registerCommand?.("plexi-reconcile", {
-      description: "Reconcile open and resolved Needs you items and continuations for this session.",
-      handler: async (_args: string, ctx: any) => {
-        lastContext = ctx;
-        const sid = resolveSessionIdFromContext(ctx);
-        const res = await client.reconcileNeedsYou({
-          sessionId: sid,
-          paneId: client.getAttachConfig().paneId,
-          contextId: client.getAttachConfig().contextId,
-        });
-        await refreshUi(ctx);
-        const contCount = res.data?.continuations?.length ?? 0;
-        const itemCount = res.data?.items?.length ?? 0;
-        ctx?.ui?.notify?.(
-          `Reconciled ${itemCount} Needs-you item(s) and ${contCount} continuation(s).`,
-          "info",
-        );
-      },
-    });
-
-    pi.registerCommand?.("plexi-watch", {
-      description: "Subscribe to an app event stream in the current context: /plexi-watch <app_id> <stream>",
-      handler: async (args: string, ctx: any) => {
-        lastContext = ctx;
-        const [appId, stream] = (args || "").trim().split(/\s+/);
-        if (!appId || !stream) {
-          ctx?.ui?.notify?.("Usage: /plexi-watch <app_id> <stream>", "warning");
-          return;
-        }
-        const sub = events.subscribe(appId, stream);
-        ctx?.ui?.notify?.(
-          sub.ok ? `Subscribed to ${sub.key}` : `Failed to subscribe: ${sub.reason}`,
-          sub.ok ? "info" : "error",
-        );
-      },
-    });
+      pi.registerCommand?.("plexi-watch", {
+        description: "Subscribe to an app event stream in the current context: /plexi-watch <app_id> <stream>",
+        handler: async (args: string, ctx: any) => {
+          lastContext = ctx;
+          const [appId, stream] = (args || "").trim().split(/\s+/);
+          if (!appId || !stream) {
+            ctx?.ui?.notify?.("Usage: /plexi-watch <app_id> <stream>", "warning");
+            return;
+          }
+          const sub = events.subscribe(appId, stream);
+          ctx?.ui?.notify?.(
+            sub.ok ? `Subscribed to ${sub.key}` : `Failed to subscribe: ${sub.reason}`,
+            sub.ok ? "info" : "error",
+          );
+        },
+      });
+    };
 
     pi.on("session_start", async (_event: any, ctx: any) => {
+      if (!active) {
+        // Older pi-plexi versions register tools in their factory.
+        if (pi.getAllTools().some((tool: { name: string }) => tool.name === "plexi_workspace_overview")) return;
+        for (const tool of buildPlexiTools({ client, events, onUiRefresh: refreshUi })) {
+          pi.registerTool(tool);
+        }
+        registerCommands();
+        active = true;
+      }
       lastContext = ctx;
-      await refreshModelModes();
+      await modelModesReady;
       attachConfig = detectAttachment(options.env ?? process.env, {
         checkSocketExists: options.checkSocketExists,
       });
@@ -159,75 +165,34 @@ export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
           }
         }
       }
-      lifecycle.resetSession();
-      const sid = resolveSessionIdFromContext(ctx, {
-        requirePersisted: true,
-        turnStarted: false,
-      });
-      if (attachConfig.attached) {
-        await lifecycle.report("idle", { sessionId: sid, force: true });
-      }
       await refreshUi(ctx);
     });
 
-    pi.on("before_agent_start", async (event: any, ctx: any) => {
+    pi.on("before_agent_start", (event: any, ctx: any) => {
+      if (!active) return;
       lastContext = ctx;
       const containerContext = buildContainerContext(attachConfig);
       if (containerContext && event?.systemPromptOptions?.sections) {
         event.systemPromptOptions.sections[PLEXI_CONTAINER_SECTION] = containerContext;
       }
-      lifecycle.markTurnStarted();
-      const sid = resolveSessionIdFromContext(ctx);
-      // Tells the host a prompt started a turn: it ends questions answered in the pane.
-      await lifecycle.report("working", { sessionId: sid, event: "before_agent_start", force: true });
     });
 
-    pi.on("agent_start", async (_event: any, ctx: any) => {
-      lastContext = ctx;
-      lifecycle.markTurnStarted();
-      const sid = resolveSessionIdFromContext(ctx);
-      await lifecycle.report("working", { sessionId: sid, force: true });
-    });
-
-    pi.on("tool_call", async (event: any, ctx: any) => {
-      lastContext = ctx;
-      lifecycle.markTurnStarted();
-      const sid = resolveSessionIdFromContext(ctx);
-      const toolName = event?.toolName || "tool";
-      await lifecycle.report("working", {
-        detail: String(toolName),
-        sessionId: sid,
-      });
-    });
-
-    pi.on("tool_result", async (_event: any, ctx: any) => {
-      lastContext = ctx;
-      lifecycle.markTurnStarted();
-      const sid = resolveSessionIdFromContext(ctx);
-      await lifecycle.report("working", { sessionId: sid });
-    });
-
+    registerPiLifecycle(
+      pi,
+      () => active,
+      options.reportHook ?? ((payload) =>
+        sendPiHook(payload, attachConfig.plexiBin, { ...process.env, ...attachConfig.env })),
+    );
     pi.on("agent_end", async (_event: any, ctx: any) => {
-      lastContext = ctx;
-      lifecycle.markTurnStarted();
-      const sid = resolveSessionIdFromContext(ctx);
-      await lifecycle.report("idle", { sessionId: sid, force: true });
-      await refreshUi(ctx);
+      if (active) await refreshUi(ctx);
     });
-
-    pi.on("session_shutdown", async (_event: any, ctx: any) => {
-      events.stopAll();
-      const sid = resolveSessionIdFromContext(ctx ?? lastContext, {
-        requirePersisted: true,
-        turnStarted: lifecycle.hasTurnStarted(),
-      });
-      await lifecycle.report("idle", { sessionId: sid, force: true });
+    pi.on("session_shutdown", () => {
+      if (active) events.stopAll();
     });
 
     return {
       client,
       events,
-      lifecycle,
       getAttachConfig: () => client.getAttachConfig(),
       refreshUi,
     };

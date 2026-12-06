@@ -7,11 +7,8 @@
 # Exercises:
 # 1. `packages/pi-plexi` unit suite (`node --test`).
 # 2. Isolated live Plexi host startup (`plexi host start --wait`) with `plugins/dev/clip-editor-probe`.
-# 3. `pi -ne -e <checkout>/packages/pi-plexi/extensions/index.ts --skill <checkout>/packages/pi-plexi/skills`
-#    in both:
-#    a) Non-interactive JSON mode (`pi -p --mode json`) inside a live Plexi pane context.
-#    b) Interactive TUI session spawned inside a real Plexi terminal pane (`plexi pane split -- bash -lc ...`),
-#       verified via `plexi pane state`, `plexi pane capture`, `plexi needs-you`, and `plexi host screenshot`.
+# 3. A Pi launched with `plexi agent start default` loads the channel's bundled package.
+# 4. A separate non-interactive Pi turn can load the checkout package with `-e <package dir>`.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -52,6 +49,7 @@ SHOT_PATH="${TMPDIR:-/tmp}/plexi_pi_live_$$.png"
 
 plexi_iso() {
   if [[ "${1:-}" == "host" && "${2:-}" == "start" ]]; then
+    PATH="$(dirname "$PI_BIN"):$PATH" PLEXI_CLI_BIN="$SHIM_BIN" \
     env -u PLEXI_SOCKET -u PLEXI_PANE_ID -u PLEXI_CONTEXT_ID -u PLEXI_CONTEXT_NAME -u PLEXI_CONTEXT_ROOT -u PLEXI_RUNNING \
       PLEXI_CHANNEL="$LIVE_CHANNEL" \
       "$SHIM_BIN" "$@"
@@ -210,8 +208,7 @@ echo "Reconciled continuation: $REC_JSON"
 python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] is True and d["continuations"][0].get("answer") is None, d' "$REC_JSON"
 
 echo "==> [5/6] Launching interactive Pi TUI session inside a real Plexi terminal pane..."
-PI_TUI_CMD="PLEXI_CLI_BIN='$SHIM_BIN' '$PI_BIN' -ne -e '$ROOT_DIR/packages/pi-plexi/extensions/index.ts' --skill '$ROOT_DIR/packages/pi-plexi/skills'"
-SPLIT_OUT="$(plexi_iso pane new --from "$FIRST_PANE_ID" -n "pi-live" "$PI_TUI_CMD")"
+SPLIT_OUT="$(plexi_iso agent start default --cwd "$WORKSPACE_DIR")"
 PI_PANE_ID="$(python3 -c 'import json,sys; raw=sys.argv[1].strip(); print(json.loads(raw)["pane_id"] if raw.startswith("{") else raw.splitlines()[0].strip())' "$SPLIT_OUT")"
 echo "==> Spawned interactive Pi pane=$PI_PANE_ID"
 
@@ -222,6 +219,10 @@ for _ in {1..40}; do
   fi
   sleep 0.25
 done
+if ! grep -q "Plexi Workspace" <<< "$CAPTURE_OUT"; then
+  echo "error: the bundled pi-plexi workspace widget did not appear in pane $PI_PANE_ID" >&2
+  exit 1
+fi
 echo "==> Interactive Pi pane capture excerpt:"
 echo "$CAPTURE_OUT" | grep -E "Plexi Workspace|plexi\[|Panes:|App tools:" || echo "$CAPTURE_OUT"
 echo "==> Interactive Pi pane state: $(plexi_iso pane state "$PI_PANE_ID")"
@@ -247,8 +248,7 @@ if [[ -n "$API_KEY_VAL" ]]; then
     PLEXI_CONTEXT_ID="$FIRST_CTX_ID" \
     PLEXI_CLI_BIN="$SHIM_BIN" \
     "$PI_BIN" -ne \
-    -e "$ROOT_DIR/packages/pi-plexi/extensions/index.ts" \
-    --skill "$ROOT_DIR/packages/pi-plexi/skills" \
+    -e "$ROOT_DIR/packages/pi-plexi" \
     --provider openrouter \
     --model "${PLEXI_TEST_PI_MODEL:-openai/gpt-4o-mini}" \
     -p --mode json \
@@ -259,12 +259,7 @@ if [[ -n "$API_KEY_VAL" ]]; then
     echo "==> Non-interactive Pi JSON output received ($(echo "$JSON_OUT" | wc -l) lines)."
   fi
 else
-  # Verify Pi CLI non-interactive flag parsing & extension load with --help / dry invocation
-  "$PI_BIN" -ne \
-    -e "$ROOT_DIR/packages/pi-plexi/extensions/index.ts" \
-    --skill "$ROOT_DIR/packages/pi-plexi/skills" \
-    --version >/dev/null
-  echo "==> Verified Pi 1.3.0 CLI flag & extension loading (set OPENROUTER_API_KEY or PLEXI_TEST_OPENROUTER_API_KEY for live model turns)."
+  echo "==> Skipping the non-interactive model turn because no model credential is configured."
 fi
 
 echo "==> pi-plexi-live harness PASSED."

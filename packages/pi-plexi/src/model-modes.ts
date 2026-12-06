@@ -42,7 +42,9 @@ export function registerModelModes(pi: any) {
     const options = current().map((mode) => `${mode.name} — ${mode.provider}/${mode.model} (thinking ${mode.thinking})${ctx?.model?.provider === "plexi" && ctx?.model?.id === mode.id ? " (current)" : ""}`);
     const selected = await ctx?.ui?.select?.("Model", options), index = selected === undefined ? -1 : options.indexOf(selected); if (index >= 0) await switchMode(current()[index], ctx);
   };
-  for (const id of ["fast", "slow"] as const) pi.registerCommand?.(id, { description: `Switch to ${id.toUpperCase()} (plexi/${id}).`, handler: async (_: string, ctx: any) => switchMode(current().find((mode) => mode.id === id)!, ctx) });
-  pi.registerCommand?.("models", { description: "Choose FAST or SLOW.", getArgumentCompletions: (prefix: string) => current().filter((mode) => mode.id.startsWith(prefix.toLowerCase())).map((mode) => ({ value: mode.id, label: mode.id })), handler: selectMode });
-  return { setModes(next: Mode[]) { modes = next; }, modes: current };
+  const registerCommands = () => {
+    for (const id of ["fast", "slow"] as const) pi.registerCommand?.(id, { description: `Switch to ${id.toUpperCase()} (plexi/${id}).`, handler: async (_: string, ctx: any) => switchMode(current().find((mode) => mode.id === id)!, ctx) });
+    pi.registerCommand?.("models", { description: "Choose FAST or SLOW.", getArgumentCompletions: (prefix: string) => current().filter((mode) => mode.id.startsWith(prefix.toLowerCase())).map((mode) => ({ value: mode.id, label: mode.id })), handler: selectMode });
+  };
+  return { setModes(next: Mode[]) { modes = next; }, modes: current, registerCommands };
 }

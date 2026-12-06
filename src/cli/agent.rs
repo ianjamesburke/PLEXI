@@ -3849,15 +3849,15 @@ fn claude_question_hook_entry(event: &str) -> serde_json::Value {
     serde_json::json!({"matcher": matcher, "hooks": [hook]})
 }
 
-fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
-    if std::fs::read_to_string(path).is_ok_and(|existing| existing == content) {
+fn write_if_changed(path: &Path, content: &[u8]) -> Result<(), String> {
+    if std::fs::read(path).is_ok_and(|existing| existing == content) {
         return Ok(());
     }
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     let mut staged = tempfile::NamedTempFile::new_in(dir)
         .map_err(|e| format!("could not stage {}: {e}", path.display()))?;
-    std::io::Write::write_all(&mut staged, content.as_bytes())
+    std::io::Write::write_all(&mut staged, content)
         .map_err(|e| format!("could not write {}: {e}", path.display()))?;
     staged
         .persist(path)
@@ -3918,6 +3918,59 @@ pub(crate) fn bind_saved_claude_memory(
     })
 }
 
+const PI_LIFECYCLE_EXTENSION: &str = include_str!("../../packages/pi-plexi/src/lifecycle.ts");
+
+fn provision_pi_package(profile: &Path) -> Result<PathBuf, String> {
+    use include_dir::{Dir, include_dir};
+
+    static TREES: [(&str, Dir<'static>); 4] = [
+        (
+            "extensions",
+            include_dir!("$CARGO_MANIFEST_DIR/packages/pi-plexi/extensions"),
+        ),
+        (
+            "src",
+            include_dir!("$CARGO_MANIFEST_DIR/packages/pi-plexi/src"),
+        ),
+        (
+            "skills",
+            include_dir!("$CARGO_MANIFEST_DIR/packages/pi-plexi/skills"),
+        ),
+        (
+            "prompts",
+            include_dir!("$CARGO_MANIFEST_DIR/packages/pi-plexi/prompts"),
+        ),
+    ];
+
+    fn write_tree(root: &Path, tree: &Dir<'_>) -> Result<(), String> {
+        for file in tree.files() {
+            write_if_changed(&root.join(file.path()), file.contents())?;
+        }
+        for dir in tree.dirs() {
+            write_tree(root, dir)?;
+        }
+        Ok(())
+    }
+
+    let package = profile.join("pi-plexi");
+    for (name, tree) in &TREES {
+        write_tree(&package.join(name), tree)?;
+    }
+    write_if_changed(
+        &package.join("index.ts"),
+        include_bytes!("../../packages/pi-plexi/index.ts"),
+    )?;
+    write_if_changed(
+        &package.join("package.json"),
+        include_bytes!("../../packages/pi-plexi/package.json"),
+    )?;
+    log::info!(
+        "agent_hook: provisioned Pi package at {}",
+        package.display()
+    );
+    Ok(package)
+}
+
 /// Add state hooks on launch for Claude and Pi. Codex uses the opt-in
 /// `hook install --codex`.
 pub fn with_auto_state_hooks(adapter: &HarnessAdapter, command: String) -> String {
@@ -3930,11 +3983,8 @@ pub fn with_auto_state_hooks(adapter: &HarnessAdapter, command: String) -> Strin
                 &["--settings".into(), shell_quote_arg(&settings)],
             );
         }
-        AgentHarness::Pi => {
-            let path = shared_hooks_dir().join(PLEXI_PI_EXTENSION);
-            write_if_changed(&path, &pi_extension_script())
-                .map(|_| vec!["-e".to_string(), shell_quote_arg(&path.to_string_lossy())])
-        }
+        AgentHarness::Pi => provision_pi_package(&crate::config::config_dir())
+            .map(|path| vec!["-e".to_string(), shell_quote_arg(&path.to_string_lossy())]),
         _ => return command,
     };
     match result {
@@ -4140,7 +4190,7 @@ fn install_pi_extension() -> i32 {
 }
 
 pub(crate) fn install_pi_extension_at(extension_path: &Path) -> i32 {
-    let content = pi_extension_script();
+    let content = PI_LIFECYCLE_EXTENSION;
     if extension_path.exists() {
         let existing = match std::fs::read_to_string(extension_path) {
             Ok(existing) => existing,
@@ -4170,8 +4220,8 @@ pub(crate) fn install_pi_extension_at(extension_path: &Path) -> i32 {
         eprintln!("error: {e}");
         return 1;
     }
-    if let Err(e) = std::fs::write(extension_path, content) {
-        eprintln!("error: could not write {}: {e}", extension_path.display());
+    if let Err(e) = write_if_changed(extension_path, content.as_bytes()) {
+        eprintln!("error: {e}");
         return 1;
     }
     log::info!(
@@ -4180,122 +4230,6 @@ pub(crate) fn install_pi_extension_at(extension_path: &Path) -> i32 {
     );
     println!("Registered Pi extension at {}.", extension_path.display());
     0
-}
-
-/// Migrate a legacy Plexi-generated `~/.pi/agent/extensions/plexi-agent-state.ts`
-/// to `.plexi-hook.bak` and remove the active file so `pi-plexi` owns lifecycle
-/// reporting without duplicate state events. Refuses to touch unknown user-authored
-/// files.
-pub fn migrate_legacy_pi_extension_at(extension_path: &Path) -> Result<bool, String> {
-    if !extension_path.exists() {
-        return Ok(false);
-    }
-    let existing = std::fs::read_to_string(extension_path)
-        .map_err(|e| format!("could not read {}: {e}", extension_path.display()))?;
-    if !is_plexi_pi_extension(&existing) {
-        return Err(format!(
-            "refusing to migrate unknown Pi extension {}; move it aside manually",
-            extension_path.display()
-        ));
-    }
-    backup_existing_file(extension_path)?;
-    std::fs::remove_file(extension_path)
-        .map_err(|e| format!("could not remove {}: {e}", extension_path.display()))?;
-    log::info!(
-        "agent_hook: migrated legacy Pi extension {}",
-        extension_path.display()
-    );
-    Ok(true)
-}
-
-fn pi_extension_script() -> String {
-    r#"// Plexi-managed agent state extension.
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-
-const plexiBin = process.env.PLEXI_CLI_BIN || "plexi";
-const PLEXI_PI_PACKAGE_ACTIVE = "__PLEXI_PI_PACKAGE_ACTIVE__";
-let turnStarted = false;
-
-function isPiPlexiPackageActive(): boolean {
-  return Boolean((globalThis as Record<string, unknown>)[PLEXI_PI_PACKAGE_ACTIVE]) ||
-    process.env.PLEXI_PI_PACKAGE_ACTIVE === "1";
-}
-
-function isSessionPersisted(ctx: any): boolean {
-  if (turnStarted) return true;
-  try {
-    const file = ctx?.sessionManager?.getSessionFile?.() ?? "";
-    return typeof file === "string" && file.trim().length > 0 && existsSync(file.trim());
-  } catch {
-    return false;
-  }
-}
-
-function sessionId(ctx: any, requirePersisted = false): string {
-  if (requirePersisted && !isSessionPersisted(ctx)) return "";
-  try {
-    const id = ctx?.sessionManager?.getSessionId?.();
-    if (typeof id === "string" && id.trim()) return id.trim();
-    const file = ctx?.sessionManager?.getSessionFile?.();
-    if (typeof file === "string" && file.trim()) return file.trim();
-  } catch {
-  }
-  return "";
-}
-
-function report(eventName: string, payload: Record<string, unknown>, ctx: any) {
-  if (isPiPlexiPackageActive()) return;
-  if (!process.env.PLEXI_SOCKET || !process.env.PLEXI_PANE_ID) return;
-  if (eventName === "session_start") {
-    turnStarted = false;
-  } else if (
-    eventName === "before_agent_start" ||
-    eventName === "agent_start" ||
-    eventName === "tool_call" ||
-    eventName === "tool_result" ||
-    eventName === "agent_end"
-  ) {
-    turnStarted = true;
-  }
-  const requirePersisted = eventName === "session_start" || eventName === "session_shutdown";
-  try {
-    const child = spawn(plexiBin, ["agent", "hook-event", "--agent", "pi"], {
-      env: { ...process.env, PLEXI_AGENT_NAME: "pi" },
-      stdio: ["pipe", "ignore", "ignore"],
-    });
-    child.on("error", () => {});
-    child.stdin.on("error", () => {});
-    child.stdin.end(JSON.stringify({
-      hook_event_name: eventName,
-      session_id: sessionId(ctx, requirePersisted),
-      ...payload,
-    }));
-  } catch {
-  }
-}
-
-export default function (pi: ExtensionAPI) {
-  pi.on("session_start", (event, ctx) => report("session_start", { reason: event.reason }, ctx));
-  pi.on("before_agent_start", (_event, ctx) => report("before_agent_start", {}, ctx));
-  pi.on("agent_start", (_event, ctx) => report("agent_start", {}, ctx));
-  pi.on("tool_call", (event, ctx) => report("tool_call", {
-    tool_name: event.toolName,
-    tool_input: event.args,
-    tool_use_id: event.toolCallId,
-  }, ctx));
-  pi.on("tool_result", (event, ctx) => report("tool_result", {
-    tool_name: event.toolName,
-    tool_input: event.input,
-    tool_use_id: event.toolCallId,
-    is_error: event.isError,
-  }, ctx));
-  pi.on("agent_end", (_event, ctx) => report("agent_end", {}, ctx));
-  pi.on("session_shutdown", (_event, ctx) => report("session_shutdown", {}, ctx));
-}
-"#
-    .to_string()
 }
 
 fn uninstall_claude_code_hooks() -> i32 {
@@ -4363,26 +4297,44 @@ fn uninstall_pi_extension() -> i32 {
 }
 
 pub(crate) fn uninstall_pi_extension_at(extension_path: &Path) -> i32 {
-    if !extension_path.exists() {
-        println!(
-            "Nothing to uninstall - {} does not exist.",
-            extension_path.display()
-        );
-        return 0;
-    }
-    match migrate_legacy_pi_extension_at(extension_path) {
-        Ok(_) => {
-            println!("Removed Pi extension {}.", extension_path.display());
-            0
+    let existing = match std::fs::read_to_string(extension_path) {
+        Ok(existing) => existing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!(
+                "Nothing to uninstall - {} does not exist.",
+                extension_path.display()
+            );
+            return 0;
         }
         Err(e) => {
-            eprintln!("error: {e}");
-            1
+            eprintln!("error: could not read {}: {e}", extension_path.display());
+            return 1;
         }
+    };
+    if !is_plexi_pi_extension(&existing) {
+        eprintln!(
+            "error: refusing to remove unknown Pi extension {}.",
+            extension_path.display()
+        );
+        return 1;
     }
+    if let Err(e) = backup_existing_file(extension_path) {
+        eprintln!("error: {e}");
+        return 1;
+    }
+    if let Err(e) = std::fs::remove_file(extension_path) {
+        eprintln!("error: could not remove {}: {e}", extension_path.display());
+        return 1;
+    }
+    log::info!(
+        "agent_hook: removed Pi extension {}",
+        extension_path.display()
+    );
+    println!("Removed Pi extension {}.", extension_path.display());
+    0
 }
 
-pub fn is_plexi_pi_extension(content: &str) -> bool {
+fn is_plexi_pi_extension(content: &str) -> bool {
     content.contains("Plexi-managed agent state extension.")
         || (content.contains("const hookCommand =") && content.contains("PLEXI_AGENT_NAME: \"pi\""))
         || (content.contains("const plexiBin =") && content.contains("PLEXI_AGENT_NAME: \"pi\""))
@@ -4777,17 +4729,6 @@ mod agent_tests {
     }
 
     #[test]
-    fn pi_extension_calls_plexi_directly() {
-        let pi = super::pi_extension_script();
-        assert!(pi.contains("PLEXI_AGENT_NAME: \"pi\""));
-        assert!(pi.contains("pi.on(\"tool_call\""));
-        assert!(pi.contains("pi.on(\"agent_end\""));
-        assert!(pi.contains("spawn(plexiBin, [\"agent\", \"hook-event\", \"--agent\", \"pi\"]"));
-        assert!(!pi.contains("bash") && !pi.contains("jq"));
-        assert!(super::is_plexi_pi_extension(&pi));
-    }
-
-    #[test]
     fn named_claude_start_composes_one_inline_memory_and_hook_setting() {
         let fixture = tempfile::tempdir().unwrap();
         let profile = fixture.path().join("profile");
@@ -4837,7 +4778,7 @@ mod agent_tests {
     }
 
     #[test]
-    fn spawn_auto_provisions_hooks_for_claude_and_pi_without_hook_install() {
+    fn claude_launch_attaches_inline_hooks_without_hook_install() {
         let shared = tempfile::tempdir().unwrap();
         let _guard = crate::config::set_test_shared_dir(shared.path().to_path_buf());
         let hooks = shared.path().join("hooks");
@@ -4853,28 +4794,78 @@ mod agent_tests {
         assert_inline_claude_settings(&cmd, " --model x 'task'");
         assert!(!hooks.exists());
 
-        let pi = adapter(super::AgentHarness::Pi);
-        let cmd =
-            super::with_auto_state_hooks(pi, "pi --no-extensions --no-mcp 'task'".to_string());
-        let ext = hooks.join("plexi-agent-state.ts");
-        assert!(
-            cmd.contains("--no-extensions") && cmd.contains("-e "),
-            "{cmd}"
-        );
-        assert!(cmd.contains(&ext.to_string_lossy().to_string()), "{cmd}");
-        assert!(cmd.starts_with("pi -e "), "{cmd}");
-        assert!(super::is_plexi_pi_extension(
-            &fs::read_to_string(&ext).unwrap()
-        ));
-
-        // Other harnesses are untouched, and provisioning is idempotent.
         let codex = adapter(super::AgentHarness::Codex);
         assert_eq!(
             super::with_auto_state_hooks(codex, "codex 'x'".to_string()),
             "codex 'x'"
         );
-        let again = super::with_auto_state_hooks(pi, "pi --no-extensions 'task'".to_string());
-        assert!(again.starts_with("pi -e "));
+    }
+
+    #[test]
+    fn pi_launch_and_hooked_relaunch_load_the_package_from_the_channel_profile() {
+        let fixture = tempfile::tempdir().unwrap();
+        let shared = fixture.path().join("shared");
+        let _shared_guard = crate::config::set_test_shared_dir(shared.clone());
+        let pi = super::AgentHarness::Pi.adapter();
+        let run = "pi --no-extensions --no-mcp 'task'";
+        let mut packages = Vec::new();
+        for channel in ["pr-one", "pr-two"] {
+            let profile = fixture.path().join(format!("profile {channel}"));
+            let _profile_guard = crate::config::set_test_profile_dir(profile.clone());
+            let command = super::with_auto_state_hooks(pi, run.into());
+            let resume = super::ResumeCommand {
+                run: run.into(),
+                shown: run.into(),
+                from_role: true,
+            };
+            assert_eq!(
+                super::with_resume_hooks(Some(super::AgentHarness::Pi), &resume, None, false),
+                command
+            );
+            let (package, _) = command
+                .strip_prefix("pi -e '")
+                .and_then(|tail| tail.split_once("' --no-extensions "))
+                .unwrap_or_else(|| panic!("missing quoted package path: {command}"));
+            let package = std::path::PathBuf::from(package);
+            assert!(package.starts_with(&profile), "{command}");
+            for file in [
+                "package.json",
+                "index.ts",
+                "extensions/index.ts",
+                "src/attach.ts",
+                "src/cli-client.ts",
+                "src/container-context.ts",
+                "src/events.ts",
+                "src/lifecycle.ts",
+                "src/model-modes.ts",
+                "src/tools.ts",
+                "src/ui.ts",
+                "skills/plexi/SKILL.md",
+                "prompts/plexi-orient.md",
+            ] {
+                assert!(
+                    package.join(file).is_file(),
+                    "missing {file} in {package:?}"
+                );
+            }
+            packages.push(package);
+        }
+        assert_ne!(packages[0], packages[1]);
+        assert!(!shared.exists());
+    }
+
+    #[test]
+    fn pi_package_write_failure_keeps_the_launch_command() {
+        let profile = tempfile::tempdir().unwrap();
+        let _guard = crate::config::set_test_profile_dir(profile.path().to_path_buf());
+        fs::write(profile.path().join("pi-plexi"), "cannot write a tree here").unwrap();
+        let pi = super::AgentHarness::Pi.adapter();
+        let command = "pi --no-extensions 'task'";
+        let logs = crate::testing::test_log::capture();
+        assert_eq!(super::with_auto_state_hooks(pi, command.into()), command);
+        assert!(logs.records().iter().any(|(level, message)| {
+            *level == log::Level::Warn && message.contains("pi-plexi")
+        }));
     }
 
     #[test]
@@ -5783,7 +5774,7 @@ exit 0
     }
 
     #[test]
-    fn pi_extension_migration_backs_up_legacy_hook_and_preserves_unknown_files() {
+    fn pi_hook_install_and_uninstall_use_the_bundled_lifecycle() {
         let dir = tempfile::tempdir().unwrap();
         let ext_path = dir.path().join("plexi-agent-state.ts");
         let bak_path = dir.path().join("plexi-agent-state.ts.plexi-hook.bak");
@@ -5792,19 +5783,18 @@ exit 0
         let custom_content = "// User-authored custom extension\nexport default function() {}\n";
         fs::write(&ext_path, custom_content).unwrap();
         assert_eq!(super::install_pi_extension_at(&ext_path), 1);
-        assert!(super::migrate_legacy_pi_extension_at(&ext_path).is_err());
+        assert_eq!(super::uninstall_pi_extension_at(&ext_path), 1);
         assert_eq!(fs::read_to_string(&ext_path).unwrap(), custom_content);
         assert!(!bak_path.exists());
 
-        // 2. Legacy Plexi-generated extension is recognized, backed up to .plexi-hook.bak, and removed on migration.
+        // 2. An explicitly installed hook is the package's standalone lifecycle module.
         fs::remove_file(&ext_path).unwrap();
         assert_eq!(super::install_pi_extension_at(&ext_path), 0);
         let generated = fs::read_to_string(&ext_path).unwrap();
-        assert!(super::is_plexi_pi_extension(&generated));
-        assert!(generated.contains("__PLEXI_PI_PACKAGE_ACTIVE__"));
-
-        let migrated = super::migrate_legacy_pi_extension_at(&ext_path).unwrap();
-        assert!(migrated);
+        assert_eq!(generated, super::PI_LIFECYCLE_EXTENSION);
+        assert_eq!(super::install_pi_extension_at(&ext_path), 0);
+        assert!(!bak_path.exists());
+        assert_eq!(super::uninstall_pi_extension_at(&ext_path), 0);
         assert!(!ext_path.exists());
         assert!(bak_path.is_file());
         assert_eq!(fs::read_to_string(&bak_path).unwrap(), generated);

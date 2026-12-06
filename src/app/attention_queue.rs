@@ -7251,8 +7251,37 @@ mod tests {
             .is_some_and(|row| row.resolution.is_none())
     }
 
+    #[test]
+    fn pi_pane_reads_the_choice_picked_in_the_decision_overlay() {
+        let mut h = HostHarness::new();
+        let pane = h.add_focused_terminal();
+        report_state(
+            &mut h,
+            pane,
+            plexi_protocol::AgentState::Idle,
+            Some("session_start"),
+        );
+        let id = file_ask(&mut h, pane, &["tea", "coffee"]);
+
+        h.app.summon_decision_overlay();
+        let overlay = h.app.attention_queue.decision_overlay.as_ref().unwrap();
+        assert_eq!(overlay.ask_id, id);
+        let option = overlay
+            .options
+            .iter()
+            .position(|row| row.label == "coffee")
+            .unwrap();
+        h.app.arm_decision_overlay_for_test();
+        assert!(h.app.pick_decision_overlay_option(option));
+
+        let show = needs_you_call(&mut h, pane, "show", &serde_json::json!({"id": id}));
+        assert_eq!(show["ok"], true, "{show}");
+        assert_eq!(show["item"]["answer"], "coffee");
+        assert_eq!(show["continuation"]["answer"], "coffee");
+    }
+
     /// The ask is itself a tool call, so every harness reports working after it
-    /// (stint 1890). Pi's package names no event; Claude and Codex do.
+    /// (stint 1890), including older reports that omitted the event name.
     #[test]
     fn explicit_ask_stays_open_through_its_agents_state_reports() {
         use plexi_protocol::AgentState;

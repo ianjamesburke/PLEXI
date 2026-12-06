@@ -9,14 +9,17 @@ import {
   inferChannelFromSocketPath,
   verifyLiveIdentity,
   PlexiEventSubscriber,
-  migrateLegacyPiHook,
   PlexiCliClient,
   formatStatusText,
   formatWidgetLines,
-  createPiPlexiExtension,
+  createPiPlexiExtension as createExtension,
   buildContainerContext,
   PLEXI_CONTAINER_SECTION,
 } from "../index.ts";
+
+function createPiPlexiExtension(options) {
+  return createExtension({ reportHook: async () => {}, ...options });
+}
 
 function makeFakePiHarness() {
   const tools = new Map();
@@ -25,11 +28,18 @@ function makeFakePiHarness() {
   const virtualModels = [];
 
   const pi = {
+    events: {
+      on(name, fn) { listeners.set(name, [...(listeners.get(name) ?? []), fn]); },
+      emit(name, payload) { for (const fn of listeners.get(name) ?? []) fn(payload); },
+    },
+    getAllTools() { return [...tools.values()]; },
     registerVirtualModel(model) { virtualModels.push(model); },
     registerTool(def) {
+      assert.equal(tools.has(def.name), false, `duplicate tool ${def.name}`);
       tools.set(def.name, def);
     },
     registerCommand(name, def) {
+      assert.equal(commands.has(name), false, `duplicate command ${name}`);
       commands.set(name, def);
     },
     on(event, handler) {
@@ -54,7 +64,7 @@ test("model modes load resolved config through the channel-aware Plexi CLI", asy
     if (args.join(" ") === "config get --json models") return { exitCode: 0, stdout: JSON.stringify({ fast: { provider: "openrouter", model: "custom/flash", thinking: "minimal" }, slow: { provider: "openrouter", model: "custom/slow", thinking: "xhigh" } }), stderr: "" };
     return { exitCode: 0, stdout: "[]", stderr: "" };
   };
-  createPiPlexiExtension({ env: {}, runner, homeDir: mkdtempSync(join(tmpdir(), "pi-model-config-")) })(pi);
+  createPiPlexiExtension({ env: {}, runner, })(pi);
   await pi.emit("session_start", {}, {});
   const fast = virtualModels.find((model) => model.id === "fast");
   const target = { reasoning: true };
@@ -70,45 +80,34 @@ test("invalid model mode config falls back to built-in FAST defaults", async () 
   const runner = async (_bin, args) => args[0] === "config"
     ? { exitCode: 0, stdout: JSON.stringify({ fast: { provider: "openrouter", model: "bad", thinking: "turbo" }, slow: { provider: "openrouter", model: "ok", thinking: "high" } }), stderr: "" }
     : { exitCode: 0, stdout: "[]", stderr: "" };
-  createPiPlexiExtension({ env: {}, runner, homeDir: mkdtempSync(join(tmpdir(), "pi-model-fallback-")) })(pi);
+  createPiPlexiExtension({ env: {}, runner, })(pi);
   await pi.emit("session_start", {}, {});
   const fast = virtualModels.find((model) => model.id === "fast"), target = { reasoning: true };
   assert.deepEqual(fast.route({}, { modelRegistry: { find(provider, id) { assert.deepEqual([provider, id], ["openrouter", "deepseek/deepseek-v4.1-flash"]); return target; } } }), { model: target, thinkingLevel: "low" });
 });
 
-test("Acceptance 1 & 9: package loads cleanly, registers tools/commands, and migrates legacy Pi hook without touching unknown files", async () => {
+test("loading leaves the legacy hook untouched and a second package stays dormant", async () => {
   const tempHome = mkdtempSync(join(tmpdir(), "pi-plexi-home-"));
   const extDir = join(tempHome, ".pi", "agent", "extensions");
   mkdirSync(extDir, { recursive: true });
   const extFile = join(extDir, "plexi-agent-state.ts");
-
-  // 1. Unknown user extension is preserved untouched
-  const userContent = "// Custom user extension\nexport default function () {}\n";
-  writeFileSync(extFile, userContent);
-  const resUnknown = migrateLegacyPiHook({ homeDir: tempHome });
-  assert.equal(resUnknown.found, true);
-  assert.equal(resUnknown.migrated, false);
-  assert.equal(resUnknown.preservedUnknown, true);
-  assert.equal(readFileSync(extFile, "utf8"), userContent);
-
-  // 2. Legacy Plexi hook is backed up to .plexi-hook.bak and removed on package init
-  const legacyContent = `// Plexi-managed agent state extension.\nconst hookCommand = "plexi";\n`;
+  const legacyContent = "// Plexi-managed agent state extension.\nexport default function () {}\n";
   writeFileSync(extFile, legacyContent);
-
-  const { pi, tools, commands } = makeFakePiHarness();
-  const ext = createPiPlexiExtension({
-    homeDir: tempHome,
-    env: {},
-  });
-  ext(pi);
-
-  assert.equal(existsSync(extFile), false, "legacy hook should be removed");
-  assert.equal(
-    existsSync(`${extFile}.plexi-hook.bak`),
-    true,
-    "legacy hook backup should exist",
-  );
-  assert.equal(readFileSync(`${extFile}.plexi-hook.bak`, "utf8"), legacyContent);
+  const runner = async () => ({ exitCode: 0, stdout: "{}", stderr: "" });
+  const { pi, tools, commands, virtualModels } = makeFakePiHarness();
+  const previousHome = process.env.HOME;
+  process.env.HOME = tempHome;
+  try {
+    createPiPlexiExtension({ env: {}, runner })(pi);
+    const { createPiPlexiExtension: secondCopy } = await import("../extensions/index.ts?second-copy");
+    secondCopy({ env: {}, runner })(pi);
+    await pi.emit("session_start", {}, {});
+  } finally {
+    process.env.HOME = previousHome;
+  }
+  assert.equal(readFileSync(extFile, "utf8"), legacyContent);
+  assert.equal(existsSync(`${extFile}.plexi-hook.bak`), false);
+  assert.deepEqual(virtualModels.map(({ id }) => id), ["fast", "slow"]);
 
   const expectedTools = [
     "plexi_workspace_overview",
@@ -250,7 +249,6 @@ test("Acceptance 2, 3, 4, 5, 6, 7: workspace overview, app tool calls, event str
         stdout: JSON.stringify({
           ok: true,
           id: "ny_q2",
-          ui_token: "nytok_test_123",
           item: {
             id: "ny_q2",
             kind: "question",
@@ -450,172 +448,156 @@ test("Acceptance 2, 3, 4, 5, 6, 7: workspace overview, app tool calls, event str
   );
 });
 
-test("Stint 0815: session_start and session_shutdown omit sessionId until session file exists on disk or first turn starts", async () => {
+for (const end of ["answer", "abort", "lost"]) {
+  const abort = end === "abort";
+  test(`ask waits by default until: ${end}`, async () => {
+    const { pi, tools } = makeFakePiHarness();
+    const controller = new AbortController();
+    let open = false;
+    let answer;
+    const calls = [];
+    const runner = async (_bin, args) => {
+      calls.push(args);
+      let data = { ok: true };
+      if (args[0] === "pane" && args[1] === "list") data = [{ id: 1, context_id: 10 }];
+      if (args[0] === "needs-you") {
+        switch (args[1]) {
+          case "ask":
+            open = true;
+            data = { ok: true, id: "ny_wait", item: {} };
+            break;
+          case "show":
+            data = answer === "gone"
+              ? { ok: false, error: "unknown needs-you item or continuation ny_wait" }
+              : { ok: true, item: answer ? { resolution: "approved", answer } : {} };
+            break;
+          case "complete":
+            assert.deepEqual(args.slice(2), ["ny_wait", "--state", "canceled"]);
+            open = false;
+            break;
+        }
+      }
+      return { exitCode: 0, stdout: JSON.stringify(data), stderr: "" };
+    };
+    createPiPlexiExtension({
+      env: { PLEXI_SOCKET: "/tmp/isolated.sock", PLEXI_PANE_ID: "1", PLEXI_CONTEXT_ID: "10" },
+      checkSocketExists: () => true,
+      runner,
+    })(pi);
+    await pi.emit("session_start", {}, {});
+    const tool = tools.get("plexi_needs_you_ask");
+    let settled = false;
+    const result = tool.execute("ask", { summary: "Tea or coffee?", choices: ["Tea", "Coffee"] },
+      controller.signal, undefined, {}).then((res) => { settled = true; return res; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(open, true);
+    assert.equal(settled, false);
+    assert.ok(calls.some((args) => args.join(" ") === "needs-you show ny_wait"));
+    if (abort) controller.abort();
+    else answer = end === "lost" ? "gone" : "Coffee";
+    const response = await result;
+    if (end === "lost") {
+      assert.equal(response.details.status, "lost");
+    } else if (abort) {
+      assert.equal(response.details.status, "canceled");
+      assert.equal(open, false);
+    } else {
+      assert.equal(response.details.status, "answered");
+      assert.equal(response.details.answer, "Coffee");
+    }
+  });
+}
+
+test("the native Pi lifecycle reports each event once with its original payload", async () => {
   const tempDir = mkdtempSync(join(tmpdir(), "pi-plexi-sessions-"));
-  const missingSessionFile = join(tempDir, "2026-10-17_unpersisted-uuid.jsonl");
-  const persistedSessionFile = join(tempDir, "2026-10-17_persisted-uuid.jsonl");
-
-  const reportCalls = [];
-  const runner = async (_bin, args) => {
-    const cmd = args.slice(0, 2).join(" ");
-    if (cmd === "agent report") {
-      reportCalls.push(args);
-      return { exitCode: 0, stdout: "", stderr: "" };
-    }
-    if (cmd === "pane list") {
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify([{ id: 1, type: "terminal", context_id: 10 }]),
-        stderr: "",
-      };
-    }
-    if (cmd === "context list") {
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify([{ context_id: 10, name: "Main", is_active: true }]),
-        stderr: "",
-      };
-    }
-    if (cmd === "plugin tools") {
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({ ok: true, context_id: 10, tools: [] }),
-        stderr: "",
-      };
-    }
-    if (cmd === "needs-you reconcile") {
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({ ok: true, items: [], continuations: [] }),
-        stderr: "",
-      };
-    }
-    return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
-  };
-
+  const sessionFile = join(tempDir, "session.jsonl");
+  const reports = [];
+  const runner = async (_bin, args) => ({
+    exitCode: 0,
+    stdout: JSON.stringify(args[0] === "pane" ? [{ id: 1, context_id: 10 }] : {}),
+    stderr: "",
+  });
   const { pi } = makeFakePiHarness();
-  const ext = createPiPlexiExtension({
-    env: {
-      PLEXI_SOCKET: "/Users/u/.plexi-alpha/plexi.sock",
-      PLEXI_PANE_ID: "1",
-      PLEXI_CONTEXT_ID: "10",
-      PLEXI_CHANNEL: "alpha",
-    },
+  const options = {
+    env: { PLEXI_SOCKET: "/tmp/isolated.sock", PLEXI_PANE_ID: "1", PLEXI_CONTEXT_ID: "10" },
     checkSocketExists: () => true,
     runner,
+    reportHook: async (payload) => { reports.push(payload); },
+  };
+  createPiPlexiExtension(options)(pi);
+  const { createPiPlexiExtension: secondCopy } = await import("../extensions/index.ts?hook-copy");
+  secondCopy(options)(pi);
+
+  const ctx = { sessionManager: {
+    getSessionId: () => "pi-session",
+    getSessionFile: () => sessionFile,
+  } };
+  const tool = { toolName: "read", toolCallId: "call-1" };
+  await pi.emit("session_start", { reason: "startup" }, ctx);
+  await pi.emit("session_shutdown", {}, ctx);
+  await pi.emit("session_start", { reason: "new" }, ctx);
+  await pi.emit("before_agent_start", {}, ctx);
+  await pi.emit("agent_start", {}, ctx);
+  await pi.emit("tool_call", { ...tool, args: { path: "notes" } }, ctx);
+  await pi.emit("tool_result", { ...tool, input: { path: "notes" }, isError: false }, ctx);
+  await pi.emit("agent_end", {}, ctx);
+  await pi.emit("session_shutdown", {}, ctx);
+  writeFileSync(sessionFile, "");
+  await pi.emit("session_start", { reason: "resume" }, ctx);
+  await pi.emit("session_shutdown", {}, ctx);
+
+  assert.deepEqual(reports.map(({ hook_event_name, session_id }) => [hook_event_name, session_id]), [
+    ["session_start", ""], ["session_shutdown", ""], ["session_start", ""],
+    ["before_agent_start", "pi-session"], ["agent_start", "pi-session"],
+    ["tool_call", "pi-session"], ["tool_result", "pi-session"],
+    ["agent_end", "pi-session"], ["session_shutdown", "pi-session"],
+    ["session_start", "pi-session"], ["session_shutdown", "pi-session"],
+  ]);
+  assert.equal(reports[0].reason, "startup");
+  assert.deepEqual(reports[5], {
+    hook_event_name: "tool_call", session_id: "pi-session",
+    tool_name: "read", tool_input: { path: "notes" }, tool_use_id: "call-1",
   });
-  ext(pi);
-
-  // 1. Fresh session whose getSessionFile() does not exist on disk:
-  //    session_start and session_shutdown report idle WITHOUT --session-id.
-  const freshCtx = {
-    hasUI: false,
-    sessionManager: {
-      getSessionId: () => "unpersisted-uuid",
-      getSessionFile: () => missingSessionFile,
-    },
-  };
-
-  await pi.emit("session_start", { reason: "startup" }, freshCtx);
-  assert.equal(reportCalls.length, 1);
-  assert.deepEqual(reportCalls[0], ["agent", "report", "--state", "idle", "--agent", "pi"]);
-
-  await pi.emit("session_shutdown", {}, freshCtx);
-  assert.equal(reportCalls.length, 2);
-  assert.deepEqual(reportCalls[1], ["agent", "report", "--state", "idle", "--agent", "pi"]);
-
-  // 2. Starting a turn (before_agent_start / agent_start) reports the sessionId,
-  //    and subsequent agent_end / session_shutdown also report the sessionId.
-  reportCalls.length = 0;
-  await pi.emit("session_start", { reason: "startup" }, freshCtx);
-  assert.deepEqual(reportCalls[0], ["agent", "report", "--state", "idle", "--agent", "pi"]);
-
-  await pi.emit("before_agent_start", {}, freshCtx);
-  assert.deepEqual(reportCalls[1], [
-    "agent",
-    "report",
-    "--state",
-    "working",
-    "--agent",
-    "pi",
-    "--event",
-    "before_agent_start",
-    "--session-id",
-    "unpersisted-uuid",
-  ]);
-
-  await pi.emit("agent_start", {}, freshCtx);
-  assert.deepEqual(reportCalls[2], [
-    "agent",
-    "report",
-    "--state",
-    "working",
-    "--agent",
-    "pi",
-    "--session-id",
-    "unpersisted-uuid",
-  ]);
-
-  await pi.emit("agent_end", {}, freshCtx);
-  assert.deepEqual(reportCalls[3], [
-    "agent",
-    "report",
-    "--state",
-    "idle",
-    "--agent",
-    "pi",
-    "--session-id",
-    "unpersisted-uuid",
-  ]);
-
-  await pi.emit("session_shutdown", {}, freshCtx);
-  assert.deepEqual(reportCalls[4], [
-    "agent",
-    "report",
-    "--state",
-    "idle",
-    "--agent",
-    "pi",
-    "--session-id",
-    "unpersisted-uuid",
-  ]);
-
-  // 3. Resumed session whose getSessionFile() exists on disk reports sessionId on session_start and session_shutdown.
-  writeFileSync(persistedSessionFile, '{"role":"user","content":"hello"}\n');
-  const persistedCtx = {
-    hasUI: false,
-    sessionManager: {
-      getSessionId: () => "persisted-uuid",
-      getSessionFile: () => persistedSessionFile,
-    },
-  };
-
-  reportCalls.length = 0;
-  await pi.emit("session_start", { reason: "resume" }, persistedCtx);
-  assert.deepEqual(reportCalls[0], [
-    "agent",
-    "report",
-    "--state",
-    "idle",
-    "--agent",
-    "pi",
-    "--session-id",
-    "persisted-uuid",
-  ]);
-
-  await pi.emit("session_shutdown", {}, persistedCtx);
-  assert.deepEqual(reportCalls[1], [
-    "agent",
-    "report",
-    "--state",
-    "idle",
-    "--agent",
-    "pi",
-    "--session-id",
-    "persisted-uuid",
-  ]);
+  assert.deepEqual(reports[6], {
+    ...reports[5], hook_event_name: "tool_result", is_error: false,
+  });
 });
 
+test("a workspace snapshot failure does not suppress Pi lifecycle hooks", async () => {
+  const { pi } = makeFakePiHarness();
+  const reports = [];
+  const handle = createPiPlexiExtension({
+    env: { PLEXI_SOCKET: "/tmp/isolated.sock", PLEXI_PANE_ID: "1" },
+    checkSocketExists: () => true,
+    runner: async () => ({ exitCode: 1, stdout: "", stderr: "host unavailable" }),
+    reportHook: async ({ hook_event_name }) => { reports.push(hook_event_name); },
+  })(pi);
+  await pi.emit("session_start", {}, {});
+  await pi.emit("session_shutdown", {}, {});
+  assert.equal(handle.getAttachConfig().attached, false);
+  assert.deepEqual(reports, ["session_start", "session_shutdown"]);
+});
+
+test("an older package's factory tools make the bundled copy dormant", async () => {
+  const { pi, commands } = makeFakePiHarness();
+  const oldTool = { name: "plexi_workspace_overview" };
+  let reports = 0;
+  // Test the order in which Pi loads the explicit bundle before user packages.
+  createPiPlexiExtension({
+    env: { PLEXI_SOCKET: "/tmp/isolated.sock", PLEXI_PANE_ID: "1" },
+    checkSocketExists: () => true,
+    runner: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+    reportHook: async () => { reports++; },
+  })(pi);
+  pi.registerTool(oldTool);
+  pi.registerCommand("plexi-status", { handler() {} });
+  await pi.emit("session_start", {}, {});
+  await pi.emit("before_agent_start", {}, {});
+  await pi.emit("session_shutdown", {}, {});
+  assert.deepEqual(pi.getAllTools(), [oldTool]);
+  assert.deepEqual([...commands.keys()], ["plexi-status"]);
+  assert.equal(reports, 0);
+});
 
 test("agent tool synthesis binds allowed roles and preserves structured question replies", async () => {
   const { buildAgentTools } = await import("../src/tools.ts");
@@ -651,7 +633,6 @@ test("session start synthesizes agent tools from the live pane role", async () =
   createPiPlexiExtension({
     env: { PLEXI_RUNNING: "1", PLEXI_PANE_ID: "1", PLEXI_CONTEXT_ID: "10", PLEXI_SOCKET: "/tmp/plexi-alpha/notify.sock", PLEXI_CHANNEL: "alpha" },
     runner, checkSocketExists: () => true,
-    homeDir: mkdtempSync(join(tmpdir(), "pi-agent-tools-")),
   })(pi);
   await pi.emit("session_start", {}, {});
   assert.equal(tools.has("agent_call_tester"), true);
@@ -693,7 +674,9 @@ test("buildContainerContext describes the pane and the native surfaces", () => {
 
 test("an attached session injects the Plexi container section into the system prompt", async () => {
   const { pi } = makeFakePiHarness();
-  const runner = async () => ({ exitCode: 0, stdout: "[]", stderr: "" });
+  const runner = async (_bin, args) => ({
+    exitCode: 0, stdout: args[0] === "pane" ? '[{"id":7,"context_id":10}]' : "[]", stderr: "",
+  });
   createPiPlexiExtension({
     env: {
       PLEXI_SOCKET: "/tmp/plexi-alpha/notify.sock",
@@ -703,10 +686,10 @@ test("an attached session injects the Plexi container section into the system pr
     },
     checkSocketExists: () => true,
     runner,
-    homeDir: mkdtempSync(join(tmpdir(), "pi-container-attached-")),
   })(pi);
 
   const event = { systemPromptOptions: { sections: {} } };
+  await pi.emit("session_start", {}, {});
   await pi.emit("before_agent_start", event, {});
   const text = event.systemPromptOptions.sections[PLEXI_CONTAINER_SECTION];
   assert.equal(typeof text, "string");
@@ -724,10 +707,10 @@ test("a detached session injects no Plexi container section", async () => {
   createPiPlexiExtension({
     env: {},
     runner,
-    homeDir: mkdtempSync(join(tmpdir(), "pi-container-detached-")),
   })(pi);
 
   const event = { systemPromptOptions: { sections: {} } };
+  await pi.emit("session_start", {}, {});
   await pi.emit("before_agent_start", event, {});
   assert.deepEqual(event.systemPromptOptions.sections, {});
 });
@@ -744,8 +727,8 @@ test("before_agent_start tolerates a prompt event with no system prompt options"
     },
     checkSocketExists: () => true,
     runner,
-    homeDir: mkdtempSync(join(tmpdir(), "pi-container-noopts-")),
   })(pi);
+  await pi.emit("session_start", {}, {});
   await pi.emit("before_agent_start", {}, {});
 });
 
@@ -877,8 +860,8 @@ test("Stint 1026: orient reports registered agents from the one gather it alread
     },
     checkSocketExists: () => true,
     runner,
-    homeDir: mkdtempSync(join(tmpdir(), "pi-agents-")),
   })(pi);
+  await pi.emit("session_start", {}, {});
   assert.match(
     tools.get("plexi_workspace_overview").description,
     /registered agents/i,
@@ -890,4 +873,30 @@ test("Stint 1026: orient reports registered agents from the one gather it alread
   const description = skill.match(/^description: "(.*)"$/m)?.[1] ?? "";
   assert.match(description, /registered agents/i);
   assert.match(skill, /agent registry/, "Orient first must name the registry step");
+});
+
+test("an ask without choices returns at once so the person can reply in the pane", async () => {
+  const { pi, tools } = makeFakePiHarness();
+  const calls = [];
+  const runner = async (_bin, args) => {
+    calls.push(args.slice(0, 2).join(" "));
+    let data = { ok: true };
+    if (args[0] === "pane" && args[1] === "list") data = [{ id: 1, context_id: 10 }];
+    if (args[1] === "ask") data = { ok: true, id: "ny_typed", item: {} };
+    // The desktop has no text field for this record: it never resolves while Pi's turn is open.
+    if (args[1] === "show") data = { ok: true, item: calls.length > 40 ? { resolution: "denied" } : {} };
+    return { exitCode: 0, stdout: JSON.stringify(data), stderr: "" };
+  };
+  createPiPlexiExtension({
+    env: { PLEXI_SOCKET: "/tmp/isolated.sock", PLEXI_PANE_ID: "1", PLEXI_CONTEXT_ID: "10" },
+    checkSocketExists: () => true,
+    runner,
+  })(pi);
+  await pi.emit("session_start", {}, {});
+  const response = await tools.get("plexi_needs_you_ask").execute(
+    "ask", { summary: "What should I name this file?", allow_free_text: true, timeout_ms: 20 }, undefined, undefined, {});
+  assert.equal(response.details.status, "waiting_user");
+  assert.match(response.details.next_step, /end your turn/i);
+  assert.ok(!calls.includes("needs-you show"), "must not poll an ask the desktop cannot answer");
+  assert.ok(!calls.includes("needs-you complete"));
 });
