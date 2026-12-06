@@ -762,9 +762,21 @@ pub(super) fn shell_open(
     reveal: bool,
 ) -> Result<(), super::file_open::FileOpenError> {
     use super::file_open::FileOpenError;
-    if !reveal {
-        super::file_open::refuse_launch_type(path)?;
-    }
+    // Check and open the fully resolved target: a symlink's own type
+    // (`public.symlink`) says nothing about what Launch Services would run.
+    let resolved;
+    let path = if reveal {
+        path
+    } else {
+        resolved = path
+            .canonicalize()
+            .map_err(|error| FileOpenError::Unreadable {
+                path: path.to_path_buf(),
+                reason: error.to_string(),
+            })?;
+        super::file_open::refuse_launch_type(&resolved)?;
+        resolved.as_path()
+    };
     #[cfg(target_os = "macos")]
     let (program, args) = {
         let mut args: Vec<&std::ffi::OsStr> = Vec::new();

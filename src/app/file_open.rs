@@ -465,6 +465,7 @@ const LAUNCH_TYPES: &[(&str, &str)] = &[
     ("com.apple.applescript.script-bundle", "script"),
 ];
 
+/// A guard rail against accidental or prompt-obedient launches through Plexi, not a defense against a concurrent writer swapping files (that check-then-open race is known and out of scope).
 /// Refuse a target the OS default opener would launch, run or install. The
 /// platform's type system decides from the item itself (extension, bundle
 /// type and executable bit), never an extension list; a type it cannot read
@@ -2023,7 +2024,11 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "opener never ran");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert_eq!(std::fs::read(&out).unwrap(), bytes);
+        // The opener gets the resolved path (the tempdir sits behind /var).
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            raw.canonicalize().unwrap().as_os_str().as_bytes()
+        );
     }
 
     /// The OS boundary refuses a launch type itself, whatever its caller
@@ -2054,5 +2059,55 @@ mod tests {
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!ran.exists(), "the opener ran for a launch type");
+    }
+
+    /// A symlink with an innocent name is judged, and opened, as the file it
+    /// resolves to.
+    #[test]
+    fn the_os_boundary_judges_a_symlink_by_its_target() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("argv");
+        let opener = dir.path().join("opener");
+        std::fs::write(
+            &opener,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n", out.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::super::canvas_bindings::set_test_opener(Some(opener.to_str().unwrap()));
+        let script = dir.path().join("deploy.command");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        let executable = dir.path().join("tool");
+        std::fs::write(&executable, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pdf = dir.path().join("paper.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7\n\x00\x01").unwrap();
+        for (link, target) in [("link.pdf", &script), ("other.pdf", &executable)] {
+            let link = dir.path().join(link);
+            symlink(target, &link).unwrap();
+            assert_eq!(
+                super::super::canvas_bindings::shell_open(&link, false)
+                    .unwrap_err()
+                    .code(),
+                "launch_type_refused",
+                "{}",
+                link.display()
+            );
+        }
+        let link = dir.path().join("doc.pdf");
+        symlink(&pdf, &link).unwrap();
+        super::super::canvas_bindings::shell_open(&link, false).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !out.exists() {
+            assert!(std::time::Instant::now() < deadline, "opener never ran");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let opened = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(
+            opened.trim_end(),
+            pdf.canonicalize().unwrap().to_str().unwrap(),
+            "only the resolved PDF reached the opener"
+        );
     }
 }
