@@ -42,10 +42,10 @@
 use crate::app::permissions::Capability;
 use crate::app::registry::{PluginManifest, MANIFEST_SCHEMA_VERSION};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
-use cap_std::fs::{Dir, DirEntry, File, MetadataExt, OpenOptions};
+use cap_std::fs::{Dir, DirEntry, File, FileType, MetadataExt, OpenOptions};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::TryFrom;
 use std::fs;
 use std::io::{self, Read};
@@ -362,6 +362,16 @@ fn validate_dir_inner(
     }
 
     let manifest = read_manifest(plugin_dir)?;
+    validate_dir_manifest(plugin_dir, &manifest, native_bypass_review, None)
+}
+
+fn validate_dir_manifest(
+    plugin_dir: &Path,
+    manifest: &PluginManifest,
+    native_bypass_review: NativeBypassReview,
+    image: Option<&PackageImage>,
+) -> Result<PackageReport, PackageError> {
+    validate_manifest_fields(plugin_dir.join("manifest.toml"), manifest)?;
     let entry = manifest.plugin.entry.clone();
 
     // Entry must exist and must not be a symlink.
@@ -404,39 +414,51 @@ fn validate_dir_inner(
             path: plugin_dir.join("manifest.toml"),
         });
     }
-    scan_native_bypass_patterns(plugin_dir, &files, runtime, native_bypass_review)?;
-    let total_size = files.iter().map(|(_, size)| size).sum();
+    scan_native_bypass_patterns(plugin_dir, &files, runtime, native_bypass_review, image)?;
+    let (file_count, total_size) = match image {
+        Some(image) => (
+            image.files.len(),
+            image.files.values().map(|file| file.size).sum(),
+        ),
+        None => (files.len(), files.iter().map(|(_, size)| size).sum()),
+    };
 
     let (requires_plexi_min, requires_plexi_max) = manifest
         .requires
-        .map(|r| (r.plexi_min, r.plexi_max))
+        .as_ref()
+        .map(|r| (r.plexi_min.clone(), r.plexi_max.clone()))
         .unwrap_or((None, None));
 
     Ok(PackageReport {
-        id: manifest.plugin.id,
-        name: manifest.plugin.name,
-        version: manifest.plugin.version,
+        id: manifest.plugin.id.clone(),
+        name: manifest.plugin.name.clone(),
+        version: manifest.plugin.version.clone(),
         runtime,
         entry,
         capabilities,
         wasm_required_capabilities,
         wasm_optional_capabilities,
-        file_count: files.len(),
+        file_count,
         total_size,
         requires_plexi_min,
         requires_plexi_max,
     })
 }
 
-/// Read + structurally validate `manifest.toml` from a plugin dir.
-fn read_manifest(plugin_dir: &Path) -> Result<PluginManifest, PackageError> {
+/// Read `manifest.toml` for package validation outside the folder installer.
+pub(crate) fn read_manifest(plugin_dir: &Path) -> Result<PluginManifest, PackageError> {
     let manifest_path = plugin_dir.join("manifest.toml");
     if !manifest_path.exists() {
         return Err(PackageError::ManifestMissing(plugin_dir.to_path_buf()));
     }
     let raw = fs::read_to_string(&manifest_path).map_err(|e| io_err("read", &manifest_path, e))?;
-    let manifest = PluginManifest::parse(&raw)?;
+    Ok(PluginManifest::parse(&raw)?)
+}
 
+fn validate_manifest_fields(
+    manifest_path: PathBuf,
+    manifest: &PluginManifest,
+) -> Result<(), PackageError> {
     if manifest.schema_version > MANIFEST_SCHEMA_VERSION {
         return Err(PackageError::UnsupportedSchemaVersion {
             found: manifest.schema_version,
@@ -465,7 +487,7 @@ fn read_manifest(plugin_dir: &Path) -> Result<PluginManifest, PackageError> {
             });
         }
     }
-    Ok(manifest)
+    Ok(())
 }
 
 /// Parse capability strings against the real enum. Unknown → hard error.
@@ -505,17 +527,32 @@ fn scan_native_bypass_patterns(
     files: &[(PathBuf, u64)],
     runtime: PackageRuntime,
     native_bypass_review: NativeBypassReview,
+    image: Option<&PackageImage>,
 ) -> Result<(), PackageError> {
     if runtime == PackageRuntime::Wasm {
         return Ok(());
     }
 
-    for (rel, _) in files {
+    // Keep the legacy checks for paths outside the image. Inside it, review
+    // every captured source file and require the reviewed bytes to match.
+    let legacy_paths = files.iter().map(|(path, _)| path.as_path()).filter(|path| {
+        image.is_none()
+            || path
+                .to_str()
+                .is_some_and(|name| is_outside_image(path, name))
+    });
+    let image_paths = image
+        .into_iter()
+        .flat_map(|image| image.files.keys().map(Path::new));
+    for rel in legacy_paths.chain(image_paths) {
         if !should_scan_bypass_file(rel) {
             continue;
         }
         let path = root.join(rel);
-        let raw = fs::read_to_string(&path).map_err(|e| io_err("read", &path, e))?;
+        let raw = match image {
+            Some(image) => image.read_review_source(rel, &path)?,
+            None => fs::read_to_string(&path).map_err(|e| io_err("read", &path, e))?,
+        };
         for (idx, line) in raw.lines().enumerate() {
             if let Some((category, snippet)) = detect_native_bypass_line(line) {
                 if native_bypass_review == NativeBypassReview::Reviewed {
@@ -873,8 +910,68 @@ struct FileDigest {
     hash: [u8; 32],
 }
 
+pub(crate) struct PackageImage {
+    pub(crate) digest: ImageDigest,
+    pub(crate) manifest: PluginManifest,
+    dir: Dir,
+    files: BTreeMap<String, FileDigest>,
+}
+
+impl PackageImage {
+    pub(crate) fn validate_install(&self, root: &Path) -> Result<PackageReport, PackageError> {
+        validate_dir_manifest(root, &self.manifest, NativeBypassReview::Block, Some(self))
+    }
+
+    /// Match the image members that the strict bundled check compares. The
+    /// strict check still covers the paths outside the image projection.
+    pub(crate) fn matches_embedded(
+        &self,
+        embedded: &HashMap<PathBuf, &[u8]>,
+        ignored: impl Fn(&Path) -> bool,
+    ) -> bool {
+        self.files.iter().all(|(name, file)| {
+            let path = Path::new(name);
+            ignored(path)
+                || embedded.get(path).is_some_and(|bytes| {
+                    file.size == bytes.len() as u64
+                        && file.hash == <[u8; 32]>::from(Sha256::digest(bytes))
+                })
+        }) && embedded.keys().all(|path| {
+            path.to_str().is_some_and(|name| {
+                is_outside_image(path, name) || ignored(path) || self.files.contains_key(name)
+            })
+        })
+    }
+
+    fn read_review_source(&self, rel: &Path, path: &Path) -> Result<String, PackageError> {
+        let read_error = |error| io_err("read", path, error);
+        let Some(expected) = rel.to_str().and_then(|name| self.files.get(name)) else {
+            return fs::read_to_string(path).map_err(read_error);
+        };
+        let mut file = self
+            .dir
+            .open_with(rel, &image_open_options())
+            .map_err(read_error)?;
+        ensure_regular_image_file(&file, rel).map_err(read_error)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(read_error)?;
+        if expected.hash != <[u8; 32]>::from(Sha256::digest(text.as_bytes())) {
+            return Err(read_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the source changed while validating, run it again",
+            )));
+        }
+        Ok(text)
+    }
+}
+
 /// Hash the execution projection and parse the manifest from its hashed bytes.
 pub(crate) fn image_digest(root: &Path) -> io::Result<(ImageDigest, PluginManifest)> {
+    let image = read_package_image(root)?;
+    Ok((image.digest, image.manifest))
+}
+
+pub(crate) fn read_package_image(root: &Path) -> io::Result<PackageImage> {
     let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())
         .map_err(|error| image_path_error(root, error))?;
     let mut files = BTreeMap::new();
@@ -891,20 +988,22 @@ pub(crate) fn image_digest(root: &Path) -> io::Result<(ImageDigest, PluginManife
     hash.update(b"plexi-package-image\0");
     hash.update(PROJECTION_VERSION.to_le_bytes());
     hash.update(b"tree\0");
-    for (path, file) in files {
+    for (path, file) in &files {
         hash.update(b"file\0");
         hash.update((path.len() as u64).to_le_bytes());
         hash.update(path.as_bytes());
         hash.update(file.size.to_le_bytes());
         hash.update(file.hash);
     }
-    Ok((
-        ImageDigest {
+    Ok(PackageImage {
+        digest: ImageDigest {
             projection_version: PROJECTION_VERSION,
             sha256: hex_string(&hash.finalize()),
         },
         manifest,
-    ))
+        dir,
+        files,
+    })
 }
 
 fn collect_image_members(
@@ -931,6 +1030,7 @@ fn collect_image_members(
         }
         let kind = entry
             .file_type()
+            .and_then(|kind| image_entry_type(&entry, kind))
             .map_err(|error| image_path_error(&path, error))?;
         if kind.is_dir() {
             let child = dir
@@ -968,6 +1068,13 @@ fn collect_image_members(
     Ok(())
 }
 
+fn image_entry_type(entry: &DirEntry, kind: FileType) -> io::Result<FileType> {
+    if kind == FileType::unknown() {
+        return entry.metadata().map(|metadata| metadata.file_type());
+    }
+    Ok(kind)
+}
+
 // shortcut: APFS non-ASCII folding of host metadata names is not matched (such
 // names fail safe); revisit when A3 captures the image.
 fn is_outside_image(path: &Path, relative: &str) -> bool {
@@ -988,13 +1095,19 @@ fn is_outside_image(path: &Path, relative: &str) -> bool {
 
 fn open_image_member(entry: &DirEntry, path: &Path) -> io::Result<File> {
     let file = entry
-        .open_with(
-            OpenOptions::new()
-                .read(true)
-                .follow(FollowSymlinks::No)
-                .nonblock(true),
-        )
+        .open_with(&image_open_options())
         .map_err(|error| image_path_error(path, error))?;
+    ensure_regular_image_file(&file, path)?;
+    Ok(file)
+}
+
+fn image_open_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No).nonblock(true);
+    options
+}
+
+fn ensure_regular_image_file(file: &File, path: &Path) -> io::Result<()> {
     if !file
         .metadata()
         .map_err(|error| image_path_error(path, error))?
@@ -1002,7 +1115,7 @@ fn open_image_member(entry: &DirEntry, path: &Path) -> io::Result<File> {
     {
         return Err(nonregular_image_member(path));
     }
-    Ok(file)
+    Ok(())
 }
 
 // On a case-insensitive volume the install validator can open the manifest
@@ -1412,6 +1525,26 @@ mod tests {
         let socket = dir.join("sock");
         let _listener = UnixListener::bind(&socket).unwrap();
         assert!(image_digest(dir).unwrap_err().to_string().contains("sock"));
+    }
+
+    #[test]
+    fn image_unknown_dirent_uses_nofollow_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("file"), "data").unwrap();
+        fs::create_dir(tmp.path().join("dir")).unwrap();
+        std::os::unix::fs::symlink("file", tmp.path().join("link")).unwrap();
+        let dir = Dir::open_ambient_dir(tmp.path(), cap_std::ambient_authority()).unwrap();
+        for entry in dir.entries().unwrap() {
+            let entry = entry.unwrap();
+            let path = PathBuf::from(entry.file_name());
+            let kind = image_entry_type(&entry, cap_std::fs::FileType::unknown()).unwrap();
+            match path.to_str().unwrap() {
+                "file" => assert!(kind.is_file(), "regular file with DT_UNKNOWN"),
+                "dir" => assert!(kind.is_dir(), "directory with DT_UNKNOWN"),
+                "link" => assert!(kind.is_symlink(), "stat must not follow a symlink"),
+                name => panic!("unexpected test entry: {name}"),
+            }
+        }
     }
 
     #[test]

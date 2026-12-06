@@ -1,5 +1,5 @@
 //! Host-facing package identity and installed runtime discovery.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn build_info() -> serde_json::Value {
     serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "version_text": version_text(), "tag": build_tag(), "build_id": env!("PLEXI_BUILD_ID"), "source_commit": env!("PLEXI_SOURCE_COMMIT"), "test_channel": option_env!("PLEXI_BUILD_TEST_CHANNEL") })
@@ -133,47 +133,47 @@ pub fn seed_profile() -> Result<(), String> {
     seed_profile_from(&resources, &crate::config::config_dir())
 }
 
-fn seed_profile_from(resources: &std::path::Path, profile: &std::path::Path) -> Result<(), String> {
+fn seed_profile_from(resources: &Path, profile: &Path) -> Result<(), String> {
+    seed_profile_with_receipts(
+        resources,
+        profile,
+        crate::app::install_swap::write_overlay_receipt,
+    )
+}
+
+fn seed_profile_with_receipts(
+    resources: &Path,
+    profile: &Path,
+    record_receipt: impl Fn(&Path, &str, crate::app::package::ImageDigest) -> std::io::Result<()>,
+) -> Result<(), String> {
     let stamp = profile.join(".package_definitions_build");
     if std::fs::read_to_string(&stamp).is_ok_and(|s| s == env!("PLEXI_BUILD_ID")) {
         return Ok(());
     }
-    fn copy_tree(
-        source: &std::path::Path,
-        target: &std::path::Path,
-        overwrite: bool,
-    ) -> Result<(), String> {
-        if !source.is_dir() {
-            return Ok(());
-        }
-        std::fs::create_dir_all(target).map_err(|e| format!("create {}: {e}", target.display()))?;
-        for entry in
-            std::fs::read_dir(source).map_err(|e| format!("read {}: {e}", source.display()))?
-        {
-            let entry = entry.map_err(|e| format!("read package resource: {e}"))?;
-            let destination = target.join(entry.file_name());
-            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-                copy_tree(&entry.path(), &destination, overwrite)?;
-            } else if overwrite || !destination.exists() {
-                std::fs::copy(entry.path(), &destination)
-                    .map_err(|e| format!("seed {}: {e}", destination.display()))?;
-            }
-        }
-        Ok(())
-    }
     let config = profile.join("config.toml");
     seed_config(&resources.join("default-config.toml"), &config)?;
-    copy_tree(&resources.join("scripts"), &profile.join("scripts"), false)?;
-    copy_tree(&resources.join("agents"), &profile.join("agents"), false)?;
+    copy_tree(
+        &resources.join("scripts"),
+        &profile.join("scripts"),
+        false,
+        None,
+    )?;
+    copy_tree(
+        &resources.join("agents"),
+        &profile.join("agents"),
+        false,
+        None,
+    )?;
     copy_tree(
         &resources.join("skills"),
         &profile.join(".agents/skills"),
         true,
+        None,
     )?;
-    copy_tree(
+    seed_maintained_plugins(
         &resources.join("maintained-plugins"),
         &profile.join("plugins"),
-        true,
+        record_receipt,
     )?;
     std::fs::write(stamp, env!("PLEXI_BUILD_ID"))
         .map_err(|e| format!("record package definitions: {e}"))?;
@@ -184,8 +184,259 @@ fn seed_profile_from(resources: &std::path::Path, profile: &std::path::Path) -> 
     Ok(())
 }
 
+fn seed_maintained_plugins(
+    source: &Path,
+    target: &Path,
+    record_receipt: impl Fn(&Path, &str, crate::app::package::ImageDigest) -> std::io::Result<()>,
+) -> Result<(), String> {
+    use crate::app::package::{image_digest, INSTALL_COMPLETE_MARKER};
+    use std::io::ErrorKind;
+
+    if !source.is_dir() {
+        return Ok(());
+    }
+    let entries =
+        std::fs::read_dir(source).map_err(|e| format!("read {}: {e}", source.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read maintained plugin: {e}"))?;
+        let name = entry.file_name();
+        let slot = name
+            .to_str()
+            .ok_or_else(|| format!("invalid maintained plugin name: {name:?}"))?;
+        let source = entry.path();
+        let (digest, manifest) = image_digest(&source)
+            .map_err(|e| format!("hash maintained plugin {}: {e}", source.display()))?;
+        if manifest.plugin.id != slot {
+            return Err(format!(
+                "maintained plugin {} has manifest id '{}' instead of '{slot}'",
+                source.display(),
+                manifest.plugin.id
+            ));
+        }
+
+        let dest = target.join(slot);
+        let receipt = dest.join(INSTALL_COMPLETE_MARKER);
+        // Invalidate before the first overlay write so any failed pass leaves
+        // the slot without a receipt for an incomplete overlay.
+        if let Err(error) = std::fs::remove_file(&receipt) {
+            if error.kind() != ErrorKind::NotFound {
+                return Err(format!(
+                    "invalidate maintained plugin receipt {}: {error}",
+                    receipt.display()
+                ));
+            }
+        }
+        copy_tree(&source, &dest, true, Some(INSTALL_COMPLETE_MARKER))?;
+        record_receipt(&dest, slot, digest).map_err(|error| {
+            format!(
+                "record maintained plugin receipt {}: {error}",
+                receipt.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn copy_tree(
+    source: &Path,
+    target: &Path,
+    overwrite: bool,
+    skip_root_entry: Option<&str>,
+) -> Result<(), String> {
+    if !source.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(target).map_err(|e| format!("create {}: {e}", target.display()))?;
+    for entry in std::fs::read_dir(source).map_err(|e| format!("read {}: {e}", source.display()))? {
+        let entry = entry.map_err(|e| format!("read package resource: {e}"))?;
+        let name = entry.file_name();
+        if skip_root_entry.is_some_and(|skip| {
+            name.as_encoded_bytes()
+                .eq_ignore_ascii_case(skip.as_bytes())
+        }) {
+            continue;
+        }
+        let destination = target.join(name);
+        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            copy_tree(&entry.path(), &destination, overwrite, None)?;
+        } else if overwrite || !destination.exists() {
+            std::fs::copy(entry.path(), &destination)
+                .map_err(|e| format!("seed {}: {e}", destination.display()))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::app::install_swap::{receipt_status, ReceiptStatus};
+    use crate::app::package::{image_digest, INSTALL_COMPLETE_MARKER};
+    use std::path::{Path, PathBuf};
+
+    fn maintained_plugin(resources: &Path, version: &str) -> PathBuf {
+        let source = resources.join("maintained-plugins/receipt-test");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(resources.join("default-config.toml"), "").unwrap();
+        std::fs::write(
+            source.join("manifest.toml"),
+            format!("schema_version = 2\n[launch]\n[plugin]\nid = \"receipt-test\"\nname = \"Test\"\nversion = \"{version}\"\n[runtime]\nkind = \"python\"\nentry = \"main.py\"\n[[contributes.views]]\nid = \"receipt-test.main\"\ndefault = true\n"),
+        )
+        .unwrap();
+        std::fs::write(source.join("main.py"), version).unwrap();
+        source
+    }
+
+    #[test]
+    fn maintained_overlay_receipt_describes_host_resources() {
+        let package = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let source = maintained_plugin(package.path(), "1.0.0");
+        let installed = profile.path().join("plugins/receipt-test");
+
+        super::seed_profile_from(package.path(), profile.path()).unwrap();
+        let image = image_digest(&installed).unwrap().0;
+        assert_eq!(
+            receipt_status(&installed, "receipt-test", &image).unwrap(),
+            ReceiptStatus::Verified
+        );
+
+        std::fs::write(profile.path().join(".package_definitions_build"), "old").unwrap();
+        maintained_plugin(package.path(), "2.0.0");
+        std::fs::create_dir(installed.join(".venv")).unwrap();
+        std::fs::write(installed.join(".venv/keep"), "environment").unwrap();
+        std::fs::write(installed.join("pinned_version.txt"), "1.0.0").unwrap();
+        std::fs::write(installed.join("extra.txt"), "mine").unwrap();
+
+        super::seed_profile_from(package.path(), profile.path()).unwrap();
+        let source_image = image_digest(&source).unwrap().0;
+        let installed_image = image_digest(&installed).unwrap().0;
+        assert_eq!(
+            receipt_status(&installed, "receipt-test", &source_image).unwrap(),
+            ReceiptStatus::Verified
+        );
+        assert_eq!(
+            receipt_status(&installed, "receipt-test", &installed_image).unwrap(),
+            ReceiptStatus::Changed
+        );
+        for (path, contents) in [
+            (".venv/keep", "environment"),
+            ("pinned_version.txt", "1.0.0"),
+            ("extra.txt", "mine"),
+            ("main.py", "2.0.0"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(installed.join(path)).unwrap(),
+                contents
+            );
+        }
+    }
+
+    #[test]
+    fn maintained_overlay_receipt_fault_allows_next_seed() {
+        for refresh in [false, true] {
+            let package = tempfile::tempdir().unwrap();
+            let profile = tempfile::tempdir().unwrap();
+            let installed = profile.path().join("plugins/receipt-test");
+            let stamp = profile.path().join(".package_definitions_build");
+            if refresh {
+                maintained_plugin(package.path(), "1.0.0");
+                super::seed_profile_from(package.path(), profile.path()).unwrap();
+                std::fs::write(&stamp, "old").unwrap();
+            }
+            let source = maintained_plugin(package.path(), "2.0.0");
+            let receipt = installed.join(INSTALL_COMPLETE_MARKER);
+            std::fs::create_dir_all(&installed).unwrap();
+            if receipt.is_file() {
+                std::fs::remove_file(&receipt).unwrap();
+            }
+            std::fs::create_dir(&receipt).unwrap();
+
+            let error = super::seed_profile_from(package.path(), profile.path()).unwrap_err();
+            assert!(error.contains("receipt"), "{error}");
+            assert_ne!(
+                std::fs::read_to_string(&stamp).ok().as_deref(),
+                Some(env!("PLEXI_BUILD_ID"))
+            );
+            let image = image_digest(&source).unwrap().0;
+            assert!(receipt_status(&installed, "receipt-test", &image).is_err());
+            assert_eq!(
+                std::fs::read_to_string(installed.join("main.py"))
+                    .ok()
+                    .as_deref(),
+                refresh.then_some("1.0.0")
+            );
+
+            std::fs::remove_dir(receipt).unwrap();
+            super::seed_profile_from(package.path(), profile.path()).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&stamp).unwrap(),
+                env!("PLEXI_BUILD_ID")
+            );
+            assert_eq!(
+                receipt_status(
+                    &installed,
+                    "receipt-test",
+                    &image_digest(&installed).unwrap().0
+                )
+                .unwrap(),
+                ReceiptStatus::Verified
+            );
+        }
+    }
+
+    #[test]
+    fn maintained_overlay_write_failure_leaves_no_stale_receipt() {
+        let package = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        maintained_plugin(package.path(), "1.0.0");
+        super::seed_profile_from(package.path(), profile.path()).unwrap();
+
+        let installed = profile.path().join("plugins/receipt-test");
+        let initial_image = image_digest(&installed).unwrap().0;
+        assert_eq!(
+            receipt_status(&installed, "receipt-test", &initial_image).unwrap(),
+            ReceiptStatus::Verified
+        );
+        let stamp = profile.path().join(".package_definitions_build");
+        std::fs::write(&stamp, "old").unwrap();
+        maintained_plugin(package.path(), "2.0.0");
+
+        let error =
+            super::seed_profile_with_receipts(package.path(), profile.path(), |dir, id, image| {
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("main.py")).unwrap(),
+                    "2.0.0"
+                );
+                assert_eq!(
+                    receipt_status(dir, id, &image).unwrap(),
+                    ReceiptStatus::Missing
+                );
+                Err(std::io::Error::other("injected receipt write failure"))
+            })
+            .unwrap_err();
+        assert!(error.contains("injected receipt write failure"), "{error}");
+        assert_eq!(std::fs::read_to_string(&stamp).unwrap(), "old");
+        assert_eq!(
+            receipt_status(&installed, "receipt-test", &initial_image).unwrap(),
+            ReceiptStatus::Missing
+        );
+
+        super::seed_profile_from(package.path(), profile.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&stamp).unwrap(),
+            env!("PLEXI_BUILD_ID")
+        );
+        assert_eq!(
+            receipt_status(
+                &installed,
+                "receipt-test",
+                &image_digest(&installed).unwrap().0
+            )
+            .unwrap(),
+            ReceiptStatus::Verified
+        );
+    }
+
     fn receipt(tag: &str, build_id: &str) -> plexi_distribution::transaction::Receipt {
         let generation = plexi_distribution::transaction::Generation {
             path: "/home/u/.local/share/plexi/beta/generations/abc".into(),

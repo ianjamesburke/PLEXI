@@ -442,8 +442,17 @@ fn install_one_local(
     chmod_python_entries(&dest);
     provision_venv(provision, &id, &dest, &manifest)?;
     write_installed_version_file(&dest, &manifest.plugin.version);
-    crate::app::install_swap::mark_complete(&dest, &id, None)
-        .map_err(|error| format!("record install receipt at {}: {error}", dest.display()))?;
+    if let Err(error) = crate::app::install_swap::mark_complete(&dest, &id, None) {
+        let mut failure = format!("record install receipt at {}: {error}", dest.display());
+        if let Err(cleanup) = std::fs::remove_dir_all(&dest) {
+            failure.push_str(&format!(
+                "; remove failed install at {}: {cleanup}",
+                dest.display()
+            ));
+        }
+        log::error!("install[{id}]: {failure}");
+        return Err(failure);
+    }
     log::info!("install: {id} ← local:{name}");
     Ok(InstallOutcome {
         id,
@@ -1206,6 +1215,26 @@ pub(crate) fn matches_bundled_plugin(name: &str, plugin_dir: &Path) -> bool {
             false
         }
     }
+}
+
+/// Verify the image behind the install sheet against the same embedded files
+/// as the strict bundled check. That check also covers excluded image paths.
+pub(crate) fn image_matches_bundled_plugin(
+    name: &str,
+    image: &crate::app::package::PackageImage,
+) -> bool {
+    let Some(bundled) = EMBEDDED_APPS.get_dir(name) else {
+        return false;
+    };
+    let mut files = HashMap::new();
+    let mut dirs = std::collections::HashSet::new();
+    collect_embedded(bundled, Path::new(name), &mut files, &mut dirs);
+    image.matches_embedded(&files, |path| {
+        let root_entry = path.components().count() == 1;
+        path.iter().filter_map(|part| part.to_str()).any(|name| {
+            non_code_exclude(name) || (root_entry && is_installer_written_root_entry(name))
+        })
+    })
 }
 
 fn collect_embedded<'a>(
@@ -2068,6 +2097,55 @@ mod pack_tests {
             !stray.exists(),
             "refresh must remove files not in the embedded tree"
         );
+    }
+
+    #[test]
+    fn bundled_receipt_failure_removes_fresh_and_refreshed_slots() {
+        struct BlockReceipt;
+
+        impl Provision for BlockReceipt {
+            fn provision(&self, _: &str, dir: &Path, _: &PluginManifest) -> Result<(), VenvError> {
+                std::fs::create_dir(dir.join(crate::app::package::INSTALL_COMPLETE_MARKER))
+                    .unwrap();
+                Ok(())
+            }
+        }
+
+        struct NoProvision;
+
+        impl Provision for NoProvision {
+            fn provision(&self, _: &str, _: &Path, _: &PluginManifest) -> Result<(), VenvError> {
+                Ok(())
+            }
+        }
+
+        for refresh in [false, true] {
+            let target = tempfile::tempdir().unwrap();
+            let cloner = MockCloner::new();
+            let pack = pack_with(&[("logs", "local:logs", "bundled")]);
+            let installed = target.path().join("logs");
+            if refresh {
+                install_one_local(&NoProvision, "logs", target.path()).unwrap();
+                std::fs::write(installed.join("stale.txt"), "old build").unwrap();
+            }
+
+            let failed = apply_admitted_pack(&cloner, &BlockReceipt, &pack, target.path(), refresh);
+            assert!(
+                matches!(&failed[0].status, InstallStatus::Failed(error) if error.contains("record install receipt"))
+            );
+            assert!(
+                !installed.exists(),
+                "failed receipt left slot published (refresh={refresh})"
+            );
+
+            let retry = apply_admitted_pack(&cloner, &NoProvision, &pack, target.path(), refresh);
+            assert!(matches!(retry[0].status, InstallStatus::Installed(_)));
+            let digest = crate::app::package::image_digest(&installed).unwrap().0;
+            assert_eq!(
+                crate::app::install_swap::receipt_status(&installed, "logs", &digest).unwrap(),
+                crate::app::install_swap::ReceiptStatus::Verified
+            );
+        }
     }
 
     #[test]

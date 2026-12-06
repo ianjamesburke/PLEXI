@@ -89,16 +89,39 @@ pub(crate) fn mark_complete(
             ),
         ));
     }
-    let receipt = InstallReceipt {
-        receipt_version: RECEIPT_VERSION,
-        slot: slot.into(),
-        image,
-    };
-    let data = toml::to_string(&receipt).map_err(io::Error::other)?;
+    let data = receipt_text(slot, image)?;
     let path = staging.join(INSTALL_COMPLETE_MARKER);
     std::fs::write(&path, data)?;
     log::info!(
         "plugin::install: recorded staged digest for {slot} at {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn receipt_text(slot: &str, image: ImageDigest) -> io::Result<String> {
+    toml::to_string(&InstallReceipt {
+        receipt_version: RECEIPT_VERSION,
+        slot: slot.into(),
+        image,
+    })
+    .map_err(io::Error::other)
+}
+
+/// Commit a receipt for an in-place resource overlay after it finishes copying.
+pub(crate) fn write_overlay_receipt(dir: &Path, slot: &str, image: ImageDigest) -> io::Result<()> {
+    use std::io::Write;
+
+    let data = receipt_text(slot, image)?;
+    let path = dir.join(INSTALL_COMPLETE_MARKER);
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    staged.write_all(data.as_bytes())?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist_noclobber(&path)
+        .map_err(|error| error.error)?;
+    log::info!(
+        "distribution: recorded resource digest for {slot} at {}",
         path.display()
     );
     Ok(())
