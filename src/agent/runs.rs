@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use crate::broker::gate::{
     Admission, AdmitRequest, NeedsYouDetails, NeedsYouFile, NeedsYouKind, PermissionMonitor,
 };
+pub(crate) use crate::broker::gate::CeilingRow;
 use crate::broker::principal::Principal;
 use crate::broker::{ActorScope, ActorType, Decision, GrantDuration, GrantKind, TargetType};
 use crate::plexi_ai::ledger::{self, LedgerRow};
@@ -269,22 +270,6 @@ fn covering<'a>(parent: &'a [CeilingRow], requested: &ToolGrant) -> Option<&'a C
         row.tool == requested.tool
             && requested.decision.permissiveness() <= row.decision.permissiveness()
     })
-}
-
-/// One sealed grant-store row a caller holds, as a delegation ceiling
-/// (stint 1285): a caller can delegate what it holds, for no longer than it
-/// holds it, and never a one-use grant (a copy would be a second use).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CeilingRow {
-    pub(crate) tool: String,
-    pub(crate) decision: Decision,
-    pub(crate) duration: GrantDuration,
-    /// When the delegator's row stops working; a delegated row stops then
-    /// too (Codex 3290 r1).
-    pub(crate) expires_at: Option<i64>,
-    /// The run the delegator's row is bound to; a delegated row is bound to
-    /// it too, so finishing that run revokes both.
-    pub(crate) bound_run: Option<String>,
 }
 
 /// The earlier of two expiries, `None` meaning never.
@@ -1067,61 +1052,7 @@ fn sealed_ceiling(
     run: Option<&str>,
 ) -> Vec<CeilingRow> {
     let gate = host_gate!(Vec::new());
-    let session_id = gate.session_id().to_string();
-    let now = gate.now_secs();
-    let actor_type = principal.actor_type();
-    let actor_id = principal.actor_id();
-
-    let store = gate.grant_store();
-    store
-        .records()
-        .iter()
-        .filter(|rec| {
-            if rec.actor.principal().is_none()
-                || matches!(
-                    rec.run_requester_pane,
-                    Some(crate::broker::RunRequester::LegacyNumber(_))
-                )
-                || rec.consumed
-                || rec.duration == GrantDuration::Once
-                || rec.target_id.is_empty()
-                || !rec.duration_admissible()
-            {
-                return false;
-            }
-            if rec.expires_at.is_some_and(|exp| now >= exp)
-                || rec.workspace_root.as_deref() != Some(workspace)
-            {
-                return false;
-            }
-            if rec.duration == GrantDuration::Session
-                && rec.session_id.as_deref() != Some(session_id.as_str())
-            {
-                return false;
-            }
-            if let Some(bound) = rec.bound_run() {
-                if Some(bound) != run {
-                    return false;
-                }
-                if let Some(crate::broker::RunRequester::Pane(owner)) = &rec.run_requester_pane {
-                    if requester != Some(owner) {
-                        return false;
-                    }
-                    if matches!(principal, Principal::Pane(_)) {
-                        return true;
-                    }
-                }
-            }
-            rec.actor.kind() == actor_type && rec.actor.id() == actor_id
-        })
-        .map(|rec| CeilingRow {
-            tool: rec.target_id.clone(),
-            decision: rec.decision,
-            duration: rec.duration,
-            expires_at: rec.expires_at,
-            bound_run: rec.bound_run().map(str::to_string),
-        })
-        .collect()
+    gate.inspect_delegation_ceiling(workspace, principal, requester, run)
 }
 
 /// The rows both ceilings allow: same tool, the less permissive decision,

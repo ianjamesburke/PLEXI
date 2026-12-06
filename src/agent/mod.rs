@@ -1541,10 +1541,7 @@ impl AgentHost {
                     &tool.name,
                     Some(&self.workspace_root),
                 );
-                let decision = self
-                    .monitor
-                    .grant_store()
-                    .evaluate(&req, Some(&agent.def.posture));
+                let decision = self.monitor.inspect(req, Some(&agent.def.posture)).decision;
                 if decision == Decision::Deny {
                     log::info!(
                         "agent[{}]: tool '{}' withheld from turn (deny)",
@@ -2378,6 +2375,77 @@ default_tier = "low"
             AgentSource::Workspace
         )
         .is_empty());
+    }
+
+    /// A row that is live only on the broker's clock tells the monitor query
+    /// apart from a direct store read.
+    #[test]
+    fn agent_tool_discovery_asks_the_monitor() {
+        use crate::broker::{Decision, GrantDuration, GrantRecord, GrantSource, TargetType};
+        use crate::plexi_ai::tool_dispatch::{self, PluginEventSender};
+
+        const PANE: u64 = 1238001;
+        const TOOL: &str = "discovery.agent_probe";
+        let ws = tempfile::tempdir().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        tool_dispatch::register(
+            PANE,
+            tool_dispatch::ViewInstanceKey::detached(),
+            "test-app".to_string(),
+            vec![plexi_protocol::AiTool {
+                name: TOOL.to_string(),
+                description: "probe".to_string(),
+                input_schema: serde_json::json!({"type": "object"}),
+                output_schema: serde_json::json!({"type": "object"}),
+                timeout_ms: Some(2_000),
+                read_only: false,
+            }],
+            PluginEventSender::Channel(tx),
+            crate::host::scope::ScopeOrigin {
+                context_id: PANE,
+                context_root: ws.path().to_path_buf(),
+                window_id: PANE,
+                pane_id: PANE,
+                plugin_id: None,
+            },
+        );
+        let mut host = AgentHost::new_for_test(
+            Arc::new(Mutex::new(PluginTimeline::default())),
+            Arc::new(InertAiBroker),
+            ws.path().to_path_buf(),
+        );
+        host.context_id = PANE;
+        host.attach(AgentDefinition::parse("prompt", SETTINGS).unwrap());
+        host.monitor.seed_grants_for_test(
+            [GrantRecord {
+                actor: crate::broker::principal::Principal::agent("chess-opponent")
+                    .unwrap()
+                    .into(),
+                workspace_root: Some(crate::platform::path::canonical_or_self(ws.path())),
+                target_type: TargetType::PluginConnector,
+                target_id: TOOL.to_string(),
+                decision: Decision::Deny,
+                duration: GrantDuration::Always,
+                source: GrantSource::User,
+                expires_at: Some(1_000),
+                ..GrantRecord::unbound()
+            }],
+            TestGrantSeed::Live,
+        );
+        let visible = |now| {
+            host.monitor.set_now_for_test(now);
+            host.gated_dispatcher(&host.agents[0])
+                .all_tools()
+                .iter()
+                .any(|tool| tool.name == TOOL)
+        };
+        let (live, expired) = (visible(500), visible(1_500));
+        tool_dispatch::unregister(PANE);
+        assert!(
+            !live,
+            "a denial live on the broker clock withholds the tool"
+        );
+        assert!(expired, "the denial is what withheld it");
     }
 
     /// Context transitions must reload agents: a host built before the

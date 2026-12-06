@@ -133,9 +133,8 @@ fn publish_targets(plugin_id: &str, event_names: &[String]) -> Vec<String> {
 }
 
 /// Run the broker over every target a subscription touches and return the
-/// strictest decision (`Deny` > `Ask` > `Allow`). Records and claims nothing:
-/// it answers what a subscribe would get, for display and discovery. A
-/// subscription itself is admitted by [`admit_stream_members`].
+/// strictest decision (`Deny` > `Ask` > `Allow`) for subscription test fixtures.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_subscription(
     grant_store: &GrantStore,
@@ -278,8 +277,8 @@ fn admit_stream_members_for_resource(
     ))
 }
 
-/// Publish twin of [`evaluate_subscription`]: evaluate the broker over the
-/// `publish:`-prefixed targets so a subscribe grant never authorizes a publish.
+/// Evaluate the broker over `publish:`-prefixed targets so a subscribe grant
+/// never authorizes a publish.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_publish(
     grant_store: &GrantStore,
@@ -304,9 +303,7 @@ fn evaluate_publish(
 }
 
 /// Run the broker over an explicit target-id list and return the strictest
-/// decision (`Deny` > `Ask` > `Allow`). The shared core of
-/// [`evaluate_subscription`] and [`evaluate_publish`] — they differ only in how
-/// they build the target ids.
+/// decision (`Deny` > `Ask` > `Allow`).
 #[allow(clippy::too_many_arguments)]
 fn evaluate_targets(
     grant_store: &GrantStore,
