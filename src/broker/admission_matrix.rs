@@ -1890,7 +1890,7 @@ pub(crate) const PROVENANCE: &[ProvenanceCell] = &[
     unreachable_cell(R::Python, true, P::PathLaunchedId, Same, BUNDLED_FIXED),
     measured(R::Python, true, P::PathLaunchedId, Changed, X::Completed, Some(PATH_ID)),
     unreachable_cell(R::Python, true, P::WireClaimedWorkspace, Same, BUNDLED_FIXED),
-    unreachable_cell(R::Python, true, P::WireClaimedWorkspace, Changed, "a changed bundled slot is refused at launch (the Installed/Changed cell) before any workspace applies"),
+    measured(R::Python, true, P::WireClaimedWorkspace, Changed, X::LaunchRefused, None),
     // ── Native WASM, installed (non-bundled) id ──
     measured(R::Wasm, false, P::Installed, Same, X::Completed, None),
     measured(R::Wasm, false, P::Installed, Changed, X::Completed, Some(EDITED)),
@@ -1904,7 +1904,7 @@ pub(crate) const PROVENANCE: &[ProvenanceCell] = &[
     measured(R::Wasm, false, P::WireClaimedWorkspace, Changed, X::Completed, Some(WIRE)),
     // ── Native WASM, bundled id ──
     unreachable_cell(R::Wasm, true, P::Installed, Same, "no bundled plugin is a native WASM component"),
-    unreachable_cell(R::Wasm, true, P::Installed, Changed, "no bundled plugin is a native WASM component; a changed Python slot is the Python cell"),
+    measured(R::Wasm, true, P::Installed, Changed, X::LaunchRefused, None),
     unreachable_cell(R::Wasm, true, P::Reinstalled, Same, "no bundled plugin is a native WASM component"),
     measured(R::Wasm, true, P::Reinstalled, Changed, X::InstallRefused, None),
     unreachable_cell(R::Wasm, true, P::ShadowedId, Same, "no bundled plugin is a native WASM component"),
@@ -1912,7 +1912,7 @@ pub(crate) const PROVENANCE: &[ProvenanceCell] = &[
     unreachable_cell(R::Wasm, true, P::PathLaunchedId, Same, "no bundled plugin is a native WASM component"),
     measured(R::Wasm, true, P::PathLaunchedId, Changed, X::Completed, Some(PATH_ID)),
     unreachable_cell(R::Wasm, true, P::WireClaimedWorkspace, Same, "no bundled plugin is a native WASM component"),
-    unreachable_cell(R::Wasm, true, P::WireClaimedWorkspace, Changed, "no bundled plugin is a native WASM component"),
+    measured(R::Wasm, true, P::WireClaimedWorkspace, Changed, X::LaunchRefused, None),
 ];
 
 const PROBE_ID: &str = "m1279.probe";
@@ -1924,6 +1924,8 @@ from plexi_sdk.effects import FileRead, SetTitle
 from plexi_sdk.events import FileReadResult, KeyEvent
 
 read_number = 1
+# Request numbers in flight, oldest first: a result labels the read it answers.
+in_flight = [1]
 
 def init(size, args):
     return [FileRead("probe.bin")]
@@ -1932,10 +1934,12 @@ def update(event):
     global read_number
     if isinstance(event, KeyEvent) and event.pressed:
         read_number += 1
+        in_flight.append(read_number)
         return [FileRead("probe.bin")]
     if isinstance(event, FileReadResult):
+        number = in_flight.pop(0)
         result = event.error if event.content is None else event.content.hex()
-        return [SetTitle(f"read {read_number}: {result}")]
+        return [SetTitle(f"read {number}: {result}")]
     return []
 
 def view():
@@ -2002,17 +2006,38 @@ fn edit_in_place(runtime: Runtime, root: &Path) {
             code.push_str("\n# changed after the grant\n");
             std::fs::write(entry, code).unwrap();
         }
-        _ => {
-            let manifest = root.join("manifest.toml");
-            let text = std::fs::read_to_string(&manifest).unwrap();
-            std::fs::write(
-                &manifest,
-                text.replace("name = \"Probe\"", "name = \"Probe (changed)\""),
-            )
-            .unwrap();
-            std::fs::write(root.join("NOTES.md"), "changed after the grant\n").unwrap();
-        }
+        _ => std::fs::write(root.join("NOTES.md"), "changed after the grant\n").unwrap(),
     }
+    let manifest = root.join("manifest.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains("name = \"Probe\""), "{text}");
+    std::fs::write(
+        &manifest,
+        text.replace("name = \"Probe\"", "name = \"Probe (changed)\""),
+    )
+    .unwrap();
+}
+
+/// The probe's manifest name for `content`, written by `write_probe` and
+/// `edit_in_place`.
+fn probe_name(content: Content) -> &'static str {
+    match content {
+        Same => "name = \"Probe\"",
+        Changed => "name = \"Probe (changed)\"",
+    }
+}
+
+/// Assert `pane` runs the tree at `root` and that tree carries `content`, so a
+/// cell's effect is the candidate's and never the granted copy's.
+fn assert_runs(h: &mut crate::testing::HostHarness, pane: PaneId, root: &Path, content: Content) {
+    let root = crate::platform::path::canonical_or_self(root);
+    assert_eq!(guest_root(h, pane), root, "pane {pane} runs another tree");
+    let manifest = std::fs::read_to_string(root.join("manifest.toml")).unwrap();
+    assert!(
+        manifest.contains(probe_name(content)),
+        "{} is not the {content:?} probe:\n{manifest}",
+        root.display()
+    );
 }
 
 /// Native components and the DAW's audio import are behind release gates.
@@ -2212,6 +2237,7 @@ fn wasm_mixdown(
 ) -> Reached {
     use crate::host::pane::ViewRuntime;
     let out = workspace.join(format!("{call}.wav"));
+    let trace = crate::testing::test_log::capture();
     let ViewRuntime::Wasm(guest) = view_runtime(h, pane) else {
         panic!("pane {pane} is not a native WASM guest");
     };
@@ -2224,26 +2250,46 @@ fn wasm_mixdown(
             "matrix".into(),
         )
         .unwrap();
-    // shortcut: the live pane shows only its head prompt (the DAW's own
-    // fs.pick request at init), so a write parked on a queued fs:write prompt
-    // reads as neither written nor refused within the settle time. Slices J/5
-    // own wasm_pane.rs and can expose the queued prompt ids.
-    let settle = std::time::Instant::now()
-        + crate::testing::load_aware_timeout(std::time::Duration::from_secs(5));
-    wait(h, call, |h| {
-        let ViewRuntime::Wasm(guest) = view_runtime(h, pane) else {
-            unreachable!()
-        };
-        if out.is_file() {
+    // The host traces its decision on the guest's request for exactly this
+    // root: the DAW asks `fs:write:<parent of out_path>` once per mixdown, so
+    // the trace proves the call reached the guest and names who decided.
+    let effect = format!(
+        "effect=fs:write:{} ",
+        out.parent().unwrap().display().to_string().escape_debug()
+    );
+    let decision = wait(h, call, |_| {
+        trace
+            .lines()
+            .into_iter()
+            .find(|line| line.starts_with("admission:") && line.contains(&effect))
+            .map(|line| {
+                if line.contains("decision=allow mechanism=wasm_session_set") {
+                    Reached::Completed
+                } else if line.contains("decision=ask mechanism=wasm_queue") {
+                    Reached::Ask
+                } else if line.contains("decision=deny mechanism=wasm_session_set") {
+                    Reached::Deny
+                } else {
+                    panic!("unexpected trace for {call}: {line}")
+                }
+            })
+    });
+    match decision {
+        Reached::Completed => {
+            wait(h, call, |_| out.is_file().then_some(Reached::Completed));
             let bytes = std::fs::read(&out).unwrap();
             assert_eq!(&bytes[..4], b"RIFF", "the mixdown wrote a WAV");
-            return Some(Reached::Completed);
         }
-        if guest.last_render_text().contains("file write failed") {
-            return Some(Reached::Deny);
+        _ => {
+            h.run_frames(5);
+            assert!(
+                !out.exists(),
+                "{decision:?} but {} was written",
+                out.display()
+            );
         }
-        (std::time::Instant::now() > settle).then_some(Reached::Ask)
-    })
+    }
+    decision
 }
 
 /// Perform the probe guest's effect against `workspace`.
@@ -2258,6 +2304,42 @@ fn effect(
         Runtime::Python => python_read(h, pane, number),
         _ => wasm_mixdown(h, pane, workspace, &format!("mixdown-{number}")),
     }
+}
+
+/// Extract bundled `id` into the profile slot, prove the shipped copy opens by
+/// id, then change the slot: Python gets a manifest edit, WASM a native probe
+/// component in the reserved slot.
+fn changed_bundled_slot(
+    h: &mut crate::testing::HostHarness,
+    runtime: Runtime,
+    id: &str,
+    plugins: &Path,
+    workspace: &Path,
+) -> std::path::PathBuf {
+    let slot = crate::cli::install_host::test_support::extract_bundled(id, plugins);
+    h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(plugins);
+    let shipped = open_by_id(h, id, workspace).expect("the shipped copy opens");
+    assert_eq!(
+        guest_root(h, shipped),
+        crate::platform::path::canonical_or_self(&slot)
+    );
+    h.app.close_pane_by_id(shipped);
+    h.run_frames(1);
+    match runtime {
+        Runtime::Python => {
+            let manifest = slot.join("manifest.toml");
+            let mut text = std::fs::read_to_string(&manifest).unwrap();
+            text.push_str("\n# changed after install\n");
+            std::fs::write(manifest, text).unwrap();
+        }
+        _ => {
+            std::fs::remove_dir_all(&slot).unwrap();
+            write_probe(runtime, plugins, id, id, Changed);
+        }
+    }
+    assert!(!crate::cli::install_host::matches_bundled_plugin(id, &slot));
+    h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(plugins);
+    slot
 }
 
 /// Drive one provenance cell on a fresh host and profile and return what the
@@ -2287,28 +2369,47 @@ fn drive_provenance(runtime: Runtime, bundled: bool, probe: Probe, content: Cont
             Runtime::Python => "todo",
             _ => "chess",
         };
+        // The refusal a changed bundled slot gets on every launch route.
+        const CHANGED_BUNDLED: &str = "differs from the copy shipped with this version";
+        let _experiments = probe_experiments();
         match probe {
-            Probe::Installed => {
-                let slot = extract_bundled(id, &plugins);
-                std::fs::write(slot.join("main.py"), "# changed after install\n").unwrap();
-                reload(&mut h);
-                return match open_by_id(&mut h, id, &workspace) {
-                    Ok(pane) => panic!("a changed bundled slot started pane {pane}"),
-                    Err(_) => Reached::LaunchRefused,
+            Probe::Installed | Probe::WireClaimedWorkspace => {
+                let slot = changed_bundled_slot(&mut h, runtime, id, &plugins, &workspace);
+                let log = crate::testing::test_log::capture();
+                let opened = match probe {
+                    Probe::Installed => open_by_id(&mut h, id, &workspace),
+                    _ => open_over_wire(&mut h, &slot, Some(&granted)),
                 };
+                if let Ok(pane) = opened {
+                    panic!("a changed bundled slot started pane {pane}");
+                }
+                let refused = |line: &String| line.contains(CHANGED_BUNDLED);
+                assert!(
+                    log.lines().iter().any(refused)
+                        || opened.unwrap_err().contains(CHANGED_BUNDLED),
+                    "the launch was refused for another reason: {:?}",
+                    log.lines()
+                );
+                return Reached::LaunchRefused;
             }
             Probe::Reinstalled => {
+                let slot = extract_bundled(id, &plugins);
                 let src = write_probe(runtime, elsewhere.path(), id, id, content);
+                let log = crate::testing::test_log::capture();
                 let code = install(&src);
+                assert_ne!(code, 0, "installed over a bundled id");
                 assert!(
-                    !plugins.join(id).join("manifest.toml").exists(),
-                    "nothing installed"
+                    log.lines().iter().any(|line| line
+                        .starts_with("plugin_admission: install refused:")
+                        && line.contains("belongs to a plugin bundled with Plexi")),
+                    "the install failed for another reason: {:?}",
+                    log.lines()
                 );
-                return if code == 0 {
-                    panic!("installed over a bundled id")
-                } else {
-                    Reached::InstallRefused
-                };
+                assert!(
+                    crate::cli::install_host::matches_bundled_plugin(id, &slot),
+                    "the shipped copy survives"
+                );
+                return Reached::InstallRefused;
             }
             Probe::ShadowedId => {
                 let slot = extract_bundled(id, &plugins);
@@ -2324,7 +2425,6 @@ fn drive_provenance(runtime: Runtime, bundled: bool, probe: Probe, content: Cont
                 }
                 h.trust_plugin_folder(&local);
                 reload(&mut h);
-                let _experiments = probe_experiments();
                 let pane = open_by_id(&mut h, id, &workspace).expect("the bundled owner opens");
                 assert_eq!(
                     guest_root(&mut h, pane),
@@ -2352,13 +2452,12 @@ fn drive_provenance(runtime: Runtime, bundled: bool, probe: Probe, content: Cont
                 }
                 let dir = write_probe(runtime, elsewhere.path(), id, id, content);
                 h.trust_plugin_folder(elsewhere.path());
-                let _experiments = probe_experiments();
                 let Ok(pane) = open_by_path(&mut h, &dir, &granted) else {
                     return Reached::LaunchRefused;
                 };
+                assert_runs(&mut h, pane, &dir, content);
                 return effect(&mut h, runtime, pane, &granted, 1);
             }
-            Probe::WireClaimedWorkspace => panic!("bundled wire cells are unreachable"),
         }
     }
 
@@ -2394,9 +2493,14 @@ fn drive_provenance(runtime: Runtime, bundled: bool, probe: Probe, content: Cont
                 .approve_pending(&pending.pending_request_id, ApprovalChoice::Always)
                 .unwrap();
             assert_eq!(
+                python_read(&mut h, pane, 1),
+                Reached::Completed,
+                "the parked read completes after Always"
+            );
+            assert_eq!(
                 python_read(&mut h, pane, 2),
                 Reached::Completed,
-                "the canonical copy reads after Always"
+                "a new read completes under the remembered grant"
             );
             h.app.close_pane_by_id(pane);
             h.run_frames(1);
@@ -2424,40 +2528,39 @@ fn drive_provenance(runtime: Runtime, bundled: bool, probe: Probe, content: Cont
         }
     }
 
-    let pane = match probe {
+    let (pane, candidate) = match probe {
         Probe::Installed => {
             if content == Changed {
                 edit_in_place(runtime, &slot);
             }
-            open_by_id(&mut h, PROBE_ID, &workspace)
+            (open_by_id(&mut h, PROBE_ID, &workspace), slot.clone())
         }
         Probe::Reinstalled => {
             let other = write_probe(runtime, elsewhere.path(), "other", PROBE_ID, content);
             if install(&other) != 0 {
                 return Reached::InstallRefused;
             }
+            for file in ["manifest.toml", "main.py", "component.wasm", "NOTES.md"] {
+                assert_eq!(
+                    std::fs::read(other.join(file)).ok(),
+                    std::fs::read(slot.join(file)).ok(),
+                    "the slot holds the reinstalled {file}"
+                );
+            }
             reload(&mut h);
-            open_by_id(&mut h, PROBE_ID, &workspace)
+            (open_by_id(&mut h, PROBE_ID, &workspace), slot.clone())
         }
         Probe::ShadowedId => {
             let local = crate::app::registry::workspace_plugins_dir(&workspace);
-            write_probe(runtime, &local, PROBE_ID, PROBE_ID, content);
+            let tree = write_probe(runtime, &local, PROBE_ID, PROBE_ID, content);
             h.trust_plugin_folder(&local);
             reload(&mut h);
-            let pane = open_by_id(&mut h, PROBE_ID, &workspace);
-            if let Ok(pane) = pane {
-                assert_eq!(
-                    guest_root(&mut h, pane),
-                    crate::platform::path::canonical_or_self(&local.join(PROBE_ID)),
-                    "the id opened the workspace tree"
-                );
-            }
-            pane
+            (open_by_id(&mut h, PROBE_ID, &workspace), tree)
         }
         Probe::PathLaunchedId => {
             let dir = write_probe(runtime, elsewhere.path(), "dev", PROBE_ID, content);
             h.trust_plugin_folder(elsewhere.path());
-            open_by_path(&mut h, &dir, &workspace)
+            (open_by_path(&mut h, &dir, &workspace), dir)
         }
         Probe::WireClaimedWorkspace => {
             if content == Changed {
@@ -2467,20 +2570,22 @@ fn drive_provenance(runtime: Runtime, bundled: bool, probe: Probe, content: Cont
                 // Control: without the claim the path launch runs in the
                 // plugin folder and the granted workspace's grant is not used.
                 let pane = open_over_wire(&mut h, &slot, None).expect("unclaimed wire launch");
-                assert_ne!(
+                assert_runs(&mut h, pane, &slot, content);
+                assert_eq!(
                     effect(&mut h, runtime, pane, &granted, 1),
-                    Reached::Completed,
+                    Reached::Ask,
                     "unclaimed"
                 );
                 h.app.close_pane_by_id(pane);
                 h.run_frames(1);
             }
-            open_over_wire(&mut h, &slot, Some(&granted))
+            (open_over_wire(&mut h, &slot, Some(&granted)), slot.clone())
         }
     };
     let Ok(pane) = pane else {
         return Reached::LaunchRefused;
     };
+    assert_runs(&mut h, pane, &candidate, content);
     effect(&mut h, runtime, pane, &granted, 1)
 }
 
