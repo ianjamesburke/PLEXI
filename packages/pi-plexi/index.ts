@@ -19,12 +19,6 @@ export {
   PLEXI_CONTAINER_SECTION,
 } from "./src/container-context.ts";
 export {
-  isLegacyPlexiPiExtensionContent,
-  LEGACY_PI_EXTENSION_FILENAME,
-  markPiPlexiPackageActive,
-  migrateLegacyPiHook,
-  PLEXI_PI_PACKAGE_ACTIVE_GLOBAL,
-  PlexiLifecycleReporter,
   resolveSessionIdFromContext,
 } from "./src/lifecycle.ts";
 export { buildPlexiTools, type PlexiToolDeps, type ToolResponse } from "./src/tools.ts";

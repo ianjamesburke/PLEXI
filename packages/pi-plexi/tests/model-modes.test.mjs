@@ -20,7 +20,7 @@ function fixture() {
 }
 test('detached registration is lazy; exact targets and supported thinking are enforced', () => {
   const models = [];
-  createPiPlexiExtension({ env: {}, homeDir: process.env.HOME })({ registerVirtualModel: model => models.push(model), registerTool() {}, registerCommand() {}, on() {} });
+  createPiPlexiExtension({ env: {}, runner: async () => ({ exitCode: 1, stdout: "", stderr: "test config absent" }) })({ registerVirtualModel: model => models.push(model), registerTool() {}, registerCommand() {}, on() {} });
   assert.deepEqual(models.map(m => [m.provider, m.id, m.name]), [['plexi', 'fast', 'FAST'], ['plexi', 'slow', 'SLOW']]);
   for (const [i, alias] of models.entries()) {
     const mode = DEFAULT_MODEL_MODES[i];
@@ -55,7 +55,7 @@ function commandHarness() {
     setThinkingLevel(level) { this.thinking.push(level); },
     models: [], thinking: [], setModelResult: true,
   };
-  createPiPlexiExtension({ env: {}, homeDir: process.env.HOME })(pi);
+  registerModelModes(pi).registerCommands();
   const notifications = [];
   const models = new Map(DEFAULT_MODEL_MODES.map((mode) => [mode.id, { provider: 'plexi', id: mode.id }]));
   const ctx = {

@@ -136,7 +136,6 @@ export class PlexiCliClient {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ...this.config.env,
-      PLEXI_PI_PACKAGE_ACTIVE: "1",
     };
 
     const res = await this.runner(this.config.plexiBin, args, { env, timeoutMs });
@@ -197,7 +196,7 @@ export class PlexiCliClient {
 
   /** Config lives on disk, so this intentionally works before host attachment. */
   async getModelModes(): Promise<CliResult<any>> {
-    const env: NodeJS.ProcessEnv = { ...process.env, ...this.config.env, PLEXI_PI_PACKAGE_ACTIVE: "1" };
+    const env: NodeJS.ProcessEnv = { ...process.env, ...this.config.env };
     const res = await this.runner(this.config.plexiBin, ["config", "get", "--json", "models"], { env, timeoutMs: 2_000 });
     if (res.exitCode !== 0) return { ok: false, exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr, error: res.stderr || res.stdout || "config get failed" };
     try { return { ok: true, exitCode: 0, stdout: res.stdout, stderr: res.stderr, data: JSON.parse(res.stdout) }; }
@@ -282,7 +281,7 @@ export class PlexiCliClient {
     expectedRevision?: string;
     contextId?: number;
     paneId?: number;
-  }): Promise<CliResult<{ ok: boolean; id: string; ui_token?: string; item?: any; continuation?: any }>> {
+  }): Promise<CliResult<{ ok: boolean; id: string; item?: any; continuation?: any }>> {
     const args = ["needs-you", "ask", "--summary", options.summary];
     if (options.resource) {
       args.push("--resource", options.resource);
@@ -317,18 +316,6 @@ export class PlexiCliClient {
     return this.runJson(args);
   }
 
-  async answerNeedsYou(options: {
-    id: string;
-    answer: string;
-    uiToken?: string;
-  }): Promise<CliResult<any>> {
-    const args = ["needs-you", "answer", options.id, "--answer", options.answer];
-    if (options.uiToken) {
-      args.push("--ui-token", options.uiToken);
-    }
-    return this.runJson(args);
-  }
-
   async reconcileNeedsYou(options: {
     sessionId?: string;
     paneId?: number;
@@ -359,10 +346,8 @@ export class PlexiCliClient {
     detail?: string;
     sessionId?: string;
     blockedReason?: "permission_prompt" | "question" | "usage_limit" | "error";
-    event?: "before_agent_start";
   }): Promise<CliResult<string>> {
     const args = ["agent", "report", "--state", options.state, "--agent", "pi"];
-    if (options.event) args.push("--event", options.event);
     if (options.detail) args.push("--detail", options.detail);
     if (options.sessionId) args.push("--session-id", options.sessionId);
     if (options.blockedReason) {

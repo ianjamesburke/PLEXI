@@ -64,6 +64,9 @@ fn generate_plugin_guide() {
 fn main() {
     generate_suite_scene_tests();
     generate_plugin_guide();
+    for tree in ["extensions", "src", "skills", "prompts"] {
+        println!("cargo:rerun-if-changed=packages/pi-plexi/{tree}");
+    }
     println!("cargo:rustc-check-cfg=cfg(plexi_test_channel)");
     println!("cargo:rerun-if-env-changed=PLEXI_BUILD_TEST_CHANNEL");
     if std::env::var("PLEXI_BUILD_TEST_CHANNEL")

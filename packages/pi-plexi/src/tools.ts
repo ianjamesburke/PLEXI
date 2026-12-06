@@ -1,8 +1,9 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { PlexiCliClient } from "./cli-client.ts";
 import type { PlexiEventSubscriber } from "./events.ts";
-import { resolveSessionIdFromContext, type PlexiLifecycleReporter } from "./lifecycle.ts";
+import { resolveSessionIdFromContext } from "./lifecycle.ts";
 import { applyWorkspaceUi } from "./ui.ts";
 
 export interface ToolResponse {
@@ -21,19 +22,14 @@ function textResult(payload: unknown, isError = false): ToolResponse {
   };
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 export interface PlexiToolDeps {
   client: PlexiCliClient;
   events: PlexiEventSubscriber;
-  lifecycle: PlexiLifecycleReporter;
   onUiRefresh?: (ctx: any) => Promise<void>;
 }
 
 export function buildPlexiTools(deps: PlexiToolDeps) {
-  const { client, events, lifecycle, onUiRefresh } = deps;
+  const { client, events, onUiRefresh } = deps;
 
   const workspaceOverviewTool = {
     name: "plexi_workspace_overview",
@@ -186,7 +182,8 @@ export function buildPlexiTools(deps: PlexiToolDeps) {
       const sid = resolveSessionIdFromContext(ctx);
       const waitApproved = Boolean(params?.wait_approved);
       if (waitApproved) {
-        await lifecycle.report("blocked", {
+        await client.reportAgentState({
+          state: "blocked",
           detail: `Waiting approval: ${params.app_id}.${params.tool}`,
           sessionId: sid,
           blockedReason: "permission_prompt",
@@ -297,7 +294,7 @@ export function buildPlexiTools(deps: PlexiToolDeps) {
     name: "plexi_needs_you_ask",
     label: "Plexi Needs You Ask",
     description:
-      "File a structured creative or blocking question for the human (`choices`, `allow_free_text`, `preview_refs`, `correlation_id`, `expected_revision`). Appears in both Pi and the Plexi host's Needs you surface. Answering a question never mints a permission grant.",
+      "Ask a structured question in Plexi Needs you and return the desktop answer. Supports choices, free text, previews, and continuation metadata.",
     parameters: {
       type: "object",
       properties: {
@@ -337,21 +334,20 @@ export function buildPlexiTools(deps: PlexiToolDeps) {
         },
         wait_for_answer: {
           type: "boolean",
-          description: "If true, wait for the human to answer (via Pi TUI dialog or Plexi desktop surface) before returning.",
+          description: "Wait for the Plexi desktop answer before returning. Defaults to true.",
         },
         timeout_ms: {
           type: "number",
-          description: "Maximum time in ms to wait when wait_for_answer=true (default 30000).",
-        },
-        prompt_in_pi_ui: {
-          type: "boolean",
-          description: "If true and interactive Pi UI is active, also present a local TUI selector when waiting.",
+          description: "Optional maximum wait in milliseconds. Omit to wait until the question is resolved.",
         },
       },
       required: ["summary"],
       additionalProperties: false,
     },
     async execute(_toolCallId: string, params: Record<string, any>, signal: AbortSignal | undefined, _onUpdate: any, ctx: any): Promise<ToolResponse> {
+      if (signal?.aborted) {
+        return textResult({ ok: false, status: "canceled" }, true);
+      }
       const sid = resolveSessionIdFromContext(ctx);
       const choices: string[] = Array.isArray(params?.choices)
         ? params.choices.map(String)
@@ -382,63 +378,39 @@ export function buildPlexiTools(deps: PlexiToolDeps) {
       }
 
       const itemId = askRes.data.id;
-      const uiToken = askRes.data.ui_token;
-
-      await lifecycle.report("blocked", {
-        detail: `Question: ${params.summary}`,
-        sessionId: sid,
-        blockedReason: "question",
-      });
-
-      if (onUiRefresh) {
-        await onUiRefresh(ctx);
-      }
-
-      if (!params?.wait_for_answer) {
-        return textResult({
-          ok: true,
-          status: "waiting_user",
-          id: itemId,
-          item: askRes.data.item,
-          continuation: askRes.data.continuation,
+      if (!signal?.aborted) {
+        await client.reportAgentState({
+          state: "blocked",
+          detail: `Question: ${params.summary}`,
+          sessionId: sid,
+          blockedReason: "question",
         });
+        if (onUiRefresh) await onUiRefresh(ctx);
       }
 
-      // If interactive Pi UI selector is requested and available, let the human answer in Pi UI
-      // using the one-time `ui_token` while simultaneously polling the host in case the human
-      // answered in the Plexi desktop window.
-      if (params?.prompt_in_pi_ui && ctx?.hasUI && typeof ctx?.ui?.select === "function" && choices.length > 0 && uiToken) {
-        const picked = await ctx.ui.select(
-          `${params.summary}${previewRefs.length ? ` (${previewRefs.join(", ")})` : ""}`,
-          choices,
-        );
-        if (typeof picked === "string" && picked.trim()) {
-          const ansRes = await client.answerNeedsYou({
-            id: itemId,
-            answer: picked.trim(),
-            uiToken,
-          });
-          await lifecycle.report("working", { sessionId: sid });
-          if (onUiRefresh) await onUiRefresh(ctx);
-          return textResult(ansRes.data ?? { ok: ansRes.ok, answer: picked.trim() }, !ansRes.ok);
-        }
-      }
-
-      const timeoutMs =
-        typeof params?.timeout_ms === "number" ? params.timeout_ms : 30_000;
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        if (signal?.aborted) break;
+      const waiting = {
+        ok: true,
+        status: "waiting_user",
+        id: itemId,
+        item: askRes.data.item,
+        continuation: askRes.data.continuation,
+      };
+      const deadline = typeof params?.timeout_ms === "number"
+        ? Date.now() + params.timeout_ms
+        : Infinity;
+      while (!signal?.aborted && params?.wait_for_answer !== false && Date.now() < deadline) {
         const showRes = await client.showNeedsYou(itemId);
+        // A host that no longer knows the item can never answer it; other failures retry.
+        if (showRes.error?.startsWith("unknown needs-you item")) {
+          return textResult({ ok: false, status: "lost", id: itemId, error: showRes.error }, true);
+        }
         const item = showRes.data?.item;
         const continuation = showRes.data?.continuation;
         if (item?.resolution) {
-          await lifecycle.report("working", { sessionId: sid });
           if (onUiRefresh) await onUiRefresh(ctx);
           return textResult({
             ok: item.resolution === "approved",
-            status:
-            item.resolution === "approved"
+            status: item.resolution === "approved"
               ? "answered"
               : continuation?.run_outcome === "dismissed"
                 ? "dismissed"
@@ -450,16 +422,23 @@ export function buildPlexiTools(deps: PlexiToolDeps) {
             continuation,
           });
         }
-        await sleep(150);
+        try {
+          await sleep(Math.min(1_000, deadline - Date.now()), undefined, { signal });
+        } catch (error) {
+          if (!signal?.aborted) throw error;
+        }
       }
 
-      return textResult({
-        ok: true,
-        status: "waiting_user",
-        id: itemId,
-        item: askRes.data.item,
-        continuation: askRes.data.continuation,
-      });
+      if (signal?.aborted) {
+        const result = await client.completeContinuation({ id: itemId, state: "canceled" });
+        return textResult({
+          ok: false,
+          status: result.ok ? "canceled" : "cancel_failed",
+          id: itemId,
+          ...(result.ok ? {} : { error: result.error }),
+        }, true);
+      }
+      return textResult(waiting);
     },
   };
 

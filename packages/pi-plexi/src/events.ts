@@ -94,7 +94,6 @@ export class PlexiEventSubscriber {
         env: {
           ...process.env,
           ...this.config.env,
-          PLEXI_PI_PACKAGE_ACTIVE: "1",
         },
         stdio: ["ignore", "pipe", "pipe"],
       });
