@@ -996,6 +996,55 @@ fn an_os_opener_failure_is_reported() {
     assert!(reply["pane_id"].is_null(), "{reply}");
 }
 
+/// Explorer's "Open With Default App" crosses the same OS boundary: a
+/// `.command` or an executable-bit script never reaches the opener, while a
+/// PDF does.
+#[test]
+fn explorer_open_with_default_app_refuses_a_launch_type() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = HostHarness::new();
+    let sender = h.add_test_pane();
+    let root = h.workspace_root();
+    let record = root.join("opened.log");
+    let opener = root.join("opener.sh");
+    std::fs::write(
+        &opener,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n",
+            record.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::app::canvas_bindings::set_test_opener(Some(opener.to_str().unwrap()));
+    std::fs::write(root.join("deploy.command"), "#!/bin/sh\necho hi\n").unwrap();
+    std::fs::write(root.join("tool"), "#!/bin/sh\necho hi\n").unwrap();
+    std::fs::set_permissions(root.join("tool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join("paper.pdf"), b"%PDF-1.7\n\x00\x01").unwrap();
+    for name in ["deploy.command", "tool", "paper.pdf"] {
+        h.app.dispatch_open_artifact(
+            sender,
+            name.into(),
+            plexi_protocol::ArtifactOpenMode::OpenWithDefault,
+            plexi_host_model::picker::InputOrigin::Synthetic(None),
+        );
+    }
+    let deadline = std::time::Instant::now()
+        + crate::testing::load_aware_timeout(std::time::Duration::from_secs(5));
+    while !std::fs::read_to_string(&record)
+        .unwrap_or_default()
+        .contains("paper.pdf")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the PDF never reached the opener"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let opened = std::fs::read_to_string(&record).unwrap();
+    assert_eq!(opened.lines().count(), 1, "{opened}");
+}
+
 /// A file no Plexi handler claims goes to the OS default app: no pane.
 #[test]
 fn a_pdf_goes_to_the_os_default_app() {

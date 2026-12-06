@@ -561,14 +561,10 @@ impl PlexiApp {
                         log::warn!(
                             "open: manifest handler '{id}' failed — OS fallback for '{path}'"
                         );
-                        if super::file_open::refuse_launch_type(target).is_ok() {
-                            let _logged = shell_open(target, false);
-                        }
+                        let _logged = shell_open(target, false);
                     } else {
                         log::warn!("open: handler '{id}' unavailable — OS fallback for '{path}'");
-                        if super::file_open::refuse_launch_type(target).is_ok() {
-                            let _logged = shell_open(target, false);
-                        }
+                        let _logged = shell_open(target, false);
                     }
                 }
             }
@@ -759,7 +755,16 @@ fn opener_program(platform: &str) -> String {
 /// Cross-platform helper: shell out to `open` (macOS) / `xdg-open`
 /// (Linux). Other platforms have no opener yet and return an error. A spawn
 /// failure is logged and returned so a caller with a receipt can report it.
-pub(super) fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), String> {
+/// Every OS handoff goes through here, so the launch-type check runs here,
+/// at spawn time; revealing in Finder launches nothing and skips it.
+pub(super) fn shell_open(
+    path: &std::path::Path,
+    reveal: bool,
+) -> Result<(), super::file_open::FileOpenError> {
+    use super::file_open::FileOpenError;
+    if !reveal {
+        super::file_open::refuse_launch_type(path)?;
+    }
     #[cfg(target_os = "macos")]
     let (program, args) = {
         let mut args: Vec<&std::ffi::OsStr> = Vec::new();
@@ -785,7 +790,7 @@ pub(super) fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), Str
         let _ = opener_program;
         let error = format!("no OS opener on this platform for {path:?} (reveal={reveal})");
         log::warn!("OpenArtifact: {error}");
-        return Err(error);
+        return Err(FileOpenError::ExternalOpenFailed { reason: error });
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -798,7 +803,7 @@ pub(super) fn shell_open(path: &std::path::Path, reveal: bool) -> Result<(), Str
             Err(e) => {
                 let error = format!("`{program}` failed for {path:?}: {e}");
                 log::error!("OpenArtifact: {error}");
-                Err(error)
+                Err(FileOpenError::ExternalOpenFailed { reason: error })
             }
         }
     }

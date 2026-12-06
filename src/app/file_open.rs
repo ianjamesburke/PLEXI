@@ -448,14 +448,28 @@ const LAUNCH_TYPES: &[(&str, &str)] = &[
     ("com.apple.installer-meta-package", "installer package"),
     // A `.terminal` settings file can run a command when Terminal opens it.
     ("com.apple.terminal.settings", "Terminal settings file"),
+    ("com.apple.terminal.session", "Terminal session file"),
     // An alias opens whatever it points at, an application included.
     ("com.apple.alias-file", "Finder alias"),
+    // .webloc, .fileloc, .inetloc and .url open a destination Plexi never checked.
+    ("public.stored-url", "location file"),
+    // Opening one installs it: profiles, preference panes, screen savers, shortcuts.
+    ("com.apple.mobileconfig", "configuration profile"),
+    ("com.apple.systempreference.prefpane", "preference pane"),
+    ("com.apple.systempreference.screen-saver", "screen saver"),
+    ("com.apple.shortcut", "shortcut"),
+    ("com.apple.shortcuts.workflow-file", "shortcut"),
+    // Automator and AppleScript bundles that run actions; none conform to public.script.
+    ("com.apple.automator-workflow", "Automator workflow"),
+    ("com.apple.automator-action", "Automator action"),
+    ("com.apple.applescript.script-bundle", "script"),
 ];
 
-/// Refuse a regular file the OS default opener would launch or execute. The
-/// platform's type system decides from the file itself (extension and
-/// executable bit), never an extension list; a type it cannot read is
-/// refused too.
+/// Refuse a target the OS default opener would launch, run or install. The
+/// platform's type system decides from the item itself (extension, bundle
+/// type and executable bit), never an extension list; a type it cannot read
+/// is refused too. Classification runs it for the receipt; `shell_open` runs
+/// it again at spawn time, the one boundary every OS handoff crosses.
 pub(crate) fn refuse_launch_type(target: &Path) -> Result<(), FileOpenError> {
     let refuse = |kind, type_id: String| {
         log::info!(
@@ -1332,8 +1346,7 @@ impl PlexiApp {
         // instance, so honoring it here would report a file that never opened.
         let (id, args, cwd_override) = match handler {
             OpenHandler::System => {
-                super::canvas_bindings::shell_open(target, false)
-                    .map_err(|reason| FileOpenError::ExternalOpenFailed { reason })?;
+                super::canvas_bindings::shell_open(target, false)?;
                 return Ok(Delivered {
                     status: "external_dispatched",
                     pane_id: None,
@@ -1822,6 +1835,11 @@ mod tests {
             "setup.pkg",
             "suite.mpkg",
             "tool.jar",
+            "site.webloc",
+            "here.fileloc",
+            "news.inetloc",
+            "shell.term",
+            "Basic.terminal",
         ] {
             let path = dir.path().join(name);
             std::fs::write(&path, binary).unwrap();
@@ -1993,13 +2011,48 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
         super::super::canvas_bindings::set_test_opener(Some(opener.to_str().unwrap()));
-        let raw = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/caf\xe9.txt"));
+        let mut bytes = dir.path().as_os_str().as_bytes().to_vec();
+        // APFS refuses non-UTF-8 names, and the boundary checks the file's
+        // type, so the target exists: decomposed é, a space and a quote.
+        bytes.extend_from_slice("/cafe\u{301} 'x'.txt".as_bytes());
+        let raw = Path::new(std::ffi::OsStr::from_bytes(&bytes));
+        std::fs::write(raw, "x").unwrap();
         super::super::canvas_bindings::shell_open(raw, false).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !out.exists() {
             assert!(std::time::Instant::now() < deadline, "opener never ran");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert_eq!(std::fs::read(&out).unwrap(), b"/tmp/caf\xe9.txt");
+        assert_eq!(std::fs::read(&out).unwrap(), bytes);
+    }
+
+    /// The OS boundary refuses a launch type itself, whatever its caller
+    /// decided, and the opener never starts.
+    #[test]
+    fn the_os_boundary_refuses_a_launch_type_and_spawns_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let opener = dir.path().join("opener");
+        std::fs::write(&opener, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::super::canvas_bindings::set_test_opener(Some(opener.to_str().unwrap()));
+        let script = dir.path().join("deploy.command");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        let executable = dir.path().join("tool");
+        std::fs::write(&executable, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for target in [&script, &executable] {
+            assert_eq!(
+                super::super::canvas_bindings::shell_open(target, false)
+                    .unwrap_err()
+                    .code(),
+                "launch_type_refused",
+                "{}",
+                target.display()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!ran.exists(), "the opener ran for a launch type");
     }
 }
