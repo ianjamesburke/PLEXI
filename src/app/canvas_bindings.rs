@@ -768,12 +768,13 @@ pub(super) fn shell_open(
     let path = if reveal {
         path
     } else {
-        resolved = path
-            .canonicalize()
-            .map_err(|error| FileOpenError::Unreadable {
+        resolved = path.canonicalize().map_err(|error| {
+            log::warn!("OpenArtifact: canonicalize {path:?} before the OS opener failed: {error}");
+            FileOpenError::Unreadable {
                 path: path.to_path_buf(),
                 reason: error.to_string(),
-            })?;
+            }
+        })?;
         super::file_open::refuse_launch_type(&resolved)?;
         resolved.as_path()
     };

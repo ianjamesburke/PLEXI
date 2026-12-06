@@ -2071,7 +2071,10 @@ mod tests {
         let opener = dir.path().join("opener");
         std::fs::write(
             &opener,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n", out.display()),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" > '{}.tmp' && mv '{0}.tmp' '{0}'\n",
+                out.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
