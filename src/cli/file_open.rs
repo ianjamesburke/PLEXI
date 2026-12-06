@@ -10,6 +10,17 @@ use super::reply::OutputMode;
 use plexi_protocol::HostRequest;
 use std::io::IsTerminal;
 
+/// The request never reached Plexi, so nothing was opened. The pane `open`
+/// shim then hands its arguments to the OS opener.
+pub(crate) const EXIT_UNREACHABLE: i32 = 3;
+/// The request reached Plexi but no answer came back. Plexi may still open
+/// it, so the shim reports this instead of opening it a second time.
+pub(crate) const EXIT_NO_REPLY: i32 = 5;
+/// `--pane-only` found no Plexi pane for the target (`not_pane_handled`).
+pub(crate) const EXIT_NOT_PANE_HANDLED: i32 = 4;
+/// Set by the pane `open` shim on the `plexi open` it runs.
+pub(crate) const SHIM_ENV: &str = "PLEXI_OPEN_SHIM";
+
 /// The request both spellings send. `response_file` is filled in by the
 /// transport.
 fn file_open_request(
@@ -24,6 +35,7 @@ fn file_open_request(
         placement: args.placement(),
         no_focus: args.no_focus,
         create: args.create,
+        pane_only: args.pane_only,
         response_file: String::new(),
     }
 }
@@ -41,17 +53,21 @@ fn outcome(reply: super::reply::HostReply, mode: OutputMode) -> Outcome {
     let reply = match reply {
         HostReply::Payload(reply) => reply,
         HostReply::Refused(refusal) => {
+            let exit_code = match refusal.code.as_deref() {
+                Some("not_pane_handled") => EXIT_NOT_PANE_HANDLED,
+                _ => 1,
+            };
             return Outcome {
                 stdout: mode.is_json().then(|| refusal.json_body().to_owned()),
                 stderr: Some(refusal.stderr_line()),
-                exit_code: 1,
-            }
+                exit_code,
+            };
         }
         HostReply::Transport(error) => {
             return Outcome {
                 stdout: None,
                 stderr: Some(format!("error: {error}")),
-                exit_code: 1,
+                exit_code: EXIT_NO_REPLY,
             }
         }
     };
@@ -119,10 +135,12 @@ fn interactive() -> bool {
 
 /// Whether a refusal is worth a "Create it?" question: the host said the
 /// file is missing and creating it would work, a person is at the terminal,
-/// and `--create` was not already tried.
+/// `--create` was not already tried, and `--pane-only` (which never creates)
+/// was not given.
 fn offers_create(args: &FileOpenArgs, refusal: &super::reply::Refusal, interactive: bool) -> bool {
     interactive
         && !args.create
+        && !args.pane_only
         && refusal.code.as_deref() == Some("not_found")
         && refusal.fields["can_create"] == true
 }
@@ -142,18 +160,23 @@ fn send_open(
         }
     };
     log::info!(
-        "file_open:cli: path={:?} from={from_pane_id:?} placement={:?} no_focus={} create={}",
+        "file_open:cli: path={:?} from={from_pane_id:?} placement={:?} no_focus={} create={} \
+         pane_only={} via_shim={}",
         args.path,
         args.placement(),
         args.no_focus,
-        args.create
+        args.create,
+        args.pane_only,
+        std::env::var_os(SHIM_ENV).is_some()
     );
+    // The request was not delivered (no socket, connect or write failure).
     super::request_reply(
         payload,
         "file-open-response",
         "file open",
         crate::rpc::DEFAULT_TIMEOUT,
     )
+    .map_err(|_| EXIT_UNREACHABLE)
 }
 
 /// Ask whether to create the missing `path`. Enter and `y`/`yes` accept; any
@@ -291,6 +314,11 @@ mod tests {
         assert!(!offers_create(&flagged, &creatable, true), "already tried");
         assert!(!offers_create(&plain, &missing_parent, true));
         assert!(!offers_create(&plain, &outside, true));
+        let pane_only = parse(&["plexi", "open", "--pane-only", "x"]).unwrap();
+        assert!(
+            !offers_create(&pane_only, &creatable, true),
+            "pane-only never creates"
+        );
     }
 
     #[test]
@@ -444,5 +472,32 @@ mod tests {
         let plain = unrepresentable_cwd(raw, OutputMode::Text);
         assert_eq!((plain.stdout, plain.exit_code), (None, 1));
         assert!(plain.stderr.unwrap().contains("unrepresentable_path"));
+    }
+
+    #[test]
+    fn not_pane_handled_and_unreachable_have_their_own_exit_codes() {
+        use super::super::reply::HostReply;
+        let declined = r#"{"error":"/w/a.pdf has no Plexi pane","error_code":"not_pane_handled"}"#;
+        let declined = outcome(HostReply::decode(Ok(declined.to_owned())), OutputMode::Text);
+        assert_eq!(declined.exit_code, EXIT_NOT_PANE_HANDLED);
+        // Delivered but unanswered: Plexi may still open it, so no fallback.
+        for error in [
+            crate::rpc::PollError::Closed,
+            crate::rpc::PollError::TimedOut,
+        ] {
+            let unanswered = outcome(HostReply::Transport(error), OutputMode::Text);
+            assert_eq!(unanswered.exit_code, EXIT_NO_REPLY);
+        }
+
+        let env = crate::cli::test_env::socket_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        env.set(&dir.path().join("nobody-listens.sock"));
+        let args = parse(&["plexi", "open", "--pane-only", "README.md"]).unwrap();
+        assert!(args.pane_only);
+        assert_eq!(wire(&args)["pane_only"], true);
+        assert_eq!(
+            file_open_cli(&args, None, OutputMode::Text),
+            EXIT_UNREACHABLE
+        );
     }
 }

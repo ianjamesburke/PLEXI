@@ -157,6 +157,11 @@ pub const CONFIG_KEYS: &[(&str, &str, &str)] = &[
         "float",
         "Minimum text contrast ratio 1.0–21.0; lifts low-contrast plugin colors, 1.0 = off (default 3.0)",
     ),
+    (
+        "terminal.open_in_plexi",
+        "bool",
+        "Plain `open PATH` in a new pane shows PATH in a Plexi pane when Plexi has a view for it (default true)",
+    ),
     // log.*
     ("log.level", "string", "Log level: error, warn, info, debug"),
     (

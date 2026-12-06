@@ -934,6 +934,7 @@ Open one file or directory in the Plexi surface that handles it (`plexi file ope
 | `cwd` | `string?` | no |
 | `from_pane_id` | `integer?` | no |
 | `no_focus` | `boolean` | no |
+| `pane_only` | `boolean` | no |
 | `path` | `string` | yes |
 | `placement` | `variant` | no |
 | `response_file` | `string` | yes |

@@ -468,6 +468,7 @@ impl PlexiApp {
             cwd: self.launch_cwd(context_id, None),
             editor_open: self.find_open_text_editor_pane_any_window(target).is_some(),
             creating: false,
+            pane_only: false,
         })
     }
 
@@ -720,12 +721,12 @@ pub fn open_http_url(url: &str) -> Result<(), String> {
         ));
     }
     #[cfg(target_os = "macos")]
-    let result = crate::host::env::command("open").arg(url).spawn();
+    // Absolute: the pane `open` shim must never intercept a host open.
+    let result = spawn_opener(&opener_program("/usr/bin/open"), &[url.as_ref()]);
     #[cfg(target_os = "linux")]
-    let result = crate::host::env::command("xdg-open").arg(url).spawn();
+    let result = spawn_opener("xdg-open", &[url.as_ref()]);
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let result: std::io::Result<std::process::Child> =
-        Err(std::io::Error::other("URL open is macOS/Linux-only"));
+    let result: std::io::Result<()> = Err(std::io::Error::other("URL open is macOS/Linux-only"));
     match result {
         Ok(_) => Ok(()),
         Err(e) => Err(format!("OS opener failed for {url}: {e}")),
@@ -735,6 +736,36 @@ pub fn open_http_url(url: &str) -> Result<(), String> {
 #[cfg(test)]
 thread_local! {
     static TEST_OPENER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// While set, OS opens on this thread are recorded, not spawned.
+    static RECORDED_OPENS: std::cell::RefCell<Option<Vec<(String, Vec<std::ffi::OsString>)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `body` and return the `(program, args)` of every OS open it made,
+/// none of which is spawned.
+#[cfg(test)]
+pub(crate) fn recorded_opens(body: impl FnOnce()) -> Vec<(String, Vec<std::ffi::OsString>)> {
+    RECORDED_OPENS.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    body();
+    RECORDED_OPENS.with(|r| r.borrow_mut().take().unwrap_or_default())
+}
+
+fn spawn_opener(program: &str, args: &[&std::ffi::OsStr]) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(()) = RECORDED_OPENS.with(|r| {
+        r.borrow_mut().as_mut().map(|calls| {
+            calls.push((
+                program.to_string(),
+                args.iter().map(|a| a.to_os_string()).collect(),
+            ))
+        })
+    }) {
+        return Ok(());
+    }
+    crate::host::env::command(program)
+        .args(args)
+        .spawn()
+        .map(drop)
 }
 
 /// Replace the OS opener program on this thread, so tests never launch a
@@ -807,9 +838,8 @@ pub(super) fn shell_open(
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let spawned = crate::host::env::command(&program).args(&args).spawn();
-        match spawned {
-            Ok(_) => {
+        match spawn_opener(&program, &args) {
+            Ok(()) => {
                 log::debug!("OpenArtifact: spawned `{program}` for {path:?} reveal={reveal}");
                 Ok(())
             }

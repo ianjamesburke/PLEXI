@@ -1883,7 +1883,14 @@ until you save, and the parent directory must already exist.
 
 Prints the pane id. With --json, prints one receipt: status, path, handler,
 matched_by, context_id, pane_id, placement, focused. A refusal exits 1 with an
-error_code such as not_found, launch_type_refused or stale_caller.
+error_code such as not_found, launch_type_refused or stale_caller. Exit 3 means
+the request never reached Plexi and nothing was opened; exit 5 means Plexi got
+it but did not answer; exit 4 is a --pane-only target with no Plexi pane
+(not_pane_handled).
+
+In a Plexi desktop terminal, plain `open PATH` runs this with --pane-only and
+hands everything else (flags, URLs, several paths, exit 3 or 4) to /usr/bin/open.
+Turn it off with `[terminal] open_in_plexi = false`.
 
 Example: plexi open README.md
 Example: plexi file open docs --down --no-focus
@@ -1933,6 +1940,12 @@ pub struct FileOpenArgs {
     /// first save. The parent directory must exist.
     #[arg(long)]
     pub create: bool,
+    /// Open only in a pane: show the file in a pane (exit 0), or open nothing
+    /// and exit 4 (not_pane_handled) for anything else, such as a file for the
+    /// macOS default app, one macOS would launch or run, HTML, a package such
+    /// as an `.app`, or any refusal other than placement_conflict
+    #[arg(long, conflicts_with = "create")]
+    pub pane_only: bool,
 }
 
 impl FileOpenArgs {

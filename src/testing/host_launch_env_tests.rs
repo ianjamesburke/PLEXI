@@ -326,3 +326,73 @@ fn a_failed_probe_gives_a_pane_the_fallback_path_and_no_adopted_vars() {
     assert!(!env.contains_key("ADOPTED_2066"));
     assert_eq!(env.get("SHARED_2066").map(String::as_str), Some("launcher"));
 }
+
+/// The pane `open` shim directory leads a desktop pane's PATH, and only when
+/// `[terminal] open_in_plexi` is on. A restricted pane keeps its PATH, without
+/// the profile-scoped shim (its env drops profile paths).
+#[test]
+fn the_open_shim_leads_a_desktop_panes_path_only_when_enabled() {
+    let mut h = HostHarness::new();
+    let root = h.workspace_root();
+    let shim = crate::host::shell::open_shim_dir().display().to_string();
+    let mut path_of = |source, open_in_plexi| {
+        let launch = h.app.terminal_launch(
+            source,
+            crate::pane_ops::create::PaneContextEnv {
+                context_id: 1,
+                name: "ctx".to_string(),
+                description: String::new(),
+                root: Some(root.clone()),
+                depth: 0,
+            },
+            Some(root.clone()),
+            None,
+        );
+        let env =
+            crate::pane_ops::construct::probes::env_at_backend_entry_with(launch, open_in_plexi);
+        env.get("PATH").expect("PATH").clone()
+    };
+    use crate::broker::pane_authority::GrantSource;
+    let desktop = path_of(GrantSource::DesktopInput, true);
+    assert_eq!(desktop.split(':').next(), Some(shim.as_str()), "{desktop}");
+    assert_eq!(desktop.split(':').filter(|d| *d == shim).count(), 1);
+    for (source, on) in [
+        (GrantSource::DesktopInput, false),
+        (GrantSource::OutsideProcess, true),
+    ] {
+        let path = path_of(source, on);
+        assert!(path.split(':').any(|d| d == "/usr/bin"), "{path}");
+        assert!(!path.split(':').any(|d| d == shim), "{path}");
+    }
+}
+
+/// A host restarted from an enabled pane inherits that pane's PATH, shim dir
+/// included. Whether a new pane gets the shim follows only its own config.
+#[test]
+fn an_inherited_open_shim_dir_never_reaches_a_pane_with_the_switch_off() {
+    let home = tempfile::tempdir().unwrap();
+    let shim = crate::host::shell::open_shim_dir().display().to_string();
+    let beta = "/Users/x/.plexi-beta/shell-integration/bin";
+    let login_path = format!("{shim}:{beta}:/login-2070/bin:/usr/bin");
+    let _env =
+        crate::host::env::set_test_env(injected_host_env(home.path(), Some(&login_path), &[]));
+    assert!(!crate::host::env::var("PATH").unwrap().contains(&shim));
+    let mut h = HostHarness::new();
+    let root = h.workspace_root();
+    let launch = h.app.terminal_launch(
+        crate::broker::pane_authority::GrantSource::DesktopInput,
+        crate::pane_ops::create::PaneContextEnv {
+            context_id: 1,
+            name: "ctx".to_string(),
+            description: String::new(),
+            root: Some(root.clone()),
+            depth: 0,
+        },
+        Some(root),
+        None,
+    );
+    let env = crate::pane_ops::construct::probes::env_at_backend_entry_with(launch, false);
+    let path = env.get("PATH").expect("PATH");
+    assert!(path.split(':').any(|d| d == "/login-2070/bin"), "{path}");
+    assert!(!path.split(':').any(|d| d == shim || d == beta), "{path}");
+}

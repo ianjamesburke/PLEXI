@@ -143,6 +143,8 @@ pub(crate) enum FileOpenError {
     },
     #[error("{} is not a regular file or directory; it is never opened or read", path.display())]
     SpecialFile { path: PathBuf },
+    #[error("{} has no Plexi pane: {reason}", path.display())]
+    NotPaneHandled { path: PathBuf, reason: String },
     #[error("{} {denial} (root {})", path.display(), root.display())]
     OutsideAuthority {
         path: PathBuf,
@@ -189,6 +191,7 @@ impl FileOpenError {
             Self::Unreadable { .. } => "unreadable",
             Self::LaunchTypeRefused { .. } => "launch_type_refused",
             Self::SpecialFile { .. } => "special_file",
+            Self::NotPaneHandled { .. } => "not_pane_handled",
             Self::OutsideAuthority { .. } => "outside_authority",
             Self::UnrepresentablePath { .. } => "unrepresentable_path",
             Self::LoadFailed { .. } => "load_failed",
@@ -437,12 +440,19 @@ pub(crate) fn classify_open_target(
     }
 }
 
+/// Source files: the OS default app for one is usually an editor, so a pane
+/// that shows the text is what `open` would do.
+const SOURCE_SCRIPT: &str = "public.script";
+
 /// UTTypes the OS would launch or run rather than show, with the name a
 /// refusal reports. Conformance covers every subtype (`.command`, `.jar`,
 /// `.app`, an executable-bit file).
 const LAUNCH_TYPES: &[(&str, &str)] = &[
     ("public.executable", "executable"),
-    ("public.script", "script"),
+    // `.command` and `.tool`: Terminal runs them. Listed before its parent
+    // `public.script` so `--pane-only` can tell them from source files.
+    ("com.apple.terminal.shell-script", "Terminal script"),
+    (SOURCE_SCRIPT, "script"),
     ("com.apple.application", "application"),
     ("com.apple.installer-package-archive", "installer package"),
     ("com.apple.installer-meta-package", "installer package"),
@@ -485,15 +495,99 @@ pub(crate) fn refuse_launch_type(target: &Path) -> Result<(), FileOpenError> {
     };
     match content_type_launch_kind(target) {
         Ok(None) => Ok(()),
-        Ok(Some((kind, type_id))) => refuse(kind, type_id),
+        Ok(Some((_, kind, type_id))) => refuse(kind, type_id),
         Err(reason) => refuse("file of unknown type", reason),
     }
 }
 
-/// The file's UTType identifier and the launch type it conforms to, if any.
+/// `--pane-only`: keep `classified` only when it puts `target` in a pane and
+/// macOS `open` would show the target there too: not the OS default app, a
+/// package, something macOS launches or runs, or HTML (macOS renders it in
+/// the browser). Anything else is `not_pane_handled`.
+fn require_pane(target: &Path, classified: Classified) -> Result<Classified, FileOpenError> {
+    let reason = match &classified.handler {
+        OpenHandler::System => {
+            "no Plexi view claims it; the macOS default app opens it".to_string()
+        }
+        OpenHandler::Explorer => match conforms_to(target, true, PACKAGE) {
+            Ok(false) => return Ok(classified),
+            Ok(true) => "it is a package (an app or bundle) that macOS opens as one item".into(),
+            Err(reason) => format!("its type is unreadable: {reason}"),
+        },
+        _ => match content_type_launch_kind(target) {
+            Ok(Some((launch_id, kind, type_id))) if launch_id != SOURCE_SCRIPT => {
+                format!("it is a {kind} ({type_id}) that macOS launches or runs")
+            }
+            Ok(_) => match HTML.iter().try_fold(false, |html, id| {
+                Ok::<_, String>(html || conforms_to(target, false, id)?)
+            }) {
+                Ok(false) => return Ok(classified),
+                Ok(true) => "it is HTML, which macOS renders in the browser".into(),
+                Err(reason) => format!("its type is unreadable: {reason}"),
+            },
+            Err(reason) => format!("its type is unreadable: {reason}"),
+        },
+    };
+    log::info!(
+        "{OPERATION_ID}: pane-only declined {}: {reason}",
+        target.display()
+    );
+    Err(FileOpenError::NotPaneHandled {
+        path: target.to_path_buf(),
+        reason,
+    })
+}
+
+/// HTML and XHTML: macOS `open` renders them in the browser.
+const HTML: [&str; 2] = ["public.html", "public.xhtml"];
+
+/// A directory macOS treats as one item: `.app`, `.bundle`, `.framework`.
+const PACKAGE: &str = "com.apple.package";
+
+/// The file's UTType identifier and the launch type it conforms to (its
+/// `LAUNCH_TYPES` id and name), if any.
+fn content_type_launch_kind(
+    target: &Path,
+) -> Result<Option<(&'static str, &'static str, String)>, String> {
+    with_content_type(target, false, |content_type| {
+        let type_id = content_type.identifier().to_string();
+        for (launch_id, kind) in LAUNCH_TYPES {
+            if conforms(content_type, launch_id)? {
+                return Ok(Some((*launch_id, *kind, type_id)));
+            }
+        }
+        Ok(None)
+    })
+}
+
+/// Whether the item at `target` conforms to the UTType `type_id`.
+fn conforms_to(target: &Path, is_dir: bool, type_id: &str) -> Result<bool, String> {
+    with_content_type(target, is_dir, |content_type| {
+        conforms(content_type, type_id)
+    })
+}
+
 #[cfg(target_os = "macos")]
-fn content_type_launch_kind(target: &Path) -> Result<Option<(&'static str, String)>, String> {
-    use objc2_foundation::{NSString, NSURLContentTypeKey, NSURL};
+fn conforms(
+    content_type: &objc2_uniform_type_identifiers::UTType,
+    type_id: &str,
+) -> Result<bool, String> {
+    use objc2_foundation::NSString;
+    use objc2_uniform_type_identifiers::UTType;
+    let Some(parent) = UTType::typeWithIdentifier(&NSString::from_str(type_id)) else {
+        return Err(format!("type {type_id} is not registered"));
+    };
+    Ok(content_type.conformsToType(&parent))
+}
+
+/// Run `read` on the UTType the platform reports for the item at `target`.
+#[cfg(target_os = "macos")]
+fn with_content_type<T>(
+    target: &Path,
+    is_dir: bool,
+    read: impl FnOnce(&objc2_uniform_type_identifiers::UTType) -> Result<T, String>,
+) -> Result<T, String> {
+    use objc2_foundation::{NSURLContentTypeKey, NSURL};
     use objc2_uniform_type_identifiers::UTType;
     use std::os::unix::ffi::OsStrExt;
     let raw = std::ffi::CString::new(target.as_os_str().as_bytes())
@@ -503,7 +597,7 @@ fn content_type_launch_kind(target: &Path) -> Result<Option<(&'static str, Strin
         let url = unsafe {
             NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
                 std::ptr::NonNull::from(raw.as_c_str()).cast(),
-                false,
+                is_dir,
                 None,
             )
         };
@@ -514,16 +608,7 @@ fn content_type_launch_kind(target: &Path) -> Result<Option<(&'static str, Strin
         let content_type = value
             .and_then(|value| value.downcast::<UTType>().ok())
             .ok_or_else(|| "no content type".to_string())?;
-        let type_id = content_type.identifier().to_string();
-        for (launch_id, kind) in LAUNCH_TYPES {
-            let Some(launch) = UTType::typeWithIdentifier(&NSString::from_str(launch_id)) else {
-                return Err(format!("launch type {launch_id} is not registered"));
-            };
-            if content_type.conformsToType(&launch) {
-                return Ok(Some((*kind, type_id)));
-            }
-        }
-        Ok(None)
+        read(&content_type)
     })
 }
 
@@ -543,6 +628,9 @@ pub(crate) struct OpenRequest {
     /// The target is a file that does not exist yet: it opens in the text
     /// editor as a new document, with nothing to classify.
     pub(crate) creating: bool,
+    /// `--pane-only`: refuse with `not_pane_handled` unless a pane shows it
+    /// ([`require_pane`]).
+    pub(crate) pane_only: bool,
 }
 
 /// Everything opening a target reads from disk, gathered by
@@ -572,12 +660,15 @@ fn prepare_open_for(request: OpenRequest, allow_manifest_fallback: bool) -> Prep
         cwd,
         editor_open,
         creating,
+        pane_only,
     } = request;
     let classified = if creating {
         Ok(Classified {
             handler: OpenHandler::TextEditor,
             matched_by: MatchedBy::Created,
         })
+    } else if pane_only {
+        classify_open_target(&target, &associations).and_then(|c| require_pane(&target, c))
     } else {
         classify_open_target(&target, &associations)
     };
@@ -749,7 +840,15 @@ fn sample_is_text(target: &Path) -> Result<bool, FileOpenError> {
             path: target.to_path_buf(),
             reason: error.to_string(),
         })?;
-    if sample.contains(&0) {
+    // A PDF can be all printable ASCII; it is still a PDF. Only leading
+    // whitespace (and a BOM) may precede the header: text that quotes the
+    // signature mid-file stays text.
+    let pdf_header = sample
+        .strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(&sample)
+        .trim_ascii_start()
+        .starts_with(b"%PDF-");
+    if sample.contains(&0) || pdf_header {
         return Ok(false);
     }
     Ok(match std::str::from_utf8(&sample) {
@@ -768,6 +867,7 @@ pub(super) struct FileOpenRequest<'a> {
     pub(super) placement: Option<OpenPlacement>,
     pub(super) no_focus: bool,
     pub(super) create: bool,
+    pub(super) pane_only: bool,
 }
 
 struct CliOpen {
@@ -777,6 +877,7 @@ struct CliOpen {
     placement: Option<OpenPlacement>,
     no_focus: bool,
     create: bool,
+    pane_only: bool,
     caller: &'static str,
     anchor: PaneId,
     context_id: u64,
@@ -813,8 +914,30 @@ struct Delivered {
     pane_id: Option<PaneId>,
 }
 
+/// `--pane-only` is total: a pane shows the file, or `not_pane_handled`
+/// hands it to macOS `open`. Every other refusal becomes that decline, with
+/// its own code in the reason; a placement conflict stays, since the caller
+/// asked for a placement the open file cannot take.
+fn pane_only_refusal(error: FileOpenError, path: &str, pane_only: bool) -> FileOpenError {
+    match error {
+        FileOpenError::NotPaneHandled { .. } | FileOpenError::PlacementConflict { .. } => error,
+        error if pane_only => {
+            log::info!(
+                "{OPERATION_ID}: pane-only declined path={path:?}: {}: {error}",
+                error.code()
+            );
+            FileOpenError::NotPaneHandled {
+                path: PathBuf::from(path),
+                reason: format!("{}: {error}", error.code()),
+            }
+        }
+        error => error,
+    }
+}
+
 impl CliOpen {
     fn reply(&self, reply: Result<serde_json::Value, FileOpenError>) {
+        let reply = reply.map_err(|error| pane_only_refusal(error, &self.path, self.pane_only));
         let reply = reply.unwrap_or_else(|error| {
             log::info!(
                 "{OPERATION_ID}: refused path={:?} cwd={:?} caller={} from={:?} error_code={} error={error}",
@@ -856,6 +979,7 @@ impl PlexiApp {
         let (anchor, context_id) = match self.file_open_anchor(request.from_pane_id, origin) {
             Ok(anchor) => anchor,
             Err(error) => {
+                let error = pane_only_refusal(error, request.path, request.pane_only);
                 log::info!(
                     "{OPERATION_ID}: refused path={:?} cwd={:?} caller={} from={:?} error_code={} error={error}",
                     request.path, request.cwd, origin.class(), request.from_pane_id, error.code()
@@ -871,6 +995,7 @@ impl PlexiApp {
             placement: request.placement,
             no_focus: request.no_focus,
             create: request.create,
+            pane_only: request.pane_only,
             caller: origin.class(),
             anchor,
             context_id,
@@ -1239,6 +1364,7 @@ impl PlexiApp {
                 .is_some(),
             target,
             creating: false,
+            pane_only: cli.pane_only,
         })
     }
 
@@ -2112,5 +2238,62 @@ mod tests {
             pdf.canonicalize().unwrap().to_str().unwrap(),
             "only the resolved PDF reached the opener"
         );
+    }
+
+    /// Host OS opens name `/usr/bin/open` itself, so the pane `open` shim
+    /// earlier on a PATH can never intercept one and loop back into Plexi.
+    #[test]
+    fn host_os_opens_spawn_usr_bin_open_by_absolute_path() {
+        use super::super::canvas_bindings::{open_http_url, recorded_opens, shell_open};
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("paper.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7\n\x00\x01").unwrap();
+        let opens = recorded_opens(|| {
+            shell_open(&pdf, false).unwrap();
+            shell_open(&pdf, true).unwrap();
+            open_http_url("https://example.com").unwrap();
+        });
+        let programs: Vec<&str> = opens.iter().map(|(program, _)| program.as_str()).collect();
+        assert_eq!(programs, ["/usr/bin/open"; 3]);
+        assert_eq!(opens[2].1, ["https://example.com"]);
+    }
+
+    /// The content decides text; a platform type never vetoes it. Only a PDF
+    /// signature overrides a text-looking sample.
+    #[test]
+    fn content_decides_text_except_a_pdf_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf =
+            "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n";
+        let plist =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict/></plist>\n";
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let (leading_newline, leading_junk) = (format!("\n{pdf}"), format!("junk bytes\r\n{pdf}"));
+        let text = (OpenHandler::TextEditor, MatchedBy::Content);
+        let os = (OpenHandler::System, MatchedBy::OsDefault);
+        for (name, body, (handler, matched_by)) in [
+            ("deps.edn", "{:paths [\"src\"]}\n", text.clone()),
+            ("go.mod", "module example.com/x\n\ngo 1.22\n", text.clone()),
+            ("server.pem", pem, text.clone()),
+            ("Info.plist", plist, text.clone()),
+            ("paper.pdf", pdf, os.clone()),
+            ("paper", pdf, os.clone()),
+            ("leading-newline.pdf", &leading_newline, os.clone()),
+            // Known gap: a PDF with non-whitespace bytes before its header
+            // reads as text.
+            ("leading-junk.pdf", &leading_junk, text.clone()),
+            ("pdf", "0 string %PDF- PDF document\n", text.clone()),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            assert_eq!(
+                classify_open_target(&path, &OpenAssociations::default()).unwrap(),
+                Classified {
+                    handler,
+                    matched_by
+                },
+                "{name}"
+            );
+        }
     }
 }

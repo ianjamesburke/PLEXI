@@ -3191,6 +3191,10 @@
             "no_focus": {
               "type": "boolean"
             },
+            "pane_only": {
+              "description": "Open only in a pane: the answer is a pane showing the target, or\n`not_pane_handled` with nothing opened (the macOS default app, a\nlaunch type, HTML, a package, or any other refusal except\n`placement_conflict`).",
+              "type": "boolean"
+            },
             "path": {
               "description": "The path exactly as the caller typed it.",
               "type": "string"

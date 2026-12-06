@@ -85,7 +85,14 @@ until you save, and the parent directory must already exist.
 
 Prints the pane id. With --json, prints one receipt: status, path, handler,
 matched_by, context_id, pane_id, placement, focused. A refusal exits 1 with an
-error_code such as not_found, launch_type_refused or stale_caller.
+error_code such as not_found, launch_type_refused or stale_caller. Exit 3 means
+the request never reached Plexi and nothing was opened; exit 5 means Plexi got
+it but did not answer; exit 4 is a --pane-only target with no Plexi pane
+(not_pane_handled).
+
+In a Plexi desktop terminal, plain `open PATH` runs this with --pane-only and
+hands everything else (flags, URLs, several paths, exit 3 or 4) to /usr/bin/open.
+Turn it off with `[terminal] open_in_plexi = false`.
 
 Example: plexi open README.md
 Example: plexi file open docs --down --no-focus
@@ -104,6 +111,7 @@ Example: plexi open --create notes/today.md
 | `--from` | string | no | Place the new pane relative to this pane id or name instead of the calling pane. It does not change what PATH means |
 | `--no-focus` | flag | no | Open without moving focus |
 | `--create` | flag | no | Open a missing file as a new document without asking; it is written on first save. The parent directory must exist |
+| `--pane-only` | flag | no | Open only in a pane: show the file in a pane (exit 0), or open nothing and exit 4 (not_pane_handled) for anything else, such as a file for the macOS default app, one macOS would launch or run, HTML, a package such as an `.app`, or any refusal other than placement_conflict |
 
 ## `plexi file`
 
@@ -137,7 +145,14 @@ until you save, and the parent directory must already exist.
 
 Prints the pane id. With --json, prints one receipt: status, path, handler,
 matched_by, context_id, pane_id, placement, focused. A refusal exits 1 with an
-error_code such as not_found, launch_type_refused or stale_caller.
+error_code such as not_found, launch_type_refused or stale_caller. Exit 3 means
+the request never reached Plexi and nothing was opened; exit 5 means Plexi got
+it but did not answer; exit 4 is a --pane-only target with no Plexi pane
+(not_pane_handled).
+
+In a Plexi desktop terminal, plain `open PATH` runs this with --pane-only and
+hands everything else (flags, URLs, several paths, exit 3 or 4) to /usr/bin/open.
+Turn it off with `[terminal] open_in_plexi = false`.
 
 Example: plexi open README.md
 Example: plexi file open docs --down --no-focus
@@ -156,6 +171,7 @@ Example: plexi open --create notes/today.md
 | `--from` | string | no | Place the new pane relative to this pane id or name instead of the calling pane. It does not change what PATH means |
 | `--no-focus` | flag | no | Open without moving focus |
 | `--create` | flag | no | Open a missing file as a new document without asking; it is written on first save. The parent directory must exist |
+| `--pane-only` | flag | no | Open only in a pane: show the file in a pane (exit 0), or open nothing and exit 4 (not_pane_handled) for anything else, such as a file for the macOS default app, one macOS would launch or run, HTML, a package such as an `.app`, or any refusal other than placement_conflict |
 
 ## `plexi lease`
 

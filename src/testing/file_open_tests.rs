@@ -28,6 +28,7 @@ struct Open<'a> {
     placement: Option<OpenPlacement>,
     no_focus: bool,
     create: bool,
+    pane_only: bool,
 }
 
 impl<'a> Open<'a> {
@@ -40,6 +41,7 @@ impl<'a> Open<'a> {
             placement: None,
             no_focus: false,
             create: false,
+            pane_only: false,
         }
     }
 
@@ -60,6 +62,7 @@ impl<'a> Open<'a> {
             placement: self.placement,
             no_focus: self.no_focus,
             create: self.create,
+            pane_only: self.pane_only,
             response_file: token.to_string_lossy().into_owned(),
         };
         let line = serde_json::to_string(&request).unwrap();
@@ -1060,6 +1063,139 @@ fn a_pdf_goes_to_the_os_default_app() {
     assert_eq!(pane_count(&h), before);
 }
 
+/// `--pane-only`, what the pane `open` shim sends: a path Plexi shows opens
+/// a pane; one macOS would open, launch or run itself, or one outside the
+/// pane's context, is `not_pane_handled` and never reaches the OS opener.
+#[test]
+fn pane_only_opens_a_pane_or_declines_without_the_os_opener() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut h, caller, pid) = caller();
+    let root = h.workspace_root();
+    std::fs::write(root.join("notes.md"), "# notes").unwrap();
+    std::fs::write(root.join("tool.py"), "print(1)\n").unwrap();
+    std::fs::write(root.join("paper.pdf"), b"%PDF-1.7\n\x00\x01").unwrap();
+    std::fs::write(root.join("run.command"), "#!/bin/sh\necho hi\n").unwrap();
+    std::fs::write(root.join("tool"), "#!/bin/sh\necho hi\n").unwrap();
+    std::fs::set_permissions(root.join("tool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(root.join("Fake.app/Contents")).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    crate::app::canvas_bindings::set_test_opener(Some("/nonexistent/plexi-opener"));
+    let pane_only = |h: &mut HostHarness, path: &str| {
+        let mut open = Open::new(path, &root, caller);
+        open.pane_only = true;
+        open.send(h, &[pid])
+    };
+    for (path, handler) in [
+        ("notes.md", "text-editor"),
+        ("tool.py", "text-editor"),
+        ("docs", "file_browser"),
+    ] {
+        let before = pane_count(&h);
+        let reply = pane_only(&mut h, path);
+        assert_eq!(reply["status"], "opened", "{path}: {reply}");
+        assert_eq!(reply["handler"], handler, "{path}: {reply}");
+        assert_eq!(pane_count(&h), before + 1, "{path}");
+    }
+    for path in [
+        "paper.pdf",
+        "run.command",
+        "tool",
+        "Fake.app",
+        "/System/Applications/Calculator.app",
+    ] {
+        let before = pane_count(&h);
+        let reply = pane_only(&mut h, path);
+        assert_eq!(reply["error_code"], "not_pane_handled", "{path}: {reply}");
+        assert_eq!(pane_count(&h), before, "{path}");
+    }
+    let reply = pane_only(&mut h, "missing.md");
+    assert_eq!(reply["error_code"], "not_pane_handled", "{reply}");
+}
+
+fn send_pane_only(h: &mut HostHarness, mut open: Open<'_>, pid: u32) -> serde_json::Value {
+    open.pane_only = true;
+    open.send(h, &[pid])
+}
+
+/// `--pane-only` is total: a pane showing the file, or `not_pane_handled`
+/// with nothing left on screen. Only a placement conflict keeps its code.
+#[test]
+fn pane_only_answers_a_pane_or_not_pane_handled() {
+    let (mut h, caller, pid) = caller();
+    let root = h.workspace_root();
+    let utf16: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain("h\u{e9}llo".encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    std::fs::write(root.join("notes.txt"), utf16).unwrap();
+    std::fs::write(root.join("report.html"), "<html><body>hi</body></html>").unwrap();
+    std::fs::write(
+        root.join("report.xhtml"),
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>hi</body></html>",
+    )
+    .unwrap();
+    std::fs::write(root.join("open.md"), "# open").unwrap();
+    crate::app::canvas_bindings::set_test_opener(Some("/nonexistent/plexi-opener"));
+
+    // A fresh UTF-16 file the editor cannot load: declined, no pane left.
+    let before = pane_count(&h);
+    let reply = send_pane_only(&mut h, Open::new("notes.txt", &root, caller), pid);
+    assert_eq!(reply["error_code"], "not_pane_handled", "{reply}");
+    assert!(
+        reply["error"].as_str().unwrap().contains("load_failed"),
+        "{reply}"
+    );
+    assert_eq!(pane_count(&h), before);
+
+    // HTML and XHTML render in the browser, as macOS `open` does.
+    for page in ["report.html", "report.xhtml"] {
+        let reply = send_pane_only(&mut h, Open::new(page, &root, caller), pid);
+        assert_eq!(reply["error_code"], "not_pane_handled", "{page}: {reply}");
+    }
+
+    // A stale anchor.
+    let mut stale = Open::new("open.md", &root, caller);
+    stale.from = Some(9_999);
+    let reply = send_pane_only(&mut h, stale, pid);
+    assert_eq!(reply["error_code"], "not_pane_handled", "{reply}");
+
+    // An editor that already shows the file is reused; asking it for a new
+    // placement stays a placement conflict.
+    let opened = Open::new("open.md", &root, caller).send(&mut h, &[pid]);
+    assert_eq!(opened["status"], "opened", "{opened}");
+    let reply = send_pane_only(&mut h, Open::new("open.md", &root, caller), pid);
+    assert_eq!(reply["status"], "reused", "{reply}");
+    assert_eq!(reply["pane_id"], opened["pane_id"], "{reply}");
+    let mut right = Open::new("open.md", &root, caller);
+    right.placement = Some(OpenPlacement::Right);
+    let reply = send_pane_only(&mut h, right, pid);
+    assert_eq!(reply["error_code"], "placement_conflict", "{reply}");
+}
+
+/// An existing editor whose load failed is left as it is; `--pane-only`
+/// declines instead of reporting it.
+#[test]
+fn pane_only_declines_a_file_whose_editor_failed_to_load() {
+    let (mut h, caller, pid) = caller();
+    let root = h.workspace_root();
+    let path = root.join("latin1.txt");
+    std::fs::write(&path, [b'c', b'a', b'f', 0xe9]).unwrap();
+    h.focus_pane(caller);
+    h.app
+        .launch_view_by_id_with_layout(
+            "text-editor",
+            Some("split_h".into()),
+            &[path.canonicalize().unwrap().display().to_string()],
+            None,
+        )
+        .unwrap();
+    let before = pane_count(&h);
+    let reply = send_pane_only(&mut h, Open::new("latin1.txt", &root, caller), pid);
+    assert_eq!(reply["error_code"], "not_pane_handled", "{reply}");
+    assert!(reply.get("pane_id").is_none(), "{reply}");
+    assert_eq!(pane_count(&h), before, "the failed editor stays");
+}
+
 /// Finding 6: `--tab --no-focus` leaves the caller's tab showing.
 #[test]
 fn a_background_tab_stays_hidden() {
@@ -1362,6 +1498,7 @@ fn external_from<'a>(path: &'a str, cwd: &Path, from: PaneId) -> Open<'a> {
         path,
         no_focus: false,
         create: false,
+        pane_only: false,
     }
 }
 

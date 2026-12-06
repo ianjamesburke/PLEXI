@@ -47,6 +47,10 @@ ghost_opacity = 0.75
 # Colors a program picks for itself are moved toward black or white until they
 # reach it. 1.0 turns it off. 3.0 is the WCAG floor for readable text.
 minimum_contrast = 3.0
+# Plain `open PATH` in a pane shows PATH in a Plexi pane when Plexi has a view
+# for it (text, media, folders); apps, flags, URLs and other files go to macOS
+# `open`. false keeps `open` as the plain macOS command in new panes.
+open_in_plexi = true
 
 [notifications]
 # enabled = true

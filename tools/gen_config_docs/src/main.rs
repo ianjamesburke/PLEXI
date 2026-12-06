@@ -363,6 +363,8 @@ Available presets: `catppuccin-mocha`, `catppuccin-latte`, `dracula`, `tokyo-nig
 
 `minimum_contrast` keeps text readable on every theme. Each text cell's foreground is checked against its background and, when the WCAG contrast ratio is below the minimum, moved toward black or white by the smallest amount that reaches it. Hidden text stays hidden, and emoji and images are untouched. Applies live on config reload.
 
+`open_in_plexi` makes plain `open PATH` in a terminal pane show PATH in a Plexi pane when Plexi has a view for it: text, media and folders. Flags (`open -a`), URLs, several paths, apps and anything Plexi has no view for go to macOS `open` unchanged. Turning it off leaves `open` as the plain macOS command in panes opened afterwards.
+
 "#
     );
     if let Some(s) = structs.get("TerminalConfig") {
