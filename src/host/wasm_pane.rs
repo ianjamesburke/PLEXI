@@ -317,7 +317,7 @@ pub(crate) fn canonicalize_scope(path: PathBuf, require_existing: bool) -> Resul
 /// do not exist on disk yet. Callers must have already rejected `..`/prefix
 /// components, so every tail segment is a plain name.
 pub(crate) fn canonicalize_for_create(path: &Path) -> Result<PathBuf, String> {
-    if path.exists() {
+    if path.symlink_metadata().is_ok() {
         return std::fs::canonicalize(path).map_err(|e| format!("resolve {}: {e}", path.display()));
     }
     let mut node = path;
@@ -330,7 +330,7 @@ pub(crate) fn canonicalize_for_create(path: &Path) -> Result<PathBuf, String> {
             .file_name()
             .ok_or_else(|| format!("path has no file name: {}", path.display()))?;
         tail.push(name.to_os_string());
-        if parent.exists() {
+        if parent.symlink_metadata().is_ok() {
             let mut resolved = std::fs::canonicalize(parent)
                 .map_err(|e| format!("resolve {}: {e}", parent.display()))?;
             resolved.extend(tail.iter().rev());
@@ -344,6 +344,29 @@ pub(crate) fn canonicalize_for_create(path: &Path) -> Result<PathBuf, String> {
 /// targets may not exist yet, so a missing path resolves through its parent.
 pub(crate) fn canonicalize_picked_path(path: &Path) -> Result<PathBuf, String> {
     canonicalize_scope(path.to_path_buf(), false)
+}
+
+fn refuse_host_owned(resolved: &Path, raw: &str) -> Result<(), String> {
+    let channel_prefix = b".plexi-";
+    for component in resolved.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        let bytes = name.as_encoded_bytes();
+        if bytes.eq_ignore_ascii_case(b".git")
+            || bytes.eq_ignore_ascii_case(b".plexi")
+            || bytes
+                .get(..channel_prefix.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(channel_prefix))
+        {
+            let raw = guest_text::shown(raw);
+            let name = guest_text::shown(&name.to_string_lossy());
+            let error = format!("protected path {raw}: component {name}");
+            log::info!("guest filesystem access refused: {error}");
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Resolve a plugin-supplied relative path inside `root`, rejecting absolute
@@ -367,7 +390,7 @@ pub(crate) fn resolve_jailed_path(
         .canonicalize()
         .map_err(|error| format!("canonicalize workspace {}: {error}", root.display()))?;
     let candidate = root.join(path);
-    let resolved = if for_write && !candidate.exists() {
+    let resolved = if for_write && candidate.symlink_metadata().is_err() {
         let parent = candidate
             .parent()
             .ok_or_else(|| "path has no parent".to_string())?;
@@ -383,6 +406,7 @@ pub(crate) fn resolve_jailed_path(
     if !resolved.starts_with(&canonical_root) {
         return Err(format!("path escapes workspace through symlink: {raw}"));
     }
+    refuse_host_owned(&resolved, raw)?;
     Ok(resolved)
 }
 
@@ -406,6 +430,7 @@ pub(crate) fn resolve_plugin_fs_path(
         }
         let resolved = canonicalize_scope(path.to_path_buf(), !for_write)?;
         if granted_roots.iter().any(|root| resolved.starts_with(root)) {
+            refuse_host_owned(&resolved, raw)?;
             return Ok(resolved);
         }
         return Err(format!(
@@ -1880,6 +1905,7 @@ impl WasmPane {
             canonicalize_for_create(&full)?
         };
         if self.access.is_allowed_path(access, &resolved) {
+            refuse_host_owned(&resolved, path)?;
             Ok(resolved)
         } else {
             Err(format!("path outside granted scope: {}", full.display()))
@@ -4423,6 +4449,130 @@ mod tests {
             std::fs::read(dir.path().join("out.txt")).expect("read written file"),
             b"written"
         );
+    }
+
+    #[test]
+    fn both_guest_file_adapters_refuse_host_owned_targets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir
+            .path()
+            .canonicalize()
+            .expect("canonical tempdir")
+            .join("workspace");
+        for directory in [".git", ".GIT", ".plexi/plugin_states", ".plexi-alpha"] {
+            std::fs::create_dir_all(root.join(directory)).expect("protected directory");
+        }
+        std::os::unix::fs::symlink(".git", root.join("alias")).expect("git alias");
+        let linked_root = root.with_file_name("linked-workspace");
+        std::os::unix::fs::symlink(&root, &linked_root).expect("workspace alias");
+        let mut native = pane(0.0);
+        assert_eq!(
+            native.access.grant_picked_path(&linked_root, true),
+            Ok(root.clone())
+        );
+        let python_roots = std::slice::from_ref(&root);
+        for relative in [
+            ".git/config",
+            ".GIT/config",
+            ".plexi/plugin_states/x",
+            ".plexi-alpha/config.toml",
+            "alias/config",
+        ] {
+            let canary = root.join(relative);
+            std::fs::write(&canary, b"canary").expect("seed canary");
+            let absolute = canary.to_str().expect("UTF-8 path");
+            native.exec(file_read(relative), 0);
+            let read = pop_event(&mut native);
+            native.exec(file_write(relative, b"changed"), 0);
+            let write = pop_event(&mut native);
+            for for_write in [false, true] {
+                let workspace = resolve_plugin_fs_path(&root, python_roots, relative, for_write);
+                let picked = resolve_plugin_fs_path(&root, python_roots, absolute, for_write);
+                assert!(
+                    matches!(&workspace, Err(message) if message.contains("protected path"))
+                        && matches!(&picked, Err(message) if message.contains("protected path")),
+                    "{relative} for_write={for_write}: Python workspace={workspace:?}, picker={picked:?}, native read={read:?}, write={write:?}"
+                );
+            }
+            assert!(
+                matches!(&read, InputEvent::FileReadResult(Err(message))
+                    if message.contains("protected path"))
+                    && matches!(&write, InputEvent::FileWriteResult(Err(message))
+                        if message.contains("protected path")),
+                "{relative}: native read={read:?}, write={write:?}"
+            );
+            assert_eq!(std::fs::read(&canary).expect("read canary"), b"canary");
+        }
+
+        let missing = "new/.git/config";
+        native.exec(file_read(missing), 0);
+        assert!(matches!(
+            pop_event(&mut native),
+            InputEvent::FileReadResult(Err(_))
+        ));
+        native.exec(file_write(missing, b"changed"), 0);
+        let write = pop_event(&mut native);
+        assert!(
+            matches!(&write, InputEvent::FileWriteResult(Err(message))
+                if message.contains("protected path")),
+            "{missing}: native write={write:?}"
+        );
+        assert!(!root.join("new").exists());
+
+        for relative in [
+            "ordinary.txt",
+            ".gitignore",
+            ".github/x.yml",
+            "media/a/b.wav",
+        ] {
+            let path = root.join(relative);
+            native.exec(file_write(relative, b"ordinary"), 0);
+            assert!(matches!(
+                pop_event(&mut native),
+                InputEvent::FileWriteResult(Ok(()))
+            ));
+            native.exec(file_read(relative), 0);
+            assert!(matches!(
+                pop_event(&mut native),
+                InputEvent::FileReadResult(Ok(bytes)) if bytes == b"ordinary"
+            ));
+            for for_write in [false, true] {
+                assert_eq!(
+                    resolve_plugin_fs_path(&linked_root, python_roots, relative, for_write),
+                    Ok(path.clone())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn write_through_a_dangling_link_is_refused() {
+        let dir = tempfile::tempdir().expect("workspace");
+        let outside = tempfile::tempdir().expect("outside workspace");
+        let root = dir.path().canonicalize().expect("canonical workspace");
+        std::fs::create_dir(root.join(".git")).expect("git directory");
+        let mut native = pane(0.0);
+        native
+            .access
+            .grant_picked_path(&root, true)
+            .expect("native folder grant");
+
+        for target in [root.join(".git/planted"), outside.path().join("planted")] {
+            let dangling = root.join("dangling");
+            std::os::unix::fs::symlink(&target, &dangling).expect("dangling link");
+            let python = resolve_plugin_fs_path(&root, &[], "dangling", true);
+            native.exec(file_write("dangling", b"changed"), 0);
+            let write = pop_event(&mut native);
+            assert!(
+                matches!(&python, Err(message) if message.contains("resolve"))
+                    && matches!(&write, InputEvent::FileWriteResult(Err(message))
+                        if message.contains("resolve"))
+                    && !target.exists(),
+                "{}: Python workspace={python:?}, native write={write:?}",
+                target.display()
+            );
+            std::fs::remove_file(&dangling).expect("remove dangling link");
+        }
     }
 
     #[test]
