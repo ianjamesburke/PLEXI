@@ -753,6 +753,91 @@ fn augmented_pane_path_from(current: Option<&str>) -> Option<String> {
         .map(|s| s.to_string_lossy().into_owned())
 }
 
+/// The directory holding the pane `open` shim ([`ensure_open_shim`]).
+pub(crate) fn open_shim_dir() -> PathBuf {
+    crate::config::config_dir()
+        .join("shell-integration")
+        .join("bin")
+}
+
+/// The pane `open`: one existing path with no flags goes to
+/// `<cli> open --pane-only`; anything else, and a path Plexi has no pane for
+/// or cannot reach, goes to `/usr/bin/open` with the original arguments.
+pub(crate) fn open_shim_script(cli: &str) -> String {
+    use crate::cli::file_open::{EXIT_NOT_PANE_HANDLED, EXIT_UNREACHABLE, SHIM_ENV};
+    let cli = shell_quote(cli);
+    format!(
+        r#"#!/bin/sh
+# Plexi pane `open` - automatically managed, do not edit.
+# Plain `open PATH` shows PATH in a Plexi pane when Plexi has a view for it.
+# Everything else is macOS open with the same arguments.
+if [ "$#" -eq 1 ] && [ -n "${{PLEXI_SOCKET:-}}" ] && [ -n "${{PLEXI_PANE_ID:-}}" ] && [ -e "$1" ]; then
+    case "$1" in
+        -* | *://*) ;;
+        *)
+            err=$({SHIM_ENV}=1 {cli} open --pane-only -- "$1" 2>&1 >/dev/null)
+            status=$?
+            # {EXIT_UNREACHABLE}: Plexi unreachable. {EXIT_NOT_PANE_HANDLED}: no Plexi pane for it. 127: no CLI.
+            case "$status" in
+                {EXIT_UNREACHABLE} | {EXIT_NOT_PANE_HANDLED} | 127) ;;
+                *)
+                    [ -n "$err" ] && printf '%s\n' "$err" >&2
+                    exit "$status"
+                    ;;
+            esac
+            ;;
+    esac
+fi
+exec /usr/bin/open "$@"
+"#
+    )
+}
+
+/// Write the pane `open` shim for this channel's CLI, replacing it only
+/// when its content changed. A pane may run it while it is replaced, so the
+/// new file is staged and renamed into place.
+pub(crate) fn ensure_open_shim() -> io::Result<PathBuf> {
+    use std::io::Write as _;
+    let dir = open_shim_dir();
+    let path = dir.join("open");
+    let script = open_shim_script(&crate::cli::setup::cli_name());
+    if std::fs::read(&path).is_ok_and(|current| current == script.as_bytes()) {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(&dir)?;
+    let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
+    staged.write_all(script.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        staged
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    }
+    staged.persist(&path).map_err(|error| error.error)?;
+    log::info!("open_shim: wrote {}", path.display());
+    Ok(path)
+}
+
+/// Put the `open` shim directory first on a pane's PATH.
+pub(crate) fn prepend_open_shim(env: &mut HashMap<String, String>) {
+    let dir = open_shim_dir();
+    let rest: Vec<PathBuf> = env
+        .get("PATH")
+        .map(|path| {
+            std::env::split_paths(path)
+                .filter(|entry| entry != &dir)
+                .collect()
+        })
+        .unwrap_or_default();
+    match std::env::join_paths(std::iter::once(dir).chain(rest)) {
+        Ok(path) => {
+            env.insert("PATH".into(), path.to_string_lossy().into_owned());
+        }
+        Err(error) => log::warn!("open_shim: PATH left unchanged: {error}"),
+    }
+}
+
 pub(crate) fn ensure_shell_integration() -> io::Result<PathBuf> {
     let zsh_dir = crate::config::config_dir()
         .join("shell-integration")
@@ -780,15 +865,30 @@ pub(crate) fn ensure_shell_integration() -> io::Result<PathBuf> {
         let _ = std::fs::write(&stamp_path, current_build);
     }
 
-    let zprofile = r#"# Plexi shell integration — automatically managed, do not edit
-fpath=("${ZDOTDIR}/completions" $fpath)
-__plexi_orig="${PLEXI_ORIG_ZDOTDIR:-$HOME}"
-__plexi_orig_trimmed="${__plexi_orig%/}"
-if [[ "$__plexi_orig_trimmed" != "${ZDOTDIR%/}" && "$__plexi_orig_trimmed" != */shell-integration/zsh ]]; then
+    // macOS path_helper (/etc/zprofile) and user startup files can move
+    // /usr/bin ahead of the `open` shim; put it back first when the pane has it.
+    let open_shim_first = format!(
+        r#"
+__plexi_open_dir={}
+if (( ${{path[(Ie)$__plexi_open_dir]}} )); then
+    path=("$__plexi_open_dir" ${{path:#$__plexi_open_dir}})
+fi
+unset __plexi_open_dir
+"#,
+        shell_quote(&open_shim_dir().to_string_lossy())
+    );
+
+    let zprofile = format!(
+        r#"# Plexi shell integration — automatically managed, do not edit
+fpath=("${{ZDOTDIR}}/completions" $fpath)
+__plexi_orig="${{PLEXI_ORIG_ZDOTDIR:-$HOME}}"
+__plexi_orig_trimmed="${{__plexi_orig%/}}"
+if [[ "$__plexi_orig_trimmed" != "${{ZDOTDIR%/}}" && "$__plexi_orig_trimmed" != */shell-integration/zsh ]]; then
     [[ -f "$__plexi_orig_trimmed/.zprofile" ]] && source "$__plexi_orig_trimmed/.zprofile"
 fi
 unset __plexi_orig __plexi_orig_trimmed
-"#;
+{open_shim_first}"#
+    );
 
     let zshrc = format!(
         r#"# Plexi shell integration — automatically managed, do not edit
@@ -834,7 +934,7 @@ __plexi_precmd() {{
     printf '\e]7;file://%s%s\a' "$HOST" "$PWD"
 }}
 precmd_functions+=(__plexi_precmd)
-"#
+{open_shim_first}"#
     );
 
     std::fs::write(zsh_dir.join(".zprofile"), zprofile)?;
@@ -1256,5 +1356,186 @@ mod tests {
         let _ = child.wait();
         let error = result.expect_err("a failed listing is an error");
         assert_eq!(error.raw_os_error(), Some(libc::EFAULT), "{error}");
+    }
+
+    /// One run of the generated `open` shim: a stub CLI that records its
+    /// arguments and exits `cli_exit`, and a stub in place of `/usr/bin/open`.
+    struct ShimRun {
+        cli: Option<String>,
+        os: Option<String>,
+        status: i32,
+        stderr: String,
+    }
+
+    fn run_open_shim(args: &[&str], cli_exit: i32, in_pane: bool) -> ShimRun {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(work.join("Foo.app")).unwrap();
+        for name in ["file.md", "paper.pdf", "run.command"] {
+            std::fs::write(work.join(name), "x").unwrap();
+        }
+        let cli_log = dir.path().join("cli.log");
+        let os_log = dir.path().join("os.log");
+        let stub = |name: &str, log: &Path, exit: i32| {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\nprintf '%s|' \"${{PLEXI_OPEN_SHIM:-}}\" \"$@\" > '{}'\n\
+                     [ {exit} -eq 0 ] || echo 'error: refused' >&2\nexit {exit}\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            path
+        };
+        let cli = stub("plexi-stub", &cli_log, cli_exit);
+        let os = stub("os-open", &os_log, 0);
+        let script = open_shim_script(&cli.to_string_lossy());
+        assert_eq!(script.matches("/usr/bin/open").count(), 1, "{script}");
+        let shim = dir.path().join("open");
+        std::fs::write(
+            &shim,
+            script.replace("/usr/bin/open", &os.to_string_lossy()),
+        )
+        .unwrap();
+        for path in [&shim, &cli, &os] {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut command = std::process::Command::new(&shim);
+        command
+            .args(args)
+            .current_dir(&work)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin");
+        if in_pane {
+            command
+                .env("PLEXI_SOCKET", "/tmp/x.sock")
+                .env("PLEXI_PANE_ID", "7");
+        }
+        let output = command.output().unwrap();
+        ShimRun {
+            cli: std::fs::read_to_string(&cli_log).ok(),
+            os: std::fs::read_to_string(&os_log).ok(),
+            status: output.status.code().unwrap(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
+    #[test]
+    fn open_shim_sends_one_existing_path_to_plexi_open() {
+        let run = run_open_shim(&["file.md"], 0, true);
+        assert_eq!(run.cli.as_deref(), Some("1|open|--pane-only|--|file.md|"));
+        assert_eq!((run.os, run.status), (None, 0));
+    }
+
+    #[test]
+    fn open_shim_passes_flags_urls_and_several_paths_to_the_os_unchanged() {
+        for args in [
+            &["-a", "Safari", "file.md"][..],
+            &["-R", "file.md"],
+            &["https://example.com"],
+            &["file.md", "paper.pdf"],
+            &["missing.md"],
+            &[],
+        ] {
+            let run = run_open_shim(args, 0, true);
+            assert_eq!(run.cli, None, "{args:?} must not reach plexi");
+            let expected: String = args.iter().map(|a| format!("{a}|")).collect();
+            assert_eq!(
+                run.os.as_deref(),
+                Some(format!("|{expected}").as_str()),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_shim_falls_back_to_the_os_only_for_no_pane_or_unreachable() {
+        use crate::cli::file_open::{EXIT_NOT_PANE_HANDLED, EXIT_UNREACHABLE};
+        // An app, a PDF and a Terminal script have no Plexi pane.
+        for target in ["Foo.app", "paper.pdf", "run.command"] {
+            let run = run_open_shim(&[target], EXIT_NOT_PANE_HANDLED, true);
+            assert!(run.cli.is_some(), "{target}");
+            assert_eq!(run.os, Some(format!("|{target}|")), "{target}");
+            assert_eq!(run.stderr, "", "the decline is not an error: {target}");
+        }
+        let run = run_open_shim(&["file.md"], EXIT_UNREACHABLE, true);
+        assert_eq!(run.os.as_deref(), Some("|file.md|"));
+        let run = run_open_shim(&["file.md"], 0, false);
+        assert_eq!(run.cli, None, "outside a pane plexi is never asked");
+        assert_eq!(run.os.as_deref(), Some("|file.md|"));
+    }
+
+    #[test]
+    fn open_shim_reports_a_refusal_and_never_calls_the_os() {
+        let run = run_open_shim(&["file.md"], 1, true);
+        assert!(run.cli.is_some());
+        assert_eq!(run.os, None);
+        assert_eq!(run.status, 1);
+        assert_eq!(run.stderr, "error: refused\n");
+    }
+
+    #[test]
+    fn open_shim_dir_is_first_on_the_pane_path_once() {
+        let profile = tempfile::tempdir().unwrap();
+        let _guard = crate::config::set_test_profile_dir(profile.path().to_path_buf());
+        let dir = open_shim_dir().display().to_string();
+        let mut env = HashMap::from([("PATH".to_string(), format!("/usr/bin:{dir}:/bin"))]);
+        prepend_open_shim(&mut env);
+        assert_eq!(env["PATH"], format!("{dir}:/usr/bin:/bin"));
+        let written = ensure_open_shim().unwrap();
+        assert_eq!(written, open_shim_dir().join("open"));
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&written).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    /// path_helper in /etc/zprofile and user dotfiles put /usr/bin first; the
+    /// zsh integration moves the shim back to the front, only when present.
+    #[test]
+    fn zsh_integration_moves_the_open_shim_back_to_the_front() {
+        let profile = tempfile::tempdir().unwrap();
+        let _guard = crate::config::set_test_profile_dir(profile.path().to_path_buf());
+        let zdotdir = ensure_shell_integration().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        let shim = open_shim_dir().display().to_string();
+        for (file, start, expected) in [
+            (
+                ".zprofile",
+                format!("/usr/bin:/bin:{shim}"),
+                format!("{shim}:/usr/bin:/bin"),
+            ),
+            (
+                ".zshrc",
+                format!("/usr/bin:{shim}:/bin"),
+                format!("{shim}:/usr/bin:/bin"),
+            ),
+            (
+                ".zprofile",
+                "/usr/bin:/bin".to_string(),
+                "/usr/bin:/bin".to_string(),
+            ),
+        ] {
+            let output = std::process::Command::new("/bin/zsh")
+                .args(["-f", "-c", &format!("source {file:?}; print -r -- $PATH")])
+                .current_dir(&zdotdir)
+                .env_clear()
+                .env("PATH", &start)
+                .env("HOME", user.path())
+                .env("ZDOTDIR", &zdotdir)
+                .env("PLEXI_ORIG_ZDOTDIR", user.path())
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                expected,
+                "{file} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

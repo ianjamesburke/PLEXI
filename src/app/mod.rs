@@ -6584,6 +6584,7 @@ pub(crate) fn restore_workspace(
                         pty_event_tx,
                         collaborators.colors,
                         default_font_size,
+                        config.terminal_open_in_plexi(),
                         launch,
                     ) {
                         Ok(mut pane) => {

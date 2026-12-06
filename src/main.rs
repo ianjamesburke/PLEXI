@@ -2151,6 +2151,9 @@ fn main() -> eframe::Result {
     rpc::sweep_stale(&config::config_dir());
 
     cli::agent::refresh_shared_claude_hooks();
+    if let Err(error) = host::shell::ensure_open_shim() {
+        log::error!("host_startup: could not write the pane open shim: {error}");
+    }
     if let Err(error) = cli::setup::ensure_local_shim() {
         log::warn!("host_startup: could not ensure local CLI shim: {error}");
     }

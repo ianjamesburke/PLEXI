@@ -230,6 +230,7 @@ impl PlexiApp {
             &self.pty_event_tx,
             &self.colors,
             self.default_font_size,
+            self.config.terminal_open_in_plexi(),
             launch,
         )
     }
@@ -241,6 +242,7 @@ impl PlexiApp {
         pty_event_tx: &std::sync::mpsc::Sender<(u64, egui_term::PtyEvent)>,
         colors: &crate::ui::theme::Colors,
         default_font_size: f32,
+        open_in_plexi: bool,
         launch: TerminalLaunch,
     ) -> Result<TerminalPane, TerminalSpawnError> {
         let TerminalLaunch {
@@ -297,6 +299,16 @@ impl PlexiApp {
             env.insert("PLEXI_AGENT_SPAWNED".into(), "1".into());
         }
         crate::broker::seal::scrub_pane_env(&mut env, agent_pane);
+        // Only a desktop pane keeps the profile-scoped shell integration that
+        // holds the shim first on PATH; a restricted pane's env drops profile
+        // paths, so its `open` stays the plain macOS command.
+        let open_shim = open_in_plexi && !agent_pane;
+        if open_shim {
+            shell::prepend_open_shim(&mut env);
+        }
+        log::info!(
+            "construct_terminal: pane_id={pane_id} open_in_plexi={open_in_plexi} open_shim={open_shim}"
+        );
         env.extend(worker_env);
         let shell_path = shell::detect_shell();
         let args = shell::default_shell_args(&shell_path, agent_pane);
@@ -387,6 +399,14 @@ pub(crate) mod probes {
     /// The environment `launch` would start its backend with, stopping at
     /// backend entry so no process starts.
     pub(crate) fn env_at_backend_entry(launch: super::TerminalLaunch) -> HashMap<String, String> {
+        env_at_backend_entry_with(launch, true)
+    }
+
+    /// [`env_at_backend_entry`] with `[terminal] open_in_plexi` set to `open_in_plexi`.
+    pub(crate) fn env_at_backend_entry_with(
+        launch: super::TerminalLaunch,
+        open_in_plexi: bool,
+    ) -> HashMap<String, String> {
         let seen = std::rc::Rc::new(RefCell::new(None));
         let record = seen.clone();
         let _entry = on_backend_entry(move |settings| {
@@ -400,6 +420,7 @@ pub(crate) mod probes {
             &tx,
             &colors,
             14.0,
+            open_in_plexi,
             launch,
         );
         assert!(

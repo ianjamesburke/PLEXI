@@ -3191,6 +3191,10 @@
             "no_focus": {
               "type": "boolean"
             },
+            "pane_only": {
+              "description": "Open only in a pane: when the target would go to the macOS default\napp, would be launched or run, or is a package such as an `.app`,\nopen nothing and refuse with `not_pane_handled`.",
+              "type": "boolean"
+            },
             "path": {
               "description": "The path exactly as the caller typed it.",
               "type": "string"

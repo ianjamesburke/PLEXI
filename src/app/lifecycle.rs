@@ -1520,6 +1520,7 @@ impl PlexiApp {
                 placement,
                 no_focus,
                 create,
+                pane_only,
                 response_file,
             } => {
                 let request = super::file_open::FileOpenRequest {
@@ -1529,6 +1530,7 @@ impl PlexiApp {
                     placement: *placement,
                     no_focus: *no_focus,
                     create: *create,
+                    pane_only: *pane_only,
                 };
                 self.serve_file_open(&request, &origin, response_file);
             }

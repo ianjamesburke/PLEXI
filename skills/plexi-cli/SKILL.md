@@ -153,7 +153,8 @@ do not rely on Alt chords against an older host.
 
 You run inside a pane, so prefer a Plexi surface over an OS plugin or an external
 editor. To open a file for the human: `plexi open <path>` (prints the pane
-id; `--json` for the receipt). Never shell out to the OS `open`. Built-in pane types open any file:
+id; `--json` for the receipt). Never shell out to the OS `open`. In a pane,
+plain `open <path>` already routes to `plexi open` when Plexi has a view for it. Built-in pane types open any file:
 
 ```bash
 plexi view open text-editor <path>     # text, markdown, code (.md gets live preview)

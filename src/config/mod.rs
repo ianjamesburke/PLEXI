@@ -215,7 +215,7 @@ const KNOWN_THEME: &[&str] = &[
     "bright_white",
     "bright_foreground",
 ];
-const KNOWN_TERMINAL: &[&str] = &["minimum_contrast"];
+const KNOWN_TERMINAL: &[&str] = &["minimum_contrast", "open_in_plexi"];
 const KNOWN_EFFECTS: &[&str] = &["crt", "ghost", "ghost_opacity"];
 const KNOWN_LOG: &[&str] = &["level", "retention_days"];
 const KNOWN_CLOUD: &[&str] = &["retain_local_history"];
@@ -1297,6 +1297,11 @@ pub struct TerminalConfig {
     /// Default 3.0. Applies live on config reload.
     #[serde(default, deserialize_with = "terminal_minimum_contrast")]
     pub minimum_contrast: Option<f32>,
+    /// Plain `open PATH` in a terminal pane shows PATH in a Plexi pane when
+    /// Plexi has a view for it; everything else goes to macOS `open`.
+    /// Default true. false leaves `open` as the plain macOS command. Applies
+    /// to panes opened after the change.
+    pub open_in_plexi: Option<bool>,
 }
 
 fn terminal_minimum_contrast<'de, D: serde::Deserializer<'de>>(
@@ -1317,6 +1322,9 @@ impl TerminalConfig {
         if other.minimum_contrast.is_some() {
             self.minimum_contrast = other.minimum_contrast;
         }
+        if other.open_in_plexi.is_some() {
+            self.open_in_plexi = other.open_in_plexi;
+        }
     }
 }
 
@@ -1327,6 +1335,14 @@ impl PlexiConfig {
             .as_ref()
             .and_then(|t| t.minimum_contrast)
             .unwrap_or(DEFAULT_TERMINAL_MINIMUM_CONTRAST)
+    }
+
+    /// Whether plain `open` in a terminal pane routes to Plexi (default true).
+    pub fn terminal_open_in_plexi(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .and_then(|t| t.open_in_plexi)
+            .unwrap_or(true)
     }
 }
 
@@ -2544,6 +2560,7 @@ pub(crate) fn workspace_config_shadows(root: &Path, saved_key: Option<&str>) -> 
         ("ai", "per_app_daily_usd", toml::Value::Float(ai_defaults.effective_per_plugin_daily_usd())),
         ("ai", "global_daily_usd", toml::Value::Float(ai_defaults.effective_global_daily_usd())),
         ("terminal", "minimum_contrast", toml::Value::Float(DEFAULT_TERMINAL_MINIMUM_CONTRAST as f64)),
+        ("terminal", "open_in_plexi", toml::Value::Boolean(PlexiConfig::default().terminal_open_in_plexi())),
         ("permissions", "soft_grant_days", toml::Value::Integer(DEFAULT_SOFT_GRANT_DAYS as i64)),
         ("cloud", "retain_local_history", toml::Value::Boolean(CloudConfig::default().retain_local_history())),
     ] {
@@ -3620,6 +3637,16 @@ mod tests {
     }
 
     #[test]
+    fn terminal_open_in_plexi_defaults_on_and_overlays() {
+        let mut cfg = PlexiConfig::default();
+        assert!(cfg.terminal_open_in_plexi());
+        cfg.overlay(toml::from_str("[terminal]\nopen_in_plexi = false\n").unwrap());
+        assert!(!cfg.terminal_open_in_plexi());
+        cfg.overlay(toml::from_str("[terminal]\nminimum_contrast = 4.5\n").unwrap());
+        assert!(!cfg.terminal_open_in_plexi(), "an unrelated overlay keeps it");
+    }
+
+    #[test]
     fn terminal_minimum_contrast_defaults_to_three_and_overlays() {
         let mut cfg = PlexiConfig::default();
         assert_eq!(cfg.terminal_minimum_contrast(), 3.0);
@@ -3796,6 +3823,7 @@ ghost = true
 ghost_opacity = 0.6
 [terminal]
 minimum_contrast = 4.0
+open_in_plexi = true
 [log]
 level = "debug"
 retention_days = 7
@@ -3856,6 +3884,7 @@ soft_grant_days = 9
             ("[theme]\npreset = \"plexi-dawn\"", vec!["theme", "preset"]),
             ("[effects]\nghost = false", vec!["effects", "ghost"]),
             ("[terminal]\nminimum_contrast = 2.0", vec!["terminal", "minimum_contrast"]),
+            ("[terminal]\nopen_in_plexi = false", vec!["terminal", "open_in_plexi"]),
             ("[log]\nlevel = \"info\"", vec!["log", "level"]),
             ("[notifications]\nenabled = false", vec!["notifications", "enabled"]),
             ("[ai]\nclient = \"personal\"", vec!["ai", "client"]),

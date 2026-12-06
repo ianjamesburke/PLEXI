@@ -114,9 +114,12 @@ Available presets: `catppuccin-mocha`, `catppuccin-latte`, `dracula`, `tokyo-nig
 
 `minimum_contrast` keeps text readable on every theme. Each text cell's foreground is checked against its background and, when the WCAG contrast ratio is below the minimum, moved toward black or white by the smallest amount that reaches it. Hidden text stays hidden, and emoji and images are untouched. Applies live on config reload.
 
+`open_in_plexi` makes plain `open PATH` in a terminal pane show PATH in a Plexi pane when Plexi has a view for it: text, media and folders. Flags (`open -a`), URLs, several paths, apps and anything Plexi has no view for go to macOS `open` unchanged. Turning it off leaves `open` as the plain macOS command in panes opened afterwards.
+
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `minimum_contrast` | float | 3.0 | Minimum WCAG contrast ratio between each text cell's foreground and its background, 1.0 to 21.0. Colors programs choose for themselves are moved toward black or white until they reach it. 1.0 turns the adjustment off. Default 3.0. Applies live on config reload. |
+| `open_in_plexi` | bool | true | Plain `open PATH` in a terminal pane shows PATH in a Plexi pane when Plexi has a view for it; everything else goes to macOS `open`. Default true. false leaves `open` as the plain macOS command. Applies to panes opened after the change. |
 
 ### Log (`[log]`)
 
@@ -393,6 +396,10 @@ ghost_opacity = 0.75
 # Colors a program picks for itself are moved toward black or white until they
 # reach it. 1.0 turns it off. 3.0 is the WCAG floor for readable text.
 minimum_contrast = 3.0
+# Plain `open PATH` in a pane shows PATH in a Plexi pane when Plexi has a view
+# for it (text, media, folders); apps, flags, URLs and other files go to macOS
+# `open`. false keeps `open` as the plain macOS command in new panes.
+open_in_plexi = true
 
 [notifications]
 # enabled = true
