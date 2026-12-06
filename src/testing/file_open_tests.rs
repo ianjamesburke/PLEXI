@@ -1112,6 +1112,39 @@ fn pane_only_opens_a_pane_or_declines_without_the_os_opener() {
     assert_eq!(reply["error_code"], "not_found", "{reply}");
 }
 
+/// A PDF with no NUL byte passes the UTF-8 content sample, but its declared
+/// type is not text: plain `plexi open` gives it to the OS default app, and
+/// `--pane-only` declines it. A UTF-16 `.txt` the editor cannot load is
+/// declined by `--pane-only` before any pane shows.
+#[test]
+fn a_text_looking_pdf_and_an_unloadable_text_file_are_not_pane_handled() {
+    let (mut h, caller, pid) = caller();
+    let root = h.workspace_root();
+    std::fs::write(root.join("paper.pdf"), ASCII_PDF).unwrap();
+    let utf16: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain("h\u{e9}llo".encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    std::fs::write(root.join("notes.txt"), utf16).unwrap();
+    crate::app::canvas_bindings::set_test_opener(Some("/usr/bin/true"));
+    let before = pane_count(&h);
+    let reply = Open::new("paper.pdf", &root, caller).send(&mut h, &[pid]);
+    assert_eq!(reply["matched_by"], "os_default", "{reply}");
+    for path in ["paper.pdf", "notes.txt"] {
+        let mut open = Open::new(path, &root, caller);
+        open.pane_only = true;
+        let reply = open.send(&mut h, &[pid]);
+        assert_eq!(reply["error_code"], "not_pane_handled", "{path}: {reply}");
+    }
+    assert_eq!(pane_count(&h), before, "no pane opened");
+}
+
+/// A valid one-page PDF made only of printable ASCII.
+const ASCII_PDF: &str = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 72 72]>>endobj\n\
+trailer<</Root 1 0 R>>\n%%EOF\n";
+
 /// Finding 6: `--tab --no-focus` leaves the caller's tab showing.
 #[test]
 fn a_background_tab_stays_hidden() {

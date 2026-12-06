@@ -10,9 +10,12 @@ use super::reply::OutputMode;
 use plexi_protocol::HostRequest;
 use std::io::IsTerminal;
 
-/// Plexi could not be reached, so nothing was opened. The pane `open` shim
-/// then hands its arguments to the OS opener.
+/// The request never reached Plexi, so nothing was opened. The pane `open`
+/// shim then hands its arguments to the OS opener.
 pub(crate) const EXIT_UNREACHABLE: i32 = 3;
+/// The request reached Plexi but no answer came back. Plexi may still open
+/// it, so the shim reports this instead of opening it a second time.
+pub(crate) const EXIT_NO_REPLY: i32 = 5;
 /// `--pane-only` found no Plexi pane for the target (`not_pane_handled`).
 pub(crate) const EXIT_NOT_PANE_HANDLED: i32 = 4;
 /// Set by the pane `open` shim on the `plexi open` it runs.
@@ -64,7 +67,7 @@ fn outcome(reply: super::reply::HostReply, mode: OutputMode) -> Outcome {
             return Outcome {
                 stdout: None,
                 stderr: Some(format!("error: {error}")),
-                exit_code: EXIT_UNREACHABLE,
+                exit_code: EXIT_NO_REPLY,
             }
         }
     };
@@ -470,11 +473,14 @@ mod tests {
         let declined = r#"{"error":"/w/a.pdf has no Plexi pane","error_code":"not_pane_handled"}"#;
         let declined = outcome(HostReply::decode(Ok(declined.to_owned())), OutputMode::Text);
         assert_eq!(declined.exit_code, EXIT_NOT_PANE_HANDLED);
-        let closed = outcome(
-            HostReply::Transport(crate::rpc::PollError::Closed),
-            OutputMode::Text,
-        );
-        assert_eq!(closed.exit_code, EXIT_UNREACHABLE);
+        // Delivered but unanswered: Plexi may still open it, so no fallback.
+        for error in [
+            crate::rpc::PollError::Closed,
+            crate::rpc::PollError::TimedOut,
+        ] {
+            let unanswered = outcome(HostReply::Transport(error), OutputMode::Text);
+            assert_eq!(unanswered.exit_code, EXIT_NO_REPLY);
+        }
 
         let env = crate::cli::test_env::socket_env_guard();
         let dir = tempfile::tempdir().unwrap();

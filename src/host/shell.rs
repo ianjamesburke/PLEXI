@@ -718,7 +718,9 @@ pub(crate) fn augmented_pane_path() -> Option<String> {
 }
 
 fn augmented_pane_path_from(current: Option<&str>) -> Option<String> {
-    let existing: Vec<PathBuf> = std::env::split_paths(current.unwrap_or_default()).collect();
+    let existing: Vec<PathBuf> = std::env::split_paths(current.unwrap_or_default())
+        .filter(|dir| !is_open_shim_dir(dir))
+        .collect();
     let mut prepend: Vec<PathBuf> = Vec::new();
     let mut push_unique = |dir: PathBuf| {
         if !dir.as_os_str().is_empty()
@@ -771,15 +773,21 @@ pub(crate) fn open_shim_script(cli: &str) -> String {
 # Plexi pane `open` - automatically managed, do not edit.
 # Plain `open PATH` shows PATH in a Plexi pane when Plexi has a view for it.
 # Everything else is macOS open with the same arguments.
+# An inherited errexit or nounset (SHELLOPTS) must not stop it before the fallback.
+set +eu
 if [ "$#" -eq 1 ] && [ -n "${{PLEXI_SOCKET:-}}" ] && [ -n "${{PLEXI_PANE_ID:-}}" ] && [ -e "$1" ]; then
     case "$1" in
         -* | *://*) ;;
         *)
-            err=$({SHIM_ENV}=1 {cli} open --pane-only -- "$1" 2>&1 >/dev/null)
-            status=$?
-            # {EXIT_UNREACHABLE}: Plexi unreachable. {EXIT_NOT_PANE_HANDLED}: no Plexi pane for it. 127: no CLI.
+            if err=$({SHIM_ENV}=1 {cli} open --pane-only -- "$1" 2>&1 >/dev/null); then
+                status=0
+            else
+                status=$?
+            fi
+            # {EXIT_UNREACHABLE}: never reached Plexi. {EXIT_NOT_PANE_HANDLED}: no Plexi pane for it.
+            # 2: an operand the CLI cannot carry (not UTF-8). 127: no CLI.
             case "$status" in
-                {EXIT_UNREACHABLE} | {EXIT_NOT_PANE_HANDLED} | 127) ;;
+                2 | {EXIT_UNREACHABLE} | {EXIT_NOT_PANE_HANDLED} | 127) ;;
                 *)
                     [ -n "$err" ] && printf '%s\n' "$err" >&2
                     exit "$status"
@@ -819,6 +827,31 @@ pub(crate) fn ensure_open_shim() -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Whether `dir` is a Plexi `open` shim directory: this profile's, or any
+/// channel's `.plexi*/shell-integration/bin` inherited from another pane.
+fn is_open_shim_dir(dir: &Path) -> bool {
+    if dir == open_shim_dir() {
+        return true;
+    }
+    let mut parts = dir.components().rev().map(|c| c.as_os_str());
+    parts.next() == Some("bin".as_ref())
+        && parts.next() == Some("shell-integration".as_ref())
+        && parts
+            .next()
+            .and_then(|profile| profile.to_str())
+            .is_some_and(|profile| profile.starts_with(".plexi"))
+}
+
+/// `path` without any Plexi `open` shim directory. A host started from an
+/// enabled pane inherits one; whether a pane gets the shim is decided per
+/// pane ([`prepend_open_shim`]), never inherited.
+pub(crate) fn without_open_shim_dirs(path: &str) -> String {
+    let kept = std::env::split_paths(path).filter(|dir| !is_open_shim_dir(dir));
+    std::env::join_paths(kept)
+        .map(|joined| joined.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string())
+}
+
 /// Put the `open` shim directory first on a pane's PATH.
 pub(crate) fn prepend_open_shim(env: &mut HashMap<String, String>) {
     let dir = open_shim_dir();
@@ -826,7 +859,7 @@ pub(crate) fn prepend_open_shim(env: &mut HashMap<String, String>) {
         .get("PATH")
         .map(|path| {
             std::env::split_paths(path)
-                .filter(|entry| entry != &dir)
+                .filter(|entry| !is_open_shim_dir(entry))
                 .collect()
         })
         .unwrap_or_default();
@@ -1408,7 +1441,9 @@ mod tests {
             .args(args)
             .current_dir(&work)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin");
+            .env("PATH", "/usr/bin:/bin")
+            // Every run inherits errexit and nounset: the shim must still decide.
+            .env("SHELLOPTS", "errexit:nounset");
         if in_pane {
             command
                 .env("PLEXI_SOCKET", "/tmp/x.sock")
@@ -1470,11 +1505,25 @@ mod tests {
 
     #[test]
     fn open_shim_reports_a_refusal_and_never_calls_the_os() {
-        let run = run_open_shim(&["file.md"], 1, true);
+        use crate::cli::file_open::EXIT_NO_REPLY;
+        // A refusal, and a request Plexi got but did not answer (it may still
+        // open it): reported, never opened a second time by the OS.
+        for code in [1, EXIT_NO_REPLY] {
+            let run = run_open_shim(&["file.md"], code, true);
+            assert!(run.cli.is_some());
+            assert_eq!(run.os, None, "exit {code}");
+            assert_eq!(run.status, code);
+            assert_eq!(run.stderr, "error: refused\n");
+        }
+    }
+
+    /// The CLI rejects an operand it cannot carry (a non-UTF-8 name) as a
+    /// usage error before any request: macOS opens it instead.
+    #[test]
+    fn open_shim_hands_an_operand_the_cli_rejects_to_the_os() {
+        let run = run_open_shim(&["file.md"], 2, true);
         assert!(run.cli.is_some());
-        assert_eq!(run.os, None);
-        assert_eq!(run.status, 1);
-        assert_eq!(run.stderr, "error: refused\n");
+        assert_eq!(run.os.as_deref(), Some("|file.md|"));
     }
 
     #[test]
@@ -1485,6 +1534,12 @@ mod tests {
         let mut env = HashMap::from([("PATH".to_string(), format!("/usr/bin:{dir}:/bin"))]);
         prepend_open_shim(&mut env);
         assert_eq!(env["PATH"], format!("{dir}:/usr/bin:/bin"));
+        let beta = "/Users/x/.plexi-beta/shell-integration/bin";
+        assert_eq!(
+            without_open_shim_dirs(&format!("{beta}:{dir}:/usr/bin:/x/shell-integration/bin")),
+            "/usr/bin:/x/shell-integration/bin",
+            "every channel's shim dir goes; a look-alike outside a profile stays"
+        );
         let written = ensure_open_shim().unwrap();
         assert_eq!(written, open_shim_dir().join("open"));
         use std::os::unix::fs::PermissionsExt as _;

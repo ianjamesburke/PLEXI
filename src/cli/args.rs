@@ -1884,11 +1884,12 @@ until you save, and the parent directory must already exist.
 Prints the pane id. With --json, prints one receipt: status, path, handler,
 matched_by, context_id, pane_id, placement, focused. A refusal exits 1 with an
 error_code such as not_found, launch_type_refused or stale_caller. Exit 3 means
-Plexi could not be reached and nothing was opened; exit 4 is a --pane-only
-target with no Plexi pane (not_pane_handled).
+the request never reached Plexi and nothing was opened; exit 5 means Plexi got
+it but did not answer; exit 4 is a --pane-only target with no Plexi pane
+(not_pane_handled).
 
-In a Plexi terminal, plain `open PATH` runs this with --pane-only and hands
-everything else (flags, URLs, several paths, exit 3 or 4) to /usr/bin/open.
+In a Plexi desktop terminal, plain `open PATH` runs this with --pane-only and
+hands everything else (flags, URLs, several paths, exit 3 or 4) to /usr/bin/open.
 Turn it off with `[terminal] open_in_plexi = false`.
 
 Example: plexi open README.md

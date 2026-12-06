@@ -117,6 +117,11 @@ impl HostEnv {
         if let Some(path) = path {
             vars.insert("PATH".into(), path);
         }
+        // A host started from a pane must not hand that pane's `open` shim to
+        // every child; panes add it per their own config.
+        if let Some(path) = vars.get_mut("PATH") {
+            *path = crate::host::shell::without_open_shim_dirs(path);
+        }
         let mut adopted: Vec<String> = Vec::new();
         for (k, v) in login_env.unwrap_or_default() {
             if SKIP.contains(&k.as_str()) || vars.contains_key(&k) {

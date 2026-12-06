@@ -426,7 +426,12 @@ pub(crate) fn classify_open_target(
     if crate::app::text_editor_view::is_text_editable_ext(&lowercase_extension(target)) {
         return classified(OpenHandler::TextEditor, MatchedBy::Extension);
     }
-    match sample_is_text(target) {
+    let sniffed = if declared_non_text(target) {
+        Ok(false)
+    } else {
+        sample_is_text(target)
+    };
+    match sniffed {
         Ok(true) => classified(OpenHandler::TextEditor, MatchedBy::Content),
         Ok(false) => {
             refuse_launch_type(target)?;
@@ -561,6 +566,20 @@ fn content_type_launch_kind(
         }
         Ok(None)
     })
+}
+
+/// The platform names a specific type for `target` that is not text (a PDF,
+/// a property list), so a text-looking content sample must not claim it. A
+/// dynamic type (unknown extension) or plain `public.data` (no extension)
+/// says nothing, and the sample decides.
+fn declared_non_text(target: &Path) -> bool {
+    with_content_type(target, false, |content_type| {
+        if content_type.isDynamic() || content_type.identifier().to_string() == "public.data" {
+            return Ok(false);
+        }
+        Ok(!conforms(content_type, "public.text")?)
+    })
+    .unwrap_or(false)
 }
 
 /// Whether the item at `target` conforms to the UTType `type_id`.
@@ -1376,15 +1395,43 @@ impl PlexiApp {
             placement,
             path,
             caller,
+            pane_only,
             ..
         } = cli;
-        let delivered = self.deliver_file_open(
+        // `--pane-only`: a file the pane cannot load (UTF-16 text, an
+        // unreadable body) is macOS `open`'s to try, before any pane shows.
+        let not_loadable = |reason: String| {
+            log::info!(
+                "{OPERATION_ID}: pane-only declined {}: {reason}",
+                target.display()
+            );
+            FileOpenError::NotPaneHandled {
+                path: target.clone(),
+                reason,
+            }
+        };
+        if let Some(Err(error)) = text.as_ref().map(|read| &read.read).filter(|_| *pane_only) {
+            return Err(not_loadable(format!(
+                "the text editor cannot load it: {error}"
+            )));
+        }
+        let delivered = match self.deliver_file_open(
             cli,
             &target,
             &handler,
             matched_by == MatchedBy::Created,
             text.map(|read| (cwd, read)),
-        )?;
+        ) {
+            Err(FileOpenError::LoadFailed {
+                handler,
+                reason,
+                pane: None,
+                ..
+            }) if *pane_only => {
+                return Err(not_loadable(format!("{handler} cannot load it: {reason}")))
+            }
+            delivered => delivered?,
+        };
         let focused = delivered
             .pane_id
             .is_some_and(|pane| self.pane_is_shown_focused(pane));
