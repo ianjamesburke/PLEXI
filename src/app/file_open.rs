@@ -840,11 +840,14 @@ fn sample_is_text(target: &Path) -> Result<bool, FileOpenError> {
             path: target.to_path_buf(),
             reason: error.to_string(),
         })?;
-    // A PDF can be all printable ASCII; it is still a PDF. The PDF spec
-    // allows bytes before the header within the first 1024.
-    let pdf_header = sample[..sample.len().min(1024)]
-        .windows(5)
-        .any(|window| window == b"%PDF-");
+    // A PDF can be all printable ASCII; it is still a PDF. Only leading
+    // whitespace (and a BOM) may precede the header: text that quotes the
+    // signature mid-file stays text.
+    let pdf_header = sample
+        .strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(&sample)
+        .trim_ascii_start()
+        .starts_with(b"%PDF-");
     if sample.contains(&0) || pdf_header {
         return Ok(false);
     }
@@ -2276,7 +2279,10 @@ mod tests {
             ("paper.pdf", pdf, os.clone()),
             ("paper", pdf, os.clone()),
             ("leading-newline.pdf", &leading_newline, os.clone()),
-            ("leading-junk.pdf", &leading_junk, os.clone()),
+            // Known gap: a PDF with non-whitespace bytes before its header
+            // reads as text.
+            ("leading-junk.pdf", &leading_junk, text.clone()),
+            ("pdf", "0 string %PDF- PDF document\n", text.clone()),
         ] {
             let path = dir.path().join(name);
             std::fs::write(&path, body).unwrap();
