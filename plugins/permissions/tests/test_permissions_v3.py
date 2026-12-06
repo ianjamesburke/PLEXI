@@ -283,7 +283,7 @@ def test_list_and_detail_views_use_app_bar_and_actions() -> None:
     _set_state(_sample_state())
     list_view = permissions.view()
     assert isinstance(list_view.children[0], SurfaceHeader)
-    assert any(isinstance(child, Actions) for child in list_view.children)
+    assert any(isinstance(getattr(child, "child", child), Actions) for child in list_view.children)
     list_node = list_view.to_node()
     header = list_node["children"][0]
     assert header["type"] == "surface_header"

@@ -248,7 +248,8 @@ def _list_view(data: dict):
             *body,
             Text(data["notice"], size=11.0) if data["notice"] else Spacer(size=0.0),
             Spacer(grow=True),
-            Actions([Button("Reload", "permissions:reload")]),
+            # Keyed so a poll that changes the rows leaves Reload's node ref valid.
+            Keyed(Actions([Keyed(Button("Reload", "permissions:reload"), key="reload")]), key="actions"),
             FooterKeys([("j/k", "select"), ("enter", "open"), ("x", "revoke"), ("r", "reload")]),
         ],
         gap=8.0,

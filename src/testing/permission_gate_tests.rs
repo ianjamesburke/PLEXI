@@ -3073,6 +3073,12 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
     // The ask is gone, so the Allow item that named it is retired (stint 1383).
     assert!(permission_changes(&mon).is_empty());
 
+    // Back to the list, and resolve Reload before the denial exists.
+    click_permissions_node(&mut h, pane, "Back", &back_before_revoke);
+    pump_until(&mut h, |h| permissions_button(h, pane, "Reload").is_some());
+    let reload_before_poll =
+        permissions_button(&h, pane, "Reload").expect("Reload before poll");
+
     // (a) Ask again and Allow on a stored denial: Needs you items only.
     mon.set_now_for_test(now - 1);
     let to_deny = admit_probe(&mon, &workspace, "call-deny", "probe.denied");
@@ -3093,10 +3099,9 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
         .unwrap()
         .created_at = now - 1;
     mon.seed_grants_for_test(records, TestGrantSeed::ReplaceLive);
-    // Refresh the list before opening the denial; the other grant remains.
-    click_permissions_node(&mut h, pane, "Back", &back_before_revoke);
-    node_click_permissions_button(&mut h, pane, "Reload");
-    pump_until(&mut h, |h| {
+    // Let the poll add the denial row between resolving Reload and its click:
+    // Reload must keep its identity across that rebuild (hosted run 47605332017).
+    let denial_listed = |h: &mut HostHarness| {
         h.app.windows[h.app.active_window]
             .panes
             .get(&pane)
@@ -3108,7 +3113,10 @@ fn synthetic_permissions_view_clicks_only_file_needs_you_and_cannot_approve_it()
                     .any(|node| node.role == "list_item"
                         && node.label.as_deref().is_some_and(|label| label.starts_with("probe.denied  deny")))
             })
-    });
+    };
+    pump_until(&mut h, denial_listed);
+    click_permissions_node(&mut h, pane, "Reload", &reload_before_poll);
+    pump_until(&mut h, denial_listed);
     // The removed selection stays cleared across polls. Choose the denial
     // explicitly before opening it instead of inheriting its old row position.
     let first_row = h.app.windows[h.app.active_window]
