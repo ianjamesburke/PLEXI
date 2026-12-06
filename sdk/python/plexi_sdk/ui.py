@@ -410,7 +410,7 @@ class Card(Component):
             if n is None:
                 return None
             children.append(n)
-        body = {"type": "column", "children": children}
+        body: dict[str, Any] = {"type": "column", "children": children}
         if self.gap is not None:
             body["gap"] = self.gap
         return {"type": "card", "padding": self.padding, "child": body}
@@ -1382,8 +1382,8 @@ class SelectList(Component):
         if self.key is not None:
             self._validate_keyed_items()
             items = []
-            for item, parent, group in self._outline():
-                fields = asdict(_replace(item, children=()))
+            for entry, parent, group in self._outline():
+                fields = asdict(_replace(entry, children=()))
                 del fields["children"]
                 items.append({**fields, "parent": parent, "group": group})
             return {
