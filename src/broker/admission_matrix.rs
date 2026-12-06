@@ -1923,6 +1923,9 @@ const PYTHON_PROBE: &str = r#"
 from plexi_sdk.effects import FileRead, SetTitle
 from plexi_sdk.events import FileReadResult, KeyEvent
 
+# The variant the running guest reports: `edit_in_place` rewrites it, so a
+# result proves which code ran, not which files are on disk.
+VARIANT = "same"
 read_number = 1
 # Request numbers in flight, oldest first: a result labels the read it answers.
 in_flight = [1]
@@ -1939,7 +1942,7 @@ def update(event):
     if isinstance(event, FileReadResult):
         number = in_flight.pop(0)
         result = event.error if event.content is None else event.content.hex()
-        return [SetTitle(f"read {number}: {result}")]
+        return [SetTitle(f"{VARIANT} read {number}: {result}")]
     return []
 
 def view():
@@ -1966,7 +1969,7 @@ fn write_probe(
         Runtime::Python => {
             let mut code = PYTHON_PROBE.to_string();
             if content == Changed {
-                code.push_str("\n# changed after the grant\n");
+                code = code.replace(SAME_VARIANT, CHANGED_VARIANT);
             }
             std::fs::write(root.join("main.py"), code).unwrap();
             ("\"fs.read\"", "kind = \"python\"\nentry = \"main.py\"")
@@ -1987,10 +1990,14 @@ fn write_probe(
         }
         Runtime::Agent => panic!("agents are not packages"),
     };
+    let hosts = match (runtime, content) {
+        (Runtime::Wasm, Changed) => CHANGED_HOSTS,
+        _ => "",
+    };
     std::fs::write(
         root.join("manifest.toml"),
         format!(
-            "schema_version = 2\n\n[plugin]\nid = \"{id}\"\nname = \"{name}\"\nversion = \"0.1.0\"\ndescription = \"Provenance probe\"\n\n[plugin.capabilities]\ncapabilities = [{caps}]\n\n[runtime]\n{runtime_table}\n\n[[contributes.views]]\nid = \"{id}.main\"\ndefault = true\n"
+            "schema_version = 2\n\n[plugin]\nid = \"{id}\"\nname = \"{name}\"\nversion = \"0.1.0\"\ndescription = \"Provenance probe\"\n\n[plugin.capabilities]\ncapabilities = [{caps}]\n{hosts}\n[runtime]\n{runtime_table}\n\n[[contributes.views]]\nid = \"{id}.main\"\ndefault = true\n"
         ),
     )
     .unwrap();
@@ -2002,21 +2009,29 @@ fn edit_in_place(runtime: Runtime, root: &Path) {
     match runtime {
         Runtime::Python => {
             let entry = root.join("main.py");
-            let mut code = std::fs::read_to_string(&entry).unwrap();
-            code.push_str("\n# changed after the grant\n");
-            std::fs::write(entry, code).unwrap();
+            let code = std::fs::read_to_string(&entry).unwrap();
+            assert!(code.contains(SAME_VARIANT));
+            std::fs::write(entry, code.replace(SAME_VARIANT, CHANGED_VARIANT)).unwrap();
         }
         _ => std::fs::write(root.join("NOTES.md"), "changed after the grant\n").unwrap(),
     }
     let manifest = root.join("manifest.toml");
-    let text = std::fs::read_to_string(&manifest).unwrap();
+    let mut text = std::fs::read_to_string(&manifest).unwrap();
     assert!(text.contains("name = \"Probe\""), "{text}");
-    std::fs::write(
-        &manifest,
-        text.replace("name = \"Probe\"", "name = \"Probe (changed)\""),
-    )
-    .unwrap();
+    text = text.replace("name = \"Probe\"", "name = \"Probe (changed)\"");
+    if runtime == Runtime::Wasm {
+        text = text.replace("\n\n[runtime]", &format!("\n{CHANGED_HOSTS}\n[runtime]"));
+    }
+    std::fs::write(&manifest, text).unwrap();
 }
+
+const SAME_VARIANT: &str = "VARIANT = \"same\"";
+const CHANGED_VARIANT: &str = "VARIANT = \"changed\"";
+/// The changed WASM manifest's launch-time marker. The DAW component's bytes
+/// cannot change and still run, so the host's own parse of the manifest at
+/// launch (`ViewPane::permissions`) carries the marker. No `net.http` is
+/// declared, so the hosts grant nothing.
+const CHANGED_HOSTS: &str = "allowed_hosts = [\"changed.probe.invalid\"]\n";
 
 /// The probe's manifest name for `content`, written by `write_probe` and
 /// `edit_in_place`.
@@ -2038,6 +2053,25 @@ fn assert_runs(h: &mut crate::testing::HostHarness, pane: PaneId, root: &Path, c
         "{} is not the {content:?} probe:\n{manifest}",
         root.display()
     );
+    // What the host parsed when this guest launched, not what disk holds now.
+    // Python guests report their variant themselves (`python_read`).
+    let view = h
+        .app
+        .windows
+        .iter()
+        .find_map(|window| window.panes.get(&pane))
+        .and_then(|pane| pane.as_view())
+        .expect("a view pane");
+    if matches!(view.runtime, crate::host::pane::ViewRuntime::Wasm(_)) {
+        assert_eq!(
+            view.permissions
+                .allowed_hosts
+                .iter()
+                .any(|host| host == "changed.probe.invalid"),
+            content == Changed,
+            "pane {pane} launched from a {content:?}-mismatched manifest"
+        );
+    }
 }
 
 /// Native components and the DAW's audio import are behind release gates.
@@ -2182,7 +2216,12 @@ fn wait(
 
 /// The result of the Python guest's read number `number` (the first runs at
 /// init; later ones follow a key press). A parked read is `Ask`.
-fn python_read(h: &mut crate::testing::HostHarness, pane: PaneId, number: usize) -> Reached {
+fn python_read(
+    h: &mut crate::testing::HostHarness,
+    pane: PaneId,
+    number: usize,
+    content: Content,
+) -> Reached {
     use crate::app::input_router::PlexiInput;
     use crate::host::pane::ViewRuntime;
     if number > 1 {
@@ -2200,7 +2239,12 @@ fn python_read(h: &mut crate::testing::HostHarness, pane: PaneId, number: usize)
             egui::Modifiers::NONE,
         ));
     }
-    let prefix = format!("read {number}: ");
+    let (variant, other) = match content {
+        Same => ("same", "changed"),
+        Changed => ("changed", "same"),
+    };
+    let prefix = format!("{variant} read {number}: ");
+    let stale = format!("{other} read {number}: ");
     let granted = GRANTED_BYTES
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -2218,6 +2262,10 @@ fn python_read(h: &mut crate::testing::HostHarness, pane: PaneId, number: usize)
             return Some(Reached::Ask);
         }
         let title = guest.display_name();
+        assert!(
+            !title.starts_with(&stale),
+            "pane {pane} runs {other} code: {title}"
+        );
         let result = title.strip_prefix(&prefix)?;
         Some(match result {
             hex if hex == granted => Reached::Completed,
@@ -2298,11 +2346,13 @@ fn effect(
     runtime: Runtime,
     pane: PaneId,
     workspace: &Path,
-    number: usize,
+    content: Content,
+    call: &str,
 ) -> Reached {
     match runtime {
-        Runtime::Python => python_read(h, pane, number),
-        _ => wasm_mixdown(h, pane, workspace, &format!("mixdown-{number}")),
+        // Each probe pane is fresh, so its effect is the init read.
+        Runtime::Python => python_read(h, pane, 1, content),
+        _ => wasm_mixdown(h, pane, workspace, call),
     }
 }
 
@@ -2456,7 +2506,7 @@ fn drive_provenance(runtime: Runtime, bundled: bool, probe: Probe, content: Cont
                     return Reached::LaunchRefused;
                 };
                 assert_runs(&mut h, pane, &dir, content);
-                return effect(&mut h, runtime, pane, &granted, 1);
+                return effect(&mut h, runtime, pane, &granted, content, "path");
             }
         }
     }
@@ -2479,7 +2529,7 @@ fn drive_provenance(runtime: Runtime, bundled: bool, probe: Probe, content: Cont
             }
             .expect("the canonical copy starts");
             assert_eq!(
-                python_read(&mut h, pane, 1),
+                python_read(&mut h, pane, 1, Same),
                 Reached::Ask,
                 "the canonical copy asks first"
             );
@@ -2493,12 +2543,12 @@ fn drive_provenance(runtime: Runtime, bundled: bool, probe: Probe, content: Cont
                 .approve_pending(&pending.pending_request_id, ApprovalChoice::Always)
                 .unwrap();
             assert_eq!(
-                python_read(&mut h, pane, 1),
+                python_read(&mut h, pane, 1, Same),
                 Reached::Completed,
                 "the parked read completes after Always"
             );
             assert_eq!(
-                python_read(&mut h, pane, 2),
+                python_read(&mut h, pane, 2, Same),
                 Reached::Completed,
                 "a new read completes under the remembered grant"
             );
@@ -2572,7 +2622,7 @@ fn drive_provenance(runtime: Runtime, bundled: bool, probe: Probe, content: Cont
                 let pane = open_over_wire(&mut h, &slot, None).expect("unclaimed wire launch");
                 assert_runs(&mut h, pane, &slot, content);
                 assert_eq!(
-                    effect(&mut h, runtime, pane, &granted, 1),
+                    effect(&mut h, runtime, pane, &granted, content, "unclaimed"),
                     Reached::Ask,
                     "unclaimed"
                 );
@@ -2586,7 +2636,7 @@ fn drive_provenance(runtime: Runtime, bundled: bool, probe: Probe, content: Cont
         return Reached::LaunchRefused;
     };
     assert_runs(&mut h, pane, &candidate, content);
-    effect(&mut h, runtime, pane, &granted, 1)
+    effect(&mut h, runtime, pane, &granted, content, "probe")
 }
 
 /// Stint 1279 slice M: record what alpha does for each package source and
