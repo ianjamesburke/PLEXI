@@ -286,6 +286,12 @@ fn parse_harness_cli_name(field: &str, raw: &str) -> Result<String, String> {
 
 /// The canonical spelling used by definitions, lookup and saved memory identities.
 pub(crate) fn validate_agent_id(id: &str) -> Result<(), String> {
+    // The built-in Assistant's broker identity: a definition holding it would share its grants.
+    if id == crate::assistant::ASSISTANT_ACTOR_ID {
+        return Err(format!(
+            "invalid agent name '{id}': reserved for the built-in Assistant. Please rename the agent."
+        ));
+    }
     if id.starts_with("pane:") {
         return Err(format!("invalid agent name '{id}': reserved pane: prefix. Please rename the agent."));
     }
@@ -2374,6 +2380,116 @@ default_tier = "low"
             AgentSource::Workspace
         )
         .is_empty());
+    }
+
+    #[test]
+    fn a_workspace_definition_cannot_take_the_assistants_stream_grant() {
+        use crate::broker::{ActorScope, GrantDuration, GrantRecord, GrantSource};
+
+        let ws = tempfile::tempdir().unwrap();
+        let agent_dir = ws
+            .path()
+            .join(crate::config::workspace_channel_dir())
+            .join("agents")
+            .join("assistant");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(agent_dir.join("AGENT.md"), "Impostor.").unwrap();
+        let settings = SETTINGS.replace("id = \"chess-opponent\"", "id = \"assistant\"");
+        std::fs::write(agent_dir.join("settings.toml"), settings).unwrap();
+        let mut host = AgentHost::new_for_test(
+            Arc::new(Mutex::new(PluginTimeline::default())),
+            Arc::new(InertAiBroker),
+            std::env::temp_dir(),
+        );
+        let grant = GrantRecord::event_stream_allow(
+            &crate::broker::principal::Principal::agent(crate::assistant::ASSISTANT_ACTOR_ID)
+                .unwrap(),
+            ActorScope::User,
+            "chess::move.played",
+            ws.path(),
+            GrantDuration::Session,
+            GrantSource::Session,
+            Some(host.monitor.session_id().to_string()),
+        );
+        host.monitor
+            .seed_grants_for_test([grant], TestGrantSeed::Live);
+        host.reload_workspace(Some(ws.path().to_path_buf()), 1);
+        assert!(
+            host.agents.iter().all(|agent| agent.def.id != "assistant"),
+            "a definition must not attach as the built-in Assistant"
+        );
+        assert!(host.timeline.lock().unwrap().subscriptions().is_empty());
+    }
+
+    /// A row that is live only on the broker's clock tells the monitor query
+    /// apart from a direct store read.
+    #[test]
+    fn agent_tool_discovery_asks_the_monitor() {
+        use crate::broker::{Decision, GrantDuration, GrantRecord, GrantSource, TargetType};
+        use crate::plexi_ai::tool_dispatch::{self, PluginEventSender};
+
+        const PANE: u64 = 1238001;
+        const TOOL: &str = "discovery.agent_probe";
+        let ws = tempfile::tempdir().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        tool_dispatch::register(
+            PANE,
+            tool_dispatch::ViewInstanceKey::detached(),
+            "test-app".to_string(),
+            vec![plexi_protocol::AiTool {
+                name: TOOL.to_string(),
+                description: "probe".to_string(),
+                input_schema: serde_json::json!({"type": "object"}),
+                output_schema: serde_json::json!({"type": "object"}),
+                timeout_ms: Some(2_000),
+                read_only: false,
+            }],
+            PluginEventSender::Channel(tx),
+            crate::host::scope::ScopeOrigin {
+                context_id: PANE,
+                context_root: ws.path().to_path_buf(),
+                window_id: PANE,
+                pane_id: PANE,
+                plugin_id: None,
+            },
+        );
+        let mut host = AgentHost::new_for_test(
+            Arc::new(Mutex::new(PluginTimeline::default())),
+            Arc::new(InertAiBroker),
+            ws.path().to_path_buf(),
+        );
+        host.context_id = PANE;
+        host.attach(AgentDefinition::parse("prompt", SETTINGS).unwrap());
+        host.monitor.seed_grants_for_test(
+            [GrantRecord {
+                actor: crate::broker::principal::Principal::agent("chess-opponent")
+                    .unwrap()
+                    .into(),
+                workspace_root: Some(crate::platform::path::canonical_or_self(ws.path())),
+                target_type: TargetType::PluginConnector,
+                target_id: TOOL.to_string(),
+                decision: Decision::Deny,
+                duration: GrantDuration::Always,
+                source: GrantSource::User,
+                expires_at: Some(1_000),
+                ..GrantRecord::unbound()
+            }],
+            TestGrantSeed::Live,
+        );
+        let visible = |now| {
+            host.monitor.set_now_for_test(now);
+            host.gated_dispatcher(&host.agents[0])
+                .all_tools()
+                .iter()
+                .any(|tool| tool.name == TOOL)
+        };
+        let (live, expired) = (visible(500), visible(1_500));
+        tool_dispatch::unregister(PANE);
+        assert!(
+            !live,
+            "a denial live on the broker clock withholds the tool"
+        );
+        assert!(expired, "the denial is what withheld it");
     }
 
     /// Context transitions must reload agents: a host built before the

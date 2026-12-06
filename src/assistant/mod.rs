@@ -104,7 +104,7 @@ use crate::app::assistant_host_tools::HOST_TOOL_NET_FETCH;
 
 /// Broker identity for the Assistant: actor id at the permission tiers,
 /// `agent:assistant` as the `ToolDispatcher` caller id (Phase C convention).
-const ASSISTANT_ACTOR_ID: &str = "assistant";
+pub(crate) const ASSISTANT_ACTOR_ID: &str = "assistant";
 
 /// The Assistant's own persona. It used to be the agent registry's built-in
 /// `default`; that name now resolves to the workspace's launchable Pi agent, so
@@ -7164,6 +7164,63 @@ enabled = ["allowed.tool"]
         assert!(result.error.unwrap_or_default().contains("exact name"));
         assert!(app.live_subs.is_empty());
         assert!(app.model.pending_permission.is_none());
+    }
+
+    /// Rows live only on the broker's clock tell the monitor query apart from
+    /// a direct store read.
+    #[test]
+    fn assistant_discovery_asks_the_monitor() {
+        let ws = tempfile::tempdir().unwrap();
+        let app = test_app(ws.path());
+        let (connector_actor, connector_scope) = app.connector_actor();
+        let workspace = crate::platform::path::canonical_or_self(&app.workspace_root);
+        let deny = |target_type, target: &str| GrantRecord {
+            actor: crate::broker::principal::Principal::agent(connector_actor.clone())
+                .unwrap()
+                .into(),
+            actor_scope: connector_scope,
+            workspace_root: Some(workspace.clone()),
+            target_type,
+            target_id: target.to_string(),
+            decision: Decision::Deny,
+            duration: GrantDuration::Always,
+            source: GrantSource::User,
+            expires_at: Some(1_000),
+            ..GrantRecord::unbound()
+        };
+        let mut stream = GrantRecord::event_stream_allow(
+            &crate::broker::principal::Principal::agent(ASSISTANT_ACTOR_ID).unwrap(),
+            ActorScope::User,
+            "chess::move.played",
+            &workspace,
+            GrantDuration::Always,
+            GrantSource::User,
+            None,
+        );
+        stream.expires_at = Some(1_000);
+        app.monitor.seed_grants_for_test(
+            [
+                deny(TargetType::PluginConnector, "app.probe.connector"),
+                deny(TargetType::HostTool, "probe.host"),
+                stream,
+            ],
+            TestGrantSeed::Live,
+        );
+        app.monitor.set_now_for_test(500);
+        let tool = |name: &str| AiTool {
+            name: name.to_string(),
+            description: "probe".to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+            output_schema: serde_json::json!({"type": "object"}),
+            timeout_ms: None,
+            read_only: false,
+        };
+        assert_eq!(app.tool_decision(&tool("probe.connector")), Decision::Deny);
+        assert_eq!(app.host_tool_decision(&tool("probe.host")), Decision::Deny);
+        assert_eq!(
+            app.event_stream_decision("chess", "move.played"),
+            Decision::Allow
+        );
     }
 
     fn record_stream_allow(app: &AssistantView, target: &str) {
