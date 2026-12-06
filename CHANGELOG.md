@@ -1,6 +1,17 @@
 # Changelog
 
 Newest releases appear first.
+## [0.6.12] — 2026-12-06
+
+### Changes
+- feat(pi): load bundled pi-plexi into Plexi-launched Pi (#3528)
+- fix(permissions): key the list view's Reload so the poll cannot stale its ref (#3535)
+- Plain open in a pane routes to plexi open (#3531)
+- feat(broker): read-only permission monitor queries (#3532)
+- security(plugins): record versioned package image receipts (1279 A1) (#3529)
+- fix(host): refuse guest file access to .git and Plexi folders, and writes through dangling links (#3533)
+- plexi open falls back to the macOS default app; launch types refused (#3526)
+- fix(sdk): make the SDK type check pass (#3527)
 ## [0.6.11] — 2026-12-05
 
 ### Changes
