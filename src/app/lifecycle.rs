@@ -4137,7 +4137,7 @@ impl PlexiApp {
                     .and_then(|caller| self.assistant_socket_pane(caller))
                     .is_some();
                 if assistant && !location.zip(click_abs).is_some_and(|(target, pos)| {
-                    self.assistant_click_is_within_pane(*pane_id, target, pos)
+                    self.assistant_pointer_is_within_pane(*pane_id, target, &[pos])
                 }) {
                     if let Some(path) = response_file {
                         write_json_response(path, serde_json::json!({
@@ -4353,6 +4353,10 @@ impl PlexiApp {
                     "pane_ipc: kind=drag_pane pane_id={pane_id} from={from:?} from_node={from_node:?} \
                      to={to:?} to_node={to_node:?} steps={steps:?} button={button:?}"
                 );
+                let assistant = origin
+                    .socket_caller()
+                    .and_then(|caller| self.assistant_socket_pane(caller))
+                    .is_some();
                 let result: Result<serde_json::Value, String> = (|| {
                     let Some((win_idx, tile_id)) = self.find_pane_in_any_window(*pane_id) else {
                         return Err(format!("pane {pane_id} not found"));
@@ -4423,6 +4427,25 @@ impl PlexiApp {
                     };
                     let from_abs = resolve(from, from_node, "from")?;
                     let to_abs = resolve(to, to_node, "to")?;
+                    if assistant && is_builtin {
+                        let error = if self.assistant_pointer_is_within_pane(
+                            *pane_id,
+                            (win_idx, tile_id),
+                            &[from_abs, to_abs],
+                        ) {
+                            // The builtin path replays raw input across several
+                            // frames, where the pane's geometry can change.
+                            "The Assistant cannot drag in builtin panes."
+                        } else {
+                            "Drag endpoints must be inside the visible target pane."
+                        };
+                        log::info!("assistant_socket: refused drag pane={pane_id}: {error}");
+                        return Ok(serde_json::json!({
+                            "ok": false,
+                            "error_code": "permission_denied",
+                            "error": error,
+                        }));
+                    }
                     let steps = steps.unwrap_or(8).clamp(1, 256);
                     let button_str = match button.as_deref() {
                         Some("right") => "right",

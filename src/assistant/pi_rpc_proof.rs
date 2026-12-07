@@ -334,6 +334,107 @@ fn assistant_pi_fix_click_checks_target_and_refuses_outside_coordinates() {
 }
 
 #[test]
+fn assistant_pi_drag_checks_both_builtin_endpoints_and_refuses_window_pointer_input() {
+    use crate::broker::caller::PeerWitness;
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, pane, _, pid| {
+        let foreign = harness.add_test_pane();
+        let peer = PeerWitness::for_live_pids(&[pid]);
+        let drag = |harness: &mut crate::testing::HostHarness, pane_id, from_x, to_x| {
+            send(
+                harness,
+                json!({"type":"drag_pane", "pane_id":pane_id,
+                    "from":[from_x,15.0], "to":[to_x,30.0]}),
+                Some(peer.clone()),
+            )
+        };
+        let refused = drag(harness, foreign, -100.0, 30.0);
+        assert_eq!(refused["error_code"], "approval_required", "{refused}");
+
+        harness.run_frames(2);
+        for (from, to) in [(-100.0, 30.0), (15.0, -100.0)] {
+            let outside = drag(harness, pane, from, to);
+            assert!(
+                harness.app.pending_pane_pointer_frames.is_empty(),
+                "{outside}"
+            );
+            assert_eq!(outside["error_code"], "permission_denied", "{outside}");
+            assert_eq!(
+                outside["error"],
+                "Drag endpoints must be inside the visible target pane."
+            );
+        }
+        let inside = drag(harness, pane, 15.0, 30.0);
+        assert!(
+            harness.app.pending_pane_pointer_frames.is_empty(),
+            "{inside}"
+        );
+        assert_eq!(inside["error_code"], "permission_denied", "{inside}");
+        assert_eq!(
+            inside["error"],
+            "The Assistant cannot drag in builtin panes."
+        );
+    });
+}
+
+#[test]
+fn assistant_pi_drag_requires_a_revocable_cross_context_grant_for_canvas() {
+    use crate::broker::caller::PeerWitness;
+    use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+    use crate::broker::pane_authority::GrantSource;
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, _, root, pid| {
+        let foreign_root = root.parent().unwrap().join("drag-workspace");
+        std::fs::create_dir(&foreign_root).unwrap();
+        harness
+            .app
+            .new_context_at_path(foreign_root, GrantSource::DesktopInput);
+        let foreign_context = harness.app.router.active().context_id;
+        let foreign = harness.launch_dev_view("canvas-click-probe");
+        let peer = PeerWitness::for_live_pids(&[pid]);
+        let drag = |harness: &mut crate::testing::HostHarness| {
+            send(
+                harness,
+                json!({"type":"drag_pane", "pane_id":foreign,
+                    "from":[15.0,15.0], "to":[30.0,30.0]}),
+                Some(peer.clone()),
+            )
+        };
+        for _ in 0..2 {
+            let refused = drag(harness);
+            assert_eq!(refused["error_code"], "approval_required", "{refused}");
+            assert!(!harness.app.pending_pane_drags.contains_key(&foreign));
+        }
+        let monitor = PermissionMonitor::for_profile(harness.profile_dir()).unwrap();
+        let pending = monitor.host_records().pending();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        monitor
+            .approve_pending(&pending[0].pending_request_id, ApprovalChoice::Session)
+            .unwrap();
+        let allowed = drag(harness);
+        assert_eq!(allowed["ok"], true, "{allowed}");
+        assert!(harness.app.pending_pane_drags.remove(&foreign).is_some());
+        assert!(harness.app.pending_pane_pointer_frames.is_empty());
+
+        let audit = monitor.host_records().audit();
+        let resource = format!("context:{foreign_context}/pane:{foreign}");
+        let grant = audit
+            .iter()
+            .find(|row| row.kind == "grant" && row.resource_id == resource)
+            .unwrap();
+        assert!(monitor.revoke_grant_id(&grant.grant_id).unwrap());
+        let revoked = drag(harness);
+        assert_eq!(revoked["error_code"], "approval_required", "{revoked}");
+        assert!(!harness.app.pending_pane_drags.contains_key(&foreign));
+        assert!(monitor.host_records().audit().iter().any(|row| {
+            row.kind == "revoke" && row.grant_id == grant.grant_id
+        }));
+    });
+}
+
+#[test]
 fn assistant_pi_fix_one_grant_reads_terminal_state_and_capture() {
     use crate::broker::caller::PeerWitness;
     use crate::broker::gate::{ApprovalChoice, PermissionMonitor};

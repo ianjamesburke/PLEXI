@@ -248,11 +248,11 @@ impl PlexiApp {
             .ok_or_else(|| denied("The command's context is unavailable."))
     }
 
-    pub(super) fn assistant_click_is_within_pane(
+    pub(super) fn assistant_pointer_is_within_pane(
         &self,
         pane_id: u64,
         (window_index, tile): (usize, egui_tiles::TileId),
-        pos: egui::Pos2,
+        positions: &[egui::Pos2],
     ) -> bool {
         let window = &self.windows[window_index];
         let builtin = window
@@ -277,7 +277,9 @@ impl PlexiApp {
                 .filter(|pane| pane.is_visible)
                 .is_some_and(|pane| {
                     let rect = pane.hit_rect;
-                    rect.contains(pos) && pos.x < rect.max.x && pos.y < rect.max.y
+                    positions.iter().all(|&pos| {
+                        rect.contains(pos) && pos.x < rect.max.x && pos.y < rect.max.y
+                    })
                 })
     }
 }
