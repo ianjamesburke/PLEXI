@@ -33,8 +33,6 @@ const SEAL_MARKER_PREFIX: &str = "plexi:host:permission-seal:";
 const GENESIS: &str = "genesis";
 const AUDIT_DOMAIN: &str = "permission-audit.jsonl";
 const SEAL_STATE_DOMAIN: &str = "seal-state.json";
-/// Set on every audit row by a host that keeps the approved-folder list.
-const KEEPS_SECRET_FOLDERS: &str = "keeps_secret_folders";
 const UNAUTHENTICATED_AUDIT: &str = "audit log has no authenticated tip";
 
 const SEAL_STATE_SCHEMA: u32 = 1;
@@ -146,12 +144,12 @@ fn profile_dir_for_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Read a sealed TOML file. Does not move it; the caller quarantines.
-fn read_sealed(host: &HostProcess, path: &Path) -> SealStatus {
+/// Check a sealed TOML file without moving it. `None` defers the read to restart.
+fn read_sealed(host: &HostProcess, path: &Path) -> Option<SealStatus> {
     let dir = profile_dir_for_path(path);
     match record::Kind::from_path(path) {
         Some(kind) => record::read(host, &dir, path, kind),
-        None => SealStatus::Rejected("unknown permission authority file".into()),
+        None => Some(SealStatus::Rejected("unknown permission authority file".into())),
     }
 }
 
@@ -216,7 +214,7 @@ pub fn load_toml<T: DeserializeOwned + Default>(host: &HostProcess, path: &Path)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    match read_sealed(host, path) {
+    match read_sealed(host, path).unwrap_or(SealStatus::Absent) {
         SealStatus::Absent => LoadedToml {
             data: T::default(),
             fault: None,
@@ -440,17 +438,7 @@ pub fn append_audit(
     };
     let key = key_bytes(host, &dir).map_err(SealError::Io)?;
     let (seq, prev) = next_link(&verified, anchor.as_deref());
-    let mut fact =
-        serde_json::to_value(fact).map_err(|error| SealError::Io(error.to_string()))?;
-    #[cfg(test)]
-    let older_host = OLDER_HOST.with(std::cell::Cell::get);
-    #[cfg(not(test))]
-    let older_host = false;
-    if let Some(fields) = fact.as_object_mut().filter(|_| !older_host) {
-        fields.insert(KEEPS_SECRET_FOLDERS.into(), true.into());
-    }
-    let fact_json =
-        serde_json::to_string(&fact).map_err(|error| SealError::Io(error.to_string()))?;
+    let fact_json = serde_json::to_string(fact).map_err(|error| SealError::Io(error.to_string()))?;
     let mac = file_mac(key.as_slice(), AUDIT_DOMAIN, &payload(seq, &prev, &fact_json));
     let line = serde_json::to_string(&AuditEnvelope {
         seq,
@@ -474,34 +462,6 @@ pub fn append_audit(
         .map_err(|error| SealError::Io(error.to_string()))?;
     let tip = format!("{seq}:{}", sha256_hex(line.as_bytes()));
     store_tip(host, path, &tip).map_err(SealError::Io)
-}
-
-#[cfg(test)]
-thread_local! {
-    static OLDER_HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Run `body` as a host from before the approved-folder list.
-#[cfg(test)]
-pub(crate) fn as_older_host<T>(body: impl FnOnce() -> T) -> T {
-    OLDER_HOST.with(|older| older.set(true));
-    let out = body();
-    OLDER_HOST.with(|older| older.set(false));
-    out
-}
-
-/// Whether a verified audit has rows and none was written by a host that keeps
-/// the approved-folder list. Such a host marks every row, resets included, so
-/// this holds only for an upgrade, and only until the first new row.
-pub(super) fn predates_secret_folders(verified: &str) -> bool {
-    let lines = content_lines(verified);
-    !lines.is_empty()
-        && lines.iter().rev().all(|line| {
-            serde_json::from_str::<AuditEnvelope>(line)
-                .ok()
-                .and_then(|row| serde_json::from_str::<serde_json::Value>(&row.fact).ok())
-                .is_some_and(|fact| fact.get(KEEPS_SECRET_FOLDERS).is_none())
-        })
 }
 
 /// Walk the chain and compare the authenticated tip. Does not move the file.
@@ -1389,6 +1349,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn slice5_workspace_restore_does_not_seed_folder_from_old_audit() {
+        let profile = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let channel = root.join(crate::config::workspace_channel_dir());
+        std::fs::create_dir(&channel).unwrap();
+        std::fs::write(channel.join("workspace.toml"), "id = 'old-workspace'\n").unwrap();
+
+        // A valid historical audit row predating folder approvals.
+        let dir = profile.path();
+        let audit = dir.join(AUDIT_DOMAIN);
+        let fact = r#"{"kind":"deny","actor":"host","decision":"deny"}"#;
+        let key = key_bytes(TEST_HOST, dir).unwrap();
+        let mac = file_mac(&key, AUDIT_DOMAIN, &payload(1, GENESIS, fact));
+        let row = serde_json::to_string(&AuditEnvelope {
+            seq: 1,
+            prev: GENESIS.into(),
+            fact: fact.into(),
+            mac,
+        })
+        .unwrap();
+        std::fs::write(&audit, format!("{row}\n")).unwrap();
+        store_tip(TEST_HOST, &audit, &format!("1:{}", sha256_hex(row.as_bytes()))).unwrap();
+        verify_audit(TEST_HOST, &audit).unwrap();
+
+        let layout = crate::workspace::WorkspaceFile {
+            version: 3,
+            active_context: 0,
+            sidebar_visible: false,
+            next_pane_id: 1,
+            contexts: vec![crate::host::context::Context {
+                name: crate::host::context::ContextName::custom("Old workspace"),
+                root: root.clone(),
+                description: None,
+                context_id: 1,
+                parent_id: None,
+                depth: 0,
+                parked: false,
+            }],
+            windows: Vec::new(),
+            strips: Default::default(),
+            conjoined_contexts: Default::default(),
+            context_active_window: Default::default(),
+        };
+        let config = crate::config::PlexiConfig::default();
+        let wake: std::sync::Arc<dyn crate::app::ui_mailbox::UiWake> = std::sync::Arc::new(
+            crate::app::ui_mailbox::EguiWake::new(egui::Context::default()),
+        );
+        let (mut hot_reload, _) = crate::host::hot_reload::HotReloadWatcher::new(wake.clone());
+        let (mut state_watch, _) = crate::host::state_watch::StateWatcher::new(wake);
+        crate::app::restore_workspace(
+            layout,
+            &config,
+            crate::app::WorkspaceRestoreCollaborators {
+                profile_dir: dir,
+                colors: &crate::ui::theme::colors_from_config(&config),
+                hot_reload: &mut hot_reload,
+                state_watch: &mut state_watch,
+                terminal_spawner: None,
+            },
+        );
+
+        let monitor = crate::broker::gate::PermissionMonitor::for_profile(dir).unwrap();
+        assert_eq!(
+            monitor.secret_folder_decision(&root, "old-workspace"),
+            crate::broker::Decision::Ask
+        );
+    }
+
+    #[test]
     fn uninstall_credentials_preserves_other_profiles_and_shared_mac() {
         let _lock = crate::broker::host_key::ExclusiveHostKey::acquire();
         let root = tempfile::tempdir().unwrap();
@@ -1715,10 +1745,7 @@ mod tests {
 
         let key_b_after = existing_mac_key(TEST_HOST, &profile_b).unwrap().unwrap();
         assert_eq!(key_b_before.as_slice(), key_b_after.as_slice());
-        assert!(matches!(
-            read_sealed(TEST_HOST, &profile_b.join("grants.toml")),
-            SealStatus::Trusted { .. }
-        ));
+        assert!(load_toml::<toml::Table>(TEST_HOST, &profile_b.join("grants.toml")).trusted);
         assert!(verify_audit(TEST_HOST, &profile_b.join("permission-audit.jsonl")).is_ok());
     }
 

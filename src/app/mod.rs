@@ -1923,10 +1923,6 @@ impl PlexiApp {
             .err()
             .filter(|error| error.save_block().is_some())
             .cloned();
-        // With no layout there is nothing to keep, and the seed is spent.
-        if loaded.is_err() && workspace_load_failure.is_none() {
-            seed_secret_folders(&profile_dir, &[]);
-        }
         if let Ok(ws) = loaded {
             if let Some(restored) = restore_workspace(
                 ws,
@@ -6094,28 +6090,6 @@ pub(crate) struct RestoredWorkspace {
     pub next_window_id: u64,
 }
 
-/// Hand the saved layout's workspaces to the one-time approved-folder seed.
-fn seed_secret_folders(profile_dir: &std::path::Path, contexts: &[crate::host::context::Context]) {
-    let monitor = match crate::broker::gate::PermissionMonitor::for_profile(profile_dir) {
-        Ok(monitor) => monitor,
-        Err(error) => {
-            log::error!("secret_folder: seed skipped: {error}");
-            return;
-        }
-    };
-    let folders: std::collections::BTreeSet<_> = contexts
-        .iter()
-        .filter(|context| registry::is_workspace_root_candidate(&context.root))
-        .filter_map(|context| {
-            let folder = std::fs::canonicalize(&context.root).ok()?;
-            let config = crate::workspace::secrets::WorkspaceConfig::load(&folder).ok()??;
-            (!crate::workspace::secrets::workspace_id_is_reserved(&config.id))
-                .then_some((folder, config.id))
-        })
-        .collect();
-    monitor.seed_secret_folders(&folders.into_iter().collect::<Vec<_>>());
-}
-
 /// Reconstruct windows, contexts, heartbeats, and focus state from a loaded
 /// [`WorkspaceFile`]. Returns `None` when the workspace has no contexts or
 /// no windows survive pane restoration.
@@ -6124,8 +6098,6 @@ pub(crate) fn restore_workspace(
     config: &config::PlexiConfig,
     collaborators: WorkspaceRestoreCollaborators<'_>,
 ) -> Option<RestoredWorkspace> {
-    // Before any pane is built, so a terminal open today keeps its names.
-    seed_secret_folders(collaborators.profile_dir, &ws.contexts);
     if ws.contexts.is_empty() {
         return None;
     }

@@ -908,9 +908,6 @@ pub struct PermissionMonitor {
     /// False after an integrity fault or with the seal key unreadable; every
     /// retirement path, the sweep included, checks it (stint 1383).
     retire_trusted: std::sync::atomic::AtomicBool,
-    /// The verified audit predates the approved-folder list, so this start may
-    /// seed it once (`secret_folder`).
-    pub(super) seed_folders_due: AtomicBool,
     /// Folder and workspace id pairs the person denied since the host started.
     pub(super) refused_folders: Mutex<std::collections::HashSet<(PathBuf, String)>>,
     /// Painted permission-sheet buttons, so a real pointer click can find
@@ -1292,10 +1289,6 @@ impl PermissionMonitor {
             Some(*host),
         );
         if let Ok(history) = history {
-            monitor.seed_folders_due.store(
-                faults.is_empty() && super::seal::predates_secret_folders(&history),
-                Ordering::SeqCst,
-            );
             monitor.restore_audit_window(&history);
         }
         // Restore before filing new seal faults or clearing an untrusted seal
@@ -1523,7 +1516,6 @@ impl PermissionMonitor {
             retire_trigger: Mutex::new(""),
             retire_failed: Mutex::new(std::collections::BTreeSet::new()),
             retire_trusted: std::sync::atomic::AtomicBool::new(true),
-            seed_folders_due: AtomicBool::new(false),
             refused_folders: Default::default(),
             sheet_buttons: Mutex::new(Vec::new()),
             sheet_open_epoch: AtomicU64::new(0),
@@ -5684,45 +5676,58 @@ impl PermissionMonitor {
     /// the error says it may come back; a block whose removal cannot be saved
     /// stands. An id shared by both gets both (stint 1716).
     fn revoke_locked(&self, grant_id: &str) -> Result<bool, String> {
-        if !self.holds_or_owes(|row| row.grant_id == grant_id) {
+        let store = self.store();
+        let actor = store
+            .records()
+            .iter()
+            .find(|row| row.grant_id == grant_id)
+            .map(GrantRecord::owner);
+        if actor.is_none() && !store.unsaved {
             return Ok(false);
         }
-        let (actor, saved) = self.commit_grants("revoke_grant_id", Persist::Always, |rows| {
+        let mut fact = actor.map(|actor| AuditFact {
+            kind: "revoke".to_string(),
+            actor,
+            call_id: String::new(),
+            grant_id: grant_id.to_string(),
+            resource_id: String::new(),
+            args_fingerprint: String::new(),
+            operation_id: String::new(),
+            decision: "revoked".to_string(),
+            revision_before: String::new(),
+            revision_after: String::new(),
+        });
+        // Write the decision first so the authority commit can pin its audit
+        // row, as it does for an approval. Report the outcome if saving fails.
+        if let Some(fact) = &fact {
+            self.audit_locked(fact).map_err(|error| {
+                format!("Could not record the revoke of {grant_id} ({error}). The grant still stands.")
+            })?;
+        }
+        let ((), saved) = self.commit_held(store, "revoke_grant_id", Persist::Always, |rows| {
             let removed: Vec<_> = rows.extract_if(.., |row| row.grant_id == grant_id).collect();
             for block in removed.iter().filter_map(super::secret_folder::removed_block) {
                 insert_row(rows, block);
             }
-            removed.first().map(GrantRecord::owner)
         });
-        let found = actor.is_some();
-        // One fact for what went and one for what still stands.
-        let (went, stands) = match &saved {
-            Ok(()) => (Some("revoked"), None),
-            Err(unsaved) => (
-                (unsaved.removed > 0).then_some(if unsaved.owed {
-                    "revoked_not_saved"
-                } else {
-                    "revoked"
-                }),
-                unsaved.withheld.then_some("not_revoked"),
-            ),
-        };
-        if let Some(actor) = actor {
+        let found = fact.is_some();
+        if let (Some(fact), Err(unsaved)) = (&mut fact, &saved) {
+            // One fact for what went and one for what still stands.
+            let went = (unsaved.removed > 0).then_some(if unsaved.owed {
+                "revoked_not_saved"
+            } else {
+                "revoked"
+            });
+            let stands = unsaved.withheld.then_some("not_revoked");
             for decision in [went, stands].into_iter().flatten() {
-                let _ = self.audit_locked(&AuditFact {
-                    kind: "revoke".to_string(),
-                    actor: actor.clone(),
-                    call_id: String::new(),
-                    grant_id: grant_id.to_string(),
-                    resource_id: String::new(),
-                    args_fingerprint: String::new(),
-                    operation_id: String::new(),
-                    decision: decision.to_string(),
-                    revision_before: String::new(),
-                    revision_after: String::new(),
-                });
+                fact.decision = decision.to_string();
+                if let Err(error) = self.audit_locked(fact) {
+                    log::warn!("permission_monitor: could not audit {decision} for {grant_id} ({error})");
+                }
                 log::info!("permission_monitor: {decision} {grant_id}");
             }
+        } else if found {
+            log::info!("permission_monitor: revoked {grant_id}");
         }
         saved.map(|()| found).map_err(|unsaved| {
             let message = unsaved.revoke_message(grant_id);

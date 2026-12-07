@@ -3321,52 +3321,6 @@ mod tests {
         assert!(folder_asks(&h).is_empty(), "a denied folder is not asked again");
     }
 
-    /// A workspace with saved secrets, open when this host first starts, keeps
-    /// resolving them: restored and new terminals alike, with no click.
-    #[test]
-    fn launch_plan_terminal_secrets_survive_the_upgrade_for_open_folders() {
-        let profile = tempfile::tempdir().unwrap();
-        let parent = tempfile::tempdir().unwrap();
-        let open = parent.path().join(format!("open-{}", uuid::Uuid::new_v4()));
-        let closed = parent.path().join(format!("closed-{}", uuid::Uuid::new_v4()));
-        let (secret, other) = ("PLEXI_TEST_UPGRADE_SECRET_1878", "PLEXI_TEST_CLOSED_SECRET_1878");
-        let pane = crate::broker::seal::as_older_host(|| {
-            let mut h = HostHarness::from_profile_dir(profile.path());
-            terminal_secret_workspace(&open, secret);
-            terminal_secret_workspace(&closed, other);
-            let pane = h.add_focused_terminal();
-            h.app.set_context_root(open.clone(), None);
-            assert!(h.app.save_workspace_now());
-            pane
-        });
-        // An older host kept no list.
-        let monitor = crate::broker::gate::PermissionMonitor::for_profile(profile.path()).unwrap();
-        let rows: Vec<_> = monitor
-            .grant_store()
-            .records()
-            .iter()
-            .map(|row| row.grant_id.clone())
-            .collect();
-        crate::broker::seal::as_older_host(|| {
-            for row in rows {
-                monitor.revoke_grant_id(&row).unwrap();
-            }
-        });
-        crate::broker::integrity::mark_clean_shutdown(profile.path());
-        crate::broker::gate::PermissionMonitor::reload_for_test(profile.path());
-
-        let (mut restored, seen) = restored_names(profile.path(), [secret, other]);
-        assert_eq!(seen.get(&pane), Some(&(true, false)));
-        let launch = spec(&restored, "split_h", None, None);
-        assert!(launch_observed(&mut restored, &launch).env.contains_key(secret));
-        assert!(folder_asks(&restored).is_empty(), "no click for an open folder");
-
-        restored.app.set_context_root(closed, None);
-        let launch = spec(&restored, "split_h", None, None);
-        assert!(!launch_observed(&mut restored, &launch).env.contains_key(other));
-        assert_eq!(folder_asks(&restored).len(), 1, "a closed folder is one click");
-    }
-
     /// Restore `profile` and report, per pane, which of the two names its
     /// backend environment holds.
     fn restored_names(
