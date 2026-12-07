@@ -233,17 +233,19 @@ impl PlexiApp {
         use crate::platform::path::canonical_or_self;
 
         let cwd = canonical_or_self(cwd);
-        if workspace_root.is_some_and(|root| canonical_or_self(root) != cwd) {
+        let root = workspace_root.map(canonical_or_self);
+        let workspace = root.as_deref().unwrap_or(&cwd);
+        if !cwd.starts_with(workspace) {
             return Err(denied(
-                "The command's workspace and working directory must match.",
+                "The command's working directory must be inside its workspace.",
             ));
         }
-        if self.context_authority_root(origin).as_ref() == Some(&cwd) {
+        if self.context_authority_root(origin).as_deref() == Some(workspace) {
             return Ok(origin);
         }
         self.router
             .iter()
-            .find(|context| Self::authority_root_for(&context.root) == cwd)
+            .find(|context| Self::authority_root_for(&context.root) == workspace)
             .map(|context| context.context_id)
             .ok_or_else(|| denied("The command's context is unavailable."))
     }

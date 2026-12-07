@@ -4182,6 +4182,16 @@ impl PlexiApp {
                                 "pane {pane_id}: click injection is only supported for view panes"
                             ));
                         };
+                        if assistant && is_builtin {
+                            // The builtin path queues window-wide pointer events.
+                            let error = "The Assistant cannot click in builtin panes.";
+                            log::info!("assistant_socket: refused click pane={pane_id}: {error}");
+                            return Ok(serde_json::json!({
+                                "ok": false,
+                                "error_code": "permission_denied",
+                                "error": error,
+                            }));
+                        }
                         if !self.pane_navigate(*pane_id) {
                             return Err(format!("pane {pane_id} could not be focused"));
                         }

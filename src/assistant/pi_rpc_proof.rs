@@ -287,18 +287,13 @@ fn assistant_pi_fix_permission_list_only_reports_local_panes() {
 }
 
 #[test]
-fn assistant_pi_fix_click_checks_target_and_refuses_outside_coordinates() {
+fn assistant_pi_click_refuses_builtin_and_requires_cross_context_grant_for_canvas() {
     use crate::broker::caller::PeerWitness;
     use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+    use crate::broker::pane_authority::GrantSource;
     use crate::testing::socket_policy_tests::send;
 
-    with_assistant_pi_fixture(|harness, pane, _, pid| {
-        let foreign = *harness.app.windows[0]
-            .panes
-            .iter()
-            .find(|(_, pane)| pane.as_view().is_some())
-            .unwrap()
-            .0;
+    with_assistant_pi_fixture(|harness, pane, root, pid| {
         let peer = PeerWitness::for_live_pids(&[pid]);
         let click = |harness: &mut crate::testing::HostHarness, pane_id, x| {
             send(
@@ -307,14 +302,28 @@ fn assistant_pi_fix_click_checks_target_and_refuses_outside_coordinates() {
                 Some(peer.clone()),
             )
         };
-        assert_eq!(
-            click(harness, foreign, 15.0)["error_code"],
-            "approval_required"
-        );
         harness.run_frames(2);
         let outside = click(harness, pane, -100.0);
         assert_eq!(outside["error_code"], "permission_denied", "{outside}");
         assert!(!harness.app.pending_pane_inputs.contains_key(&pane));
+
+        let inside = click(harness, pane, 15.0);
+        assert_eq!(inside["error_code"], "permission_denied", "{inside}");
+        assert_eq!(
+            inside["error"],
+            "The Assistant cannot click in builtin panes."
+        );
+        assert!(!harness.app.pending_pane_inputs.contains_key(&pane));
+
+        let foreign_root = root.parent().unwrap().join("click-workspace");
+        std::fs::create_dir(&foreign_root).unwrap();
+        harness
+            .app
+            .new_context_at_path(foreign_root, GrantSource::DesktopInput);
+        let foreign = harness.launch_dev_view("canvas-click-probe");
+        harness.run_frames(2);
+        let refused = click(harness, foreign, 15.0);
+        assert_eq!(refused["error_code"], "approval_required", "{refused}");
 
         let monitor = PermissionMonitor::for_profile(harness.profile_dir()).unwrap();
         let pending = monitor.host_records().pending();
@@ -322,8 +331,6 @@ fn assistant_pi_fix_click_checks_target_and_refuses_outside_coordinates() {
         monitor
             .approve_pending(&pending[0].pending_request_id, ApprovalChoice::Once)
             .unwrap();
-        assert!(harness.app.pane_navigate(foreign));
-        harness.run_frames(2);
         let allowed = click(harness, foreign, 15.0);
         assert_eq!(allowed["ok"], true, "{allowed}");
         assert_eq!(
@@ -489,15 +496,23 @@ fn assistant_pi_fix_local_run_secrets_reaches_secret_broker() {
             )
         };
         // A missing command exercises broker discovery and exits before any store access.
-        let reply = run(harness, &root);
-        assert_eq!(reply["status"], "error", "{reply}");
-        assert!(
-            reply["error"]
-                .as_str()
-                .unwrap()
-                .contains("has no secret-bearing definition"),
-            "{reply}"
+        let subdirectory = root.join("app");
+        std::fs::create_dir(&subdirectory).unwrap();
+        assert_eq!(
+            crate::cli::resolve_commands_workspace_root(&subdirectory).as_deref(),
+            Some(root.as_path())
         );
+        for cwd in [&root, &subdirectory] {
+            let reply = run(harness, cwd);
+            assert_eq!(reply["status"], "error", "{reply}");
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("has no secret-bearing definition"),
+                "{reply}"
+            );
+        }
 
         let foreign = root.parent().unwrap().join("secret-workspace");
         std::fs::create_dir(&foreign).unwrap();
