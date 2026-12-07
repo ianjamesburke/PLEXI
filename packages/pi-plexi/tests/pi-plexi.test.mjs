@@ -78,14 +78,14 @@ test("pane Pi redirects OpenRouter without its provider key", () => {
 });
 
 const piTestCli = process.env.PLEXI_PI_TEST_CLI;
-test("Pi 1.7 streams the configured FAST model with a clean child environment and agent dir", {
+test("Pi 1.7 streams an Anthropic FAST model through chat completions with a clean child environment and agent dir", {
   skip: !piTestCli,
 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "pi-plexi-proxy-"));
   const home = join(root, "home"), agentDir = join(root, "agent");
   const fakeProviderKey = "fixture-provider-key-2107";
   const paneCredential = "fake-pane-credential";
-  const fastModel = "openai/gpt-4o-mini";
+  const fastModel = "anthropic/claude-sonnet-4.6";
   let observed;
   const proxy = createServer(async (request, response) => {
     const chunks = [];
@@ -114,7 +114,7 @@ test("Pi 1.7 streams the configured FAST model with a clean child environment an
     };
     assert.ok(!Object.values(env).includes(fakeProviderKey));
     const extension = fileURLToPath(new URL("../extensions/index.ts", import.meta.url));
-    const child = spawn(process.execPath, [piTestCli, "--agent-dir", agentDir, "--no-extensions", "--no-mcp", "-e", extension, "--model", "plexi/fast", "-p", "hello"], {
+    const child = spawn(process.execPath, [piTestCli, "--offline", "--agent-dir", agentDir, "--no-extensions", "--no-mcp", "-e", extension, "--model", "plexi/fast", "-p", "hello"], {
       cwd: root, env, stdio: ["ignore", "pipe", "pipe"], timeout: 15_000,
     });
     let output = "";

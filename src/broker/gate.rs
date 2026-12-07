@@ -971,6 +971,13 @@ pub enum IdentityError {
     StaleCredential,
 }
 
+pub(crate) const ASSISTANT_AI_LEDGER_ID: &str = "assistant";
+
+pub(crate) enum PiProxyAuthError {
+    Unauthorized,
+    Forbidden { pane_id: u64 },
+}
+
 #[derive(Debug, Clone)]
 pub struct VerifiedCaller {
     pub principal: super::principal::Principal,
@@ -6708,7 +6715,8 @@ impl PermissionMonitor {
         self.issue_pane_credential_for(binding, "pi")
     }
 
-    /// Host-owned RPC launches can retain their existing AI ledger identity.
+    /// The host stamps the AI identity at issue. Only the native Assistant's
+    /// RPC launcher may issue a credential with the `assistant` identity.
     pub(crate) fn issue_pane_credential_for(
         &self,
         binding: &std::sync::Arc<super::pane_authority::LivePaneAuthority>,
@@ -6721,25 +6729,28 @@ impl PermissionMonitor {
         )
     }
 
-    /// The AI loopback transport accepts a bearer for one live pane. Its
-    /// caller can use the broker's fixed provider route and spend caps. Socket
-    /// tool calls still require their separate kernel-classified caller.
+    /// Resolve the host-issued Assistant identity for a live incarnation.
     pub(crate) fn authenticate_pi_proxy(
         &self,
         token: &str,
-    ) -> Option<(
-        std::sync::Arc<super::pane_authority::LivePaneAuthority>,
-        &'static str,
-    )> {
+    ) -> Result<std::sync::Arc<super::pane_authority::LivePaneAuthority>, PiProxyAuthError> {
+        use super::pane_authority::Lifecycle;
+
+        // shortcut: Assistant-pane-only, no grant; upgrade to a scoped ai grant through the evaluator with peer-authenticated transport (stint 2113)
+        // shortcut: bearer over loopback TCP is not peer-authenticated, so a same-user process holding the token can spend within caps; upgrade to a peer-authenticated Unix-socket transport (follow-up stint)
         let creds = self.credentials.lock().unwrap_or_else(|e| e.into_inner());
-        let credential = creds.get(token)?;
+        let credential = creds.get(token).ok_or(PiProxyAuthError::Unauthorized)?;
         match &credential.binding {
-            CredentialBinding::Pane(live)
-                if !live.is_revoked() && live.grant().posture().is_ok() =>
-            {
-                Some((live.clone(), credential.ai_ledger_id?))
+            CredentialBinding::Pane(live) if live.lifecycle() == Lifecycle::Live => {
+                if credential.ai_ledger_id == Some(ASSISTANT_AI_LEDGER_ID) {
+                    Ok(live.clone())
+                } else {
+                    Err(PiProxyAuthError::Forbidden {
+                        pane_id: live.pane_id(),
+                    })
+                }
             }
-            _ => None,
+            _ => Err(PiProxyAuthError::Unauthorized),
         }
     }
 
