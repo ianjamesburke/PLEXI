@@ -908,9 +908,6 @@ pub struct PermissionMonitor {
     /// False after an integrity fault or with the seal key unreadable; every
     /// retirement path, the sweep included, checks it (stint 1383).
     retire_trusted: std::sync::atomic::AtomicBool,
-    /// The verified audit predates the approved-folder list, so this start may
-    /// seed it once (`secret_folder`).
-    pub(super) seed_folders_due: AtomicBool,
     /// Folder and workspace id pairs the person denied since the host started.
     pub(super) refused_folders: Mutex<std::collections::HashSet<(PathBuf, String)>>,
     /// Painted permission-sheet buttons, so a real pointer click can find
@@ -1292,10 +1289,6 @@ impl PermissionMonitor {
             Some(*host),
         );
         if let Ok(history) = history {
-            monitor.seed_folders_due.store(
-                faults.is_empty() && super::seal::predates_secret_folders(&history),
-                Ordering::SeqCst,
-            );
             monitor.restore_audit_window(&history);
         }
         // Restore before filing new seal faults or clearing an untrusted seal
@@ -1523,7 +1516,6 @@ impl PermissionMonitor {
             retire_trigger: Mutex::new(""),
             retire_failed: Mutex::new(std::collections::BTreeSet::new()),
             retire_trusted: std::sync::atomic::AtomicBool::new(true),
-            seed_folders_due: AtomicBool::new(false),
             refused_folders: Default::default(),
             sheet_buttons: Mutex::new(Vec::new()),
             sheet_open_epoch: AtomicU64::new(0),

@@ -5,18 +5,16 @@
 //! `workspace.toml` names the stored values and opens nothing by itself, so a
 //! copied folder, or one whose id was edited, has no row.
 //!
-//! A person's Allow writes a `user` row. The two writes no click stands behind,
-//! the one-time upgrade seed and the first save under a new id, write
-//! `workspace` rows through the methods here.
+//! A person's Allow writes a `user` row. The first save under a new id writes
+//! a `workspace` row.
 //!
 //! Removing a row leaves a [`REMOVED_FOLDER_TOOL`] block behind, so the folder
 //! comes back only by a click.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
-use super::gate::{Admission, AdmitRequest, AuditFact, PermissionMonitor};
-use super::principal::{Principal, RecordOwner};
+use super::gate::{Admission, AdmitRequest, PermissionMonitor};
+use super::principal::Principal;
 use super::staged::Persist;
 use super::{
     insert_row, ActorScope, Decision, GrantDuration, GrantRecord, GrantSource, PermissionRequest,
@@ -217,55 +215,6 @@ impl PermissionMonitor {
             folder.display()
         );
         Ok(())
-    }
-
-    /// Approve the folders that resolve their secrets today, once, at the
-    /// first start of a host that keeps this list. The audit chain is the
-    /// stamp: it must verify, hold history, and hold no row written by such a
-    /// host. A reset or unreadable store therefore never seeds.
-    pub(crate) fn seed_secret_folders(&self, folders: &[(PathBuf, String)]) -> usize {
-        if !self.seed_folders_due.swap(false, Ordering::SeqCst) {
-            log::info!("secret_folder: seed not due");
-            return 0;
-        }
-        // The stamp first: a host that dies before the rows are saved asks.
-        if let Err(error) = self.audit(&AuditFact {
-            kind: "secret_folder_seed".into(),
-            actor: RecordOwner::Host("host".into()),
-            call_id: String::new(),
-            grant_id: String::new(),
-            resource_id: String::new(),
-            args_fingerprint: String::new(),
-            operation_id: String::new(),
-            decision: format!("count={}", folders.len()),
-            revision_before: String::new(),
-            revision_after: String::new(),
-        }) {
-            log::error!("secret_folder: seed was not stamped, nothing seeded: {error}");
-            return 0;
-        }
-        let rows: Result<Vec<_>, String> = folders
-            .iter()
-            .map(|(folder, id)| self.folder_row(folder, id))
-            .collect();
-        let saved = rows.and_then(|added| {
-            let ((), saved) = self.commit_grants("secret_folder_seed", Persist::Always, |rows| {
-                for row in added {
-                    insert_row(rows, row);
-                }
-            });
-            saved.map_err(|unsaved| unsaved.message("Approved"))
-        });
-        match saved {
-            Ok(()) => {
-                log::info!("secret_folder: seeded count={}", folders.len());
-                folders.len()
-            }
-            Err(error) => {
-                log::error!("secret_folder: seed was not saved, nothing approved: {error}");
-                0
-            }
-        }
     }
 
     fn folder_row(&self, folder: &Path, id: &str) -> Result<GrantRecord, String> {

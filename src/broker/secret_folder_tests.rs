@@ -1,16 +1,5 @@
 use super::*;
 use crate::broker::gate::ApprovalChoice;
-use crate::broker::seal::as_older_host;
-
-fn older_profile() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    as_older_host(|| {
-        let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
-        monitor.note_denial(&RecordOwner::Host("host".into()), "c", "r", "", "deny");
-    });
-    super::super::integrity::mark_clean_shutdown(dir.path());
-    dir
-}
 
 fn folder(name: &str) -> PathBuf {
     PathBuf::from(format!("/nonexistent-1878/{name}"))
@@ -21,141 +10,18 @@ fn reopen(dir: &Path) -> std::sync::Arc<PermissionMonitor> {
     PermissionMonitor::open_profile(dir).unwrap()
 }
 
-/// The first host that keeps the list approves what resolves today, copies
-/// included, and never does it again.
 #[test]
-fn the_upgrade_seed_runs_once_and_covers_every_open_folder() {
-    let dir = older_profile();
-    let monitor = reopen(dir.path());
-    let (a, b, c) = (folder("a"), folder("a copy"), folder("c"));
-    assert_eq!(
-        monitor.seed_secret_folders(&[(a.clone(), "ws".into()), (b.clone(), "ws".into())]),
-        2
-    );
-    for path in [&a, &b] {
-        assert_eq!(monitor.secret_folder_decision(path, "ws"), Decision::Allow);
-    }
-    assert!(monitor
-        .grant_store()
-        .records()
-        .iter()
-        .filter(|row| row.target_id == USE_FOLDER_TOOL)
-        .all(|row| row.source == GrantSource::Workspace && row.expires_at.is_none()));
-    assert_eq!(monitor.seed_secret_folders(&[(c.clone(), "ws2".into())]), 0);
-    drop(monitor);
-
-    let again = reopen(dir.path());
-    assert_eq!(again.secret_folder_decision(&a, "ws"), Decision::Allow, "kept");
-    assert_eq!(again.seed_secret_folders(&[(c.clone(), "ws2".into())]), 0);
-    assert_eq!(again.secret_folder_decision(&c, "ws2"), Decision::Ask);
-}
-
-/// An older build between two new ones does not make the seed due again.
-#[test]
-fn an_older_host_in_between_does_not_reseed() {
-    let dir = older_profile();
-    assert_eq!(reopen(dir.path()).seed_secret_folders(&[]), 0);
-    as_older_host(|| {
-        reopen(dir.path()).note_denial(&RecordOwner::Host("host".into()), "c2", "r", "", "deny")
-    });
-    let monitor = reopen(dir.path());
-    assert_eq!(monitor.seed_secret_folders(&[(folder("a"), "ws".into())]), 0);
-    assert_eq!(monitor.secret_folder_decision(&folder("a"), "ws"), Decision::Ask);
-}
-
-#[test]
-fn a_fresh_profile_is_never_seeded() {
+fn an_unreadable_seal_withholds_folder_approval() {
+    let _exclusive = crate::broker::host_key::ExclusiveHostKey::acquire();
     let dir = tempfile::tempdir().unwrap();
-    let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
-    assert_eq!(monitor.seed_secret_folders(&[(folder("a"), "ws".into())]), 0);
-    assert_eq!(monitor.secret_folder_decision(&folder("a"), "ws"), Decision::Ask);
-}
-
-/// No way of losing the sealed state makes the seed due: each case withholds.
-#[test]
-fn a_reset_or_tampered_store_does_not_reseed() {
-    let candidate = || vec![(folder("a"), "ws".to_string())];
-    type Lose = fn(&Path);
-    let cases: [(&str, Lose); 5] = [
-        ("grants edited", |dir| {
-            let path = dir.join("grants.toml");
-            let text = std::fs::read_to_string(&path).unwrap();
-            std::fs::write(path, text.replace("ws", "xs")).unwrap();
-        }),
-        ("grants removed", |dir| {
-            std::fs::remove_file(dir.join("grants.toml")).unwrap()
-        }),
-        ("audit removed", |dir| {
-            std::fs::remove_file(dir.join("permission-audit.jsonl")).unwrap()
-        }),
-        ("state removed", |dir| {
-            std::fs::remove_file(dir.join("host").join("seal-state.json")).unwrap()
-        }),
-        ("everything removed", |dir| {
-            for name in ["grants.toml", "permission-audit.jsonl", "host/seal-state.json"] {
-                std::fs::remove_file(dir.join(name)).unwrap();
-            }
-        }),
-    ];
-    for (case, lose) in cases {
-        let dir = older_profile();
-        assert_eq!(reopen(dir.path()).seed_secret_folders(&candidate()), 1, "{case}");
-        lose(dir.path());
-        for start in ["first", "second"] {
-            let monitor = reopen(dir.path());
-            assert_eq!(monitor.seed_secret_folders(&candidate()), 0, "{case} {start}");
-            if case != "audit removed" {
-                assert_eq!(
-                    monitor.secret_folder_decision(&folder("a"), "ws"),
-                    Decision::Ask,
-                    "{case} {start}"
-                );
-            }
-        }
-    }
-    // A key rotation resets the grants and the audit together.
-    let dir = older_profile();
     let monitor = reopen(dir.path());
-    assert_eq!(monitor.seed_secret_folders(&candidate()), 1);
-    monitor.reset_grants_for_test().unwrap();
-    let monitor = reopen(dir.path());
-    assert_eq!(monitor.seed_secret_folders(&candidate()), 0);
-    assert_eq!(monitor.secret_folder_decision(&folder("a"), "ws"), Decision::Ask);
-}
-
-/// A faulted store at the upgrade itself seeds nothing.
-#[test]
-fn a_fault_at_the_upgrade_start_seeds_nothing() {
-    let dir = older_profile();
-    std::fs::write(dir.path().join("grants.toml"), "records = []\n").unwrap();
-    let monitor = reopen(dir.path());
-    assert_eq!(monitor.seed_secret_folders(&[(folder("a"), "ws".into())]), 0);
-    assert_eq!(monitor.secret_folder_decision(&folder("a"), "ws"), Decision::Ask);
-}
-
-/// With the stamp unwritable, or the key unreadable, nothing is approved.
-#[test]
-fn a_seal_failure_withholds() {
-    let dir = older_profile();
-    let monitor = reopen(dir.path());
-    monitor.fail_audit(true);
-    assert_eq!(monitor.seed_secret_folders(&[(folder("a"), "ws".into())]), 0);
-    assert_eq!(monitor.secret_folder_decision(&folder("a"), "ws"), Decision::Ask);
+    monitor.approve_first_save(&folder("a"), "ws").unwrap();
     drop(monitor);
 
-    let dir = older_profile();
-    assert_eq!(
-        reopen(dir.path()).seed_secret_folders(&[(folder("a"), "ws".into())]),
-        1
-    );
     let _unreadable =
         crate::broker::host_key::UnreadableMacKey::acquire().delete_needs_prompt();
     let monitor = reopen(dir.path());
-    assert_eq!(
-        monitor.secret_folder_decision(&folder("a"), "ws"),
-        Decision::Ask,
-        "no loaded rows is not an allow"
-    );
+    assert_eq!(monitor.secret_folder_decision(&folder("a"), "ws"), Decision::Ask);
     assert!(monitor.approve_first_save(&folder("b"), "new").is_err());
     assert_eq!(monitor.secret_folder_decision(&folder("b"), "new"), Decision::Ask);
 }

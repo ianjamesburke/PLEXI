@@ -337,36 +337,56 @@ pub(super) fn audit_tip(host: &HostProcess, dir: &Path) -> Result<Option<String>
     with_session(host, dir, |session| Ok(session.record.audit_tip.clone()))
 }
 
-pub(super) fn read(host: &HostProcess, dir: &Path, path: &Path, kind: Kind) -> SealStatus {
+pub(super) fn read(host: &HostProcess, dir: &Path, path: &Path, kind: Kind) -> Option<SealStatus> {
     match with_session(host, dir, |session| {
+        if session.restart_required {
+            // A late commit may have superseded this record. Leave the file
+            // and sidecar in place for startup to reconcile.
+            log::info!(
+                "permission_seal: withheld {} ({RESTART_TO_RECONCILE})",
+                path.display()
+            );
+            return Ok(None);
+        }
         let expected = kind.seal(&session.record).as_deref();
-        Ok(match read_sealed_with_dir(host, path, dir, kind.name()) {
-            SealStatus::Trusted { .. } if expected.is_none() => {
-                SealStatus::Rejected("no current seal in the host key store".into())
-            }
-            SealStatus::Trusted { ref mac, .. } if Some(mac.as_str()) != expected => {
-                SealStatus::Rejected("valid seal, not the current copy".into())
-            }
-            SealStatus::Absent if expected.is_some() => {
-                SealStatus::Rejected("current sealed file is missing".into())
-            }
-            status => status,
-        })
+        Ok(Some(
+            match read_sealed_with_dir(host, path, dir, kind.name()) {
+                SealStatus::Trusted { .. } if expected.is_none() => {
+                    SealStatus::Rejected("no current seal in the host key store".into())
+                }
+                SealStatus::Trusted { ref mac, .. } if Some(mac.as_str()) != expected => {
+                    SealStatus::Rejected("valid seal, not the current copy".into())
+                }
+                SealStatus::Absent if expected.is_some() => {
+                    SealStatus::Rejected("current sealed file is missing".into())
+                }
+                status => status,
+            },
+        ))
     }) {
         Ok(status) => status,
-        Err(error) if host_key::is_key_unreadable(&error) => SealStatus::KeyUnreadable(error),
-        Err(error) => {
+        Err(error) if host_key::is_key_unreadable(&error) => Some(SealStatus::KeyUnreadable(error)),
+        Err(error) => Some({
             // A missing file still grants nothing if the key store is offline.
             if !path.exists() {
                 SealStatus::Absent
             } else {
                 SealStatus::Rejected(error)
             }
-        }
+        }),
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn sync_directory(dir: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    if FAIL_DIRECTORY_SYNC.get() {
+        return Err("injected directory sync failure".into());
+    }
     fs::File::open(dir)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| format!("sync permission seal directory {}: {error}", dir.display()))
@@ -408,9 +428,10 @@ pub(super) fn write(
         {
             if !matches(host, dir, &path, kind, &mac) {
                 crate::platform::fs::atomic_write_with_mode(&path, &bytes, 0o600)?;
-                sync_directory(dir)?;
             }
-            return Ok(());
+            // Matching bytes may be a repair whose rename succeeded but
+            // whose directory sync failed.
+            return sync_directory(dir);
         }
 
         let mut next = session.record.clone();
@@ -468,6 +489,65 @@ mod tests {
     use crate::broker::custody::TEST_HOST;
     use crate::broker::gate::PermissionMonitor;
     use crate::broker::host_key::{BlockingKeychain, ExclusiveHostKey};
+
+    #[test]
+    fn slice5_identical_repair_retries_failed_directory_sync() {
+        let profile = tempfile::tempdir().unwrap();
+        let dir = profile.path();
+        let path = dir.join("grants.toml");
+        let save = || super::super::write_sealed(TEST_HOST, &path, b"records = []\n");
+        save().unwrap();
+        let sealed = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        FAIL_DIRECTORY_SYNC.set(true);
+        let first = save();
+        let retry = save();
+        FAIL_DIRECTORY_SYNC.set(false);
+        assert_eq!(first, Err("injected directory sync failure".into()));
+        assert_eq!(
+            retry, first,
+            "identical bytes still need the directory sync"
+        );
+        save().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), sealed);
+    }
+
+    #[test]
+    fn slice5_wasm_reload_withholds_permissions_during_uncertain_commit() {
+        use crate::app::permissions::{PermissionState, PermissionStore};
+
+        let _keychain = ExclusiveHostKey::acquire();
+        let profile = tempfile::tempdir().unwrap();
+        let dir = profile.path();
+        let path = dir.join("permissions.toml");
+        let lookup = |store: &PermissionStore| store.get_wasm("test", dir, "fs.write");
+        let mut store = PermissionStore::load_or_default(dir).unwrap();
+        store.set_wasm("test", dir, "fs.write", PermissionState::Green);
+        store.save();
+        assert_eq!(
+            lookup(&PermissionStore::load_or_default(dir).unwrap()),
+            Some(PermissionState::Green)
+        );
+        let before = fs::read(&path).unwrap();
+
+        let blocked = BlockingKeychain::add();
+        let error = super::super::write_sealed(TEST_HOST, &path, b"[wasm_entries]\n").unwrap_err();
+        assert!(error.contains(RESTART_TO_RECONCILE), "{error}");
+        drop(blocked);
+
+        let reloaded = PermissionStore::load_or_default(dir).unwrap();
+        assert_eq!(lookup(&reloaded), None, "the previous Allow must not load");
+        assert!(reloaded.integrity_fault().is_none());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(Kind::Permissions.sidecar(dir).is_file());
+        forget(dir);
+        assert_eq!(
+            lookup(&PermissionStore::load_or_default(dir).unwrap()),
+            None
+        );
+        assert!(!Kind::Permissions.sidecar(dir).exists());
+    }
 
     #[test]
     fn persistence_higher_slot_refuses_older_file_when_sidecar_is_missing() {
