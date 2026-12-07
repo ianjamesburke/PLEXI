@@ -23,16 +23,23 @@ use super::ledger::{LedgerRow, RunTags};
 use super::spend::{self, Caller};
 
 const PORT_VAR: &str = "PLEXI_AI_PROXY_PORT";
+const ASSISTANT_VAR: &str = "PLEXI_PI_ASSISTANT";
 const CHAT_PATH: &str = "/v1/chat/completions";
 const PANE_CREDENTIAL: &str = "X-Plexi-Pane-Credential";
 const ASSISTANT_PANE_REQUIRED: &[u8] = br#"{"error":{"code":"assistant_pane_required","message":"The Plexi OpenRouter proxy is available only to the Assistant pane"}}"#;
 const MAX_CONNECTIONS: usize = spend::MAX_ACTIVE_CALLS * 2;
 static PORT: OnceLock<u16> = OnceLock::new();
 
-/// Publish the current host's port in an environment holding a fresh pane
-/// credential. Assistant RPC launches call this with their own pane env.
-pub(crate) fn configure_pane_env(env: &mut HashMap<String, String>) {
+/// Mark an Assistant RPC launch and publish the relay port when available
+/// and the Assistant's pane credential has been added. Clear inherited
+/// proxy settings for terminal launches.
+pub(crate) fn configure_pane_env(env: &mut HashMap<String, String>, assistant_launch: bool) {
     env.remove(PORT_VAR);
+    if !assistant_launch {
+        env.remove(ASSISTANT_VAR);
+        return;
+    }
+    env.insert(ASSISTANT_VAR.into(), "1".into());
     if let Some(port) = PORT
         .get()
         .filter(|_| env.contains_key("PLEXI_CALL_CREDENTIAL"))
@@ -710,6 +717,51 @@ mod tests {
         assert_eq!(post(Some(&replacement_token)).0, 429);
         monitor.revoke_credential(&replacement_token);
         assert_eq!(post(Some(&replacement_token)).0, 401);
+    }
+
+    #[test]
+    fn pi_proxy_env_is_reserved_for_assistant_launches() {
+        use crate::pane_ops::construct::{probes, McpBearer, TerminalLaunch};
+        use crate::pane_ops::create::PaneContextEnv;
+
+        let port = super::PORT.get_or_init(|| 41234).to_string();
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().to_owned());
+        let _host_env =
+            crate::host::env::set_test_env(crate::host::env::HostEnv::resolve([], None, None));
+        let env = probes::env_at_backend_entry(TerminalLaunch {
+            authority: test_pane(profile.path(), GrantSource::OutsideProcess, 42),
+            context: PaneContextEnv {
+                context_id: 1,
+                name: "fixture".into(),
+                description: String::new(),
+                root: None,
+                depth: 0,
+            },
+            cwd: None,
+            command: None,
+            ephemeral: false,
+            env: vec![
+                ("PLEXI_AI_PROXY_PORT".into(), "41235".into()),
+                ("PLEXI_PI_ASSISTANT".into(), "1".into()),
+            ],
+            mcp: McpBearer::Pane,
+            profile_dir: profile.path().to_owned(),
+        });
+        assert!(env.contains_key("PLEXI_CALL_CREDENTIAL"));
+        assert!(!env.contains_key("PLEXI_AI_PROXY_PORT"));
+        assert!(!env.contains_key("PLEXI_PI_ASSISTANT"));
+
+        let mut assistant_env = std::collections::HashMap::from([(
+            "PLEXI_CALL_CREDENTIAL".into(),
+            "fake-pane-credential".into(),
+        )]);
+        super::configure_pane_env(&mut assistant_env, true);
+        assert_eq!(assistant_env.get("PLEXI_AI_PROXY_PORT"), Some(&port));
+        assert_eq!(
+            assistant_env.get("PLEXI_PI_ASSISTANT").map(String::as_str),
+            Some("1")
+        );
     }
 
     #[test]

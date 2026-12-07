@@ -108,7 +108,7 @@ impl PaneCredentials {
         let binding = authority.clone();
         let pane_id = binding.pane_id();
         env.remove("PLEXI_CALL_CREDENTIAL");
-        crate::plexi_ai::pi_proxy::configure_pane_env(env);
+        crate::plexi_ai::pi_proxy::configure_pane_env(env, false);
         if binding.grant().posture().is_err() {
             log::info!("pane_env: pane {pane_id} is sealed; no credential issued");
             let credentials = Self {
@@ -155,7 +155,6 @@ impl PaneCredentials {
             mcp,
             authority,
         };
-        crate::plexi_ai::pi_proxy::configure_pane_env(env);
         #[cfg(test)]
         probes::published(&credentials, env);
         credentials

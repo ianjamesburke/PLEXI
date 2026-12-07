@@ -11,7 +11,7 @@ const THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
 const PROXY_UNAVAILABLE = "ai_proxy_unavailable: Plexi's OpenRouter broker is unreachable. Open a new Plexi pane and set the host secret with `plexi secret set openrouter-api-key --global`.";
 
 export function registerOpenRouterProxy(pi: any, env: Record<string, string | undefined>) {
-  if (!env.PLEXI_PANE_ID) return;
+  if (env.PLEXI_PI_ASSISTANT !== "1" || !env.PLEXI_PANE_ID) return;
   const port = Number(env.PLEXI_AI_PROXY_PORT);
   const credential = env.PLEXI_CALL_CREDENTIAL;
   const ready = Number.isInteger(port) && port > 0 && port <= 65535 && Boolean(credential);
