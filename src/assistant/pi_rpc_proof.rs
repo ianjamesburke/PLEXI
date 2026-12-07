@@ -205,6 +205,143 @@ fn assistant_open_preserves_the_terminal_authority_and_uses_a_distinct_pane() {
 }
 
 #[test]
+fn assistant_window_close_revokes_proxy_credential_and_stops_pi_before_disposal() {
+    assert_assistant_removal_stops_pi(false);
+}
+
+#[test]
+fn assistant_context_delete_revokes_proxy_credential_and_stops_pi_before_disposal() {
+    assert_assistant_removal_stops_pi(true);
+}
+
+fn assert_assistant_removal_stops_pi(delete_context: bool) {
+    use crate::broker::gate::PermissionMonitor;
+    use crate::broker::pane_authority::GrantSource;
+    use crate::host::env::{HostEnv, set_test_env};
+    use crate::platform::process::process_info;
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::Assistant]);
+    let mut harness = crate::testing::HostHarness::new();
+    harness.add_focused_terminal();
+    let fixture = tempfile::tempdir().unwrap();
+    if delete_context {
+        harness
+            .app
+            .new_context_at_path(fixture.path().to_owned(), GrantSource::DesktopInput);
+    } else {
+        harness.app.new_page_right(GrantSource::DesktopInput);
+    }
+    let window = harness.app.active_window;
+    assert_ne!(window, 0);
+    let context = harness.app.router.active_idx();
+    let root = harness.app.router.active().root.clone();
+    let wrapper = fixture.path().join("pi");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\n/bin/sleep 120 &\nprintf '%s\\n' \"$!\" > pi-tool-pid\nwait\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _env = set_test_env(HostEnv::resolve(
+        [("HOME".into(), fixture.path().as_os_str().into())],
+        Some(fixture.path().to_str().unwrap().to_owned()),
+        None,
+    ));
+
+    harness.app.open_assistant_pane();
+    let (pane, _) = harness
+        .app
+        .find_view_pane_by_type("assistant", None)
+        .unwrap();
+    let assistant = harness.assistant_mut(pane);
+    assistant.start_pi_turn("removal-fixture", "fixture prompt".into());
+    let pi = assistant.pi.as_ref().unwrap().process.as_ref().unwrap();
+    let (pid, start, _) = pi.binding();
+    let credential = pi.call_token().unwrap().to_owned();
+    let timeout = crate::testing::load_aware_timeout(Duration::from_secs(5));
+    let deadline = Instant::now() + timeout;
+    let (tool_pid, tool_start) = loop {
+        if let Ok(contents) = std::fs::read_to_string(root.join("pi-tool-pid")) {
+            if let Some((pid, info)) = contents
+                .trim()
+                .parse()
+                .ok()
+                .and_then(|pid| process_info(pid).map(|info| (pid, info)))
+            {
+                assert_eq!(info.ppid, pi.binding().0);
+                break (pid, info.start);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the Pi fixture did not start its tool child"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let monitor = PermissionMonitor::for_profile(harness.profile_dir()).unwrap();
+    let proxy_status = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let monitor = monitor.clone();
+        let proxy = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            crate::plexi_ai::pi_proxy::relay_test_request(socket, &monitor, "", "").unwrap();
+        });
+        // The empty model makes the fixture stop at validation even while authorized.
+        let response = ureq::AgentBuilder::new()
+            .timeout(timeout)
+            .build()
+            .post(&format!("http://{addr}/v1/chat/completions"))
+            .set("X-Plexi-Pane-Credential", &credential)
+            .set("Content-Type", "application/json")
+            .send_string(r#"{"model":""}"#);
+        let status = match response {
+            Err(ureq::Error::Status(status, _)) => status,
+            result => panic!("unexpected Pi proxy response: {result:?}"),
+        };
+        proxy.join().unwrap();
+        status
+    };
+    assert_eq!(
+        proxy_status(),
+        400,
+        "the live credential passed proxy authentication"
+    );
+
+    let held = crate::pane_ops::disposal::hold();
+    if delete_context {
+        harness.app.delete_context(context);
+    } else {
+        harness.app.delete_window(window);
+    }
+    assert_eq!(
+        held.held_count(),
+        1,
+        "the removed view still awaits disposal"
+    );
+    assert_eq!(
+        proxy_status(),
+        401,
+        "the removed Assistant must fail authentication before disposal"
+    );
+
+    let deadline = Instant::now() + timeout;
+    for (pid, start) in [(pid, start), (tool_pid, tool_start)] {
+        while process_info(pid).is_some_and(|info| info.start == start) {
+            assert!(
+                Instant::now() < deadline,
+                "Pi group member {pid} survived logical removal"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires installed Pi 1.7 on PATH; uses an isolated offline fixture model"]
 fn installed_pi_rpc_prompt_stream_abort_resume_from_assistant_pane() {
     use crate::app::view_trait::View;

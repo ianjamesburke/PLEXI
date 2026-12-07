@@ -413,6 +413,9 @@ pub trait View: Send {
         None
     }
 
+    /// Revoke the bound child's authority and stop it at logical pane removal.
+    fn stop_bound_child(&mut self) {}
+
     /// Pump asynchronous work while the plugin's context is off-screen.
     fn background_tick(&mut self) {}
 

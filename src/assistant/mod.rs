@@ -5223,6 +5223,12 @@ impl View for AssistantView {
         Some(crate::app::view_trait::ChildCallBinding { pid, start, authority })
     }
 
+    fn stop_bound_child(&mut self) {
+        if let Some(pi) = &mut self.pi {
+            pi.process = None;
+        }
+    }
+
     fn background_tick(&mut self) {
         self.pump_turn_io();
         self.run_pending_compaction();
