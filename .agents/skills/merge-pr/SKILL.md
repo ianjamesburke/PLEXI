@@ -1,6 +1,6 @@
 ---
 name: merge-pr
-description: Squash-merge an approved PLEXI PR to alpha and clean up. Input: PR number.
+description: "Squash-merge an approved PLEXI PR to alpha and clean up. Input: PR number."
 ---
 
 # Merge PR
