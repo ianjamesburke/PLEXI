@@ -132,6 +132,31 @@ fn publish_targets(plugin_id: &str, event_names: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn event_stream_request(
+    principal: &Principal,
+    actor_scope: ActorScope,
+    target: &str,
+    workspace: &Path,
+    session_id: Option<&str>,
+    resource_id: Option<&str>,
+) -> PermissionRequest {
+    use crate::host::pane_lifecycle::{PUBLISHER, STREAM};
+    let mut binding = crate::broker::ExactBinding::event_stream(
+        principal,
+        actor_scope,
+        target,
+        workspace,
+        session_id.map(str::to_string),
+    );
+    if let Some(pane_id) =
+        resource_id.filter(|_| target.split_once("::") == Some((PUBLISHER, STREAM)))
+    {
+        binding.resource_scope = ResourceScope::Pane;
+        binding.resource_id = Some(pane_id.to_owned());
+    }
+    PermissionRequest::exact(&binding)
+}
+
 /// Run the broker over every target a subscription touches and return the
 /// strictest decision (`Deny` > `Ask` > `Allow`) for subscription test fixtures.
 #[cfg(test)]
@@ -155,6 +180,7 @@ pub fn evaluate_subscription(
         session_id,
         "event.subscribe",
         &subscription_targets(publisher_plugin_id, event_names),
+        None,
     )
 }
 
@@ -224,23 +250,15 @@ fn admit_stream_members_for_resource(
     };
     let questions = targets
         .iter()
-        .zip(event_names)
-        .map(|(target, event_name)| {
-            use crate::host::pane_lifecycle::{PUBLISHER, STREAM};
-            let mut binding = crate::broker::ExactBinding::event_stream(
+        .map(|target| {
+            event_stream_request(
                 subscriber,
                 actor_scope,
                 target,
                 workspace,
-                session_id.map(str::to_string),
-            );
-            if let Some(pane_id) =
-                resource_id.filter(|_| publisher_plugin_id == PUBLISHER && event_name == STREAM)
-            {
-                binding.resource_scope = ResourceScope::Pane;
-                binding.resource_id = Some(pane_id.to_owned());
-            }
-            PermissionRequest::exact(&binding)
+                session_id,
+                resource_id,
+            )
         })
         .collect();
     let once_row = |request: &PermissionRequest| {
@@ -299,6 +317,7 @@ fn evaluate_publish(
         session_id,
         "event.publish",
         &publish_targets(plugin_id, event_names),
+        None,
     )
 }
 
@@ -314,6 +333,7 @@ fn evaluate_targets(
     session_id: Option<&str>,
     operation: &str,
     targets: &[String],
+    resource_id: Option<&str>,
 ) -> Decision {
     let trace = |target: &str, decision: Decision, mechanism: &str| {
         crate::broker::principal::AdmissionTrace {
@@ -340,14 +360,14 @@ fn evaluate_targets(
     };
     let mut strictest = Decision::Allow;
     for target in targets {
-        let binding = crate::broker::ExactBinding::event_stream(
+        let req = event_stream_request(
             principal,
             actor_scope,
             target,
             workspace,
-            session_id.map(str::to_string),
+            session_id,
+            resource_id,
         );
-        let req = PermissionRequest::exact(&binding);
         let decision = grant_store.evaluate(&req, posture);
         trace(target, decision, mechanism);
         match decision {
@@ -579,10 +599,9 @@ enum ConsentAction {
         /// Who asked, as classified; the delivery permit is minted from it
         /// once the person allows.
         authority: SubscriberAuthority,
-        /// The broker principal and posture the request was decided under;
-        /// the consented subscription is admitted again under both.
-        principal: Principal,
-        posture: Option<PermissionPosture>,
+        /// The pane ceiling captured at admission. Consent combines it with
+        /// the current profile posture.
+        ceiling: Option<PermissionPosture>,
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
         reply: SyncSender<HostSubscribeReply>,
     },
@@ -796,7 +815,23 @@ impl HostSubscriptionService {
     /// Reload posture from disk before evaluating a fresh subscription. The
     /// grants are the monitor's live store and need no reload.
     pub fn reload(&mut self, config_dir: &Path) {
-        self.posture = PermissionPosture::load_from_config(config_dir);
+        match PermissionPosture::read_from_config(config_dir) {
+            Ok(posture) => self.posture = posture,
+            Err(error) => {
+                log::warn!("event_subscriptions: reload retained the last valid posture: {error}")
+            }
+        }
+    }
+
+    fn posture_with_ceiling(
+        &self,
+        ceiling: Option<&PermissionPosture>,
+    ) -> Option<PermissionPosture> {
+        match (&self.posture, ceiling) {
+            (Some(host), Some(pane)) => Some(host.clone().restricted_by(pane)),
+            (host, None) => host.clone(),
+            (None, Some(pane)) => Some(pane.clone()),
+        }
     }
 
     /// Allow a parent pane to watch its spawned child's lifecycle events.
@@ -911,11 +946,7 @@ impl HostSubscriptionService {
                 return None;
             }
         };
-        let posture = match (&self.posture, &ceiling) {
-            (Some(host), Some(pane)) => Some(host.clone().restricted_by(pane)),
-            (host, None) => host.clone(),
-            (None, Some(pane)) => Some(pane.clone()),
-        };
+        let posture = self.posture_with_ceiling(ceiling.as_ref());
         // An empty expansion authorizes zero deliveries.
         let admitted = if req.event_names.is_empty() {
             Ok(crate::broker::permit::Coverage::new(
@@ -1011,8 +1042,7 @@ impl HostSubscriptionService {
                         trigger_mode: req.trigger_mode,
                         resource_id: req.resource_id,
                         authority: req.subscriber_authority,
-                        principal: subscriber,
-                        posture,
+                        ceiling,
                         cancelled: req.cancelled,
                         reply: req.reply,
                     },
@@ -1084,33 +1114,75 @@ impl HostSubscriptionService {
             return;
         }
 
-        if matches!(
-            choice,
-            ConsentChoice::AllowAlways | ConsentChoice::AllowPane
-        ) {
-            let targets = match action {
-                ConsentAction::Subscribe { .. } => subscription_targets(&plugin_id, &event_names),
-                ConsentAction::Publish { .. } => publish_targets(&plugin_id, &event_names),
+        let posture = if choice == ConsentChoice::Deny {
+            None
+        } else {
+            let monitor = Arc::clone(&self.monitor);
+            if let Some(profile) = monitor.profile_dir() {
+                self.reload(profile);
+            }
+            let (operation, targets, resource_id, posture) = match &action {
+                ConsentAction::Subscribe {
+                    ceiling,
+                    resource_id,
+                    ..
+                } => (
+                    "event.subscribe",
+                    subscription_targets(&plugin_id, &event_names),
+                    resource_id.as_deref(),
+                    self.posture_with_ceiling(ceiling.as_ref()),
+                ),
+                ConsentAction::Publish { .. } => (
+                    "event.publish",
+                    publish_targets(&plugin_id, &event_names),
+                    None,
+                    self.posture.clone(),
+                ),
             };
-            let saved = (|| {
-                let evidence = evidence
-                    .as_ref()
-                    .ok_or("a standing grant needs the person's decision")?
-                    .admit(&request_id.to_string(), choice.decision_key())?;
-                self.monitor.save_event_grants(
-                    &principal,
-                    &workspace_root,
-                    &targets,
-                    lifetime.standing_duration(),
-                    evidence,
-                )
-            })();
-            if let Err(message) = saved {
-                log::info!("event_subscriptions: grant for {owner} refused: {message}");
-                action.reject(message);
+            let decision = evaluate_targets(
+                &monitor.grant_store(),
+                posture.as_ref(),
+                Some(&workspace_root),
+                &principal,
+                ActorScope::User,
+                Some(monitor.session_id()),
+                operation,
+                &targets,
+                resource_id,
+            );
+            if decision == Decision::Deny {
+                log::info!(
+                    "event_subscriptions: {operation} consent for '{subscriber_id}' -> \
+                     '{plugin_id}' refused by current broker policy"
+                );
+                action.reject("blocked by broker: deny".to_string());
                 return;
             }
-        }
+            if matches!(
+                choice,
+                ConsentChoice::AllowAlways | ConsentChoice::AllowPane
+            ) {
+                let saved = (|| {
+                    let evidence = evidence
+                        .as_ref()
+                        .ok_or("a standing grant needs the person's decision")?
+                        .admit(&request_id.to_string(), choice.decision_key())?;
+                    monitor.save_event_grants(
+                        &principal,
+                        &workspace_root,
+                        &targets,
+                        lifetime.standing_duration(),
+                        evidence,
+                    )
+                })();
+                if let Err(message) = saved {
+                    log::info!("event_subscriptions: grant for {owner} refused: {message}");
+                    action.reject(message);
+                    return;
+                }
+            }
+            posture
+        };
         let scope = choice.decision_key();
 
         match action {
@@ -1119,10 +1191,8 @@ impl HostSubscriptionService {
                 trigger_mode,
                 resource_id,
                 authority,
-                principal,
-                posture,
-                cancelled: _,
                 reply,
+                ..
             } => {
                 if choice == ConsentChoice::Deny {
                     log::info!(
@@ -1472,6 +1542,195 @@ mod tests {
         )
         .unwrap();
         Arc::new(Mutex::new(t))
+    }
+
+    fn profile_with_event_deny(target: &str) -> tempfile::TempDir {
+        let profile = tempfile::tempdir().unwrap();
+        write_event_deny(profile.path(), target);
+        profile
+    }
+
+    fn write_event_deny(profile: &Path, target: &str) {
+        std::fs::write(
+            profile.join("config.toml"),
+            format!("[permissions]\ndefault_posture = \"ask\"\ndeny = [\"{target}\"]\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn profile_posture_denies_subscribe_with_stored_allow() {
+        let profile = profile_with_event_deny("event-probe::probe.tick");
+        let timeline = timeline_with_stream();
+        let service = HostSubscriptionService::new(profile.path(), Arc::clone(&timeline));
+        service.monitor().seed_grants_for_test(
+            [allow_grant("event-test", "event-probe::probe.tick")],
+            crate::broker::gate::TestGrantSeed::Seal,
+        );
+        let (request, reply) =
+            subscribe_request(vec!["probe.tick".into()], PayloadMode::Full, None);
+        assert!(service.classify_subscribe_request(request).is_none());
+        assert!(
+            matches!(
+                reply.recv().unwrap(),
+                HostSubscribeReply::Err { message } if message == "blocked by broker: deny"
+            ),
+            "profile deny must override the stored subscribe allow"
+        );
+        assert!(timeline.lock().unwrap().subscriptions().is_empty());
+    }
+
+    #[test]
+    fn profile_posture_denies_subscribe_under_pane_ceiling() {
+        let profile = profile_with_event_deny("event-probe::probe.tick");
+        let timeline = timeline_with_stream();
+        let service = HostSubscriptionService::new(profile.path(), Arc::clone(&timeline));
+        let admitted = pane_scope(7, &[]);
+        service.monitor().seed_grants_for_test(
+            [allow_pane(&admitted, "event-probe::probe.tick")],
+            crate::broker::gate::TestGrantSeed::Live,
+        );
+        let (mut request, reply) =
+            subscribe_request(vec!["probe.tick".into()], PayloadMode::Full, None);
+        request.principal = Principal::Pane(admitted.authority.principal());
+        request.subscriber_authority = SubscriberAuthority::Pane(admitted);
+
+        assert!(service.classify_subscribe_request(request).is_none());
+        assert!(
+            matches!(
+                reply.recv().unwrap(),
+                HostSubscribeReply::Err { message } if message == "blocked by broker: deny"
+            ),
+            "profile deny must survive the meet with the pane ceiling"
+        );
+        assert!(timeline.lock().unwrap().subscriptions().is_empty());
+    }
+
+    #[test]
+    fn profile_posture_denies_publish_with_stored_allow() {
+        let profile = profile_with_event_deny("publish:event-probe::probe.tick");
+        let timeline = timeline_with_stream();
+        let service = HostSubscriptionService::new(profile.path(), Arc::clone(&timeline));
+        service.monitor().seed_grants_for_test(
+            [allow_grant("event-test", "publish:event-probe::probe.tick")],
+            crate::broker::gate::TestGrantSeed::Seal,
+        );
+        let (request, reply) = publish_request(
+            "event-probe",
+            PublishAction::Emit(Box::new(probe_event(1))),
+            None,
+        );
+
+        assert!(service.classify_publish_request(request).is_none());
+        assert!(
+            matches!(
+                reply.recv().unwrap(),
+                HostPublishReply::Err { message } if message == "blocked by broker: deny"
+            ),
+            "profile deny must override the stored publish allow"
+        );
+        assert!(timeline.lock().unwrap().events().is_empty());
+    }
+
+    fn assert_deny_survives_reload(replace_config: impl FnOnce(&Path)) {
+        let target = "event-probe::probe.tick";
+        let profile = profile_with_event_deny(target);
+        let timeline = timeline_with_stream();
+        let mut service = HostSubscriptionService::new(profile.path(), Arc::clone(&timeline));
+        service.monitor().seed_grants_for_test(
+            [allow_grant("event-test", target)],
+            crate::broker::gate::TestGrantSeed::Seal,
+        );
+        let subscribe = |service: &HostSubscriptionService| {
+            let (request, reply) =
+                subscribe_request(vec!["probe.tick".into()], PayloadMode::Full, None);
+            assert!(service.classify_subscribe_request(request).is_none());
+            reply.recv().unwrap()
+        };
+        assert!(matches!(
+            subscribe(&service),
+            HostSubscribeReply::Err { message } if message == "blocked by broker: deny"
+        ));
+
+        let config = profile.path().join("config.toml");
+        replace_config(&config);
+        service.reload(profile.path());
+        assert!(
+            matches!(
+                subscribe(&service),
+                HostSubscribeReply::Err { message } if message == "blocked by broker: deny"
+            ),
+            "reload failure must retain the last valid deny"
+        );
+        assert!(timeline.lock().unwrap().subscriptions().is_empty());
+
+        std::fs::write(config, "font_size = 14.0\n").unwrap();
+        service.reload(profile.path());
+        assert!(matches!(subscribe(&service), HostSubscribeReply::Ok { .. }));
+    }
+
+    #[test]
+    fn profile_posture_survives_malformed_config_reload() {
+        assert_deny_survives_reload(|path| std::fs::write(path, "[permissions").unwrap());
+    }
+
+    #[test]
+    fn profile_posture_survives_config_read_failure() {
+        assert_deny_survives_reload(|path| std::fs::remove_file(path).unwrap());
+    }
+
+    #[test]
+    fn profile_posture_deny_added_during_subscribe_consent_wins() {
+        let profile = tempfile::tempdir().unwrap();
+        let timeline = timeline_with_stream();
+        let mut service = HostSubscriptionService::new(profile.path(), Arc::clone(&timeline));
+        let (request, reply) =
+            subscribe_request(vec!["probe.tick".into()], PayloadMode::Full, None);
+        let consent = service
+            .classify_subscribe_request(request)
+            .expect("subscription should ask for consent");
+
+        write_event_deny(profile.path(), "event-probe::probe.tick");
+        service.reload(profile.path());
+        service.resolve_consent(consent, ConsentChoice::AllowAlways);
+
+        assert!(
+            matches!(
+                reply.recv().unwrap(),
+                HostSubscribeReply::Err { message } if message == "blocked by broker: deny"
+            ),
+            "the current deny must win over subscribe consent"
+        );
+        assert!(timeline.lock().unwrap().subscriptions().is_empty());
+        assert!(service.monitor().grant_store().records().is_empty());
+    }
+
+    #[test]
+    fn profile_posture_deny_added_during_publish_consent_wins() {
+        let profile = tempfile::tempdir().unwrap();
+        let timeline = timeline_with_stream();
+        let mut service = HostSubscriptionService::new(profile.path(), Arc::clone(&timeline));
+        let (request, reply) = publish_request(
+            "event-probe",
+            PublishAction::Emit(Box::new(probe_event(1))),
+            None,
+        );
+        let consent = service
+            .classify_publish_request(request)
+            .expect("publish should ask for consent");
+
+        // No intervening request has reloaded the edit before the click.
+        write_event_deny(profile.path(), "publish:event-probe::probe.tick");
+        service.resolve_consent(consent, ConsentChoice::AllowOnce);
+
+        assert!(
+            matches!(
+                reply.recv().unwrap(),
+                HostPublishReply::Err { message } if message == "blocked by broker: deny"
+            ),
+            "the current deny must win over publish consent"
+        );
+        assert!(timeline.lock().unwrap().events().is_empty());
     }
 
     /// No grant on file → broker default is `Ask`, which is not `Allow`, so

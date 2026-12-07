@@ -28,6 +28,7 @@ use crate::platform::toml_store::TomlStore;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Log prefix for every line this store emits.
@@ -1011,40 +1012,54 @@ impl PermissionPosture {
     }
 
     /// Load the user-level posture from `<config_dir>/config.toml`.
-    /// Returns `None` when the file or its `[permissions]` table is absent
-    /// (the posture is optional). A present-but-invalid table is logged
-    /// loudly and treated as absent so a config typo cannot silently widen
-    /// permissions (the broker then falls back to Ask).
+    /// At startup there is no prior posture to retain. An absent file is
+    /// normal and other failures are logged.
     pub fn load_from_config(config_dir: &Path) -> Option<Self> {
+        match Self::read_from_config(config_dir) {
+            Ok(posture) => posture,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                log::warn!("broker: initial posture load failed: {error}");
+                None
+            }
+        }
+    }
+
+    /// A valid config with no posture yields `Ok(None)`. Read and parse
+    /// failures are returned so a reload can retain the last valid posture.
+    pub(crate) fn read_from_config(config_dir: &Path) -> io::Result<Option<Self>> {
         let path = config_dir.join("config.toml");
-        let raw = std::fs::read_to_string(&path).ok()?;
-        let value = toml::from_str::<toml::Value>(&raw).ok()?;
-        let perm_table = value.get("permissions").and_then(toml::Value::as_table)?;
+        let raw = std::fs::read_to_string(&path).map_err(|error| {
+            io::Error::new(error.kind(), format!("read {}: {error}", path.display()))
+        })?;
+        let invalid = |message: String| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("parse posture in {}: {message}", path.display()),
+            )
+        };
+        let value =
+            toml::from_str::<toml::Value>(&raw).map_err(|error| invalid(error.to_string()))?;
+        let Some(permissions) = value.get("permissions") else {
+            return Ok(None);
+        };
+        let perm_table = permissions
+            .as_table()
+            .ok_or_else(|| invalid("expected [permissions] table".to_string()))?;
         let has_posture_keys = perm_table.contains_key("default_posture")
             || perm_table.contains_key("allow")
             || perm_table.contains_key("ask")
             || perm_table.contains_key("deny");
         if !has_posture_keys {
-            return None;
+            return Ok(None);
         }
-        match Self::from_toml_str(&raw) {
-            Ok(posture) => {
-                log::info!(
-                    "broker: loaded [permissions] posture from {} (default={})",
-                    path.display(),
-                    posture.default_posture.as_str()
-                );
-                Some(posture)
-            }
-            Err(e) => {
-                log::error!(
-                    "broker: invalid [permissions] table in {} — ignoring posture \
-                     (fix the table to re-enable it): {e}",
-                    path.display()
-                );
-                None
-            }
-        }
+        let posture = Self::from_toml_str(&raw).map_err(invalid)?;
+        log::info!(
+            "broker: loaded [permissions] posture from {} (default={})",
+            path.display(),
+            posture.default_posture.as_str()
+        );
+        Ok(Some(posture))
     }
 
     /// Parse from a TOML document containing a `[permissions]` table.
@@ -1139,8 +1154,13 @@ mod durable_snapshot {
             self.records.is_empty()
         }
 
-        pub(super) fn seal(&self, host: &custody::HostProcess, path: &Path) -> Result<(), String> {
-            seal::write_toml(host, path, STORE_LABEL, self)
+        pub(super) fn seal(
+            &self,
+            host: &custody::HostProcess,
+            path: &Path,
+            retire_permissions: bool,
+        ) -> Result<(), String> {
+            seal::write_authority_toml(host, path, STORE_LABEL, self, retire_permissions)
         }
     }
 }
@@ -1179,7 +1199,15 @@ pub fn load_permission_store(
     config_dir: &Path,
 ) -> Result<PermissionStore, custody::NotHostProcess> {
     let host = custody::host_process()?;
-    Ok(PermissionStore::load_sealed(&host, config_dir))
+    let store = PermissionStore::load_sealed(&host, config_dir);
+    if store.integrity_fault().is_some() {
+        if let Some(monitor) = gate::PermissionMonitor::loaded(config_dir) {
+            for fault in seal::take_integrity_faults(config_dir) {
+                monitor.raise_integrity(&fault);
+            }
+        }
+    }
+    Ok(store)
 }
 
 impl GrantStore {
@@ -1256,11 +1284,7 @@ impl GrantStore {
             unsaved: false,
             custody: Some(*host),
         };
-        if rejected {
-            log::info!("grant_store: grants.toml was rejected; permissions.toml was not imported");
-            return store;
-        }
-        store.import_and_retire_legacy(host, config_dir, loaded.trusted);
+        store.import_and_retire_legacy(host, config_dir, rejected);
         store
     }
 
@@ -1268,12 +1292,9 @@ impl GrantStore {
         &mut self,
         host: &custody::HostProcess,
         config_dir: &Path,
-        grants_trusted: bool,
+        grants_rejected: bool,
     ) {
         let legacy_path = config_dir.join("permissions.toml");
-        if !legacy_path.is_file() {
-            return;
-        }
         let legacy = PermissionStore::load_sealed(host, config_dir);
         if let Some(fault) = legacy.integrity_fault().cloned() {
             log::info!(
@@ -1284,6 +1305,10 @@ impl GrantStore {
             self.untrusted.push(fault);
             return;
         }
+        if grants_rejected || !legacy_path.is_file() {
+            return;
+        }
+        let baseline = self.records().to_vec();
         let migrated = self.migrate_legacy(&legacy);
         if migrated > 0 {
             log::info!(
@@ -1291,15 +1316,15 @@ impl GrantStore {
                 self.file.path.display()
             );
         }
-        if migrated == 0 && !grants_trusted {
-            retire_legacy_permissions(config_dir);
-            return;
-        }
-        match self.try_save() {
-            Ok(()) => retire_legacy_permissions(config_dir),
-            Err(error) => log::error!(
-                "grant_store: kept permissions.toml because grants.toml could not be sealed: {error}"
-            ),
+        match self.seal_authority(self.records(), true) {
+            Ok(()) => {
+                self.note_sealed("import");
+                retire_legacy_permissions(config_dir);
+            }
+            Err(error) => {
+                self.file.data.records = baseline;
+                log::error!("grant_store: kept permissions.toml because grants.toml could not be sealed: {error}");
+            }
         }
     }
 
@@ -1461,13 +1486,18 @@ impl GrantStore {
     ///
     /// Host only: the custody token is the one this store was loaded with.
     fn seal_rows(&self, rows: &[GrantRecord]) -> Result<(), String> {
+        self.seal_authority(rows, false)
+    }
+
+    fn seal_authority(&self, rows: &[GrantRecord], retire_permissions: bool) -> Result<(), String> {
         let Some(host) = self.custody.as_ref() else {
             if self.file.path.as_os_str().is_empty() {
                 return Ok(());
             }
             return Err(custody::NotHostProcess.to_string());
         };
-        durable_snapshot::DurableGrantSnapshot::checked(rows).seal(host, &self.file.path)?;
+        durable_snapshot::DurableGrantSnapshot::checked(rows)
+            .seal(host, &self.file.path, retire_permissions)?;
         crate::broker::integrity::note_saved_file(&self.file.path);
         Ok(())
     }
@@ -2781,6 +2811,33 @@ mod tests {
         assert!(store.records().is_empty());
         assert!(tmp.path().join("permissions.toml").is_file());
         assert!(!store.integrity_faults().is_empty());
+    }
+
+    #[test]
+    fn restored_retired_permissions_cannot_reinstate_a_revoked_grant() {
+        let profile = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut legacy = PermissionStore::load_or_default(profile.path()).unwrap();
+        legacy.set(
+            "my-app",
+            workspace.path(),
+            Capability::FsRead,
+            PermissionState::Green,
+        );
+        legacy.save();
+        let path = profile.path().join("permissions.toml");
+        let copy = std::fs::read(&path).unwrap();
+        let monitor = gate::PermissionMonitor::open_profile(profile.path()).unwrap();
+        let id = monitor.store().records()[0].grant_id.clone();
+        assert!(monitor.revoke_grant_id(&id).unwrap());
+        std::fs::write(&path, copy).unwrap();
+
+        let reopened = gate::PermissionMonitor::open_profile(profile.path()).unwrap();
+        assert!(reopened.store().records().is_empty());
+        assert!(reopened.store().integrity_faults().iter().any(|fault| {
+            fault.file == "permissions.toml"
+        }));
+        assert!(!path.exists());
     }
 
     #[test]

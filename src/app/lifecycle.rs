@@ -215,8 +215,8 @@ impl PlexiApp {
         self.pending_event_consents
             .retain(|consent| !consent.is_cancelled());
         self.observe_pane_spawns();
-        // Pull all pending requests before touching the grant store so the
-        // reload happens at most once per frame regardless of request count.
+        // Pull all pending requests before reloading posture so the reload
+        // happens at most once per frame regardless of request count.
         let mut subscribe_reqs = Vec::new();
         while let Ok(req) = self.event_subscribe_rx.try_recv() {
             subscribe_reqs.push(req);

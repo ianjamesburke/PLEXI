@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 
 const SCHEMA: u32 = 2;
 const MAC_LEN: usize = 32;
+const QUEUE_DOMAIN: &str = "needs-you.json";
+const CONTINUATIONS_DOMAIN: &str = "continuations.json";
 
 /// `<profile>/host`. The host writes it; a pane is not given this path.
 pub(crate) fn host_private_dir(profile: &Path) -> PathBuf {
@@ -156,7 +158,7 @@ pub(crate) fn load(host: &HostProcess, profile: &Path) -> LoadedQueue {
     };
     if host_key
         .as_ref()
-        .is_some_and(|key| ct_eq(&hmac_sha256(key, body), &mac))
+        .is_some_and(|key| ct_eq(&super::seal::domain_mac(key, QUEUE_DOMAIN, body), &mac))
     {
         return parse_journal(body);
     }
@@ -265,7 +267,7 @@ pub(crate) fn save(
         items: &disk,
     })
     .map_err(|error| error.to_string())?;
-    let mac = hmac_sha256(&key, &body);
+    let mac = super::seal::domain_mac(&key, QUEUE_DOMAIN, &body);
     let mut file_bytes = body;
     file_bytes.push(b'\n');
     file_bytes.extend_from_slice(b"#mac ");
@@ -436,7 +438,7 @@ pub(crate) fn save_continuations(
             .collect(),
     })
     .map_err(|error| error.to_string())?;
-    let mac = hmac_sha256(&key, &body);
+    let mac = super::seal::domain_mac(&key, CONTINUATIONS_DOMAIN, &body);
     let mut file_bytes = body;
     file_bytes.push(b'\n');
     file_bytes.extend_from_slice(b"#mac ");
@@ -470,7 +472,7 @@ pub(crate) fn load_continuations(host: &HostProcess, profile: &Path) -> Vec<Cont
         );
         return Vec::new();
     };
-    if !ct_eq(&hmac_sha256(&key, body), &mac) {
+    if !ct_eq(&super::seal::domain_mac(&key, CONTINUATIONS_DOMAIN, body), &mac) {
         log::warn!(
             "needs_you: continuations file failed seal: {}",
             path.display()
@@ -614,6 +616,7 @@ fn split_mac(raw: &[u8]) -> Option<(&[u8], [u8; MAC_LEN])> {
     Some((body.as_bytes(), out))
 }
 
+#[cfg(test)]
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; MAC_LEN] {
     const BLOCK: usize = 64;
     let mut key_block = [0u8; BLOCK];
@@ -711,7 +714,7 @@ mod tests {
         let key = super::super::seal::mac_key_bytes(TEST_HOST, profile).unwrap();
         let seal_fixture = |name: &str, value: serde_json::Value| {
             let body = serde_json::to_vec(&value).unwrap();
-            let mac = hex_encode(&hmac_sha256(&key, &body));
+            let mac = hex_encode(&crate::broker::seal::domain_mac(&key, name, &body));
             let mut sealed = body;
             sealed.extend_from_slice(format!("\n#mac {mac}\n").as_bytes());
             write_private(&host_dir.join(name), &sealed).unwrap();
@@ -797,7 +800,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let forged = br#"{"schema":1,"items":[{"id":"req_forged","kind":"approval_click","actor":"agent:chess","resource":"game-1","summary":"forged","created_at":1,"origin_session":"sess-forged","resolution":"approved","pending":null}]}"#;
-        let mac = hmac_sha256(&key, forged);
+        let mac = crate::broker::seal::domain_mac(&key, QUEUE_DOMAIN, forged);
         let mut file = forged.to_vec();
         file.push(b'\n');
         file.extend_from_slice(format!("#mac {}\n", hex_encode(&mac)).as_bytes());
@@ -823,7 +826,7 @@ mod tests {
             .unwrap();
         let raw = fs::read(journal_path(dir.path())).unwrap();
         let (body, mac) = split_mac(&raw).unwrap();
-        assert!(ct_eq(&hmac_sha256(&key, body), &mac));
+        assert!(ct_eq(&crate::broker::seal::domain_mac(&key, QUEUE_DOMAIN, body), &mac));
         // A stale entry that cannot be read as a key must not affect load or save.
         fs::create_dir(host_private_dir(dir.path()).join("seal.key")).unwrap();
         match load(TEST_HOST, dir.path()) {

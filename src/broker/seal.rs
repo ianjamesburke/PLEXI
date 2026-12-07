@@ -1,9 +1,9 @@
 //! Integrity for permission files.
 //!
-//! Each profile has its own host key. It authenticates grant and permission
-//! files, audit records, and the audit and Needs-you tips in
-//! `host/seal-state.json`. The first launch quarantines unsigned decisions
-//! under the same rule as every later launch.
+//! A profile key authenticates each file under its own domain. A two-slot
+//! key-store record names the current grants and permissions seals and pins
+//! the audit tip at authority commits. Disk-only seals carry no authority
+//! across an upgrade. Unsigned and superseded decisions are quarantined.
 //!
 //! If an existing key is unreadable, recovery rotates it and resets the
 //! decisions that cannot be verified.
@@ -20,6 +20,10 @@ use zeroize::Zeroizing;
 
 use super::custody::HostProcess;
 
+#[path = "seal_record.rs"]
+mod record;
+pub(super) use record::RESTART_TO_RECONCILE;
+
 /// Line prefix on a sealed TOML file. The HMAC covers every byte before it.
 const MAC_PREFIX: &str = "# plexi-mac:";
 /// Create-only secret-store account. Never written into a pane environment.
@@ -27,6 +31,8 @@ pub(crate) const KEY_ACCOUNT: &str = "plexi:host:permission-mac";
 const AUDIT_TIP_PREFIX: &str = "plexi:host:permission-audit-tip:";
 const SEAL_MARKER_PREFIX: &str = "plexi:host:permission-seal:";
 const GENESIS: &str = "genesis";
+const AUDIT_DOMAIN: &str = "permission-audit.jsonl";
+const SEAL_STATE_DOMAIN: &str = "seal-state.json";
 /// Set on every audit row by a host that keeps the approved-folder list.
 const KEEPS_SECRET_FOLDERS: &str = "keeps_secret_folders";
 const UNAUTHENTICATED_AUDIT: &str = "audit log has no authenticated tip";
@@ -39,6 +45,8 @@ struct SealState {
     sealed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     audit_tip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audit_restart_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     needs_you_tip: Option<String>,
 }
@@ -101,7 +109,7 @@ pub enum SealStatus {
     /// No file. A first run, not a tamper.
     Absent,
     /// MAC matched. `body` is the exact bytes the MAC covers.
-    Trusted(String),
+    Trusted { body: String, mac: String },
     /// The MAC key could not be read. The file stays. This is not tampering.
     KeyUnreadable(String),
     /// Missing or bad MAC. Fail closed and quarantine.
@@ -139,12 +147,23 @@ fn profile_dir_for_path(path: &Path) -> PathBuf {
 }
 
 /// Read a sealed TOML file. Does not move it; the caller quarantines.
-pub fn read_sealed(host: &HostProcess, path: &Path) -> SealStatus {
+fn read_sealed(host: &HostProcess, path: &Path) -> SealStatus {
     let dir = profile_dir_for_path(path);
-    read_sealed_with_dir(host, path, &dir)
+    match record::Kind::from_path(path) {
+        Some(kind) => record::read(host, &dir, path, kind),
+        None => SealStatus::Rejected("unknown permission authority file".into()),
+    }
 }
 
-fn read_sealed_with_dir(host: &HostProcess, path: &Path, dir: &Path) -> SealStatus {
+fn read_sealed_with_dir(host: &HostProcess, path: &Path, dir: &Path, domain: &str) -> SealStatus {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() => {
+            return SealStatus::Rejected("not a regular file".into());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return SealStatus::Absent,
+        Err(error) => return SealStatus::Rejected(format!("unreadable: {error}")),
+        Ok(_) => {}
+    }
     let raw = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return SealStatus::Absent,
@@ -171,21 +190,25 @@ fn read_sealed_with_dir(host: &HostProcess, path: &Path, dir: &Path) -> SealStat
     let mac_line = text[idx..].lines().next().unwrap_or("");
     let mac_hex = mac_line.trim_start_matches(MAC_PREFIX).trim();
     let body = &text[..idx];
-    let key = match key_bytes(host, dir) {
-        Ok(key) => key,
+    let key = match existing_mac_key(host, dir) {
+        Ok(Some(key)) => key,
+        Ok(None) => return SealStatus::Rejected("profile MAC key is missing".into()),
         Err(error) if super::host_key::is_key_unreadable(&error) => {
             return SealStatus::KeyUnreadable(error);
         }
         Err(error) => return SealStatus::Rejected(error),
     };
-    let expected = hmac_sha256(key.as_slice(), body.as_bytes());
+    let expected = domain_mac(key.as_slice(), domain, body.as_bytes());
     let Ok(got) = decode_hex(mac_hex) else {
         return SealStatus::Rejected("mac is not hex".to_string());
     };
     if !ct_eq(&expected, &got) {
         return SealStatus::Rejected("bad mac".to_string());
     }
-    SealStatus::Trusted(body.to_string())
+    SealStatus::Trusted {
+        body: body.to_string(),
+        mac: hex_encode(&expected),
+    }
 }
 
 pub fn load_toml<T: DeserializeOwned + Default>(host: &HostProcess, path: &Path) -> LoadedToml<T> {
@@ -209,7 +232,7 @@ pub fn load_toml<T: DeserializeOwned + Default>(host: &HostProcess, path: &Path)
                 key_unreadable: true,
             }
         }
-        SealStatus::Trusted(body) => {
+        SealStatus::Trusted { body, .. } => {
             if let Some(dir) = path.parent() {
                 if !dir.as_os_str().is_empty() {
                     match read_seal_state(host, dir) {
@@ -309,16 +332,35 @@ pub(super) fn write_toml<T: Serialize>(
     label: &str,
     data: &T,
 ) -> Result<(), String> {
+    write_authority_toml(host, path, label, data, false)
+}
+
+pub(super) fn write_authority_toml<T: Serialize>(
+    host: &HostProcess,
+    path: &Path,
+    label: &str,
+    data: &T,
+    retire_permissions: bool,
+) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Ok(());
     }
     let body = toml::to_string_pretty(data).map_err(|error| error.to_string())?;
-    write_sealed(host, path, body.as_bytes())?;
+    commit_authority(host, path, body.as_bytes(), retire_permissions)?;
     log::info!("{label}: saved {}", path.display());
     Ok(())
 }
 
 pub(super) fn write_sealed(host: &HostProcess, path: &Path, body: &[u8]) -> Result<(), String> {
+    commit_authority(host, path, body, false)
+}
+
+fn commit_authority(
+    host: &HostProcess,
+    path: &Path,
+    body: &[u8],
+    retire_permissions: bool,
+) -> Result<(), String> {
     let dir = profile_dir_for_path(path);
     // A fresh or healthy profile gets its state before the file exists. A
     // faulted state is left exactly as found until the write succeeds, so a
@@ -327,27 +369,47 @@ pub(super) fn write_sealed(host: &HostProcess, path: &Path, body: &[u8]) -> Resu
     if !faulted {
         require_sealed_profile(host, &dir)?;
     }
-    write_sealed_with_dir(host, path, &dir, body)?;
+    let kind = record::Kind::from_path(path)
+        .ok_or_else(|| format!("rename: unknown authority file {}", path.display()))?;
+    record::write(host, &dir, kind, body, retire_permissions)?;
     if faulted {
         mark_profile_sealed(host, &dir)?;
     }
     Ok(())
 }
 
-fn write_sealed_with_dir(
-    host: &HostProcess,
-    path: &Path,
-    dir: &Path,
-    body: &[u8],
-) -> Result<(), String> {
+fn sealed_bytes(key: &[u8], domain: &str, body: &[u8]) -> (Vec<u8>, String) {
     let mut bytes = body.to_vec();
     if !bytes.ends_with(b"\n") {
         bytes.push(b'\n');
     }
-    let key = key_bytes(host, dir)?;
-    let mac = hex_encode(&hmac_sha256(key.as_slice(), &bytes));
+    let mac = file_mac(key, domain, &bytes);
     bytes.extend(format!("{MAC_PREFIX}{mac}\n").into_bytes());
-    crate::platform::fs::atomic_write_with_mode(path, &bytes, 0o600)
+    (bytes, mac)
+}
+
+fn file_mac(key: &[u8], domain: &str, body: &[u8]) -> String {
+    hex_encode(&domain_mac(key, domain, body))
+}
+
+pub(super) fn domain_mac(key: &[u8], domain: &str, body: &[u8]) -> [u8; 32] {
+    let mut input = Vec::with_capacity(domain.len() + 1 + body.len());
+    input.extend_from_slice(domain.as_bytes());
+    input.push(0);
+    input.extend_from_slice(body);
+    hmac_sha256(key, &input)
+}
+
+pub(super) fn prime_authority(host: &HostProcess, dir: &Path) -> Result<(), String> {
+    record::audit_tip(host, dir).map(drop)
+}
+
+pub(super) fn forget_authority(dir: &Path) {
+    record::forget(dir);
+}
+
+pub(super) fn retry_authority_read(dir: &Path) -> Result<(), String> {
+    record::retry_read(dir)
 }
 
 /// Append one fact. Verifies the chain first. A bad chain is quarantined and
@@ -364,16 +426,20 @@ pub fn append_audit(
     let _audit_guard = audit_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Err(reason) = verify_audit_unlocked(host, path) {
-        if super::host_key::is_key_unreadable(&reason) {
+    let dir = profile_dir_for_path(path);
+    let anchor = audit_anchor(host, &dir, path).map_err(SealError::Io)?;
+    let verified = match verify_audit_unlocked(host, path, anchor.as_deref()) {
+        Ok(verified) => verified,
+        Err(reason) if super::host_key::is_key_unreadable(&reason) => {
             return Err(SealError::Io(reason));
         }
-        reject_untrusted_audit(host, path, &reason);
-        return Err(SealError::Untrusted(reason));
-    }
-    let dir = profile_dir_for_path(path);
+        Err(reason) => {
+            reject_audit(host, path, &reason, anchor.as_deref());
+            return Err(SealError::Untrusted(reason));
+        }
+    };
     let key = key_bytes(host, &dir).map_err(SealError::Io)?;
-    let (seq, prev) = next_link(path).map_err(SealError::Io)?;
+    let (seq, prev) = next_link(&verified, anchor.as_deref());
     let mut fact =
         serde_json::to_value(fact).map_err(|error| SealError::Io(error.to_string()))?;
     #[cfg(test)]
@@ -385,10 +451,7 @@ pub fn append_audit(
     }
     let fact_json =
         serde_json::to_string(&fact).map_err(|error| SealError::Io(error.to_string()))?;
-    let mac = hex_encode(&hmac_sha256(
-        key.as_slice(),
-        &payload(seq, &prev, &fact_json),
-    ));
+    let mac = file_mac(key.as_slice(), AUDIT_DOMAIN, &payload(seq, &prev, &fact_json));
     let line = serde_json::to_string(&AuditEnvelope {
         seq,
         prev,
@@ -452,7 +515,8 @@ pub(super) fn verified_audit(host: &HostProcess, path: &Path) -> Result<String, 
     let _audit_guard = audit_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    verify_audit_unlocked(host, path)
+    let anchor = audit_anchor(host, &profile_dir_for_path(path), path)?;
+    verify_audit_unlocked(host, path, anchor.as_deref())
 }
 
 /// One lock per audit log, so appends and verifications of the same log are
@@ -466,50 +530,58 @@ fn audit_lock_for(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    locks.entry(path.to_path_buf()).or_default().clone()
+    let dir = canonical_profile_dir(&profile_dir_for_path(path));
+    let key = dir.join(path.file_name().unwrap_or_default());
+    locks.entry(key).or_default().clone()
 }
 
-fn verify_audit_unlocked(host: &HostProcess, path: &Path) -> Result<String, String> {
-    let dir = profile_dir_for_path(path);
-    let tip = match tip_lookup(host, path) {
-        Ok(value) => value,
-        Err(error) if super::host_key::is_key_unreadable(&error) => return Err(error),
-        Err(error) => {
-            log::error!("permission_seal: could not read audit tip: {error}");
-            return Err(error);
-        }
-    };
-    if !path.exists() {
-        return if tip.is_some() {
-            existing_mac_key(host, &dir)?;
-            Err("audit log deleted".to_string())
-        } else {
-            Ok(String::new())
-        };
+fn audit_anchor(host: &HostProcess, dir: &Path, path: &Path) -> Result<Option<String>, String> {
+    match record::audit_tip(host, dir) {
+        Ok(anchor) => Ok(anchor),
+        Err(error) if !path.exists() && !super::host_key::is_key_unreadable(&error) => Ok(None),
+        Err(error) => Err(error),
     }
-    existing_mac_key(host, &dir)?;
-    let raw = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+}
+
+fn verify_audit_unlocked(
+    host: &HostProcess,
+    path: &Path,
+    anchor: Option<&str>,
+) -> Result<String, String> {
+    let dir = profile_dir_for_path(path);
+    let state = audit_state(host, &dir)?;
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.to_string()),
+    };
     let lines = content_lines(&raw);
     if lines.is_empty() {
-        return if tip.is_some() {
-            Err("audit log emptied".to_string())
+        return if state.audit_tip.is_some() || anchor != state.audit_restart_from.as_deref() {
+            Err("audit log deleted or emptied".to_string())
         } else {
             Ok(String::new())
         };
     }
-    let Some(tip) = tip else {
+    let Some(tip) = state.audit_tip else {
         return Err(UNAUTHENTICATED_AUDIT.to_string());
     };
     let key = key_bytes(host, &dir)?;
-    let mut prev = GENESIS.to_string();
-    let mut last_seq = 0u64;
-    let mut last_hash = String::new();
+    let mut prev = String::new();
+    let mut anchored = anchor.is_none();
+    let mut checked_tip = String::new();
     for (idx, line) in lines.iter().enumerate() {
         if line.is_empty() {
             return Err("blank audit line".to_string());
         }
         let envelope: AuditEnvelope = serde_json::from_str(line)
             .map_err(|_| format!("audit line {} is not sealed", idx + 1))?;
+        if idx == 0 {
+            // After quarantine the next authenticated chain cites the last
+            // committed tip as its predecessor.
+            prev.clone_from(&envelope.prev);
+            anchored |= anchor == Some(prev.as_str());
+        }
         let expected_seq = (idx as u64) + 1;
         if envelope.seq != expected_seq {
             return Err(format!(
@@ -520,8 +592,9 @@ fn verify_audit_unlocked(host: &HostProcess, path: &Path) -> Result<String, Stri
         if envelope.prev != prev {
             return Err(format!("audit prev mismatch at seq {}", envelope.seq));
         }
-        let expected = hmac_sha256(
+        let expected = domain_mac(
             key.as_slice(),
+            AUDIT_DOMAIN,
             &payload(envelope.seq, &envelope.prev, &envelope.fact),
         );
         let got = decode_hex(&envelope.mac)
@@ -529,18 +602,29 @@ fn verify_audit_unlocked(host: &HostProcess, path: &Path) -> Result<String, Stri
         if !ct_eq(&expected, &got) {
             return Err(format!("audit mac mismatch at seq {}", envelope.seq));
         }
-        last_hash = sha256_hex(line.as_bytes());
-        last_seq = envelope.seq;
-        prev = last_hash.clone();
+        prev = sha256_hex(line.as_bytes());
+        checked_tip = format!("{}:{prev}", envelope.seq);
+        anchored |= anchor == Some(checked_tip.as_str());
     }
-    let expected_tip = format!("{last_seq}:{last_hash}");
-    if tip != expected_tip {
+    if tip != checked_tip {
         return Err("audit tip mismatch".to_string());
+    }
+    if !anchored {
+        return Err("audit log does not contain the committed tip".into());
     }
     Ok(raw)
 }
 
 pub fn reject_untrusted_audit(host: &HostProcess, path: &Path, reason: &str) {
+    let audit_lock = audit_lock_for(path);
+    let _audit = audit_lock.lock().unwrap_or_else(|error| error.into_inner());
+    match audit_anchor(host, &profile_dir_for_path(path), path) {
+        Ok(anchor) => reject_audit(host, path, reason, anchor.as_deref()),
+        Err(error) => log::info!("permission_seal: left {} in place ({error})", path.display()),
+    }
+}
+
+fn reject_audit(host: &HostProcess, path: &Path, reason: &str, anchor: Option<&str>) {
     log::info!(
         "permission_seal: audit rejected {} ({reason})",
         path.display()
@@ -548,7 +632,7 @@ pub fn reject_untrusted_audit(host: &HostProcess, path: &Path, reason: &str) {
     if path.exists() {
         quarantine(path);
     }
-    clear_audit_tip(host, path);
+    clear_audit_tip(host, path, anchor);
 }
 
 /// Drop the MAC key from every pane. Agent panes also lose any value that
@@ -657,30 +741,29 @@ fn content_lines(raw: &str) -> Vec<&str> {
     }
 }
 
-fn next_link(path: &Path) -> Result<(u64, String), String> {
-    if !path.exists() {
-        return Ok((1, GENESIS.to_string()));
+fn next_link(verified: &str, anchor: Option<&str>) -> (u64, String) {
+    let lines = content_lines(verified);
+    match lines.last() {
+        Some(last) => (lines.len() as u64 + 1, sha256_hex(last.as_bytes())),
+        None => (1, anchor.unwrap_or(GENESIS).to_owned()),
     }
-    let raw = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let lines = content_lines(&raw);
-    let Some(last) = lines.last() else {
-        return Ok((1, GENESIS.to_string()));
-    };
-    let envelope: AuditEnvelope =
-        serde_json::from_str(last).map_err(|_| "audit tail is not sealed".to_string())?;
-    Ok((envelope.seq + 1, sha256_hex(last.as_bytes())))
+}
+
+fn verified_tip(verified: &str) -> Option<String> {
+    let lines = content_lines(verified);
+    lines.last().map(|last| format!("{}:{}", lines.len(), sha256_hex(last.as_bytes())))
 }
 
 /// Delete this profile's integrity anchors and per-profile signing key, never
 /// another profile's key or the legacy shared key.
 /// Resolve the accounts before removing the profile directory.
 pub(crate) fn remove_profile_credentials(dir: &Path) -> Result<(), String> {
-    for account in [
+    for account in record::accounts(dir).into_iter().chain([
         mac_account(dir),
         marker_account(dir),
         tip_account(&dir.join("permission-audit.jsonl")),
         super::needs_you_store::tip_account(dir),
-    ] {
+    ]) {
         super::host_key::delete(&account)
             .map_err(|error| format!("remove profile credential {account}: {error}"))?;
     }
@@ -786,7 +869,9 @@ fn write_seal_state(host: &HostProcess, dir: &Path, state: &SealState) -> Result
     let mut normalized = state.clone();
     normalized.schema = SEAL_STATE_SCHEMA;
     let body = serde_json::to_string_pretty(&normalized).map_err(|error| error.to_string())?;
-    write_sealed_with_dir(host, &path, dir, body.as_bytes())
+    let key = key_bytes(host, dir)?;
+    let (bytes, _) = sealed_bytes(&key, SEAL_STATE_DOMAIN, body.as_bytes());
+    crate::platform::fs::atomic_write_with_mode(&path, &bytes, 0o600)
 }
 
 fn read_seal_state(host: &HostProcess, dir: &Path) -> SealStateStatus {
@@ -800,7 +885,7 @@ fn read_seal_state(host: &HostProcess, dir: &Path) -> SealStateStatus {
         Ok(_) => true,
         Err(_) => has_sealed_files_on_disk(dir),
     };
-    match read_sealed_with_dir(host, &path, dir) {
+    match read_sealed_with_dir(host, &path, dir, SEAL_STATE_DOMAIN) {
         SealStatus::Absent if !state_expected => SealStateStatus::Absent,
         SealStatus::Absent => {
             if let Err(error) = existing_mac_key(host, dir) {
@@ -815,7 +900,7 @@ fn read_seal_state(host: &HostProcess, dir: &Path) -> SealStateStatus {
         SealStatus::Rejected(reason) => {
             SealStateStatus::Untrusted(format!("seal-state.json: {reason}"))
         }
-        SealStatus::Trusted(body) => match serde_json::from_str::<SealState>(&body) {
+        SealStatus::Trusted { body, .. } => match serde_json::from_str::<SealState>(&body) {
             Ok(state) if state.schema == SEAL_STATE_SCHEMA => SealStateStatus::Trusted(state),
             Ok(state) => SealStateStatus::Untrusted(format!(
                 "seal-state.json schema {} is not {SEAL_STATE_SCHEMA}",
@@ -865,6 +950,7 @@ fn update_seal_state_with(
     let mut state = match read_seal_state(host, dir) {
         SealStateStatus::Trusted(state) => state,
         SealStateStatus::Absent => SealState {
+            audit_restart_from: None,
             schema: SEAL_STATE_SCHEMA,
             sealed: false,
             audit_tip: None,
@@ -884,6 +970,7 @@ fn update_seal_state_with(
                 path.display()
             );
             SealState {
+                audit_restart_from: None,
                 schema: SEAL_STATE_SCHEMA,
                 sealed: false,
                 audit_tip: None,
@@ -907,16 +994,20 @@ fn seal_state_lock_for(dir: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    locks.entry(dir.to_path_buf()).or_default().clone()
+    locks.entry(canonical_profile_dir(dir)).or_default().clone()
 }
 
-fn tip_lookup(host: &HostProcess, path: &Path) -> Result<Option<String>, String> {
-    let dir = profile_dir_for_path(path);
-    match read_seal_state(host, &dir) {
-        SealStateStatus::Absent => Ok(None),
-        SealStateStatus::Trusted(state) => Ok(state.audit_tip),
+fn audit_state(host: &HostProcess, dir: &Path) -> Result<SealState, String> {
+    match read_seal_state(host, dir) {
+        SealStateStatus::Absent => Ok(SealState::default()),
+        SealStateStatus::Trusted(state) => Ok(state),
         SealStateStatus::KeyUnreadable(error) | SealStateStatus::Untrusted(error) => Err(error),
     }
+}
+
+#[cfg(test)]
+fn tip_lookup(host: &HostProcess, path: &Path) -> Result<Option<String>, String> {
+    Ok(audit_state(host, &profile_dir_for_path(path))?.audit_tip)
 }
 
 pub(crate) fn needs_you_tip_lookup(
@@ -961,13 +1052,15 @@ fn store_tip(host: &HostProcess, path: &Path, tip: &str) -> Result<(), String> {
     update_seal_state(host, &dir, |state| {
         state.sealed = true;
         state.audit_tip = Some(tip.to_string());
+        state.audit_restart_from = None;
     })
 }
 
-fn clear_audit_tip(host: &HostProcess, path: &Path) {
+fn clear_audit_tip(host: &HostProcess, path: &Path, anchor: Option<&str>) {
     let dir = profile_dir_for_path(path);
     if let Err(error) = update_seal_state(host, &dir, |state| {
         state.audit_tip = None;
+        state.audit_restart_from = anchor.map(ToOwned::to_owned);
     }) {
         log::error!(
             "permission_seal: could not clear audit tip for {}: {error}",
@@ -994,6 +1087,7 @@ fn quarantine(path: &Path) -> Option<PathBuf> {
             );
             Some(dest)
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             log::error!(
                 "permission_seal: could not quarantine {}: {error}",
@@ -1110,6 +1204,10 @@ pub(crate) fn ensure_readable_mac_key(
 /// The previous bytes are copied aside. The new files are sealed with the
 /// current key and are not an integrity failure.
 pub(super) fn reset_unverified_profile(host: &HostProcess, dir: &Path) -> Result<(), String> {
+    for account in record::accounts(dir) {
+        super::host_key::delete(&account)?;
+    }
+    forget_authority(dir);
     let seal_state = seal_state_path(dir);
     if seal_state.is_file() {
         copy_aside(&seal_state, "seal-state.json.before-key-rotation");
@@ -1126,7 +1224,7 @@ pub(super) fn reset_unverified_profile(host: &HostProcess, dir: &Path) -> Result
         copy_aside(&audit, "permission-audit.jsonl.before-key-rotation");
         std::fs::remove_file(&audit).map_err(|error| error.to_string())?;
     }
-    clear_audit_tip(host, &audit);
+    clear_audit_tip(host, &audit, None);
     let fact = serde_json::json!({
         "kind": "key_rotation",
         "actor": "host",
@@ -1619,7 +1717,7 @@ mod tests {
         assert_eq!(key_b_before.as_slice(), key_b_after.as_slice());
         assert!(matches!(
             read_sealed(TEST_HOST, &profile_b.join("grants.toml")),
-            SealStatus::Trusted(_)
+            SealStatus::Trusted { .. }
         ));
         assert!(verify_audit(TEST_HOST, &profile_b.join("permission-audit.jsonl")).is_ok());
     }

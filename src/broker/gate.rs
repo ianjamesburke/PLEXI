@@ -1206,6 +1206,8 @@ impl PermissionMonitor {
     }
 
     fn open_with(host: &super::custody::HostProcess, dir: &Path) -> Arc<Self> {
+        #[cfg(test)]
+        super::seal::forget_authority(dir);
         let monitor = Self::open(host, dir);
         monitor.adopt_flight_session(dir);
         Arc::new(monitor)
@@ -1225,7 +1227,9 @@ impl PermissionMonitor {
         // Inspect before load. Migration can rewrite grants.toml, which would
         // hide an edit made while the host was down.
         let finding = super::integrity::inspect(dir);
-        if let Err(error) = super::seal::ensure_readable_mac_key(host, dir) {
+        if let Err(error) = super::seal::ensure_readable_mac_key(host, dir)
+            .and_then(|_| super::seal::prime_authority(host, dir))
+        {
             if super::host_key::is_key_unreadable(&error) {
                 log::info!(
                     "permission_monitor: mac key unreadable; rotation needs keychain access ({error})"
@@ -1249,10 +1253,8 @@ impl PermissionMonitor {
         }
         let store = GrantStore::load_sealed(host, dir);
         let mut faults = store.integrity_faults().to_vec();
-        // `AgentHost::production` and `HostSubscriptionService::new` load the
-        // grant file during startup, before this monitor exists. That load
-        // quarantines a bad MAC. The fault is noted so this open still files
-        // Needs you after the file is already gone.
+        // The legacy WASM permissions reader may already have quarantined a
+        // file. Surface the fault even after the file is gone.
         for fault in super::seal::take_integrity_faults(dir) {
             if !faults
                 .iter()
@@ -1366,6 +1368,7 @@ impl PermissionMonitor {
         };
         let host = self.custody()?;
         super::host_key::with_keychain_interaction(|| {
+            super::seal::retry_authority_read(&dir)?;
             match super::seal::existing_mac_key(&host, &dir) {
                 Ok(Some(_)) => {
                     log::info!("permission_seal: interactive mac key read succeeded");
@@ -1383,6 +1386,7 @@ impl PermissionMonitor {
                 }
                 Err(error) => return Err(error),
             }
+            super::seal::prime_authority(&host, &dir)?;
             self.restore_queue();
             let loaded = GrantStore::load_sealed(&host, &dir);
             let mut faults = loaded.integrity_faults().to_vec();
@@ -1439,7 +1443,7 @@ impl PermissionMonitor {
         log::info!("needs_you: dismissed {id} without an audit row");
     }
 
-    fn raise_integrity(&self, fault: &super::seal::IntegrityFault) {
+    pub(super) fn raise_integrity(&self, fault: &super::seal::IntegrityFault) {
         let summary = format!(
             "{} failed integrity ({}). Stored permission decisions in that file were ignored.",
             fault.file, fault.reason
@@ -2813,6 +2817,12 @@ impl PermissionMonitor {
             .store()
             .save_decisions("approve_pending", vec![record], evidence);
         if let Err(error) = saved {
+            if error.contains(super::seal::RESTART_TO_RECONCILE) {
+                // The durable outcome is unknown here. Leave the original
+                // click in the audit and the request pending in this session.
+                log::info!("permission_monitor: {grant_id} awaits seal reconciliation ({error})");
+                return Err(error);
+            }
             log::error!("permission_monitor: {grant_id} was audited and then not stored: {error}");
             #[cfg(test)]
             {
@@ -11139,6 +11149,85 @@ mod tests {
     }
 
     #[test]
+    fn persistence_timed_out_click_commits_on_restart() {
+        let _keychain = crate::broker::host_key::ExclusiveHostKey::acquire();
+        let profile = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        seal_profile_grant(profile.path(), workspace.path());
+        let monitor = PermissionMonitor::open_profile(profile.path()).unwrap();
+        let input = r#"{"host_scope":"api.example","request":"late"}"#;
+        let pending = pending_of(plugin_capability_admit(&monitor, workspace.path(), 4, input));
+        let grants = profile.path().join("grants.toml");
+        let before = std::fs::read(&grants).unwrap();
+
+        let blocked = crate::broker::host_key::BlockingKeychain::add();
+        let error = monitor
+            .approve_pending(&pending, ApprovalChoice::Always)
+            .unwrap_err();
+        assert!(
+            error.contains(crate::broker::seal::RESTART_TO_RECONCILE),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&grants).unwrap(), before);
+        assert!(!monitor.approval_granted(&pending));
+        pending_of(plugin_capability_admit(&monitor, workspace.path(), 4, input));
+        drop(blocked); // The abandoned add_new now completes in the mock.
+        crate::broker::integrity::mark_clean_shutdown(profile.path());
+        drop(monitor);
+
+        let reopened = PermissionMonitor::open_profile(profile.path()).unwrap();
+        assert!(matches!(
+            plugin_capability_admit(&reopened, workspace.path(), 4, input),
+            Admission::Proceed { .. }
+        ));
+        assert_ne!(std::fs::read(&grants).unwrap(), before);
+        assert_no_untrusted(profile.path());
+    }
+
+    #[test]
+    fn persistence_older_sealed_file_restored_asks() {
+        let profile = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        seal_profile_grant(profile.path(), workspace.path());
+        let grants = profile.path().join("grants.toml");
+        let saved = std::fs::read(&grants).unwrap();
+        let before = PermissionMonitor::open_profile(profile.path()).unwrap();
+        let id = before.store().records()[0].grant_id.clone();
+        assert!(before.revoke_grant_id(&id).unwrap());
+        crate::broker::integrity::mark_clean_shutdown(profile.path());
+        drop(before);
+        std::fs::write(grants, saved).unwrap();
+        assert_persistence_refusal(profile.path(), workspace.path());
+    }
+
+    #[test]
+    fn persistence_stamp_removed_with_older_sealed_file_asks() {
+        let profile = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        seal_profile_grant(profile.path(), workspace.path());
+        let grants = profile.path().join("grants.toml");
+        let saved = std::fs::read(&grants).unwrap();
+        let before = PermissionMonitor::open_profile(profile.path()).unwrap();
+        let id = before.store().records()[0].grant_id.clone();
+        assert!(before.revoke_grant_id(&id).unwrap());
+        drop(before);
+        std::fs::write(grants, saved).unwrap();
+        std::fs::remove_file(profile.path().join("permission-integrity.toml")).unwrap();
+        assert_persistence_refusal(profile.path(), workspace.path());
+    }
+
+    fn assert_persistence_refusal(profile: &Path, workspace: &Path) {
+        let request = PermissionRequest::plugin_capability(
+            "my-app",
+            workspace,
+            crate::app::permissions::Capability::NetHttp,
+        );
+        let reopened = PermissionMonitor::open_profile(profile).unwrap();
+        assert_eq!(reopened.store().evaluate(&request, None), Decision::Ask);
+        assert_grants_quarantined(profile, &reopened);
+    }
+
+    #[test]
     fn anchors_unsigned_permissions_are_quarantined_on_first_load() {
         use crate::app::permissions::{Capability, PermissionStore};
         with_first_load_profiles(|dir| {
@@ -11534,7 +11623,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_performs_at_most_one_keychain_lookup_for_profile() {
+    fn startup_reads_the_key_and_slots_once_per_profile() {
         let _exclusive = crate::broker::host_key::ExclusiveHostKey::acquire();
         let dir = tempfile::tempdir().unwrap();
         let ws = tempfile::tempdir().unwrap();
@@ -11561,12 +11650,13 @@ mod tests {
         // and counting backend Keychain get calls during PermissionMonitor::open.
         crate::broker::host_key::clear_session_mac_for_test();
         crate::broker::host_key::reset_backend_get_calls();
+        crate::broker::seal::forget_authority(dir.path());
 
         let reopened = PermissionMonitor::open(TEST_HOST, dir.path());
         assert_eq!(
             crate::broker::host_key::backend_get_calls(),
-            1,
-            "expected at most 1 backend Keychain lookup during startup"
+            3,
+            "expected one read each of the MAC key and both authority slots"
         );
         assert_eq!(reopened.open_needs_you().len(), 1);
         assert_eq!(reopened.open_needs_you()[0].summary, "Which branch?");

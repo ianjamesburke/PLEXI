@@ -142,22 +142,39 @@ fn staged_commits_and_sealed_writers_are_confined_to_the_broker() {
             );
         }
     }
-    let seal = syn::parse_file(include_str!("seal.rs")).unwrap();
-    let mut seen = Vec::new();
-    for item in seal.items {
-        let syn::Item::Fn(function) = item else {
-            continue;
-        };
-        let name = function.sig.ident.to_string();
-        if ["write_toml", "write_sealed", "write_sealed_with_dir"].contains(&name.as_str()) {
-            assert!(
-                confined(&function.vis),
-                "seal::{name} must be confined to src/broker"
-            );
-            seen.push(name);
+    for (source, names) in [
+        (
+            include_str!("seal.rs"),
+            &[
+                "write_toml",
+                "write_authority_toml",
+                "write_sealed",
+                "commit_authority",
+                "write_seal_state",
+            ][..],
+        ),
+        (include_str!("seal_record.rs"), &["write", "publish"][..]),
+    ] {
+        let mut seen = Vec::new();
+        for item in syn::parse_file(source).unwrap().items {
+            let syn::Item::Fn(function) = item else {
+                continue;
+            };
+            let name = function.sig.ident.to_string();
+            if names.contains(&name.as_str()) {
+                assert!(
+                    confined(&function.vis),
+                    "{name} must be confined to src/broker"
+                );
+                seen.push(name);
+            }
         }
+        assert_eq!(
+            seen.len(),
+            names.len(),
+            "a sealed writer was renamed: {seen:?}"
+        );
     }
-    assert_eq!(seen.len(), 3, "a sealed writer was renamed: {seen:?}");
 }
 
 #[test]
