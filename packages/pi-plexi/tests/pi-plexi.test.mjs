@@ -629,7 +629,7 @@ test("Pi tool gate lets Pi's own ls, grep and find search inside the workspace",
 test("Pi tool gate asks for read-only tools that an extension replaced", async (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-tool-scope-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const { call, dialogs } = await toolGate(cwd, undefined, { source: "extension" });
+  const { call, dialogs } = await toolGate(cwd, undefined, false, { source: "extension" });
   for (const tool of ["read", "ls", "grep", "find"]) {
     assert.equal(await call(tool, { pattern: "x", path: "." }), true, tool);
   }
@@ -696,11 +696,23 @@ test("Pi tool gate approves only boolean true", async () => {
   }
 });
 
-async function toolGate(cwd, response, sourceInfo = { source: "builtin" }) {
+test("Assistant pane inspection uses host consent while terminal Pi still prompts", async () => {
+  const assistant = await toolGate("/workspace", false, true);
+  assert.equal(await assistant.call("plexi_pane_inspect", { pane_id: 2 }), false);
+  assert.equal(await assistant.call("write", { path: "notes.md" }), true);
+  assert.deepEqual(assistant.dialogs, ["Allow write?"]);
+  const terminal = await toolGate("/workspace", false);
+  assert.equal(await terminal.call("plexi_pane_inspect", { pane_id: 2 }), true);
+});
+
+async function toolGate(cwd, response, assistant = false, sourceInfo = { source: "builtin" }) {
   const { pi, listeners } = makeFakePiHarness();
   for (const name of ["read", "ls", "grep", "find"]) pi.registerTool({ name, sourceInfo });
   createPiPlexiExtension({
-    env: cwd ? { PLEXI_PANE_ID: "1", PLEXI_CONTEXT_ID: "10", PLEXI_SOCKET: "/tmp/isolated.sock" } : {},
+    env: cwd ? {
+      PLEXI_PANE_ID: "1", PLEXI_CONTEXT_ID: "10", PLEXI_SOCKET: "/tmp/isolated.sock",
+      ...(assistant ? { PLEXI_PI_ASSISTANT: "1" } : {}),
+    } : {},
     checkSocketExists: () => true,
     runner: async (_bin, args) => ({
       exitCode: 0,

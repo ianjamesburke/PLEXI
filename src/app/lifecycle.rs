@@ -1190,6 +1190,7 @@ impl PlexiApp {
             } => {
                 let caller = self.classify_socket_peer(peer.as_ref());
                 let admitted = socket_policy::admit(&caller, frame.policy()).and_then(|()| {
+                    self.admit_assistant_stream(&caller, frame)?;
                     let dashboard = scope
                         .map(|workspace| self.admit_dashboard_workspace(&caller, &workspace))
                         .transpose()?;
@@ -1214,11 +1215,12 @@ impl PlexiApp {
                 request,
             } => {
                 let caller = self.classify_socket_peer(peer.as_ref());
-                let request = *request;
+                let mut request = *request;
                 let policy = socket_policy::socket_policy(&request);
                 let admitted = policy
                     .clone()
-                    .and_then(|policy| socket_policy::admit_request(&caller, &request, policy));
+                    .and_then(|policy| socket_policy::admit_request(&caller, &request, policy))
+                    .and_then(|()| self.admit_assistant_socket_request(&caller, &mut request));
                 match admitted {
                     Ok(()) => self.handle_pane_ipc_request(RequestOrigin::Socket(caller), request),
                     Err(refusal) => {
@@ -1886,9 +1888,13 @@ impl PlexiApp {
                     response_file
                 );
                 let active_ctx_id = self.router.active().context_id;
+                let assistant_context = origin.socket_caller()
+                    .and_then(|caller| self.assistant_socket_pane(caller))
+                    .map(|pane| pane.context_id);
                 let entries: Vec<serde_json::Value> = self
                     .router
                     .iter()
+                    .filter(|ctx| assistant_context.is_none_or(|id| ctx.context_id == id))
                     .map(|ctx| {
                         serde_json::json!({
                             "context_id": ctx.context_id,

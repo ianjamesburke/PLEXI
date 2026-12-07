@@ -362,7 +362,7 @@ export class PlexiCliClient {
         this.listPanes(),
         this.listContexts(),
         this.listAgents(),
-        this.listAppTools({ contextId: this.config.contextId }),
+        this.listAppTools({ contextId: this.config.env.PLEXI_PI_ASSISTANT === "1" ? undefined : this.config.contextId }),
         this.reconcileNeedsYou({
           sessionId,
           paneId: this.config.paneId,

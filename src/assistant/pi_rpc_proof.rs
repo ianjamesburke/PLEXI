@@ -215,7 +215,68 @@ fn assistant_context_delete_revokes_proxy_credential_and_stops_pi_before_disposa
 }
 
 #[test]
+fn assistant_pi_cross_context_socket_consent() {
+    use crate::broker::caller::PeerWitness;
+    use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+    use crate::broker::pane_authority::GrantSource;
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, pane, root, pid| {
+        let peer = PeerWitness::for_live_pids(&[pid]);
+        let own_context = harness.app.router.active().context_id;
+        let foreign_root = root.parent().unwrap().join("other-workspace");
+        std::fs::create_dir(&foreign_root).unwrap();
+        harness.app.new_context_at_path(foreign_root, GrantSource::DesktopInput);
+        let foreign_context = harness.app.router.active().context_id;
+        assert_ne!(own_context, foreign_context);
+        let foreign = harness.add_test_pane();
+        let inspect = |harness: &mut crate::testing::HostHarness, target| {
+            send(harness, json!({"type":"get_pane_state", "pane_id":target}), Some(peer.clone()))
+        };
+        assert_eq!(inspect(harness, pane)["pane_id"], pane);
+        let refused = inspect(harness, foreign);
+        assert_eq!(refused["error_code"], "approval_required", "{refused}");
+        let monitor = PermissionMonitor::for_profile(harness.profile_dir()).unwrap();
+        let pending = monitor.host_records().pending();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        let request = &pending[0].pending_request_id;
+        assert_eq!(inspect(harness, foreign)["error_code"], "approval_required");
+        assert_eq!(monitor.host_records().pending().len(), 1);
+        assert!(monitor.host_records().open().iter().any(|item| &item.id == request));
+
+        // This fixture exercises the same decision function as a desktop click.
+        monitor.approve_pending(request, ApprovalChoice::Session).unwrap();
+        assert_eq!(inspect(harness, foreign)["pane_id"], foreign);
+        let audit = monitor.host_records().audit();
+        assert!(audit.iter().any(|row| row.kind == "ask"));
+        let allowed = audit.iter().find(|row| row.kind == "grant").unwrap();
+        assert!(monitor.revoke_grant_id(&allowed.grant_id).unwrap());
+        assert_eq!(inspect(harness, foreign)["error_code"], "approval_required");
+        assert!(monitor.host_records().audit().iter().any(|row| {
+            row.kind == "revoke" && row.grant_id == allowed.grant_id
+        }));
+    });
+}
+
+#[test]
 fn assistant_pi_launches_in_its_context_root() {
+    with_assistant_pi_fixture(|_, _, root, _| {
+        let deadline =
+            Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        loop {
+            if let Ok(cwd) = std::fs::read_to_string(root.join("pi-cwd")) {
+                if !cwd.is_empty() {
+                    assert_eq!(Path::new(cwd.trim()), root.canonicalize().unwrap());
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "Pi did not start in {}", root.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+}
+
+fn with_assistant_pi_fixture(test: impl FnOnce(&mut crate::testing::HostHarness, u64, &Path, u32)) {
     use crate::app::view_trait::View;
     use crate::broker::pane_authority::GrantSource;
     use crate::host::env::{set_test_env, HostEnv};
@@ -252,23 +313,8 @@ fn assistant_pi_launches_in_its_context_root() {
         .unwrap();
     let assistant = harness.assistant_mut(pane);
     assistant.start_pi_turn("context-fixture", "fixture prompt".into());
-    assert!(assistant.child_call_binding().is_some(), "Pi started");
-    let deadline =
-        Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
-    loop {
-        if let Ok(cwd) = std::fs::read_to_string(root.join("pi-cwd")) {
-            if !cwd.is_empty() {
-                assert_eq!(Path::new(cwd.trim()), root.canonicalize().unwrap());
-                break;
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "Pi did not start in {}",
-            root.display()
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let pid = assistant.child_call_binding().expect("Pi started").pid;
+    test(&mut harness, pane, &root, pid);
 }
 
 fn assert_assistant_removal_stops_pi(delete_context: bool) {

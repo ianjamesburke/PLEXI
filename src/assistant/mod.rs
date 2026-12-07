@@ -5386,6 +5386,9 @@ impl View for AssistantView {
             ctx.colors,
             ctx.pane_id,
         );
+        if self.draw_context_consent(ui, ctx) {
+            return;
+        }
         if self.pi.as_ref().is_some_and(|pi| !pi.dialogs.is_empty()) {
             self.draw_pi_prompt(ui, ctx);
             return;

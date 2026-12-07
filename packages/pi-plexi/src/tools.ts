@@ -91,14 +91,15 @@ export function buildPlexiTools(deps: PlexiToolDeps) {
         typeof params?.pane_id === "number" ? params.pane_id : cfg.paneId!;
       const stateRes = await client.getPaneState(targetPaneId);
       let capturedText: string | undefined;
-      if (params?.capture) {
+      if (stateRes.ok && params?.capture) {
         const capRes = await client.capturePane(
           targetPaneId,
           typeof params?.last_lines === "number" ? params.last_lines : 60,
         );
-        if (capRes.ok) {
-          capturedText = capRes.stdout;
+        if (!capRes.ok) {
+          return textResult({ ok: false, pane_id: targetPaneId, state: stateRes.data, error: capRes.error }, true);
         }
+        capturedText = capRes.stdout;
       }
       return textResult(
         {
@@ -107,6 +108,7 @@ export function buildPlexiTools(deps: PlexiToolDeps) {
           state: stateRes.data,
           capture: capturedText,
           error: stateRes.error,
+          error_code: stateRes.errorCode,
         },
         !stateRes.ok,
       );

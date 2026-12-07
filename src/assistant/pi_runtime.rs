@@ -280,6 +280,7 @@ pub(super) struct PiSession {
     pub(super) wake: Option<Arc<dyn UiWake>>,
     pub(super) tools: HashMap<String, String>,
     pub(super) dialogs: std::collections::VecDeque<super::pi_ui::Dialog>,
+    pub(super) context_consent_guard: crate::broker::consent::ConsentGuard,
     pub(super) pending: Option<super::pi_ui::PendingSessionCommand>,
     /// The waiting approval mirrored into Needs you: its owner and summary.
     pub(super) filed_approval: Option<(crate::broker::principal::PanePrincipal, String)>,
@@ -297,6 +298,7 @@ impl PiSession {
             wake: None,
             tools: HashMap::new(),
             dialogs: Default::default(),
+            context_consent_guard: Default::default(),
             pending: None,
             filed_approval: None,
         }

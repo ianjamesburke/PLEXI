@@ -26,6 +26,8 @@ const TOOLS_WITHOUT_CONFIRMATION = new Set([
 // Pi's built-in tools that only read below their path argument.
 const READ_ONLY_BUILTINS = new Set(["read", "ls", "grep", "find"]);
 
+const HOST_SCOPED_READS = new Set(["plexi_pane_inspect", "plexi_app_tools"]);
+
 const NORMALIZED_BY_PI = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/u;
 
 async function workspaceReadPath(root: unknown, cwd: string, path: unknown): Promise<string | undefined> {
@@ -198,6 +200,9 @@ export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
     pi.on("tool_call", async (event: any, ctx: any) => {
       const input = event.input ?? event.args;
       if (active && TOOLS_WITHOUT_CONFIRMATION.has(event.toolName)) return;
+      // The Assistant's command socket owns consent for pane and tool
+      // discovery. A Pi confirmation cannot authorize cross-context access.
+      if (active && env.PLEXI_PI_ASSISTANT === "1" && HOST_SCOPED_READS.has(event.toolName)) return;
       if (READ_ONLY_BUILTINS.has(event.toolName) && input
           && pi.getAllTools().some((tool: any) => tool.name === event.toolName && tool.sourceInfo?.source === "builtin")) {
         const pane = await client.getPaneInfo();
