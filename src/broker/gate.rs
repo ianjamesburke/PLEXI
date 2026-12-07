@@ -5630,7 +5630,7 @@ impl PermissionMonitor {
     pub(super) fn commit_grants<T>(
         &self,
         mutation: &'static str,
-        persist: Persist,
+        persist: Persist<'_>,
         change: impl FnOnce(&mut Vec<GrantRecord>) -> T,
     ) -> (T, Result<(), Unsaved>) {
         self.commit_held(self.store(), mutation, persist, change)
@@ -5641,7 +5641,7 @@ impl PermissionMonitor {
         &self,
         mut store: std::sync::MutexGuard<'_, GrantStore>,
         mutation: &'static str,
-        persist: Persist,
+        persist: Persist<'_>,
         change: impl FnOnce(&mut Vec<GrantRecord>) -> T,
     ) -> (T, Result<(), Unsaved>) {
         let (out, saved) = store.commit_rows(mutation, persist, change);
@@ -5685,7 +5685,7 @@ impl PermissionMonitor {
         if actor.is_none() && !store.unsaved {
             return Ok(false);
         }
-        let mut fact = actor.map(|actor| AuditFact {
+        let fact = actor.map(|actor| AuditFact {
             kind: "revoke".to_string(),
             actor,
             call_id: String::new(),
@@ -5697,21 +5697,30 @@ impl PermissionMonitor {
             revision_before: String::new(),
             revision_after: String::new(),
         });
-        // Write the decision first so the authority commit can pin its audit
-        // row, as it does for an approval. Report the outcome if saving fails.
-        if let Some(fact) = &fact {
-            self.audit_locked(fact).map_err(|error| {
-                format!("Could not record the revoke of {grant_id} ({error}). The grant still stands.")
-            })?;
-        }
-        let ((), saved) = self.commit_held(store, "revoke_grant_id", Persist::Always, |rows| {
-            let removed: Vec<_> = rows.extract_if(.., |row| row.grant_id == grant_id).collect();
-            for block in removed.iter().filter_map(super::secret_folder::removed_block) {
-                insert_row(rows, block);
+        // Narrow live authority first, then append the row so the seal can
+        // pin it. A failed append leaves the narrowing live and unsaved.
+        let mut audit_recorded = false;
+        let mut append_audit = || {
+            if let Some(fact) = &fact {
+                self.audit_locked(fact)
+                    .map_err(|error| format!("could not append revoke audit row: {error}"))?;
+                audit_recorded = true;
             }
-        });
+            Ok(())
+        };
+        let ((), saved) = self.commit_held(
+            store,
+            "revoke_grant_id",
+            Persist::AfterAudit(&mut append_audit),
+            |rows| {
+                let removed: Vec<_> = rows.extract_if(.., |row| row.grant_id == grant_id).collect();
+                for block in removed.iter().filter_map(super::secret_folder::removed_block) {
+                    insert_row(rows, block);
+                }
+            },
+        );
         let found = fact.is_some();
-        if let (Some(fact), Err(unsaved)) = (&mut fact, &saved) {
+        if let (Some(mut fact), Err(unsaved)) = (fact, &saved) {
             // One fact for what went and one for what still stands.
             let went = (unsaved.removed > 0).then_some(if unsaved.owed {
                 "revoked_not_saved"
@@ -5721,8 +5730,10 @@ impl PermissionMonitor {
             let stands = unsaved.withheld.then_some("not_revoked");
             for decision in [went, stands].into_iter().flatten() {
                 fact.decision = decision.to_string();
-                if let Err(error) = self.audit_locked(fact) {
-                    log::warn!("permission_monitor: could not audit {decision} for {grant_id} ({error})");
+                if audit_recorded {
+                    if let Err(error) = self.audit_locked(&fact) {
+                        log::warn!("permission_monitor: could not audit {decision} for {grant_id} ({error})");
+                    }
                 }
                 log::info!("permission_monitor: {decision} {grant_id}");
             }
@@ -5731,7 +5742,7 @@ impl PermissionMonitor {
         }
         saved.map(|()| found).map_err(|unsaved| {
             let message = unsaved.revoke_message(grant_id);
-            log::error!("permission_monitor: {message}");
+            log::warn!("permission_monitor: {message}");
             message
         })
     }
