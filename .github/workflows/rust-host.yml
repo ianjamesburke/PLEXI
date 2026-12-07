@@ -73,7 +73,8 @@ jobs:
         # test is skipped by name: the perf gates and profile_ workloads need a
         # quiet machine (profile_ also needs PLEXI_UI_PROFILE=1),
         # scene_single takes PLEXI_SCENE, the logger test needs an isolated
-        # process, the CPython bundle test needs a local bundle, the Explorer's
+        # process, the Pi RPC proof needs Pi on PATH, the CPython bundle test
+        # needs a local bundle, the Explorer's
         # low-descriptor children run only under their parent test, and the
         # disk_image_ tests attach disk images with hdiutil. A new
         # ignored test not on this list runs here and fails loudly.
@@ -85,6 +86,7 @@ jobs:
               --skip ui_tests::tests::terminal::profile_ \
               --skip scenes::tests::scene_single \
               --skip app::registry::manifest_contract::tests::schema2_rejections_emit_info_with_plugin_field_and_reason \
+              --skip assistant::pi_rpc_proof::installed_pi_rpc_prompt_stream_abort_resume \
               --skip host::wasm_python::tests::real_cpython_bundle_resolves_but_is_abi_blocked \
               --skip file_browser::worker_tests::deep_copy_out_of_descriptors_child \
               --skip file_browser::worker_tests::deep_copy_holds_one_descriptor_per_level_child \

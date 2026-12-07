@@ -13,6 +13,10 @@ pub mod commands;
 #[cfg(test)]
 pub mod harness;
 pub mod model;
+#[cfg(test)]
+mod pi_events;
+#[cfg(test)]
+mod pi_rpc_proof;
 pub mod render;
 #[cfg(test)]
 mod send_tests;
