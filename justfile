@@ -27,7 +27,7 @@ wasm-python-shim:
 
 dev:
     bash scripts/cargo-with-lease.sh python3 scripts/cargo-channel-inputs.py build
-    target/debug/plexi
+    target/debug/plexi --profile dev
 
 # Run the website dev server at http://localhost:4321
 web:
@@ -271,7 +271,7 @@ check-docs: check-manifest-docs check-parity check-cli-docs check-skill-docs che
 
 run:
     bash scripts/cargo-with-lease.sh python3 scripts/cargo-channel-inputs.py build --release
-    target/release/plexi
+    target/release/plexi --profile dev
 
 # Regenerate generated artifacts only when their source files changed.
 # When adding a new generated artifact, add a stale check here.

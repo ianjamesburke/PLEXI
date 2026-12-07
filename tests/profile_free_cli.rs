@@ -73,7 +73,7 @@ fn source_tree_binary_requires_an_explicit_non_channel_profile() {
 fn executable_outside_cargo_output_can_use_its_channel_profile() {
     let home = tempfile::tempdir().unwrap();
     let executable = home.path().join("plexi-alpha");
-    std::fs::hard_link(common::plexi_binary(), &executable).unwrap();
+    std::fs::copy(common::plexi_binary(), &executable).unwrap();
     let output = fixture_command(home.path(), &executable)
         .args(["host", "status"])
         .env("PLEXI_CHANNEL", "beta")

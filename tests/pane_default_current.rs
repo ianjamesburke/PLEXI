@@ -18,7 +18,11 @@ fn plexi(home: &std::path::Path, args: &[&str], pane_env: Option<&str>) -> Comma
             command.env_remove(key);
         }
     }
-    command.args(args).env("HOME", home).stdin(Stdio::null());
+    command
+        .args(["--profile", "test-pane"])
+        .args(args)
+        .env("HOME", home)
+        .stdin(Stdio::null());
     if let Some(value) = pane_env {
         command.env("PLEXI_PANE_ID", value);
     }
@@ -31,7 +35,10 @@ fn first_request(args: &[&str], pane_env: Option<&str>) -> serde_json::Value {
     let socket = home.path().join("notify.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
+    // The explicit socket equals the inherited one, so pane identity survives the explicit profile.
+    let socket_arg = socket.to_str().unwrap();
     let mut child = plexi(home.path(), args, pane_env)
+        .args(["--socket", socket_arg])
         .env("PLEXI_SOCKET", &socket)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -69,7 +76,12 @@ fn first_request(args: &[&str], pane_env: Option<&str>) -> serde_json::Value {
 
 fn run_failing(args: &[&str], pane_env: Option<&str>) -> Output {
     let home = tempfile::tempdir().unwrap();
+    // A live matching socket keeps pane identity, as in `first_request`.
+    let socket = home.path().join("notify.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
     plexi(home.path(), args, pane_env)
+        .args(["--socket", socket.to_str().unwrap()])
+        .env("PLEXI_SOCKET", &socket)
         .output()
         .expect("run plexi")
 }

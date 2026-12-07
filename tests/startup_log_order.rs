@@ -35,7 +35,7 @@ fn fresh_profile_seeding_is_logged_after_logger_start() {
     // No `uv` on PATH: venv provisioning fails fast and offline, and its
     // warning must still reach the log.
     let output = command
-        .args(["plugin", "list", "--json"])
+        .args(["--profile", "test-startup-log", "plugin", "list", "--json"])
         .current_dir(cwd.path())
         .env("HOME", home.path())
         .env("PATH", "/usr/bin:/bin")

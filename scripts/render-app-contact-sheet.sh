@@ -22,14 +22,14 @@ render_app() {
   local json="$out_dir/${label}.json"
 
   if [[ -n "$state_path" ]]; then
-    PLEXI_SDK_PATH="$repo_root/sdk/python" "$plexi_bin" view render "$app_path" \
+    PLEXI_SDK_PATH="$repo_root/sdk/python" "$plexi_bin" --profile contact-sheet view render "$app_path" \
       --size "$size" --state "$state_path" --png --output "$png"
-    PLEXI_SDK_PATH="$repo_root/sdk/python" "$plexi_bin" view render "$app_path" \
+    PLEXI_SDK_PATH="$repo_root/sdk/python" "$plexi_bin" --profile contact-sheet view render "$app_path" \
       --size "$size" --state "$state_path" --output "$json"
   else
-    PLEXI_SDK_PATH="$repo_root/sdk/python" "$plexi_bin" view render "$app_path" \
+    PLEXI_SDK_PATH="$repo_root/sdk/python" "$plexi_bin" --profile contact-sheet view render "$app_path" \
       --size "$size" --png --output "$png"
-    PLEXI_SDK_PATH="$repo_root/sdk/python" "$plexi_bin" view render "$app_path" \
+    PLEXI_SDK_PATH="$repo_root/sdk/python" "$plexi_bin" --profile contact-sheet view render "$app_path" \
       --size "$size" --output "$json"
   fi
 }

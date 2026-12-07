@@ -17,7 +17,7 @@ fn plugin_list_json_prints_a_json_array() {
         }
     }
     let output = command
-        .args(["plugin", "list", "--json"])
+        .args(["--profile", "test-plugin-list", "plugin", "list", "--json"])
         .current_dir(cwd.path())
         .env("HOME", home.path())
         .stdin(Stdio::null())
