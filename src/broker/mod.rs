@@ -28,6 +28,7 @@ use crate::platform::toml_store::TomlStore;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Log prefix for every line this store emits.
@@ -1011,40 +1012,54 @@ impl PermissionPosture {
     }
 
     /// Load the user-level posture from `<config_dir>/config.toml`.
-    /// Returns `None` when the file or its `[permissions]` table is absent
-    /// (the posture is optional). A present-but-invalid table is logged
-    /// loudly and treated as absent so a config typo cannot silently widen
-    /// permissions (the broker then falls back to Ask).
+    /// At startup there is no prior posture to retain. An absent file is
+    /// normal and other failures are logged.
     pub fn load_from_config(config_dir: &Path) -> Option<Self> {
+        match Self::read_from_config(config_dir) {
+            Ok(posture) => posture,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                log::warn!("broker: initial posture load failed: {error}");
+                None
+            }
+        }
+    }
+
+    /// A valid config with no posture yields `Ok(None)`. Read and parse
+    /// failures are returned so a reload can retain the last valid posture.
+    pub(crate) fn read_from_config(config_dir: &Path) -> io::Result<Option<Self>> {
         let path = config_dir.join("config.toml");
-        let raw = std::fs::read_to_string(&path).ok()?;
-        let value = toml::from_str::<toml::Value>(&raw).ok()?;
-        let perm_table = value.get("permissions").and_then(toml::Value::as_table)?;
+        let raw = std::fs::read_to_string(&path).map_err(|error| {
+            io::Error::new(error.kind(), format!("read {}: {error}", path.display()))
+        })?;
+        let invalid = |message: String| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("parse posture in {}: {message}", path.display()),
+            )
+        };
+        let value =
+            toml::from_str::<toml::Value>(&raw).map_err(|error| invalid(error.to_string()))?;
+        let Some(permissions) = value.get("permissions") else {
+            return Ok(None);
+        };
+        let perm_table = permissions
+            .as_table()
+            .ok_or_else(|| invalid("expected [permissions] table".to_string()))?;
         let has_posture_keys = perm_table.contains_key("default_posture")
             || perm_table.contains_key("allow")
             || perm_table.contains_key("ask")
             || perm_table.contains_key("deny");
         if !has_posture_keys {
-            return None;
+            return Ok(None);
         }
-        match Self::from_toml_str(&raw) {
-            Ok(posture) => {
-                log::info!(
-                    "broker: loaded [permissions] posture from {} (default={})",
-                    path.display(),
-                    posture.default_posture.as_str()
-                );
-                Some(posture)
-            }
-            Err(e) => {
-                log::error!(
-                    "broker: invalid [permissions] table in {} — ignoring posture \
-                     (fix the table to re-enable it): {e}",
-                    path.display()
-                );
-                None
-            }
-        }
+        let posture = Self::from_toml_str(&raw).map_err(invalid)?;
+        log::info!(
+            "broker: loaded [permissions] posture from {} (default={})",
+            path.display(),
+            posture.default_posture.as_str()
+        );
+        Ok(Some(posture))
     }
 
     /// Parse from a TOML document containing a `[permissions]` table.
