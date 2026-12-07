@@ -30,6 +30,11 @@ pub enum RequestOutcome<A> {
     Handled,
 }
 
+pub(crate) enum JsonPostAuthError {
+    Unauthorized,
+    Forbidden { body: &'static [u8] },
+}
+
 fn is_timeout_error(err: &std::io::Error) -> bool {
     matches!(
         err.kind(),
@@ -86,7 +91,9 @@ pub fn read_json_rpc_request_with_timeout<A>(
     timeout: Duration,
     authenticate: impl FnOnce(&str) -> Option<A>,
 ) -> std::io::Result<RequestOutcome<A>> {
-    read_json_post(stream, "/mcp", None, timeout, authenticate)
+    read_json_post(stream, "/mcp", None, timeout, |token| {
+        authenticate(token).ok_or(JsonPostAuthError::Unauthorized)
+    })
 }
 
 /// Read a bounded JSON POST for a fixed route. With a named credential
@@ -96,7 +103,7 @@ pub(crate) fn read_json_post<A>(
     expected_path: &str,
     credential_header: Option<&str>,
     timeout: Duration,
-    authenticate: impl FnOnce(&str) -> Option<A>,
+    authenticate: impl FnOnce(&str) -> Result<A, JsonPostAuthError>,
 ) -> std::io::Result<RequestOutcome<A>> {
     configure_stream_timeouts(stream, timeout)?;
     let mut reader = BufReader::new(stream);
@@ -271,14 +278,24 @@ pub(crate) fn read_json_post<A>(
         );
     }
 
-    let Some(auth) = bearer.as_deref().and_then(authenticate) else {
-        return respond_and_close(
-            stream,
-            &mut reader,
-            401,
-            "unauthorized",
-            b"{\"error\":\"unauthorized\"}",
-        );
+    let auth = match bearer
+        .as_deref()
+        .ok_or(JsonPostAuthError::Unauthorized)
+        .and_then(authenticate)
+    {
+        Ok(auth) => auth,
+        Err(JsonPostAuthError::Unauthorized) => {
+            return respond_and_close(
+                stream,
+                &mut reader,
+                401,
+                "unauthorized",
+                b"{\"error\":\"unauthorized\"}",
+            );
+        }
+        Err(JsonPostAuthError::Forbidden { body }) => {
+            return respond_and_close(stream, &mut reader, 403, "forbidden", body);
+        }
     };
 
     let mut buf = vec![0u8; content_length];
@@ -374,6 +391,7 @@ pub fn write_http_response(
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         413 => "Payload Too Large",

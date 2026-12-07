@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::broker::gate::PermissionMonitor;
+use crate::broker::gate::{PermissionMonitor, PiProxyAuthError, ASSISTANT_AI_LEDGER_ID};
 use crate::broker::pane_authority::LivePaneAuthority;
 use crate::config::PlexiConfig;
-use crate::mcp_http::{self, RequestOutcome};
+use crate::mcp_http::{self, JsonPostAuthError, RequestOutcome};
 
 use super::backend::openrouter::{
     apply_usage_request, authorization_header, observe_chunk_usage, openrouter_endpoint,
@@ -25,6 +25,7 @@ use super::spend::{self, Caller};
 const PORT_VAR: &str = "PLEXI_AI_PROXY_PORT";
 const CHAT_PATH: &str = "/v1/chat/completions";
 const PANE_CREDENTIAL: &str = "X-Plexi-Pane-Credential";
+const ASSISTANT_PANE_REQUIRED: &[u8] = br#"{"error":{"code":"assistant_pane_required","message":"The Plexi OpenRouter proxy is available only to the Assistant pane"}}"#;
 const MAX_CONNECTIONS: usize = spend::MAX_ACTIVE_CALLS * 2;
 static PORT: OnceLock<u16> = OnceLock::new();
 
@@ -109,15 +110,24 @@ fn connection(
     endpoint: &str,
     resolve_key: impl FnOnce(&std::path::Path) -> Result<String, String>,
 ) -> io::Result<()> {
-    let RequestOutcome::Json {
-        body,
-        auth: (pane, ledger_id),
-    } = mcp_http::read_json_post(
+    let RequestOutcome::Json { body, auth: pane } = mcp_http::read_json_post(
         &stream,
         CHAT_PATH,
         Some(PANE_CREDENTIAL),
         mcp_http::DEFAULT_IO_TIMEOUT,
-        |token| monitor.authenticate_pi_proxy(token),
+        |token| match monitor.authenticate_pi_proxy(token) {
+            Ok(pane) => Ok(pane),
+            Err(PiProxyAuthError::Unauthorized) => Err(JsonPostAuthError::Unauthorized),
+            Err(PiProxyAuthError::Forbidden { pane_id }) => {
+                log::info!(
+                    "pi_proxy: pane={pane_id} model=- status=403 bytes={}",
+                    ASSISTANT_PANE_REQUIRED.len()
+                );
+                Err(JsonPostAuthError::Forbidden {
+                    body: ASSISTANT_PANE_REQUIRED,
+                })
+            }
+        },
     )?
     else {
         return Ok(());
@@ -129,14 +139,13 @@ fn connection(
                 && model.len() <= 160
                 && model
                     .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"/._-:@".contains(&byte))
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"/._-:@~".contains(&byte))
         })
         .map(str::to_owned);
     let (status, bytes) = match model.as_deref() {
         Some(model) => {
             let request = ProxyRequest {
                 pane: &pane,
-                ledger_id,
                 model,
                 endpoint,
             };
@@ -162,7 +171,6 @@ fn connection(
 
 struct ProxyRequest<'a> {
     pane: &'a LivePaneAuthority,
-    ledger_id: &'static str,
     model: &'a str,
     endpoint: &'a str,
 }
@@ -175,10 +183,8 @@ impl ProxyRequest<'_> {
         resolve_key: impl FnOnce(&std::path::Path) -> Result<String, String>,
     ) -> Result<(u16, usize), Failure> {
         let scope = self.pane.scope();
-        let config = PlexiConfig::load_with_workspace(Some(&scope.workspace_root))
-            .ai
-            .unwrap_or_default();
-        let reservation = spend::reserve(self.ledger_id, Caller::HostTurn, &config)
+        let config = PlexiConfig::load().ai.unwrap_or_default();
+        let reservation = spend::reserve(ASSISTANT_AI_LEDGER_ID, Caller::HostTurn, &config)
             .map_err(|error| Failure::new(429, error.code(), error.to_string()))?;
         let key = resolve_key(&scope.workspace_root)
             .map_err(|error| Failure::new(503, "api_key_missing", error))?;
@@ -212,7 +218,7 @@ impl ProxyRequest<'_> {
         let row = LedgerRow::with_attribution(
             "openrouter",
             BillingModel::Metered,
-            Some(self.ledger_id.into()),
+            Some(ASSISTANT_AI_LEDGER_ID.into()),
             Some(self.model.into()),
             usage.input,
             usage.output,
@@ -234,7 +240,7 @@ impl ProxyRequest<'_> {
             }) {
                 super::broker::queue_generation_cost(
                     reservation,
-                    self.ledger_id.into(),
+                    ASSISTANT_AI_LEDGER_ID.into(),
                     row_ts,
                     None,
                     id,
@@ -454,7 +460,7 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
-    use crate::broker::gate::PermissionMonitor;
+    use crate::broker::gate::{PermissionMonitor, ASSISTANT_AI_LEDGER_ID};
     use crate::broker::pane_authority::{
         CredentialScope, GrantRequest, GrantSource, LivePaneAuthority, PaneAuthority,
     };
@@ -463,28 +469,145 @@ mod tests {
 
     const FAKE_KEY: &str = "provider-fixture-2107";
 
+    fn test_pane(
+        profile: &std::path::Path,
+        source: GrantSource,
+        pane_id: u64,
+    ) -> std::sync::Arc<LivePaneAuthority> {
+        LivePaneAuthority::admitted(PaneAuthority::admit(
+            profile,
+            GrantRequest {
+                pane_id,
+                source,
+                parent: None,
+                role: None,
+                scope: CredentialScope {
+                    context_id: 1,
+                    workspace_root: profile.to_owned(),
+                },
+                workspace_secret_root: None,
+                agent_command: true,
+                spawned_by: "fixture".into(),
+            },
+        ))
+    }
+
+    fn post_to_proxy(
+        monitor: &PermissionMonitor,
+        endpoint: &str,
+        credential: Option<&str>,
+        model: &str,
+        resolve_key: impl FnOnce(&std::path::Path) -> Result<String, String>,
+    ) -> (u16, String) {
+        let proxy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = proxy.local_addr().unwrap();
+        let credential = credential.map(str::to_owned);
+        let body = serde_json::json!({"model": model, "stream": true, "messages": []});
+        let client = std::thread::spawn(move || {
+            let agent = ureq::AgentBuilder::new()
+                .timeout(crate::testing::load_aware_timeout(
+                    std::time::Duration::from_secs(5),
+                ))
+                .build();
+            let mut request = agent.post(&format!("http://{addr}/v1/chat/completions"));
+            if let Some(credential) = credential {
+                request = request.set("X-Plexi-Pane-Credential", &credential);
+            }
+            match request.send_string(&body.to_string()) {
+                Ok(response) | Err(ureq::Error::Status(_, response)) => {
+                    (response.status(), response.into_string().unwrap())
+                }
+                Err(error) => panic!("proxy request failed: {error}"),
+            }
+        });
+        super::connection(proxy.accept().unwrap().0, monitor, endpoint, resolve_key).unwrap();
+        client.join().unwrap()
+    }
+
+    #[test]
+    fn pi_proxy_refuses_plugin_terminal_without_ai_grant() {
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().to_owned());
+        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+        let pane = test_pane(
+            profile.path(),
+            GrantSource::PluginInstance { pane_id: 41 },
+            42,
+        );
+        pane.mark_live();
+        let credential = monitor.issue_pane_credential(&pane);
+        let (status, body) = post_to_proxy(&monitor, "", Some(&credential), "fake/model", |_| {
+            Err("fixture missing key".into())
+        });
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains("assistant_pane_required"));
+        assert!(!super::super::ledger::ledger_path().exists());
+    }
+
+    #[test]
+    fn pi_proxy_uses_profile_caps_even_with_workspace_overrides() {
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().to_owned());
+        let workspace = tempfile::tempdir().unwrap();
+        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+        let pane = test_pane(workspace.path(), GrantSource::DesktopInput, 42);
+        pane.mark_live();
+        let credential = monitor.issue_pane_credential_for(&pane, ASSISTANT_AI_LEDGER_ID);
+        let workspace_config = crate::config::workspace_config_path(workspace.path());
+        std::fs::create_dir_all(workspace_config.parent().unwrap()).unwrap();
+        std::fs::write(
+            workspace_config,
+            "[ai]\nglobal_daily_usd = 100.0\nper_app_daily_usd = 100.0\n",
+        )
+        .unwrap();
+        for (cap, message) in [
+            ("global_daily_usd", "global daily AI budget"),
+            ("per_app_daily_usd", "per-plugin daily AI budget"),
+        ] {
+            std::fs::write(
+                profile.path().join("config.toml"),
+                format!("[ai]\n{cap} = 0.0\n"),
+            )
+            .unwrap();
+            let (status, body) =
+                post_to_proxy(&monitor, "", Some(&credential), "fake/model", |_| {
+                    Err("fixture missing key".into())
+                });
+            assert_eq!(status, 429, "{cap}: {body}");
+            assert!(body.contains(message), "{body}");
+        }
+    }
+
+    #[test]
+    fn pi_proxy_accepts_openrouter_alias() {
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().to_owned());
+        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+        let pane = test_pane(profile.path(), GrantSource::DesktopInput, 42);
+        pane.mark_live();
+        let credential = monitor.issue_pane_credential_for(&pane, ASSISTANT_AI_LEDGER_ID);
+        let (status, body) = post_to_proxy(
+            &monitor,
+            "",
+            Some(&credential),
+            "~z-ai/glm-flash-latest",
+            |_| Err("fixture missing key".into()),
+        );
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("api_key_missing"));
+    }
+
     #[test]
     fn pi_proxy_authenticates_forwards_and_records_usage() {
         let profile = tempfile::tempdir().unwrap();
         let _profile = crate::config::set_test_profile_dir(profile.path().to_owned());
         let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
-        let pane = LivePaneAuthority::admitted(PaneAuthority::admit(
+        let pane = test_pane(
             profile.path(),
-            GrantRequest {
-                pane_id: 42,
-                source: GrantSource::DesktopInput,
-                parent: None,
-                role: None,
-                scope: CredentialScope {
-                    context_id: 1,
-                    workspace_root: profile.path().to_owned(),
-                },
-                workspace_secret_root: None,
-                agent_command: true,
-                spawned_by: "human".into(),
-            },
-        ));
-        let credential = monitor.issue_pane_credential(&pane);
+            GrantSource::PluginInstance { pane_id: 42 },
+            42,
+        );
+        let credential = monitor.issue_pane_credential_for(&pane, ASSISTANT_AI_LEDGER_ID);
         let store = InMemoryKeychain::new();
         let account = keychain_user_name("openrouter-api-key");
         let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -492,35 +615,15 @@ mod tests {
             "http://{}/v1/chat/completions",
             upstream.local_addr().unwrap()
         );
-        let proxy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let post = |credential: Option<&str>| {
-            let addr = proxy.local_addr().unwrap();
-            let credential = credential.map(str::to_owned);
-            let client = std::thread::spawn(move || {
-                let agent = ureq::AgentBuilder::new()
-                    .timeout(crate::testing::load_aware_timeout(
-                        std::time::Duration::from_secs(5),
-                    ))
-                    .build();
-                let mut request = agent.post(&format!("http://{addr}/v1/chat/completions"));
-                if let Some(credential) = credential {
-                    request = request.set("X-Plexi-Pane-Credential", &credential);
-                }
-                match request.send_string(r#"{"model":"fake/model","stream":true,"messages":[]}"#) {
-                    Ok(response) | Err(ureq::Error::Status(_, response)) => {
-                        (response.status(), response.into_string().unwrap())
-                    }
-                    Err(error) => panic!("proxy request failed: {error}"),
-                }
-            });
-            super::connection(proxy.accept().unwrap().0, &monitor, &url, |root| {
+            post_to_proxy(&monitor, &url, credential, "fake/model", |root| {
                 resolve_pi_key_from_store(&monitor, root, &store)
             })
-            .unwrap();
-            client.join().unwrap()
         };
         assert_eq!(post(None).0, 401);
         assert_eq!(post(Some("fake-unknown-credential")).0, 401);
+        assert_eq!(post(Some(&credential)).0, 401);
+        pane.mark_live();
         assert!(!super::super::ledger::ledger_path().exists());
         let (status, body) = post(Some(&credential));
         assert_eq!(status, 503);
@@ -581,6 +684,7 @@ mod tests {
 
         let rows = std::fs::read_to_string(super::super::ledger::ledger_path()).unwrap();
         let row: serde_json::Value = serde_json::from_str(rows.trim()).unwrap();
+        assert_eq!(row["plugin_id"], ASSISTANT_AI_LEDGER_ID);
         assert_eq!(row["model"], "fake/model");
         assert_eq!(row["input_tokens"], 7);
         assert_eq!(row["output_tokens"], 3);
@@ -594,7 +698,18 @@ mod tests {
         assert_eq!(status, 429);
         assert!(body.contains("budget_exceeded"));
         pane.revoke();
+        let replacement = test_pane(
+            profile.path(),
+            GrantSource::PluginInstance { pane_id: 42 },
+            42,
+        );
+        let replacement_token =
+            monitor.issue_pane_credential_for(&replacement, ASSISTANT_AI_LEDGER_ID);
+        replacement.mark_live();
         assert_eq!(post(Some(&credential)).0, 401);
+        assert_eq!(post(Some(&replacement_token)).0, 429);
+        monitor.revoke_credential(&replacement_token);
+        assert_eq!(post(Some(&replacement_token)).0, 401);
     }
 
     #[test]
