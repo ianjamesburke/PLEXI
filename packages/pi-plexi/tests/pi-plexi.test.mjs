@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import {
@@ -26,6 +29,7 @@ function makeFakePiHarness() {
   const commands = new Map();
   const listeners = new Map();
   const virtualModels = [];
+  const providers = new Map();
 
   const pi = {
     events: {
@@ -34,6 +38,7 @@ function makeFakePiHarness() {
     },
     getAllTools() { return [...tools.values()]; },
     registerVirtualModel(model) { virtualModels.push(model); },
+    registerProvider(name, config) { providers.set(name, config); },
     registerTool(def) {
       assert.equal(tools.has(def.name), false, `duplicate tool ${def.name}`);
       tools.set(def.name, def);
@@ -53,8 +58,83 @@ function makeFakePiHarness() {
     },
   };
 
-  return { pi, tools, commands, listeners, virtualModels };
+  return { pi, tools, commands, listeners, virtualModels, providers };
 }
+
+test("pane Pi redirects OpenRouter without its provider key", () => {
+  const { pi, providers } = makeFakePiHarness();
+  createPiPlexiExtension({
+    env: {
+      PLEXI_PANE_ID: "42", PLEXI_AI_PROXY_PORT: "41234",
+      PLEXI_CALL_CREDENTIAL: "fake-pane-credential",
+      OPENROUTER_API_KEY: "fake-provider-key",
+    },
+    runner: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+  })(pi);
+  const config = providers.get("openrouter");
+  assert.equal(config?.baseUrl, "http://127.0.0.1:41234/v1");
+  assert.equal(config.headers["X-Plexi-Pane-Credential"], "fake-pane-credential");
+  assert.equal(JSON.stringify(config).includes("fake-provider-key"), false);
+});
+
+const piTestCli = process.env.PLEXI_PI_TEST_CLI;
+test("Pi 1.7 streams the configured FAST model with a clean child environment and agent dir", {
+  skip: !piTestCli,
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-plexi-proxy-"));
+  const home = join(root, "home"), agentDir = join(root, "agent");
+  const fakeProviderKey = "fixture-provider-key-2107";
+  const paneCredential = "fake-pane-credential";
+  const fastModel = "openai/gpt-4o-mini";
+  let observed;
+  const proxy = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    observed = { url: request.url, headers: request.headers, body: Buffer.concat(chunks).toString() };
+    const event = {
+      id: "fake", object: "chat.completion.chunk", created: 1, model: fastModel,
+      choices: [{ index: 0, delta: { role: "assistant", content: "fake proxy response" }, finish_reason: "stop" }],
+    };
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`);
+  });
+  try {
+    await new Promise((resolve, reject) => proxy.once("error", reject).listen(0, "127.0.0.1", resolve));
+    mkdirSync(home);
+    mkdirSync(agentDir);
+    const cliFixture = join(root, "plexi-config-fixture");
+    const modes = {
+      fast: { provider: "openrouter", model: fastModel, thinking: "off" },
+      slow: { provider: "openrouter", model: "openai/gpt-4.1-mini", thinking: "off" },
+    };
+    writeFileSync(cliFixture, `#!/bin/sh\nif [ "$1" = config ]; then printf '%s\\n' '${JSON.stringify(modes)}'; else printf '%s\\n' '[]'; fi\n`, { mode: 0o700 });
+    const env = {
+      PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: agentDir, PLEXI_CLI_BIN: cliFixture,
+      PLEXI_PANE_ID: "42", PLEXI_AI_PROXY_PORT: `${proxy.address().port}`, PLEXI_CALL_CREDENTIAL: paneCredential,
+    };
+    assert.ok(!Object.values(env).includes(fakeProviderKey));
+    const extension = fileURLToPath(new URL("../extensions/index.ts", import.meta.url));
+    const child = spawn(process.execPath, [piTestCli, "--agent-dir", agentDir, "--no-extensions", "--no-mcp", "-e", extension, "--model", "plexi/fast", "-p", "hello"], {
+      cwd: root, env, stdio: ["ignore", "pipe", "pipe"], timeout: 15_000,
+    });
+    let output = "";
+    child.stdout.on("data", (chunk) => { output += chunk; });
+    child.stderr.on("data", (chunk) => { output += chunk; });
+    const status = await new Promise((resolve, reject) => child.once("error", reject).once("close", resolve));
+    assert.equal(status, 0, output);
+    assert.match(output, /fake proxy response/);
+    assert.equal(observed.url, "/v1/chat/completions");
+    assert.equal(observed.headers["x-plexi-pane-credential"], paneCredential);
+    assert.equal(JSON.parse(observed.body).model, fastModel);
+    assert.ok(!JSON.stringify(observed).includes(fakeProviderKey));
+    const files = readdirSync(agentDir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile());
+    assert.ok(files.length > 0);
+    for (const file of files) assert.ok(!readFileSync(join(file.parentPath, file.name)).includes(fakeProviderKey));
+  } finally {
+    proxy.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("model modes load resolved config through the channel-aware Plexi CLI", async () => {
   const { pi, commands, virtualModels } = makeFakePiHarness();

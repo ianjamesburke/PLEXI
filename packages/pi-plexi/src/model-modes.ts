@@ -5,6 +5,28 @@ export const DEFAULT_MODEL_MODES = [
 ] as const;
 type Mode = { id: "fast" | "slow"; name: "FAST" | "SLOW"; provider: string; model: string; thinking: string };
 const THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
+
+const PROXY_UNAVAILABLE = "ai_proxy_unavailable: Plexi's OpenRouter broker is unreachable. Open a new Plexi pane and set the host secret with `plexi secret set openrouter-api-key --global`.";
+
+export function registerOpenRouterProxy(pi: any, env: Record<string, string | undefined>) {
+  if (!env.PLEXI_PANE_ID) return;
+  const port = Number(env.PLEXI_AI_PROXY_PORT);
+  const credential = env.PLEXI_CALL_CREDENTIAL;
+  const ready = Number.isInteger(port) && port > 0 && port <= 65535 && Boolean(credential);
+  pi.registerProvider("openrouter", {
+    baseUrl: `http://127.0.0.1:${ready ? port : 0}/v1`,
+    apiKey: "plexi-host-proxy",
+    headers: ready ? { "X-Plexi-Pane-Credential": credential } : {},
+  });
+  pi.on("message_end", (event: any) => {
+    const message = event.message;
+    if (message.role === "assistant" && message.provider === "openrouter" &&
+        message.stopReason === "error" && /connection error|fetch failed|ECONNREFUSED/i.test(message.errorMessage ?? "")) {
+      return { message: { ...message, errorMessage: PROXY_UNAVAILABLE } };
+    }
+  });
+}
+
 export function modesFromConfig(value: any): Mode[] | undefined {
   if (!value || typeof value !== "object") return undefined;
   const modes = DEFAULT_MODEL_MODES.map((fallback) => {

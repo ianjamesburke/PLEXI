@@ -480,6 +480,34 @@ fn resolve_openrouter_api_key(workspace_root: Option<&std::path::Path>) -> Resul
     )
 }
 
+pub(super) const PROXY_KEY_MISSING: &str = "api_key_missing: set the Plexi OpenRouter secret with `plexi secret set openrouter-api-key --global`";
+
+/// The Pi gateway takes its key from broker-owned secret storage only.
+pub(super) fn resolve_pi_openrouter_key(
+    monitor: &crate::broker::gate::PermissionMonitor,
+    workspace_root: &std::path::Path,
+) -> Result<String, String> {
+    let host = crate::broker::custody::host_process().map_err(|_| PROXY_KEY_MISSING.to_string())?;
+    let store = crate::workspace::secrets::system_store(&host);
+    resolve_pi_key_from_store(monitor, workspace_root, store)
+}
+
+pub(super) fn resolve_pi_key_from_store(
+    monitor: &crate::broker::gate::PermissionMonitor,
+    workspace_root: &std::path::Path,
+    store: &dyn crate::workspace::secrets::NonDestructiveStore,
+) -> Result<String, String> {
+    resolve_openrouter_api_key_from_store(
+        monitor,
+        "OPENROUTER_API_KEY",
+        Some(workspace_root),
+        None,
+        store,
+    )
+    .map_err(|_| PROXY_KEY_MISSING.to_string())?
+    .ok_or_else(|| PROXY_KEY_MISSING.to_string())
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn resolve_openrouter_api_key_from_store(
     monitor: &crate::broker::gate::PermissionMonitor,
@@ -957,24 +985,14 @@ fn run_turn_and_respond(
         log::info!(
             "ai_broker[{plugin_id}]: usage had no cost; generation lookup will fill row ts={row_ts} gen_id={gen_id}"
         );
-        let pending = PendingCost {
-            reservation: Some(reservation),
+        queue_generation_cost(
+            reservation,
             plugin_id,
             row_ts,
-            priced_usd: turn_cost.known(),
-        };
-        let spawn_result = std::thread::Builder::new()
-            .name("plexi-ai-metrics".to_string())
-            .spawn(move || {
-                let metrics = fetch_generation_metrics(&gen_id, &api_key);
-                pending.finish(&gen_id, metrics);
-            });
-        if let Err(e) = spawn_result {
-            log::error!(
-                "ai_broker[{}]: failed to spawn generation cost lookup: {e}",
-                request.plugin_id,
-            );
-        }
+            turn_cost.known(),
+            gen_id,
+            api_key,
+        );
     }
     if let Err(error) = recorded {
         return refuse(
@@ -994,6 +1012,31 @@ fn run_turn_and_respond(
         total_tokens_in.unwrap_or(0),
         total_tokens_out.unwrap_or(0),
     )
+}
+
+pub(super) fn queue_generation_cost(
+    reservation: SpendReservation,
+    plugin_id: String,
+    row_ts: String,
+    priced_usd: Option<f64>,
+    gen_id: String,
+    api_key: String,
+) {
+    let pending = PendingCost {
+        reservation: Some(reservation),
+        plugin_id,
+        row_ts,
+        priced_usd,
+    };
+    let result = std::thread::Builder::new()
+        .name("plexi-ai-metrics".to_string())
+        .spawn(move || {
+            let metrics = fetch_generation_metrics(&gen_id, &api_key);
+            pending.finish(&gen_id, metrics);
+        });
+    if let Err(error) = result {
+        log::error!("ai_broker: failed to spawn generation cost lookup: {error}");
+    }
 }
 
 /// A recorded row whose last cost is being looked up. The reservation holds
@@ -1243,10 +1286,9 @@ fn fetch_generation_metrics(gen_id: &str, api_key: &str) -> Option<GenerationMet
 
         let resp = match result {
             Ok(r) => r,
-            Err(ureq::Error::Status(status, resp)) => {
-                let body = resp.into_string().unwrap_or_default();
+            Err(ureq::Error::Status(status, _)) => {
                 log::debug!(
-                    "ai_broker: generation fetch attempt {attempt} returned {status} for gen_id={gen_id}: {body}"
+                    "ai_broker: generation fetch attempt {attempt} returned {status} for gen_id={gen_id}"
                 );
                 return None;
             }

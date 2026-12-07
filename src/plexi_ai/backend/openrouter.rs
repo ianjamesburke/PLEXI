@@ -106,7 +106,7 @@ fn note_usage(
 /// has a non-empty `choices` array (an empty delta that repeats
 /// `finish_reason`). Skipping that frame is how every turn was recorded as
 /// 0 tokens.
-fn observe_chunk_usage(
+pub(in crate::plexi_ai) fn observe_chunk_usage(
     input: &mut Option<u32>,
     output: &mut Option<u32>,
     cost: &mut Option<f64>,
@@ -119,8 +119,10 @@ fn observe_chunk_usage(
 
 /// Ask the provider to attach usage. `stream_options.include_usage` is the
 /// OpenAI form. `usage.include` is the OpenRouter form.
-fn apply_usage_request(body: &mut serde_json::Value) {
-    body["stream_options"] = serde_json::json!({ "include_usage": true });
+pub(in crate::plexi_ai) fn apply_usage_request(body: &mut serde_json::Value) {
+    if body["stream"] == true {
+        body["stream_options"] = serde_json::json!({ "include_usage": true });
+    }
     body["usage"] = serde_json::json!({ "include": true });
 }
 
@@ -270,7 +272,7 @@ fn is_json_completion(content_type: &str) -> bool {
 }
 
 /// `Authorization` header value for an OpenAI-compatible request.
-fn authorization_header(api_key: &str) -> String {
+pub(in crate::plexi_ai) fn authorization_header(api_key: &str) -> String {
     format!("Bearer {api_key}")
 }
 

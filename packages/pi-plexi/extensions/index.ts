@@ -1,4 +1,4 @@
-import { modesFromConfig, registerModelModes } from "../src/model-modes.ts";
+import { modesFromConfig, registerModelModes, registerOpenRouterProxy } from "../src/model-modes.ts";
 import {
   detectAttachment,
   verifyLiveIdentity,
@@ -33,6 +33,7 @@ export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
     pi.events?.emit(claimEvent, () => { claimed = true; });
     if (claimed) return;
     pi.events?.on(claimEvent, (claim: () => void) => claim());
+    registerOpenRouterProxy(pi, options.env ?? process.env);
     const modelModes = registerModelModes(pi);
     markPiPlexiPackageActive();
 
