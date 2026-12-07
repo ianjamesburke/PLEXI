@@ -1884,8 +1884,15 @@ impl PlexiApp {
         crate::platform::app_nap::disable_app_nap();
         // File a death/tamper item and leave a running stamp before any client
         // can connect. A kill skips `exit_host`, so the next start can see it.
-        if let Err(error) = crate::broker::gate::PermissionMonitor::for_profile(&profile_dir) {
-            log::error!("permission_monitor: host start could not open the profile: {error}");
+        match crate::broker::gate::PermissionMonitor::for_profile(&profile_dir) {
+            Ok(monitor) => {
+                if let Err(error) = crate::plexi_ai::pi_proxy::start(monitor) {
+                    log::warn!("pi_proxy: host start could not start the broker relay: {error}");
+                }
+            }
+            Err(error) => {
+                log::error!("permission_monitor: host start could not open the profile: {error}");
+            }
         }
         spawn_socket_listener(
             pane_ipc_mailbox,

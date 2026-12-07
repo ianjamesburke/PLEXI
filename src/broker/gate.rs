@@ -940,6 +940,7 @@ pub struct SessionCredential {
     pub token: String,
     pub actor_id: String,
     binding: CredentialBinding,
+    ai_ledger_id: Option<&'static str>,
 }
 
 /// What a call credential authenticates as. A pane credential holds only its
@@ -6668,10 +6669,15 @@ impl PermissionMonitor {
 
     #[cfg(test)]
     pub fn issue_credential(&self, pane_id: Option<u64>, actor_id: &str) -> String {
-        self.insert_credential(actor_id, CredentialBinding::Fixed { pane_id })
+        self.insert_credential(actor_id, CredentialBinding::Fixed { pane_id }, None)
     }
 
-    fn insert_credential(&self, actor_id: &str, binding: CredentialBinding) -> String {
+    fn insert_credential(
+        &self,
+        actor_id: &str,
+        binding: CredentialBinding,
+        ai_ledger_id: Option<&'static str>,
+    ) -> String {
         let token = format!("cred_{}", uuid::Uuid::new_v4());
         let pane_id = binding.pane_id();
         self.credentials
@@ -6683,6 +6689,7 @@ impl PermissionMonitor {
                     token: token.clone(),
                     actor_id: actor_id.to_string(),
                     binding,
+                    ai_ledger_id,
                 },
             );
         log::info!(
@@ -6698,10 +6705,42 @@ impl PermissionMonitor {
         &self,
         binding: &std::sync::Arc<super::pane_authority::LivePaneAuthority>,
     ) -> String {
+        self.issue_pane_credential_for(binding, "pi")
+    }
+
+    /// Host-owned RPC launches can retain their existing AI ledger identity.
+    pub(crate) fn issue_pane_credential_for(
+        &self,
+        binding: &std::sync::Arc<super::pane_authority::LivePaneAuthority>,
+        ai_ledger_id: &'static str,
+    ) -> String {
         self.insert_credential(
             binding.principal().actor_id(),
             CredentialBinding::Pane(binding.clone()),
+            Some(ai_ledger_id),
         )
+    }
+
+    /// The AI loopback transport accepts a bearer for one live pane. Its
+    /// caller can use the broker's fixed provider route and spend caps. Socket
+    /// tool calls still require their separate kernel-classified caller.
+    pub(crate) fn authenticate_pi_proxy(
+        &self,
+        token: &str,
+    ) -> Option<(
+        std::sync::Arc<super::pane_authority::LivePaneAuthority>,
+        &'static str,
+    )> {
+        let creds = self.credentials.lock().unwrap_or_else(|e| e.into_inner());
+        let credential = creds.get(token)?;
+        match &credential.binding {
+            CredentialBinding::Pane(live)
+                if !live.is_revoked() && live.grant().posture().is_ok() =>
+            {
+                Some((live.clone(), credential.ai_ledger_id?))
+            }
+            _ => None,
+        }
     }
 
     /// The incarnation a live call credential was issued from.

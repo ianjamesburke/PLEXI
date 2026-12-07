@@ -12,6 +12,7 @@
 pub mod backend;
 pub mod broker;
 pub mod ledger;
+pub(crate) mod pi_proxy;
 pub mod spend;
 pub mod tool_dispatch;
 #[path = "loop.rs"]

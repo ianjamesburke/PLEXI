@@ -15,6 +15,7 @@ pub const MAX_BODY: usize = 10 * 1024 * 1024; // 10 MB
 
 /// Default socket read and write timeout applied to each MCP HTTP connection.
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HEAD: u64 = 32 * 1024;
 
 /// Short drain budget when closing a connection after an early error response so
 /// unread client body bytes cannot trigger a kernel TCP `RST`.
@@ -85,11 +86,24 @@ pub fn read_json_rpc_request_with_timeout<A>(
     timeout: Duration,
     authenticate: impl FnOnce(&str) -> Option<A>,
 ) -> std::io::Result<RequestOutcome<A>> {
+    read_json_post(stream, "/mcp", None, timeout, authenticate)
+}
+
+/// Read a bounded JSON POST for a fixed route. With a named credential
+/// header, do not use the provider's Authorization header for local identity.
+pub(crate) fn read_json_post<A>(
+    stream: &TcpStream,
+    expected_path: &str,
+    credential_header: Option<&str>,
+    timeout: Duration,
+    authenticate: impl FnOnce(&str) -> Option<A>,
+) -> std::io::Result<RequestOutcome<A>> {
     configure_stream_timeouts(stream, timeout)?;
     let mut reader = BufReader::new(stream);
+    let mut head_left = MAX_HEAD;
 
     let mut request_line = String::new();
-    match reader.read_line(&mut request_line) {
+    match reader.by_ref().take(head_left).read_line(&mut request_line) {
         Ok(0) => {
             return respond_and_close(
                 stream,
@@ -99,7 +113,7 @@ pub fn read_json_rpc_request_with_timeout<A>(
                 b"{\"error\":\"empty request\"}",
             );
         }
-        Ok(_) => {}
+        Ok(bytes) => head_left -= bytes as u64,
         Err(e) if is_timeout_error(&e) => {
             log::warn!("mcp_http: request line read timed out: {e}");
             return respond_and_close(
@@ -127,8 +141,11 @@ pub fn read_json_rpc_request_with_timeout<A>(
     let path = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("");
     let has_extra = parts.next().is_some();
-    let valid_request_line =
-        !method.is_empty() && path.starts_with('/') && version.starts_with("HTTP/1.") && !has_extra;
+    let valid_request_line = !method.is_empty()
+        && path.starts_with('/')
+        && version.starts_with("HTTP/1.")
+        && !has_extra
+        && request_line.ends_with('\n');
     if !valid_request_line {
         return respond_and_close(
             stream,
@@ -138,14 +155,14 @@ pub fn read_json_rpc_request_with_timeout<A>(
             b"{\"error\":\"malformed request line\"}",
         );
     }
-    let is_post_mcp = method == "POST" && path == "/mcp";
+    let matches_route = method == "POST" && path == expected_path;
 
     let mut content_length: Option<usize> = None;
     let mut malformed_header = false;
     let mut bearer = None;
     loop {
         let mut header = String::new();
-        match reader.read_line(&mut header) {
+        match reader.by_ref().take(head_left).read_line(&mut header) {
             Ok(0) => {
                 return respond_and_close(
                     stream,
@@ -155,7 +172,7 @@ pub fn read_json_rpc_request_with_timeout<A>(
                     b"{\"error\":\"truncated headers\"}",
                 );
             }
-            Ok(_) => {}
+            Ok(bytes) => head_left -= bytes as u64,
             Err(e) if is_timeout_error(&e) => {
                 log::warn!("mcp_http: header read timed out: {e}");
                 return respond_and_close(
@@ -177,6 +194,10 @@ pub fn read_json_rpc_request_with_timeout<A>(
                 );
             }
         }
+        if !header.ends_with('\n') {
+            malformed_header = true;
+            break;
+        }
         let trimmed = header.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break; // blank line ends headers
@@ -195,7 +216,11 @@ pub fn read_json_rpc_request_with_timeout<A>(
                 Ok(len) => content_length = Some(len),
                 Err(_) => malformed_header = true,
             }
-        } else if raw_name.eq_ignore_ascii_case("authorization")
+        } else if credential_header.is_some_and(|name| raw_name.eq_ignore_ascii_case(name)) {
+            malformed_header |= bearer.is_some() || value.is_empty();
+            bearer = Some(value.to_string());
+        } else if credential_header.is_none()
+            && raw_name.eq_ignore_ascii_case("authorization")
             && value
                 .get(..7)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
@@ -218,7 +243,7 @@ pub fn read_json_rpc_request_with_timeout<A>(
     }
 
     let content_length = content_length.unwrap_or(0);
-    if !is_post_mcp {
+    if !matches_route {
         return respond_and_close(
             stream,
             &mut reader,
@@ -245,6 +270,16 @@ pub fn read_json_rpc_request_with_timeout<A>(
             b"{\"error\":\"payload too large\"}",
         );
     }
+
+    let Some(auth) = bearer.as_deref().and_then(authenticate) else {
+        return respond_and_close(
+            stream,
+            &mut reader,
+            401,
+            "unauthorized",
+            b"{\"error\":\"unauthorized\"}",
+        );
+    };
 
     let mut buf = vec![0u8; content_length];
     if let Err(e) = reader.read_exact(&mut buf) {
@@ -280,16 +315,6 @@ pub fn read_json_rpc_request_with_timeout<A>(
                 b"{\"error\":\"invalid json\"}",
             );
         }
-    };
-
-    let Some(auth) = bearer.as_deref().and_then(authenticate) else {
-        return respond_and_close(
-            stream,
-            &mut reader,
-            401,
-            "unauthorized",
-            b"{\"error\":\"unauthorized\"}",
-        );
     };
 
     Ok(RequestOutcome::Json { body, auth })
