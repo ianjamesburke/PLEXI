@@ -293,7 +293,7 @@ fn recover(host: &HostProcess, dir: &Path, kind: Kind, record: &Record) -> bool 
         remove_sidecar(&sidecar);
         return false;
     }
-    match publish(&sidecar, &path) {
+    match publish(dir, &sidecar, &path) {
         Ok(()) => {
             log::info!(
                 "permission_seal: recovered generation {} for {}",
@@ -366,14 +366,21 @@ pub(super) fn read(host: &HostProcess, dir: &Path, path: &Path, kind: Kind) -> S
     }
 }
 
-fn publish(sidecar: &Path, path: &Path) -> Result<(), String> {
+fn sync_directory(dir: &Path) -> Result<(), String> {
+    fs::File::open(dir)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("sync permission seal directory {}: {error}", dir.display()))
+}
+
+fn publish(dir: &Path, sidecar: &Path, path: &Path) -> Result<(), String> {
     fs::rename(sidecar, path).map_err(|error| {
         format!(
             "rename {} to {}: {error}",
             sidecar.display(),
             path.display()
         )
-    })
+    })?;
+    sync_directory(dir)
 }
 
 pub(super) fn write(
@@ -401,6 +408,7 @@ pub(super) fn write(
         {
             if !matches(host, dir, &path, kind, &mac) {
                 crate::platform::fs::atomic_write_with_mode(&path, &bytes, 0o600)?;
+                sync_directory(dir)?;
             }
             return Ok(());
         }
@@ -423,6 +431,9 @@ pub(super) fn write(
         }
         let sidecar = kind.sidecar(dir);
         crate::platform::fs::atomic_write_with_mode(&sidecar, &bytes, 0o600)?;
+        // The key-store commit can survive power loss, so its recovery
+        // sidecar must be durable before committing the new seal.
+        sync_directory(dir)?;
         if let Err(error) = session.commit(host, dir, next, &key) {
             if !session.restart_required {
                 remove_sidecar(&sidecar);
@@ -433,7 +444,7 @@ pub(super) fn write(
             );
             return Err(error);
         }
-        if let Err(error) = publish(&sidecar, &path) {
+        if let Err(error) = publish(dir, &sidecar, &path) {
             session.restart_required = true;
             log::info!(
                 "permission_seal: committed generation {} awaits publish ({error})",

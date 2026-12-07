@@ -215,6 +215,8 @@ impl PlexiApp {
         self.pending_event_consents
             .retain(|consent| !consent.is_cancelled());
         self.observe_pane_spawns();
+        // Pull all pending requests before reloading posture so the reload
+        // happens at most once per frame regardless of request count.
         let mut subscribe_reqs = Vec::new();
         while let Ok(req) = self.event_subscribe_rx.try_recv() {
             subscribe_reqs.push(req);
@@ -226,6 +228,7 @@ impl PlexiApp {
         if subscribe_reqs.is_empty() && publish_reqs.is_empty() {
             return;
         }
+        self.host_subscriptions.reload(&crate::config::config_dir());
         // Resolve the caller's host-established origin here, at the point of
         // dispatch — never cached, never trusted verbatim from the wire
         // (stint 0724 Phase D). A request whose sender already resolved its

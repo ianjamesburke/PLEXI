@@ -3028,6 +3028,7 @@ impl PlexiApp {
             cancelled: None,
             reply,
         };
+        self.host_subscriptions.reload(&crate::config::config_dir());
         if let Some(consent) = self.host_subscriptions.classify_subscribe_request(request) {
             self.pending_event_consents.push_back(consent);
         }

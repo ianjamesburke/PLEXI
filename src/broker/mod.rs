@@ -1015,7 +1015,6 @@ impl PermissionPosture {
     /// (the posture is optional). A present-but-invalid table is logged
     /// loudly and treated as absent so a config typo cannot silently widen
     /// permissions (the broker then falls back to Ask).
-    #[cfg(test)]
     pub fn load_from_config(config_dir: &Path) -> Option<Self> {
         let path = config_dir.join("config.toml");
         let raw = std::fs::read_to_string(&path).ok()?;

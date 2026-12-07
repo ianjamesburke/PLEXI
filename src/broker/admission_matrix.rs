@@ -1248,7 +1248,15 @@ fn event_subscription_admission_matrix() {
     for runtime in [Runtime::Python, Runtime::Wasm] {
         let principal = plugin_subscriber(runtime);
         let checked = verify(runtime, &[Family::Events], ws, |_, target, state| {
-            let service = subscription_service();
+            let mut service = subscription_service();
+            if state == GrantState::ManifestOnly {
+                std::fs::write(
+                    ws.join("config.toml"),
+                    format!("[permissions]\ndefault_posture = \"ask\"\nallow = [{target:?}]\n"),
+                )
+                .unwrap();
+                service.reload(ws);
+            }
             let result = observe_stream(service.monitor(), &principal, ws, target, state, || {
                 classify_subscription(&service, ws, &principal, &SubscriberAuthority::Plugin)
             });
