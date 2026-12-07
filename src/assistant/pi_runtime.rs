@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,21 @@ use crate::pane_ops::construct::PaneCredentials;
 use crate::platform::process::{process_info, ProcStart};
 
 use super::pi_events::{dialog_response, DialogAnswer, Event, Translator};
+
+pub(super) enum SessionRequest<'a> {
+    New,
+    Switch(&'a Path),
+    State,
+    Name(&'a str),
+    Compact(&'a str),
+}
+
+fn sessions_dir(profile: &Path, context_id: u64) -> PathBuf {
+    profile
+        .join("assistant-pi")
+        .join("sessions")
+        .join(context_id.to_string())
+}
 
 pub(super) struct PiProcess {
     child: Child,
@@ -35,9 +51,7 @@ impl PiProcess {
         wake: Option<Arc<dyn UiWake>>,
     ) -> Result<Self, String> {
         let agent_dir = profile.join("assistant-pi");
-        let sessions_dir = agent_dir
-            .join("sessions")
-            .join(scope.context_id.to_string());
+        let sessions_dir = sessions_dir(profile, scope.context_id);
         std::fs::create_dir_all(&sessions_dir)
             .map_err(|err| format!("Cannot create the Assistant's Pi session directory: {err}"))?;
         let package = crate::cli::agent::provision_pi_package(profile)?;
@@ -190,6 +204,20 @@ impl PiProcess {
         self.send("extension_ui_response", dialog_response(id, answer))
     }
 
+    pub(super) fn session_command(&self, request: SessionRequest<'_>) -> Result<(), String> {
+        let (method, mut data) = match request {
+            SessionRequest::New => ("new_session", json!({})),
+            SessionRequest::Switch(path) => ("switch_session", json!({"sessionPath":path})),
+            SessionRequest::State => ("get_state", json!({})),
+            SessionRequest::Name(name) => ("set_session_name", json!({"name":name})),
+            SessionRequest::Compact("") => ("compact", json!({})),
+            SessionRequest::Compact(hint) => ("compact", json!({"customInstructions":hint})),
+        };
+        data["type"] = json!(method);
+        data["id"] = json!("plexi-session");
+        self.send(method, data)
+    }
+
     fn send(&self, method: &'static str, command: Value) -> Result<(), String> {
         self.input
             .send((method, command))
@@ -228,6 +256,7 @@ pub(super) struct PiSession {
     pub(super) wake: Option<Arc<dyn UiWake>>,
     pub(super) tools: HashMap<String, String>,
     pub(super) dialogs: std::collections::VecDeque<super::pi_ui::Dialog>,
+    pub(super) pending: Option<super::pi_ui::PendingSessionCommand>,
 }
 
 impl PiSession {
@@ -242,6 +271,77 @@ impl PiSession {
             wake: None,
             tools: HashMap::new(),
             dialogs: Default::default(),
+            pending: None,
         }
+    }
+
+    pub(super) fn saved_sessions(
+        &self,
+        profile: &Path,
+    ) -> Result<HashMap<String, PathBuf>, String> {
+        let dir = sessions_dir(profile, self.scope.context_id);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(err) => {
+                return Err(format!(
+                    "Could not list Pi sessions in {}: {err}",
+                    dir.display()
+                ))
+            }
+        };
+        let mut sessions = HashMap::new();
+        let workspace = self
+            .scope
+            .workspace_root
+            .canonicalize()
+            .map_err(|err| format!("Could not resolve the Pi workspace root: {err}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("Could not list Pi sessions: {err}"))?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let file_type = entry
+                .file_type()
+                .map_err(|err| format!("Could not inspect Pi session {}: {err}", path.display()))?;
+            if !file_type.is_file() {
+                continue;
+            }
+            // Pi's switch_session requires a path. Match the session header
+            // by ID and workspace as Pi's --session-id does on relaunch.
+            let header = (|| -> Result<Value, String> {
+                let file = fs::File::open(&path).map_err(|err| err.to_string())?;
+                let mut line = String::new();
+                BufReader::new(file)
+                    .read_line(&mut line)
+                    .map_err(|err| err.to_string())?;
+                serde_json::from_str(&line).map_err(|err| err.to_string())
+            })();
+            let header = match header {
+                Ok(header) => header,
+                Err(err) => {
+                    log::warn!("assistant_pi: unreadable session {}: {err}", path.display());
+                    continue;
+                }
+            };
+            let Some(id) = header["id"]
+                .as_str()
+                .filter(|id| super::safe_conversation_id(id))
+            else {
+                continue;
+            };
+            let same_workspace = header["cwd"]
+                .as_str()
+                .and_then(|cwd| Path::new(cwd).canonicalize().ok())
+                .is_some_and(|cwd| cwd == workspace);
+            if header["type"] == "session"
+                && same_workspace
+                && sessions.insert(id.into(), path).is_some()
+            {
+                return Err(format!("Duplicate Pi session ID `{id}`."));
+            }
+        }
+        Ok(sessions)
     }
 }

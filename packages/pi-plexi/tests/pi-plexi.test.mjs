@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -540,6 +540,62 @@ test("Pi confirms side-effecting tools and blocks a denied call", async () => {
   assert.match(dialogs[0][1], /notes\.md/);
   assert.equal(dialogs[0][2], "permission");
 });
+
+test("Pi tool gate asks for reads outside the pane workspace", async (t) => {
+  const base = mkdtempSync(join(tmpdir(), "pi-tool-scope-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const cwd = join(base, "workspace");
+  const outside = join(base, "workspace-other");
+  mkdirSync(cwd);
+  mkdirSync(outside);
+  writeFileSync(join(cwd, "notes.md"), "within scope");
+  writeFileSync(join(outside, "notes.md"), "outside scope");
+  symlinkSync(join(outside, "notes.md"), join(cwd, "link.md"));
+
+  const { call, dialogs } = await toolGate(cwd);
+  await call("read", { path: "notes.md" });
+  assert.deepEqual(dialogs, []);
+  for (const path of [join(outside, "notes.md"), "../workspace-other/notes.md", "link.md"]) {
+    assert.equal(await call("read", { path }), true, path);
+  }
+  assert.deepEqual(dialogs, Array(3).fill("Allow read?"));
+});
+
+test("Pi tool gate asks for plexi_run and unlisted tools", async () => {
+  const { call, dialogs } = await toolGate();
+  assert.equal(await call("plexi_run", { command: "hello" }), true);
+  assert.equal(await call("new_extension_tool", {}), true);
+  assert.deepEqual(dialogs, ["Allow plexi_run?", "Allow new_extension_tool?"]);
+});
+
+test("Pi tool gate approves only boolean true", async () => {
+  for (const response of ["false", "true", 1, {}, undefined, null, false, true]) {
+    const { call } = await toolGate(undefined, response);
+    assert.equal(await call("write", { path: "notes.md" }), response !== true, String(response));
+  }
+});
+
+async function toolGate(cwd, response) {
+  const { pi, listeners } = makeFakePiHarness();
+  pi.registerTool({ name: "read", sourceInfo: { source: "builtin" } });
+  createPiPlexiExtension({
+    env: { PLEXI_CONTEXT_ROOT: cwd },
+    runner: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+  })(pi);
+  const dialogs = [];
+  const ctx = { cwd, hasUI: true, ui: { async confirm(title) {
+    dialogs.push(title);
+    return response;
+  } } };
+  await pi.emit("session_start", {}, ctx);
+  return {
+    dialogs,
+    async call(toolName, input) {
+      const decisions = await Promise.all(listeners.get("tool_call").map((fn) => fn({ toolName, input }, ctx)));
+      return decisions.some((decision) => decision?.block);
+    },
+  };
+}
 
 test("the native Pi lifecycle reports each event once with its original payload", async () => {
   const tempDir = mkdtempSync(join(tmpdir(), "pi-plexi-sessions-"));

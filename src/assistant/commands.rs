@@ -111,20 +111,26 @@ pub fn picker_active(input: &str) -> bool {
 
 /// Filter the built-in command table by a picker query (the text typed after
 /// `/`). Empty query returns the full table.
-pub fn filter_commands(query: &str) -> Vec<(&'static str, &'static str)> {
+pub(super) fn filter_commands(query: &str, pi_mode: bool) -> Vec<(&'static str, &'static str)> {
     let q = query.to_lowercase();
     BUILT_IN_COMMANDS
         .iter()
-        .filter(|(name, _)| name.contains(&q))
+        .filter(|(name, _)| name.contains(&q) && available(name, pi_mode))
         .copied()
         .collect()
 }
 
+pub(super) fn available(name: &str, pi_mode: bool) -> bool {
+    // The old rewind selectors are Plexi transcript offsets and checkpoints,
+    // which cannot address Pi's session tree.
+    !pi_mode || name != "rewind"
+}
+
 /// Render the `/help` listing as markdown (the transcript renders assistant
 /// rows through CommonMark).
-pub fn help_text() -> String {
+pub(super) fn help_text(pi_mode: bool) -> String {
     let mut out = String::from("**Built-in commands:**\n\n");
-    for (name, purpose) in BUILT_IN_COMMANDS {
+    for (name, purpose) in filter_commands("", pi_mode) {
         out.push_str(&format!("- `/{name}` — {purpose}\n"));
     }
     out
@@ -191,9 +197,9 @@ mod tests {
 
     #[test]
     fn filter_matches_substring() {
-        let all = filter_commands("");
+        let all = filter_commands("", false);
         assert_eq!(all.len(), BUILT_IN_COMMANDS.len());
-        let hits = filter_commands("perm");
+        let hits = filter_commands("perm", false);
         assert_eq!(
             hits,
             vec![BUILT_IN_COMMANDS
@@ -202,12 +208,12 @@ mod tests {
                 .find(|(n, _)| *n == "permissions")
                 .unwrap()]
         );
-        assert!(filter_commands("zzz").is_empty());
+        assert!(filter_commands("zzz", false).is_empty());
     }
 
     #[test]
     fn help_lists_every_builtin_and_marks_none_unimplemented() {
-        let help = help_text();
+        let help = help_text(false);
         for (name, _) in BUILT_IN_COMMANDS {
             assert!(
                 help.contains(&format!("/{name}")),
@@ -227,9 +233,9 @@ mod tests {
         assert!(names.contains(&"model"));
         assert!(names.contains(&"settings"));
         assert!(names.contains(&"config"));
-        assert!(help_text().contains("/model"));
+        assert!(help_text(false).contains("/model"));
         assert_eq!(
-            filter_commands("config")
+            filter_commands("config", false)
                 .into_iter()
                 .map(|(name, _)| name)
                 .collect::<Vec<_>>(),
@@ -242,7 +248,7 @@ mod tests {
         let names: Vec<&str> = BUILT_IN_COMMANDS.iter().map(|(name, _)| *name).collect();
         for expected in ["resume", "history", "rewind", "compact", "export"] {
             assert!(names.contains(&expected), "missing /{expected}");
-            assert!(help_text().contains(&format!("/{expected}")));
+            assert!(help_text(false).contains(&format!("/{expected}")));
         }
     }
 }

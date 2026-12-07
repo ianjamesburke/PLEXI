@@ -1,13 +1,17 @@
 use std::time::{Duration, Instant};
 
 use crate::app::view_trait::{ViewCommand, ViewRenderContext};
-use crate::broker::consent::{consent_request_key, ConsentDecision, ConsentGuard};
-use crate::ui::button::{ButtonKind, KitButton};
-use crate::ui::{overlay::ModalShell, style, typography};
+use crate::broker::consent::{consent_request_key, ConsentDecision, ConsentGuard, ConsentInput};
+use crate::ui::button::ButtonKind;
+use crate::ui::dialog::{ActionModal, DialogAction, DialogField};
+use crate::ui::focus::SurfaceKey;
+use crate::ui::text_field::OpenSession;
+use crate::ui::{style, typography};
 
+use super::commands::ParsedCommand;
 use super::model::{FinishedToolCall, TurnRole};
-use super::pi_events::{DialogAnswer, Event, Question, TurnResult};
-use super::pi_runtime::PiProcess;
+use super::pi_events::{DialogAnswer, Event, Question, SessionReply, TurnResult};
+use super::pi_runtime::{PiProcess, SessionRequest};
 use super::AssistantView;
 
 pub(super) struct Dialog {
@@ -17,11 +21,19 @@ pub(super) struct Dialog {
     answer: String,
     guard: ConsentGuard,
     shown: bool,
+    session: OpenSession,
 }
 
 enum DialogKind {
     Approval(String),
     Question(Question),
+}
+
+pub(super) enum PendingSessionCommand {
+    New(String),
+    Resume(String),
+    Name { id: String, name: String },
+    Compact,
 }
 
 impl AssistantView {
@@ -33,6 +45,13 @@ impl AssistantView {
     }
 
     fn send_pi_prompt(&mut self, turn_id: &str, prompt: String) -> Result<(), String> {
+        if self.pi_session_command_pending() {
+            return Err("Wait for the Pi session command to finish before sending.".into());
+        }
+        self.pi_process()?.send_prompt(turn_id, prompt)
+    }
+
+    fn pi_process(&mut self) -> Result<&PiProcess, String> {
         if !super::safe_conversation_id(&self.model.conversation_id) {
             return Err("Invalid Assistant conversation ID".into());
         }
@@ -48,10 +67,160 @@ impl AssistantView {
                 pi.wake.clone(),
             )?);
         }
+        Ok(pi.process.as_ref().expect("Pi started"))
+    }
+
+    pub(super) fn pi_session_command_pending(&self) -> bool {
+        self.pi.as_ref().is_some_and(|pi| pi.pending.is_some())
+    }
+
+    pub(super) fn run_pi_session_command(&mut self, command: ParsedCommand) {
+        if let Err(error) = self.send_pi_session_command(command) {
+            let effects = self.model.push_error(error);
+            self.execute_effects(effects);
+        }
+    }
+
+    fn send_pi_session_command(&mut self, command: ParsedCommand) -> Result<(), String> {
+        if self.model.streaming.in_flight || self.pi_session_command_pending() {
+            return Err(
+                "Wait for the current Pi operation to finish before changing the session.".into(),
+            );
+        }
+        let pending = match command.name.as_str() {
+            "new" | "clear" => {
+                self.pi_process()?.session_command(SessionRequest::New)?;
+                PendingSessionCommand::New(if command.name == "new" {
+                    command.args
+                } else {
+                    String::new()
+                })
+            }
+            "resume" => {
+                let id = self.resolve_conversation(&command.args)?;
+                let path = self
+                    .pi
+                    .as_ref()
+                    .expect("Pi Assistant")
+                    .saved_sessions(&self.profile_dir)?
+                    .remove(&id)
+                    .ok_or("The Pi session is no longer available.")?;
+                self.pi_process()?
+                    .session_command(SessionRequest::Switch(&path))?;
+                PendingSessionCommand::Resume(id)
+            }
+            "compact" => {
+                self.pi_process()?
+                    .session_command(SessionRequest::Compact(&command.args))?;
+                self.model.begin_compaction();
+                PendingSessionCommand::Compact
+            }
+            _ => {
+                return Err(format!(
+                    "/{} is unavailable in the Pi Assistant.",
+                    command.name
+                ))
+            }
+        };
+        self.pi.as_mut().expect("Pi Assistant").pending = Some(pending);
+        Ok(())
+    }
+
+    fn apply_pi_session_reply(&mut self, reply: Result<SessionReply, String>) {
+        use PendingSessionCommand::{Compact, Name, New, Resume};
+
+        let pi = self.pi.as_mut().expect("Pi Assistant");
+        let Some(pending) = pi.pending.take() else {
+            return;
+        };
+        let compaction = matches!(pending, Compact);
+        let result = match (pending, reply) {
+            (_, Err(error)) => Err(error),
+            (command @ (New(_) | Resume(_)), Ok(SessionReply::Switched)) => {
+                self.continue_pi_switch(command, SessionRequest::State)
+            }
+            (New(name), Ok(SessionReply::State { id, .. })) if id != self.model.conversation_id => {
+                if name.is_empty() {
+                    self.complete_pi_switch(id, None, Vec::new());
+                    Ok(())
+                } else {
+                    self.continue_pi_switch(
+                        Name {
+                            id,
+                            name: name.clone(),
+                        },
+                        SessionRequest::Name(&name),
+                    )
+                }
+            }
+            (Name { id, name }, Ok(SessionReply::Named)) => {
+                self.complete_pi_switch(id, Some(name), Vec::new());
+                Ok(())
+            }
+            (Resume(expected), Ok(SessionReply::State { id, name })) if expected == id => {
+                let turns = self.store.load_turns(&id);
+                let name = self
+                    .store
+                    .load_history(&id)
+                    .map(|history| history.name.or(name));
+                name.map(|name| self.complete_pi_switch(id, name, turns))
+            }
+            (Compact, Ok(SessionReply::Compacted)) => {
+                let effects = self
+                    .model
+                    .push_local_note("Pi compacted the conversation context.");
+                self.execute_effects(effects);
+                Ok(())
+            }
+            _ => Err("Pi did not confirm the requested session operation.".into()),
+        };
+        if compaction {
+            self.model.clear_compaction();
+        }
+        if let Err(error) = result {
+            if !compaction {
+                // A partial switch may have changed Pi's session. The next
+                // send must reopen the session that Plexi still displays.
+                self.pi.as_mut().expect("Pi Assistant").process = None;
+            }
+            log::warn!("assistant_pi: session command failed: {error}");
+            let effects = self.model.push_error(error);
+            self.execute_effects(effects);
+        }
+    }
+
+    fn continue_pi_switch(
+        &mut self,
+        pending: PendingSessionCommand,
+        request: SessionRequest<'_>,
+    ) -> Result<(), String> {
+        let pi = self.pi.as_mut().expect("Pi Assistant");
         pi.process
             .as_ref()
-            .expect("Pi started")
-            .send_prompt(turn_id, prompt)
+            .ok_or("Pi exited during the session switch.")?
+            .session_command(request)?;
+        pi.pending = Some(pending);
+        Ok(())
+    }
+
+    fn complete_pi_switch(
+        &mut self,
+        id: String,
+        name: Option<String>,
+        turns: Vec<super::model::Turn>,
+    ) {
+        // Session commands only start when idle and hold submissions until
+        // they resolve, so this never produces a turn-cancellation effect.
+        let draft = std::mem::take(&mut self.model.composer);
+        let effects = self.model.switch_conversation(id, turns);
+        self.model.composer = draft;
+        self.model.session_name = name;
+        self.execute_effects(effects);
+        self.session_write();
+        log::info!(
+            "assistant_pi: switched to session {}",
+            self.model.conversation_id
+        );
     }
 
     pub(super) fn abort_pi(&mut self) {
@@ -76,7 +245,10 @@ impl AssistantView {
             self.apply_pi_event(event);
             changed = true;
         }
-        if !self.model.streaming.in_flight && self.model.queued_user_turns > 0 {
+        if !self.pi_session_command_pending()
+            && !self.model.streaming.in_flight
+            && self.model.queued_user_turns > 0
+        {
             let count = std::mem::take(&mut self.model.queued_user_turns);
             let mut messages: Vec<_> = self
                 .model
@@ -126,10 +298,16 @@ impl AssistantView {
             Event::Question { id, title, prompt } => {
                 self.enqueue_pi_dialog(id, title, DialogKind::Question(prompt));
             }
+            Event::Session(reply) => self.apply_pi_session_reply(reply),
             Event::TurnResult(result) => self.finish_pi_turn(result),
+            Event::Error(error) if pi.pending.is_some() => {
+                pi.process = None;
+                self.apply_pi_session_reply(Err(error));
+            }
             Event::Error(error) => self.finish_pi_turn(TurnResult::Failed(error)),
             Event::Exited => {
                 pi.process = None;
+                self.apply_pi_session_reply(Err("Pi exited during the session command.".into()));
                 self.finish_pi_turn(TurnResult::Failed(
                     "Pi RPC exited before the turn settled".into(),
                 ));
@@ -185,6 +363,7 @@ impl AssistantView {
             answer,
             guard: Default::default(),
             shown: false,
+            session: OpenSession::new(),
         });
         if let Some(turn_id) = self.model.active_turn_id.clone().filter(|_| approval) {
             self.release_external_waiters_for_turn(&turn_id);
@@ -229,82 +408,99 @@ impl AssistantView {
         dialog
             .guard
             .present(key, ui.ctx().cumulative_pass_nr(), now);
-        let mut answer = None;
         let colors = ctx.colors;
-        let modal = ModalShell::centered((ctx.pane_id, "pi_prompt", &dialog.id))
-            .title(&dialog.title)
+        let surface = SurfaceKey::Pane(ctx.pane_id);
+        let modal_id = format!("pi-prompt-{}-{}", ctx.pane_id, dialog.id);
+        let options = match &dialog.kind {
+            DialogKind::Question(Question::Select(options)) => options.as_slice(),
+            _ => &[],
+        };
+        let ids: Vec<_> = (0..options.len()).map(|index| index.to_string()).collect();
+        let cancel = DialogAction::new("cancel", "Cancel", ButtonKind::Secondary).refuses();
+        let actions = match &dialog.kind {
+            DialogKind::Approval(_) => vec![
+                DialogAction::new("deny", "Deny", ButtonKind::Secondary).refuses(),
+                DialogAction::new("allow_once", "Allow once", ButtonKind::Primary),
+            ],
+            DialogKind::Question(Question::Select(_)) => ids
+                .iter()
+                .zip(options)
+                .map(|(id, label)| DialogAction::new(id, label, ButtonKind::Secondary))
+                .chain(std::iter::once(cancel))
+                .collect(),
+            DialogKind::Question(_) => vec![
+                cancel,
+                DialogAction::new("send", "Send answer", ButtonKind::Primary),
+            ],
+        };
+        let input = if matches!(dialog.kind, DialogKind::Approval(_)) {
+            dialog.guard.input(now, ctx.synthetic_input)
+        } else {
+            ConsentInput {
+                armed: true,
+                synthetic: ctx.synthetic_input,
+            }
+        };
+        let modal = ActionModal::new(&modal_id, &dialog.title, &actions)
             .width(style::MODAL_WIDTH_SM)
-            .show(ui.ctx(), colors, |ui| match &dialog.kind {
-                DialogKind::Approval(message) => {
-                    typography::modal_body(ui, message, colors);
-                    let input = dialog.guard.input(now, ctx.synthetic_input);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                input.admits(true),
-                                KitButton::new("Deny", colors).kind(ButtonKind::Secondary),
-                            )
-                            .clicked()
-                        {
-                            answer = Some(DialogAnswer::Confirm(false));
-                        }
-                        if ui
-                            .add_enabled(input.admits(false), KitButton::new("Allow once", colors))
-                            .clicked()
-                            && dialog
-                                .guard
-                                .witness(ConsentDecision {
-                                    displayed: key,
-                                    target: &dialog.id,
-                                    choice: "allow_once",
-                                    refuses: false,
-                                    now,
-                                    synthetic: ctx.synthetic_input,
-                                })
-                                .is_ok()
-                        {
-                            answer = Some(DialogAnswer::Confirm(true));
-                        }
-                    });
-                }
-                DialogKind::Question(prompt) => {
-                    match prompt {
-                        Question::Select(options) => {
-                            for option in options {
-                                if ui
-                                    .add(KitButton::new(option, colors).kind(ButtonKind::Secondary))
-                                    .clicked()
-                                {
-                                    answer = Some(DialogAnswer::Value(option.clone()));
-                                }
-                            }
-                        }
-                        Question::Input(placeholder) => {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut dialog.answer)
-                                    .hint_text(placeholder),
-                            );
-                        }
-                        Question::Editor(_) => {
-                            ui.text_edit_multiline(&mut dialog.answer);
-                        }
-                    }
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(KitButton::new("Cancel", colors).kind(ButtonKind::Secondary))
-                            .clicked()
-                        {
-                            answer = Some(DialogAnswer::Cancel);
-                        }
-                        if !matches!(prompt, Question::Select(_))
-                            && ui.add(KitButton::new("Send answer", colors)).clicked()
-                        {
-                            answer = Some(DialogAnswer::Value(dialog.answer.clone()));
-                        }
-                    });
-                }
-            });
-        if let Some(answer) = answer.or_else(|| modal.dismissed.then_some(DialogAnswer::Cancel)) {
+            .focus_surface(surface)
+            .consent_input(input);
+        let field_id = egui::Id::new((&modal_id, "answer"));
+        let response = match &dialog.kind {
+            DialogKind::Approval(message) => modal.show(ui.ctx(), colors, |ui| {
+                typography::modal_body(ui, message, colors);
+            }),
+            DialogKind::Question(Question::Select(_)) => modal.show(ui.ctx(), colors, |_| {}),
+            DialogKind::Question(Question::Input(placeholder)) => {
+                modal.default_action("send").show_field(
+                    ui.ctx(),
+                    colors,
+                    DialogField::singleline(
+                        field_id,
+                        placeholder,
+                        surface,
+                        dialog.session,
+                        &mut dialog.answer,
+                    ),
+                )
+            }
+            DialogKind::Question(Question::Editor(_)) => modal.show_field(
+                ui.ctx(),
+                colors,
+                DialogField::multiline(
+                    field_id,
+                    "",
+                    surface,
+                    dialog.session,
+                    6,
+                    &mut dialog.answer,
+                ),
+            ),
+        };
+        let answer = match response.selected {
+            Some("deny") => Some(DialogAnswer::Confirm(false)),
+            Some("allow_once") => dialog
+                .guard
+                .witness(ConsentDecision {
+                    displayed: key,
+                    target: &dialog.id,
+                    choice: "allow_once",
+                    refuses: false,
+                    now,
+                    synthetic: ctx.synthetic_input,
+                })
+                .ok()
+                .map(|_| DialogAnswer::Confirm(true)),
+            Some("send") => Some(DialogAnswer::Value(dialog.answer.clone())),
+            Some("cancel") => Some(DialogAnswer::Cancel),
+            Some(id) => id
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| options.get(index))
+                .map(|value| DialogAnswer::Value(value.clone())),
+            None => response.dismissed.then_some(DialogAnswer::Cancel),
+        };
+        if let Some(answer) = answer {
             self.answer_pi_dialog(answer);
         }
         ui.ctx().request_repaint_after(Duration::from_millis(50));

@@ -22,9 +22,18 @@ pub(super) enum Event {
         title: String,
         prompt: Question,
     },
+    Session(Result<SessionReply, String>),
     TurnResult(TurnResult),
     Error(String),
     Exited,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SessionReply {
+    Switched,
+    State { id: String, name: Option<String> },
+    Named,
+    Compacted,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -92,6 +101,9 @@ impl Translator {
             {
                 Some(Event::TurnResult(TurnResult::Completed))
             }
+            Some("response") if record["id"] == "plexi-session" => {
+                Some(Event::Session(Self::session_reply(&record)))
+            }
             Some("message_end") if record["message"]["role"] == "assistant" => {
                 let message = &record["message"];
                 self.final_error = (message["stopReason"] == "error").then(|| {
@@ -114,6 +126,38 @@ impl Translator {
             _ => None,
         };
         Ok(event)
+    }
+
+    fn session_reply(record: &Value) -> Result<SessionReply, String> {
+        let command = record["command"].as_str().unwrap_or("session command");
+        if record["success"] != true {
+            let error = record["error"]
+                .as_str()
+                .unwrap_or("Pi rejected the command");
+            return Err(format!("Pi {command}: {error}"));
+        }
+        let data = &record["data"];
+        match command {
+            "new_session" | "switch_session" if data["cancelled"] == false => {
+                Ok(SessionReply::Switched)
+            }
+            "new_session" | "switch_session" if data["cancelled"] == true => {
+                Err("Pi cancelled the session switch.".into())
+            }
+            "get_state" => {
+                let id = data["sessionId"]
+                    .as_str()
+                    .filter(|id| super::safe_conversation_id(id))
+                    .ok_or("Pi did not report a valid session ID.")?;
+                Ok(SessionReply::State {
+                    id: id.into(),
+                    name: data["sessionName"].as_str().map(str::to_owned),
+                })
+            }
+            "set_session_name" => Ok(SessionReply::Named),
+            "compact" => Ok(SessionReply::Compacted),
+            _ => Err(format!("Invalid Pi response to {command}")),
+        }
     }
 
     fn dialog(record: &Value) -> Option<Event> {

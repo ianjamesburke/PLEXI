@@ -981,17 +981,36 @@ impl AssistantView {
         pi: Option<pi_runtime::PiSession>,
     ) -> Self {
         let store = AssistantStore::new(&workspace_root, context_id);
-        let mut model = match store.active_conversation() {
-            Some(id) => {
-                let turns = store.load_turns(&id);
+        let active = store.active_conversation();
+        let mut model = active.as_ref()
+            .and_then(|id| {
+                let turns = store.load_turns(id);
+                let has_chat = turns.iter().any(|turn| {
+                    matches!(turn.role, TurnRole::User | TurnRole::Assistant)
+                });
+                if let Some(pi) = pi.as_ref().filter(|_| has_chat) {
+                    match pi.saved_sessions(profile_dir) {
+                        Ok(sessions) if sessions.contains_key(id) => {}
+                        Ok(_) => {
+                            log::info!("assistant_pi: no Pi session for existing transcript {id}");
+                            return None;
+                        }
+                        Err(error) => {
+                            log::warn!("assistant_pi: could not restore session {id}: {error}");
+                            return None;
+                        }
+                    }
+                }
                 log::info!(
                     "assistant: resuming conversation {id} ({} turn(s)) for {}",
                     turns.len(),
                     workspace_root.display()
                 );
-                AssistantModel::resume(id, turns)
-            }
-            None => {
+                let mut model = AssistantModel::resume(id.clone(), turns);
+                model.session_name = store.active_session_name();
+                Some(model)
+            })
+            .unwrap_or_else(|| {
                 let model = AssistantModel::fresh();
                 log::info!(
                     "assistant: created conversation {} for {}",
@@ -999,10 +1018,8 @@ impl AssistantView {
                     workspace_root.display()
                 );
                 model
-            }
-        };
-        // Load persisted session name (if any) so it survives restarts.
-        model.session_name = store.active_session_name();
+            });
+        model.pi_mode = pi.is_some();
         model.show_thoughts = store.show_thoughts();
         model.active_agent_id = store
             .active_agent_id()
@@ -1273,11 +1290,7 @@ impl AssistantView {
                 AssistantEffect::RewindConversation(selector) => {
                     self.cmd_rewind_conversation(&selector)
                 }
-                AssistantEffect::CompactConversation if self.pi.is_some() => {
-                    self.model.turns.push(model::Turn::now(
-                        model::TurnRole::Command, "Pi manages context compaction automatically.",
-                    ));
-                }
+                AssistantEffect::PiSessionCommand(command) => self.run_pi_session_command(command),
                 AssistantEffect::CompactConversation => {
                     self.compact_pending = true;
                     log::info!(
@@ -3598,7 +3611,7 @@ impl AssistantView {
     }
 
     fn cmd_list_conversations(&mut self) {
-        match self.store.list_conversations() {
+        match self.resumable_conversations() {
             Ok(items) => {
                 log::info!("assistant: /resume listed {} conversation(s)", items.len());
                 let body = if items.is_empty() {
@@ -3635,7 +3648,7 @@ impl AssistantView {
     }
 
     fn resolve_conversation(&self, selector: &str) -> Result<String, String> {
-        let items = self.store.list_conversations()?;
+        let items = self.resumable_conversations()?;
         if let Ok(index) = selector.parse::<usize>() {
             return items
                 .get(index.saturating_sub(1))
@@ -3651,6 +3664,15 @@ impl AssistantView {
             [] => Err(format!("No conversation matches `{selector}`.")),
             _ => Err(format!("Conversation selector `{selector}` is ambiguous.")),
         }
+    }
+
+    fn resumable_conversations(&self) -> Result<Vec<store::ConversationSummary>, String> {
+        let mut items = self.store.list_conversations()?;
+        if let Some(pi) = &self.pi {
+            let sessions = pi.saved_sessions(&self.profile_dir)?;
+            items.retain(|item| sessions.contains_key(&item.id));
+        }
+        Ok(items)
     }
 
     fn cmd_resume_conversation(&mut self, selector: &str) {
@@ -4814,6 +4836,9 @@ impl AssistantView {
         client: Option<String>,
         kind: Option<String>,
     ) -> Result<(), String> {
+        if self.pi_session_command_pending() {
+            return Err("Wait for the Pi session command to finish before sending.".into());
+        }
         let effects = self.model.submit_prompt_tagged(text, client, kind);
         let Some(turn_id) = self.model.last_submitted_turn_id.clone() else {
             return Err("assistant did not assign a turn id".to_string());
@@ -5222,6 +5247,7 @@ impl View for AssistantView {
 
     fn needs_background_tick(&self) -> bool {
         self.model.streaming.in_flight
+            || self.pi_session_command_pending()
             || self.isolated_reply_pending()
             || self.compact_pending
             || !self.pending_commands.is_empty()
@@ -5336,8 +5362,10 @@ impl View for AssistantView {
         }
         match event {
             Some(ComposerEvent::Submit) => {
-                let effects = self.model.submit();
-                self.execute_effects(effects);
+                if !self.pi_session_command_pending() {
+                    let effects = self.model.submit();
+                    self.execute_effects(effects);
+                }
             }
             Some(ComposerEvent::Permission(choice)) => {
                 self.permission_click(choice, ctx.synthetic_input)

@@ -306,6 +306,96 @@ fn installed_pi_rpc_prompt_stream_abort_resume_from_assistant_pane() {
         assert!(Instant::now() < deadline, "Pi turn did not settle");
         std::thread::sleep(Duration::from_millis(10));
     }
+
+    let original = harness.assistant_mut(pane).model.conversation_id.clone();
+    for command in ["/new Fixture notes", "/clear"] {
+        let assistant = harness.assistant_mut(pane);
+        let prior = assistant.model.conversation_id.clone();
+        assistant.model.composer = command.into();
+        let effects = assistant.model.submit();
+        assistant.execute_effects(effects);
+        assert_eq!(
+            assistant.model.conversation_id, prior,
+            "{command} switched before Pi replied"
+        );
+        assert!(assistant
+            .submit_desktop_turn("Too early".into(), "test".into(), String::new(), None, None)
+            .unwrap_err()
+            .contains("Wait for the Pi session command"));
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
+        while assistant.model.conversation_id == prior {
+            assistant.pump_pi();
+            assert!(
+                Instant::now() < deadline,
+                "{command} did not switch: {:?}",
+                assistant.model.turns
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!assistant
+            .model
+            .turns
+            .iter()
+            .any(|turn| turn.text == "show select"));
+        assert_eq!(
+            assistant.model.session_name.as_deref(),
+            (command == "/new Fixture notes").then_some("Fixture notes")
+        );
+        assert_eq!(assistant.child_call_binding().unwrap().pid, pid);
+    }
+
+    let assistant = harness.assistant_mut(pane);
+    let current = assistant.model.conversation_id.clone();
+    assistant.model.composer = format!("/resume {original}");
+    let effects = assistant.model.submit();
+    assistant.execute_effects(effects);
+    assert_eq!(assistant.model.conversation_id, current);
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
+    while assistant.model.conversation_id != original {
+        assistant.pump_pi();
+        assert!(
+            Instant::now() < deadline,
+            "/resume did not switch: {:?}",
+            assistant.model.turns
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(assistant
+        .model
+        .turns
+        .iter()
+        .any(|turn| turn.text == "show select"));
+    assert_eq!(assistant.child_call_binding().unwrap().pid, pid);
+
+    assistant.model.composer = "/compact".into();
+    let effects = assistant.model.submit();
+    assistant.execute_effects(effects);
+    assert_eq!(
+        assistant.model.compaction,
+        super::model::CompactionState::Compacting
+    );
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
+    while assistant.model.compaction == super::model::CompactionState::Compacting {
+        assistant.pump_pi();
+        assert!(Instant::now() < deadline, "/compact never settled");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(assistant.model.conversation_id, original);
+    assert!(assistant
+        .model
+        .turns
+        .last()
+        .unwrap()
+        .text
+        .starts_with("Pi "));
+
+    assistant.model.composer = "/help".into();
+    let effects = assistant.model.submit();
+    assistant.execute_effects(effects);
+    let help = &assistant.model.turns.last().unwrap().text;
+    assert!(help.contains("/compact"));
+    assert!(!help.contains("/rewind"));
+
     drop(harness);
     assert!(authority.is_revoked());
     assert!(monitor.authenticate_call(&caller, Some(&token)).is_err());

@@ -1,3 +1,5 @@
+import { realpath } from "node:fs/promises";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { modesFromConfig, registerModelModes, registerOpenRouterProxy } from "../src/model-modes.ts";
 import {
   detectAttachment,
@@ -17,6 +19,30 @@ import { buildAgentTools, buildPlexiTools } from "../src/tools.ts";
 import { buildContainerContext, PLEXI_CONTAINER_SECTION } from "../src/container-context.ts";
 import { applyWorkspaceUi } from "../src/ui.ts";
 
+const TOOLS_WITHOUT_CONFIRMATION = new Set([
+  "plexi_workspace_overview",
+  "plexi_needs_you_ask",
+]);
+
+async function readsInsideWorkspace(root: string | undefined, cwd: string, path: unknown): Promise<boolean> {
+  if (!root || !isAbsolute(root) || !isAbsolute(cwd ?? "") || typeof path !== "string" || !path) {
+    return false;
+  }
+  // Pi expands these spellings and tries alternate filenames when its first
+  // lookup fails. Only waive confirmation for a verified literal target.
+  if (/^(?:[@~]|file:\/\/)|[\u00A0\u2000-\u200A\u202F\u205F\u3000]/u.test(path)
+      || path.split(sep).includes("..")) {
+    return false;
+  }
+  try {
+    const [workspace, target] = await Promise.all([realpath(root), realpath(resolve(cwd, path))]);
+    const fromRoot = relative(workspace, target);
+    return !isAbsolute(fromRoot) && fromRoot !== ".." && !fromRoot.startsWith(`..${sep}`);
+  } catch {
+    return false;
+  }
+}
+
 export interface PiPlexiExtensionOptions {
   env?: Record<string, string | undefined>;
   runner?: ExecRunner;
@@ -33,11 +59,12 @@ export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
     pi.events?.emit(claimEvent, () => { claimed = true; });
     if (claimed) return;
     pi.events?.on(claimEvent, (claim: () => void) => claim());
-    registerOpenRouterProxy(pi, options.env ?? process.env);
+    const env = options.env ?? process.env;
+    registerOpenRouterProxy(pi, env);
     const modelModes = registerModelModes(pi);
     markPiPlexiPackageActive();
 
-    let attachConfig: AttachConfig = detectAttachment(options.env ?? process.env, {
+    let attachConfig: AttachConfig = detectAttachment(env, {
       checkSocketExists: options.checkSocketExists,
     });
     const client = new PlexiCliClient(attachConfig, options.runner);
@@ -133,7 +160,7 @@ export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
       }
       lastContext = ctx;
       await modelModesReady;
-      attachConfig = detectAttachment(options.env ?? process.env, {
+      attachConfig = detectAttachment(env, {
         checkSocketExists: options.checkSocketExists,
       });
       client.setAttachConfig(attachConfig);
@@ -170,15 +197,20 @@ export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
     });
 
     pi.on("tool_call", async (event: any, ctx: any) => {
-      if (!active || !["bash", "edit", "write"].includes(event.toolName)) return;
       const input = event.input ?? event.args;
+      if (active && TOOLS_WITHOUT_CONFIRMATION.has(event.toolName)) return;
+      if (event.toolName === "read"
+          && pi.getAllTools().some((tool: any) => tool.name === "read" && tool.sourceInfo?.source === "builtin")
+          && await readsInsideWorkspace(env.PLEXI_CONTEXT_ROOT, ctx.cwd, input?.path)) {
+        return;
+      }
       const message = JSON.stringify(input, null, 2);
       const confirmed = ctx.hasUI && !ctx.signal?.aborted &&
         await ctx.ui.confirm(`Allow ${event.toolName}?`, message, {
           signal: ctx.signal,
           blockedKind: "permission",
         });
-      if (!confirmed || ctx.signal?.aborted) {
+      if (confirmed !== true || ctx.signal?.aborted) {
         return { block: true, reason: "Tool call was not approved by the user." };
       }
     });
