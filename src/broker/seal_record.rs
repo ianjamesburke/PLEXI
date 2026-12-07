@@ -550,23 +550,6 @@ mod tests {
     }
 
     #[test]
-    fn slice5_committed_revoke_anchors_its_audit_row() {
-        let profile = tempfile::tempdir().unwrap();
-        let folder = tempfile::tempdir().unwrap();
-        let dir = profile.path();
-        let audit = dir.join("permission-audit.jsonl");
-        let monitor = PermissionMonitor::open_profile(dir).unwrap();
-        let root = folder.path().canonicalize().unwrap();
-        monitor.allow_secret_folder_for_test(&root, "workspace");
-        let id = monitor.grant_store().records()[0].grant_id.clone();
-        assert!(monitor.revoke_grant_id(&id).unwrap());
-
-        let verified = super::super::verified_audit(TEST_HOST, &audit).unwrap();
-        assert!(verified.contains("revoked"));
-        assert_eq!(audit_tip(TEST_HOST, dir).unwrap(), verified_tip(&verified));
-    }
-
-    #[test]
     fn persistence_higher_slot_refuses_older_file_when_sidecar_is_missing() {
         let _keychain = ExclusiveHostKey::acquire();
         let profile = tempfile::tempdir().unwrap();

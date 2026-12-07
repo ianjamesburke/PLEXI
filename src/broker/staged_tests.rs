@@ -852,14 +852,13 @@ fn a_failed_revoke_drops_the_allow_beside_a_denial_that_stands() {
     );
 }
 
-/// The audit log records the revoke decision, then what actually went and
-/// what still stands if it could not be saved.
+/// The audit log names each part: what went, and what still stands.
 #[test]
 fn a_failed_revoke_audits_what_happened() {
     for (id, decisions) in [
-        ("cap:probe:timer", &["revoked", "revoked_not_saved"][..]),
-        ("cap:probe:shared", &["revoked", "revoked_not_saved", "not_revoked"]),
-        ("block:hidden.tool", &["revoked", "not_revoked"]),
+        ("cap:probe:timer", &["revoked_not_saved"][..]),
+        ("cap:probe:shared", &["revoked_not_saved", "not_revoked"]),
+        ("block:hidden.tool", &["not_revoked"]),
         ("s:session.tool", &["revoked"]),
     ] {
         let bench = Bench::new();

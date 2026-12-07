@@ -15,29 +15,21 @@ use super::{gate, Decision, GrantRecord, GrantStore, TargetType};
 
 /// Whether a commit that does not widen durable authority writes the file.
 /// A widening always does, before it is published.
-pub(super) enum Persist<'a> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Persist {
     /// A durable decision.
     Always,
     /// A decision that lives in memory.
     WhenWidening,
-    /// Append an audit row after applying any narrowing and before sealing.
-    AfterAudit(&'a mut dyn FnMut() -> Result<(), String>),
 }
 
-impl Persist<'_> {
+impl Persist {
     pub(super) fn for_rows(rows: &[GrantRecord]) -> Self {
         if rows.iter().any(GrantRecord::is_durable) {
             Self::Always
         } else {
             Self::WhenWidening
         }
-    }
-
-    fn append_audit(&mut self) -> Result<(), String> {
-        if let Self::AfterAudit(append) = self {
-            return append();
-        }
-        Ok(())
     }
 }
 
@@ -82,9 +74,6 @@ impl Unsaved {
             (true, false) if self.removed == 0 => format!(
                 "Nothing stored for {name} is in effect now, but an earlier change could not be saved and may come back after a restart: {error}"
             ),
-            (true, false) if !self.owed => {
-                format!("Revoked now, but the change could not be saved: {error}")
-            }
             (true, false) => self.message("Revoked"),
             (true, true) => format!(
                 "Revoked what {name} was allowed now{}. A stored Deny or Ask for it still stands, because clearing it could not be saved: {error}",
@@ -225,7 +214,7 @@ impl GrantStore {
     pub(super) fn commit_rows<T>(
         &mut self,
         mutation: &'static str,
-        persist: Persist<'_>,
+        persist: Persist,
         change: impl FnOnce(&mut Vec<GrantRecord>) -> T,
     ) -> (T, Result<(), Unsaved>) {
         let mut staged = self.records().to_vec();
@@ -236,14 +225,14 @@ impl GrantStore {
     fn publish(
         &mut self,
         mutation: &'static str,
-        mut persist: Persist<'_>,
+        persist: Persist,
         staged: Vec<GrantRecord>,
     ) -> Result<(), Unsaved> {
         if DurableChange::between(self.records(), &staged) == DurableChange::Widens {
             let part = narrowed(self.records(), &staged);
             let live = part != self.records();
             let removed = self.go_live(mutation, part);
-            return match persist.append_audit().and_then(|()| self.seal_rows(&staged)) {
+            return match self.seal_rows(&staged) {
                 Ok(()) => {
                     self.go_live(mutation, staged);
                     self.note_sealed(mutation);
@@ -264,26 +253,24 @@ impl GrantStore {
             };
         }
         let removed = self.go_live(mutation, staged);
-        if matches!(persist, Persist::WhenWidening) {
+        if persist == Persist::WhenWidening {
             return Ok(());
         }
-        let audit = persist.append_audit();
-        let audit_failed = audit.is_err();
-        match audit.and_then(|()| self.seal_rows(self.records())) {
+        match self.seal_rows(self.records()) {
             Ok(()) => {
                 self.note_sealed(mutation);
                 Ok(())
             }
-            Err(error) if self.unsaved || audit_failed => {
+            Err(error) if self.unsaved => {
                 log::warn!(
-                    "grant_store: {mutation} is live but was not saved: {error}"
+                    "grant_store: {mutation} is live but was not saved; the next save writes it: {error}"
                 );
                 Err(Unsaved {
                     error,
                     live: true,
                     removed,
                     withheld: false,
-                    owed: self.unsaved,
+                    owed: true,
                 })
             }
             // Only ephemeral rows changed, and the disk never holds those.
