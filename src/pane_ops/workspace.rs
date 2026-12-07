@@ -1906,14 +1906,13 @@ impl PlexiApp {
         let revision = self.context_scope_revisions.entry(context_id).or_default();
         *revision += 1;
         log::info!("set_context_root: context {context_id} scope revision {revision}");
-        for terminal in self
-            .windows
-            .iter()
+        for pane in self.windows.iter()
             .filter(|window| window.context_id == context_id)
             .flat_map(|window| window.panes.values())
-            .filter_map(crate::host::pane::Pane::terminal_incarnation)
         {
-            if let Some(authority) = terminal.authority() {
+            if let Some(authority) = pane.terminal_incarnation().and_then(|terminal| terminal.authority())
+                .or_else(|| pane.child_call_binding().map(|binding| binding.authority))
+            {
                 authority.publish_scope(scoped_root.clone());
             }
         }

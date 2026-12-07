@@ -20,6 +20,9 @@ pub struct PaneResultState {
     pub schema: Option<Value>,
     /// Validated JSON result committed once by the pane.
     pub committed: Option<Value>,
+    /// Completed Pi Assistant turns, numbered in order of settlement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    assistant_turns: Vec<Value>,
     /// Final output of a harness that exited without `agent done`. Diagnostic
     /// only: never a result, and dropped once a valid one is committed.
     pub unvalidated: Option<Value>,
@@ -72,6 +75,26 @@ impl WriteResultError {
 }
 
 impl PaneResultState {
+    pub(crate) fn record_assistant_turn(
+        &mut self,
+        turn_id: String,
+        mut body: Value,
+    ) -> Option<usize> {
+        if self
+            .assistant_turns
+            .iter()
+            .any(|record| record["turn_id"] == turn_id)
+        {
+            return None;
+        }
+        let turn = self.assistant_turns.len() + 1;
+        body["turn"] = Value::from(turn);
+        body["turn_id"] = Value::from(turn_id);
+        self.committed = Some(body.clone());
+        self.assistant_turns.push(body);
+        Some(turn)
+    }
+
     /// Declare or update the JSON Schema for this pane before a result is committed.
     pub fn set_schema(&mut self, schema: Value, base_dir: Option<&Path>) -> Result<Value, String> {
         if self.committed.is_some() {
@@ -1056,5 +1079,31 @@ mod tests {
         assert!(validate_instance(&schema, &json!({"item": 15})).is_ok());
         assert!(validate_instance(&schema, &json!({"item": "a"})).is_err());
         assert!(validate_instance(&schema, &json!({"item": 5})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod assistant_turn_tests {
+    use super::*;
+
+    #[test]
+    fn assistant_results_are_numbered_once_per_turn() {
+        let mut state = PaneResultState::default();
+        assert_eq!(
+            state.record_assistant_turn("first".into(), serde_json::json!({"text":"hello"})),
+            Some(1)
+        );
+        assert_eq!(
+            state.record_assistant_turn("first".into(), serde_json::json!({"text":"duplicate"})),
+            None
+        );
+        assert_eq!(
+            state.record_assistant_turn("next".into(), serde_json::json!({"text":"again"})),
+            Some(2)
+        );
+        assert_eq!(state.assistant_turns[0]["text"], "hello");
+        let latest = state.committed.unwrap();
+        assert_eq!(latest["turn"], 2);
+        assert_eq!(latest["text"], "again");
     }
 }

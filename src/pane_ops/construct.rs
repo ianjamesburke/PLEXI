@@ -158,6 +158,16 @@ impl PaneCredentials {
         credentials
     }
 
+    pub(crate) fn issue_call_only(
+        authority: Arc<LivePaneAuthority>,
+        monitor: Arc<PermissionMonitor>,
+        env: &mut std::process::Command,
+    ) -> Self {
+        let token = monitor.issue_pane_credential(&authority);
+        env.env("PLEXI_CALL_CREDENTIAL", &token);
+        Self { call: Some((monitor, token)), mcp: None, authority }
+    }
+
     pub(crate) fn authority(&self) -> &Arc<LivePaneAuthority> {
         &self.authority
     }

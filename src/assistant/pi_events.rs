@@ -24,6 +24,7 @@ pub(super) enum Event {
     },
     TurnResult(TurnResult),
     Error(String),
+    Exited,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,6 +49,7 @@ pub(super) struct Translator {
 pub(super) enum DialogAnswer {
     Confirm(bool),
     Value(String),
+    Cancel,
 }
 
 impl Translator {
@@ -150,6 +152,7 @@ pub(super) fn dialog_response(id: &str, answer: DialogAnswer) -> Value {
     match answer {
         DialogAnswer::Confirm(confirmed) => reply["confirmed"] = json!(confirmed),
         DialogAnswer::Value(value) => reply["value"] = json!(value),
+        DialogAnswer::Cancel => reply["cancelled"] = json!(true),
     }
     reply
 }

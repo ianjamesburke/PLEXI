@@ -265,57 +265,6 @@ export class PlexiCliClient {
     return this.runJson(["needs-you", "list", "--json"]);
   }
 
-  async showNeedsYou(id: string): Promise<CliResult<{ ok: boolean; id: string; item?: any; continuation?: any }>> {
-    return this.runJson(["needs-you", "show", id]);
-  }
-
-  async askNeedsYou(options: {
-    summary: string;
-    resource?: string;
-    choices?: string[];
-    allowFreeText?: boolean;
-    previewRefs?: string[];
-    correlationId?: string;
-    operationId?: string;
-    sessionId?: string;
-    expectedRevision?: string;
-    contextId?: number;
-    paneId?: number;
-  }): Promise<CliResult<{ ok: boolean; id: string; item?: any; continuation?: any }>> {
-    const args = ["needs-you", "ask", "--summary", options.summary];
-    if (options.resource) {
-      args.push("--resource", options.resource);
-    }
-    for (const c of options.choices ?? []) {
-      args.push("--choice", c);
-    }
-    if (options.allowFreeText) {
-      args.push("--allow-free-text");
-    }
-    for (const ref of options.previewRefs ?? []) {
-      args.push("--preview-ref", ref);
-    }
-    if (options.correlationId) {
-      args.push("--correlation-id", options.correlationId);
-    }
-    if (options.operationId) {
-      args.push("--operation-id", options.operationId);
-    }
-    if (options.sessionId) {
-      args.push("--session-id", options.sessionId);
-    }
-    if (options.expectedRevision) {
-      args.push("--expected-revision", options.expectedRevision);
-    }
-    if (options.contextId !== undefined) {
-      args.push("--context-id", String(options.contextId));
-    }
-    if (options.paneId !== undefined) {
-      args.push("--pane-id", String(options.paneId));
-    }
-    return this.runJson(args);
-  }
-
   async reconcileNeedsYou(options: {
     sessionId?: string;
     paneId?: number;

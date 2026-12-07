@@ -2533,13 +2533,15 @@ impl PlexiApp {
             .terminal_incarnation()
     }
 
-    /// The live terminal's handle to its grant (stint 1632), covered by an
-    /// overlay or not.
+    /// The slot's terminal or dedicated builtin child authority.
     pub(crate) fn pane_authority(
         &self,
         pane_id: plexi_host_model::model::PaneId,
     ) -> Option<std::sync::Arc<crate::broker::pane_authority::LivePaneAuthority>> {
-        self.terminal_incarnation(pane_id)?.authority().cloned()
+        let pane = self.windows.iter().find_map(|window| window.panes.get(&pane_id))?;
+        pane.terminal_incarnation()
+            .and_then(|terminal| terminal.authority().cloned())
+            .or_else(|| pane.child_call_binding().map(|binding| binding.authority.clone()))
     }
 
     pub(crate) fn pane_principal(
@@ -6310,27 +6312,17 @@ pub(crate) fn restore_workspace(
                         saved_pane.plugin_state.as_ref(),
                         &config.explorer_prefs(),
                     );
-                    // The Assistant is a builtin needing a broker + profile
-                    // dir, so the broker-free factory can't build it. Build
-                    // it here where the loaded `config.ai` is available; the
-                    // conversation auto-resumes from disk.
                     if pane_entry.is_none()
                         && plugin_type == "assistant"
                         && crate::release::feature_enabled(
                             crate::release::ReleaseFeature::Assistant,
                         )
                     {
-                        let broker: std::sync::Arc<dyn crate::plexi_ai::broker::AiBroker> =
-                            std::sync::Arc::new(
-                                crate::plexi_ai::broker::LiveAiBroker::with_model_modes(
-                                    config.ai.clone(),
-                                    config.resolved_model_modes(),
-                                ),
-                            );
+                        let context_root = ctx_root_map.get(&saved_win.context_id)
+                            .unwrap_or(&plugin_cwd);
                         pane_entry = Some(crate::pane_ops::restore_assistant_pane(
                             saved_pane.id,
-                            plugin_cwd.clone(),
-                            broker,
+                            context_root.clone(),
                             collaborators.profile_dir,
                             saved_win.context_id,
                         ));

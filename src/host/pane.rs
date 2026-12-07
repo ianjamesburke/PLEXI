@@ -794,6 +794,16 @@ impl Pane {
         }
     }
 
+    /// The registered child of a builtin view under this slot's ID.
+    pub(crate) fn child_call_binding(&self) -> Option<crate::app::view_trait::ChildCallBinding<'_>> {
+        let view = self.as_view()?;
+        let current = match &view.runtime {
+            ViewRuntime::Builtin(runtime) => runtime.child_call_binding(),
+            _ => None,
+        };
+        current.or_else(|| view.overlay_replaced.as_deref()?.child_call_binding())
+    }
+
     /// Revoke the credentials of every terminal in this slot, covered or
     /// not, at the slot's logical removal.
     pub(crate) fn revoke_credentials(&mut self) {

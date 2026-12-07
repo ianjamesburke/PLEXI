@@ -243,27 +243,6 @@ test("Acceptance 2, 3, 4, 5, 6, 7: workspace overview, app tool calls, event str
         stderr: "",
       };
     }
-    if (cmd === "needs-you ask") {
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
-          ok: true,
-          id: "ny_q2",
-          item: {
-            id: "ny_q2",
-            kind: "question",
-            summary: "Pick crop preset",
-            choices: ["16:9", "9:16"],
-          },
-          continuation: {
-            run_id: "corr-2",
-            state: "waiting_user",
-            needs_you_id: "ny_q2",
-          },
-        }),
-        stderr: "",
-      };
-    }
     if (cmd === "plugin call") {
       return {
         exitCode: 0,
@@ -382,24 +361,6 @@ test("Acceptance 2, 3, 4, 5, 6, 7: workspace overview, app tool calls, event str
   assert.equal(pollRes.details.events.length, 1);
   assert.equal(pollRes.details.events[0].revision_after, "rev-2");
 
-  // Ask a structured question without waiting
-  const askRes = await tools.get("plexi_needs_you_ask").execute(
-    "call-2",
-    {
-      summary: "Pick crop preset",
-      resource: "intro",
-      choices: ["16:9", "9:16"],
-      preview_refs: ["clip:intro@0..3000ms"],
-      correlation_id: "corr-2",
-      expected_revision: "rev-1",
-      wait_for_answer: false,
-    },
-    undefined,
-    undefined,
-    fakeCtx,
-  );
-  assert.equal(askRes.details.id, "ny_q2");
-
   // Call mutating app tool with operation_id and verify continuation completion is recorded
   const callRes = await tools.get("plexi_app_call").execute(
     "call-3",
@@ -448,65 +409,57 @@ test("Acceptance 2, 3, 4, 5, 6, 7: workspace overview, app tool calls, event str
   );
 });
 
-for (const end of ["answer", "abort", "lost"]) {
-  const abort = end === "abort";
-  test(`ask waits by default until: ${end}`, async () => {
-    const { pi, tools } = makeFakePiHarness();
-    const controller = new AbortController();
-    let open = false;
-    let answer;
-    const calls = [];
-    const runner = async (_bin, args) => {
-      calls.push(args);
-      let data = { ok: true };
-      if (args[0] === "pane" && args[1] === "list") data = [{ id: 1, context_id: 10 }];
-      if (args[0] === "needs-you") {
-        switch (args[1]) {
-          case "ask":
-            open = true;
-            data = { ok: true, id: "ny_wait", item: {} };
-            break;
-          case "show":
-            data = answer === "gone"
-              ? { ok: false, error: "unknown needs-you item or continuation ny_wait" }
-              : { ok: true, item: answer ? { resolution: "approved", answer } : {} };
-            break;
-          case "complete":
-            assert.deepEqual(args.slice(2), ["ny_wait", "--state", "canceled"]);
-            open = false;
-            break;
-        }
-      }
-      return { exitCode: 0, stdout: JSON.stringify(data), stderr: "" };
-    };
-    createPiPlexiExtension({
-      env: { PLEXI_SOCKET: "/tmp/isolated.sock", PLEXI_PANE_ID: "1", PLEXI_CONTEXT_ID: "10" },
-      checkSocketExists: () => true,
-      runner,
-    })(pi);
-    await pi.emit("session_start", {}, {});
-    const tool = tools.get("plexi_needs_you_ask");
-    let settled = false;
-    const result = tool.execute("ask", { summary: "Tea or coffee?", choices: ["Tea", "Coffee"] },
-      controller.signal, undefined, {}).then((res) => { settled = true; return res; });
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(open, true);
-    assert.equal(settled, false);
-    assert.ok(calls.some((args) => args.join(" ") === "needs-you show ny_wait"));
-    if (abort) controller.abort();
-    else answer = end === "lost" ? "gone" : "Coffee";
-    const response = await result;
-    if (end === "lost") {
-      assert.equal(response.details.status, "lost");
-    } else if (abort) {
-      assert.equal(response.details.status, "canceled");
-      assert.equal(open, false);
-    } else {
-      assert.equal(response.details.status, "answered");
-      assert.equal(response.details.answer, "Coffee");
-    }
-  });
-}
+test("asks through Pi select and input without running a Plexi command", async () => {
+  const { pi, tools } = makeFakePiHarness();
+  const calls = [];
+  const runner = async (_bin, args) => {
+    calls.push(args);
+    return { exitCode: 0, stdout: "{}", stderr: "" };
+  };
+  createPiPlexiExtension({ env: {}, runner })(pi);
+  await pi.emit("session_start", {}, {});
+  calls.length = 0;
+
+  const tool = tools.get("plexi_needs_you_ask");
+  const ctx = { hasUI: true, ui: {
+    async select(title, choices, options) {
+      assert.equal(title, "Tea or coffee?");
+      assert.deepEqual(choices, ["Tea", "Coffee"]);
+      assert.equal(options.blockedKind, "question");
+      return "Coffee";
+    },
+    async input(title, _placeholder, options) {
+      assert.equal(title, "How do you take it?");
+      assert.equal(options.blockedKind, "question");
+      return "Black";
+    },
+  } };
+  for (const [params, answer] of [
+    [{ summary: "Tea or coffee?", choices: ["Tea", "Coffee"] }, "Coffee"],
+    [{ summary: "How do you take it?" }, "Black"],
+  ]) {
+    const result = await tool.execute("ask", params, undefined, undefined, ctx);
+    assert.equal(result.details.answer, answer);
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("Pi confirms side-effecting tools and blocks a denied call", async () => {
+  const { pi, listeners } = makeFakePiHarness();
+  createPiPlexiExtension({ env: {}, runner: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) })(pi);
+  const dialogs = [];
+  const ctx = { hasUI: true, ui: { async confirm(title, message, options) {
+    dialogs.push([title, message, options.blockedKind]);
+    return false;
+  } } };
+  await pi.emit("session_start", {}, ctx);
+  const offer = { toolName: "write", input: { path: "notes.md", content: "draft" } };
+  const decisions = await Promise.all((listeners.get("tool_call") ?? []).map((handle) => handle(offer, ctx)));
+  assert.ok(decisions.some((decision) => decision?.block));
+  assert.equal(dialogs.length, 1);
+  assert.match(dialogs[0][1], /notes\.md/);
+  assert.equal(dialogs[0][2], "permission");
+});
 
 test("the native Pi lifecycle reports each event once with its original payload", async () => {
   const tempDir = mkdtempSync(join(tmpdir(), "pi-plexi-sessions-"));
@@ -875,28 +828,18 @@ test("Stint 1026: orient reports registered agents from the one gather it alread
   assert.match(skill, /agent registry/, "Orient first must name the registry step");
 });
 
-test("an ask without choices returns at once so the person can reply in the pane", async () => {
+test("abort cancels an open Pi question", async () => {
   const { pi, tools } = makeFakePiHarness();
-  const calls = [];
-  const runner = async (_bin, args) => {
-    calls.push(args.slice(0, 2).join(" "));
-    let data = { ok: true };
-    if (args[0] === "pane" && args[1] === "list") data = [{ id: 1, context_id: 10 }];
-    if (args[1] === "ask") data = { ok: true, id: "ny_typed", item: {} };
-    // The desktop has no text field for this record: it never resolves while Pi's turn is open.
-    if (args[1] === "show") data = { ok: true, item: calls.length > 40 ? { resolution: "denied" } : {} };
-    return { exitCode: 0, stdout: JSON.stringify(data), stderr: "" };
-  };
-  createPiPlexiExtension({
-    env: { PLEXI_SOCKET: "/tmp/isolated.sock", PLEXI_PANE_ID: "1", PLEXI_CONTEXT_ID: "10" },
-    checkSocketExists: () => true,
-    runner,
-  })(pi);
+  createPiPlexiExtension({ env: {}, runner: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) })(pi);
   await pi.emit("session_start", {}, {});
-  const response = await tools.get("plexi_needs_you_ask").execute(
-    "ask", { summary: "What should I name this file?", allow_free_text: true, timeout_ms: 20 }, undefined, undefined, {});
-  assert.equal(response.details.status, "waiting_user");
-  assert.match(response.details.next_step, /end your turn/i);
-  assert.ok(!calls.includes("needs-you show"), "must not poll an ask the desktop cannot answer");
-  assert.ok(!calls.includes("needs-you complete"));
+  const controller = new AbortController();
+  const answer = tools.get("plexi_needs_you_ask").execute(
+    "ask", { summary: "Name this file" }, controller.signal, undefined,
+    { hasUI: true, ui: { input(_title, _placeholder, options) {
+      assert.equal(options.signal, controller.signal);
+      return new Promise((resolve) => options.signal.addEventListener("abort", () => resolve(undefined)));
+    } } },
+  );
+  controller.abort();
+  assert.equal((await answer).details.status, "canceled");
 });

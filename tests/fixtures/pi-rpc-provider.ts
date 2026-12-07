@@ -44,12 +44,17 @@ export default function (pi: ExtensionAPI) {
             const content = request?.role === "user" ? JSON.stringify(request.content) : "";
             const pending = content.includes("wait for abort");
             const tool = content.includes("show confirm") ? "proof_confirm"
-                : content.includes("show select") ? "proof_select" : undefined;
+                : content.includes("show select") ? "proof_select"
+                : content.includes("show native question") ? "plexi_needs_you_ask"
+                : undefined;
+            const args = tool === "plexi_needs_you_ask"
+                ? { summary: "Which fixture color?", choices: ["Blue", "Green"] }
+                : {};
             const block = { type: "text" as const, text: "" };
             const message = {
                 role: "assistant" as const,
                 content: tool
-                    ? [{ type: "toolCall" as const, id: `call_${tool}`, name: tool, arguments: {} }]
+                    ? [{ type: "toolCall" as const, id: `call_${tool}`, name: tool, arguments: args }]
                     : [block],
                 api: model.api,
                 provider: model.provider,

@@ -872,6 +872,15 @@ impl PlexiApp {
                 ViewCommand::PluginEventRequest { pane_id: None, .. } => {
                     log::warn!("plugin events: request missing source pane")
                 }
+                ViewCommand::AssistantTurnResult { pane_id, turn_id, body } => {
+                    let Some(pane_id) = pane_id else { continue };
+                    if let Some(turn) = self.pane_results.entry(pane_id).or_default()
+                        .record_assistant_turn(turn_id, body)
+                    {
+                        log::info!("assistant_pi: committed pane result pane={pane_id} turn={turn}");
+                        self.complete_result_waits(pane_id);
+                    }
+                }
                 ViewCommand::AssistantHostTool {
                     cancel,
                     name,
@@ -1503,6 +1512,11 @@ impl PlexiApp {
                         deferred.push(ViewCommand::PluginEventRequest {
                             request,
                             pane_id: Some(pane_id),
+                        });
+                    }
+                    ViewCommand::AssistantTurnResult { turn_id, body, .. } => {
+                        deferred.push(ViewCommand::AssistantTurnResult {
+                            pane_id: Some(pane_id), turn_id, body,
                         });
                     }
                     ViewCommand::AssistantHostTool {

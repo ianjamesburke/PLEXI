@@ -1,6 +1,5 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import type { PlexiCliClient } from "./cli-client.ts";
 import type { PlexiEventSubscriber } from "./events.ts";
 import { resolveSessionIdFromContext } from "./lifecycle.ts";
@@ -292,155 +291,33 @@ export function buildPlexiTools(deps: PlexiToolDeps) {
 
   const needsYouAskTool = {
     name: "plexi_needs_you_ask",
-    label: "Plexi Needs You Ask",
-    description:
-      "Ask the human a question in Plexi Needs you. Give `choices` whenever you can: the person picks one on the desktop and this call returns it. Without `choices` this call returns at once; end your turn and the person replies in this pane.",
+    label: "Ask the user",
+    description: "Pause and ask the user a question. Supply choices for a selection, or omit them for a written answer.",
     parameters: {
       type: "object",
       properties: {
-        summary: {
-          type: "string",
-          description: "Question prompt shown to the human.",
-        },
-        resource: {
-          type: "string",
-          description: "Target resource ID (e.g. clip_id 'intro').",
-        },
-        choices: {
-          type: "array",
-          items: { type: "string" },
-          description: "Selectable choices (e.g. ['16:9', '9:16', '1:1']).",
-        },
-        allow_free_text: {
-          type: "boolean",
-          description: "Whether the human can enter custom free text outside choices.",
-        },
-        preview_refs: {
-          type: "array",
-          items: { type: "string" },
-          description: "Preview references (e.g. ['clip:intro@0..3000ms']).",
-        },
-        correlation_id: {
-          type: "string",
-          description: "Correlation ID joining this question to a continuation record.",
-        },
-        operation_id: {
-          type: "string",
-          description: "Operation ID for idempotent resume after the human answers.",
-        },
-        expected_revision: {
-          type: "string",
-          description: "Expected resource revision (e.g. 'rev-1') to verify when resuming.",
-        },
-        wait_for_answer: {
-          type: "boolean",
-          description: "With choices: wait for the desktop answer before returning. Defaults to true.",
-        },
-        timeout_ms: {
-          type: "number",
-          description: "Optional maximum wait in milliseconds. Omit to wait until the question is resolved.",
-        },
+        summary: { type: "string", description: "Question shown to the user." },
+        choices: { type: "array", items: { type: "string" } },
       },
       required: ["summary"],
       additionalProperties: false,
     },
-    async execute(_toolCallId: string, params: Record<string, any>, signal: AbortSignal | undefined, _onUpdate: any, ctx: any): Promise<ToolResponse> {
-      if (signal?.aborted) {
-        return textResult({ ok: false, status: "canceled" }, true);
-      }
-      const sid = resolveSessionIdFromContext(ctx);
-      const choices: string[] = Array.isArray(params?.choices)
-        ? params.choices.map(String)
-        : [];
-      const previewRefs: string[] = Array.isArray(params?.preview_refs)
-        ? params.preview_refs.map(String)
-        : [];
-      const askRes = await client.askNeedsYou({
-        summary: String(params.summary),
-        resource: typeof params?.resource === "string" ? params.resource : "workspace",
-        choices,
-        allowFreeText: Boolean(params?.allow_free_text),
-        previewRefs,
-        correlationId:
-          typeof params?.correlation_id === "string" ? params.correlation_id : undefined,
-        operationId:
-          typeof params?.operation_id === "string" ? params.operation_id : undefined,
-        sessionId: sid,
-        expectedRevision:
-          typeof params?.expected_revision === "string" ? params.expected_revision : undefined,
-      });
-
-      if (!askRes.ok || !askRes.data?.id) {
-        return textResult(
-          askRes.data ?? { ok: false, error: askRes.error },
-          true,
-        );
-      }
-
-      const itemId = askRes.data.id;
-      if (!signal?.aborted) {
-        await client.reportAgentState({
-          state: "blocked",
-          detail: `Question: ${params.summary}`,
-          sessionId: sid,
-          blockedReason: "question",
-        });
-        if (onUiRefresh) await onUiRefresh(ctx);
-      }
-
-      const waiting = {
-        ok: true,
-        status: "waiting_user",
-        id: itemId,
-        item: askRes.data.item,
-        continuation: askRes.data.continuation,
-        // Only choices can be answered on the desktop; waiting on anything else never ends.
-        ...(choices.length ? {} : { next_step: "End your turn. The person replies in this pane." }),
-      };
-      const deadline = typeof params?.timeout_ms === "number"
-        ? Date.now() + params.timeout_ms
-        : Infinity;
-      while (!signal?.aborted && choices.length > 0 && params?.wait_for_answer !== false && Date.now() < deadline) {
-        const showRes = await client.showNeedsYou(itemId);
-        // A host that no longer knows the item can never answer it; other failures retry.
-        if (showRes.error?.startsWith("unknown needs-you item")) {
-          return textResult({ ok: false, status: "lost", id: itemId, error: showRes.error }, true);
-        }
-        const item = showRes.data?.item;
-        const continuation = showRes.data?.continuation;
-        if (item?.resolution) {
-          if (onUiRefresh) await onUiRefresh(ctx);
-          return textResult({
-            ok: item.resolution === "approved",
-            status: item.resolution === "approved"
-              ? "answered"
-              : continuation?.run_outcome === "dismissed"
-                ? "dismissed"
-                : "denied",
-            id: itemId,
-            resolution: item.resolution,
-            answer: item.answer ?? continuation?.answer ?? null,
-            item,
-            continuation,
-          });
-        }
-        try {
-          await sleep(Math.min(1_000, deadline - Date.now()), undefined, { signal });
-        } catch (error) {
-          if (!signal?.aborted) throw error;
-        }
-      }
-
-      if (signal?.aborted) {
-        const result = await client.completeContinuation({ id: itemId, state: "canceled" });
-        return textResult({
-          ok: false,
-          status: result.ok ? "canceled" : "cancel_failed",
-          id: itemId,
-          ...(result.ok ? {} : { error: result.error }),
-        }, true);
-      }
-      return textResult(waiting);
+    async execute(
+      _id: string,
+      params: { summary: string; choices?: string[] },
+      signal: AbortSignal | undefined,
+      _onUpdate: unknown,
+      ctx: any,
+    ): Promise<ToolResponse> {
+      if (signal?.aborted) return textResult({ ok: false, status: "canceled" }, true);
+      if (!ctx.hasUI) return textResult({ ok: false, status: "ui_unavailable" }, true);
+      const options = { signal, blockedKind: "question" };
+      const answer = params.choices?.length
+        ? await ctx.ui.select(params.summary, params.choices, options)
+        : await ctx.ui.input(params.summary, undefined, options);
+      return answer === undefined || signal?.aborted
+        ? textResult({ ok: false, status: "canceled" }, true)
+        : textResult({ ok: true, status: "answered", answer });
     },
   };
 

@@ -547,25 +547,18 @@ pub(crate) fn restore_builtin_view_pane(
     })))
 }
 
-/// Rebuild the Assistant pane during workspace restore so a reopened plugin comes
-/// back to the same conversation, focused. The Assistant is a builtin that
-/// needs a broker and profile dir, so the broker-free [`builtin_factory`]
-/// cannot construct it — the caller supplies the broker (built from
-/// `config.ai`). `AssistantView::new` auto-resumes the active conversation from
-/// disk, so no `plugin_state` is required.
+/// Restore the Assistant view bound to the saved pane ID and channel profile.
 pub(crate) fn restore_assistant_pane(
     pane_id: PaneId,
     workspace_root: PathBuf,
-    broker: std::sync::Arc<dyn crate::plexi_ai::broker::AiBroker>,
     profile_dir: &std::path::Path,
     context_id: u64,
 ) -> Pane {
-    let app = Box::new(crate::assistant::AssistantView::new(
-        workspace_root.clone(),
-        broker,
-        profile_dir,
-        context_id,
-    ));
+    let mut app = crate::assistant::AssistantView::new_pi(
+        workspace_root.clone(), profile_dir, context_id,
+    );
+    app.bind_host_identity(pane_id, context_id);
+    let app = Box::new(app);
     let runtime_id = app.type_id().to_string();
     let name = app.display_name();
     log::info!(
@@ -3825,7 +3818,7 @@ impl PlexiApp {
             let pane_id = self
                 .open_assistant_pane_with_hint_at(
                     target_win,
-                    layout.as_deref().unwrap_or("overlay"),
+                    layout.as_deref().unwrap_or("tab"),
                 )
                 .ok_or_else(|| "assistant pane could not be opened".to_string())?;
             log::info!(
@@ -4329,8 +4322,7 @@ impl PlexiApp {
 
     /// Open (or focus) the host Assistant pane (Phase 1 of
     /// `docs/assistant-host-plugin.md`, reachable via Cmd+Ctrl+A and the
-    /// Cmd+P palette). Opens as an overlay — it overtakes the focused pane
-    /// like every other plugin launch. One Assistant pane per *context*: if one
+    /// Cmd+P palette). The Assistant owns a view pane. If one
     /// already exists in any window of the caller's context it is revealed
     /// and focused (cross-window) instead of spawning a duplicate.
     /// Conversation state is persisted per context on disk, so
@@ -4341,13 +4333,7 @@ impl PlexiApp {
     /// routed through the registry resolver, so its dedup — matching
     /// `focus_existing_in_context` semantics — is kept hardcoded here.
     pub(crate) fn open_assistant_pane(&mut self) {
-        self.open_assistant_pane_with_hint("overlay");
-    }
-
-    /// Returns the pane id of the focused-or-spawned Assistant, or `None`
-    /// when the feature gate blocks the open.
-    fn open_assistant_pane_with_hint(&mut self, hint: &str) -> Option<PaneId> {
-        self.open_assistant_pane_with_hint_at(self.active_window, hint)
+        self.open_assistant_pane_with_hint_at(self.active_window, "tab");
     }
 
     fn open_assistant_pane_with_hint_at(
@@ -4383,25 +4369,19 @@ impl PlexiApp {
             "assistant: opening pane for workspace {} in context {caller_context_id}",
             workspace_root.display()
         );
-        let broker: std::sync::Arc<dyn crate::plexi_ai::broker::AiBroker> =
-            std::sync::Arc::new(crate::plexi_ai::broker::LiveAiBroker::with_model_modes(
-                self.config.ai.clone(),
-                self.config.resolved_model_modes(),
-            ));
-        let app = Box::new(crate::assistant::AssistantView::new(
+        let app = crate::assistant::AssistantView::new_pi(
             workspace_root.clone(),
-            broker,
             &crate::config::config_dir(),
             caller_context_id,
-        ));
+        );
         let perms = crate::app::permissions::PluginPermissions::builtin();
         match self.open_builtin_view_pane_at(
             BuiltinPlacement {
                 window: target_win,
-                hint: Some(hint),
+                hint: Some(if hint == "overlay" { "tab" } else { hint }),
                 share: None,
             },
-            app,
+            Box::new(app),
             perms,
             workspace_root,
             None,
@@ -4458,18 +4438,13 @@ impl PlexiApp {
             .context_root_for(caller_context_id)
             .or_else(crate::config::active_workspace_root)
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
-        let broker: std::sync::Arc<dyn crate::plexi_ai::broker::AiBroker> =
-            std::sync::Arc::new(crate::plexi_ai::broker::LiveAiBroker::with_model_modes(
-                self.config.ai.clone(),
-                self.config.resolved_model_modes(),
-            ));
-        let app = Box::new(crate::assistant::AssistantView::new(
+        let mut app = crate::assistant::AssistantView::new_pi(
             workspace_root.clone(),
-            broker,
             &crate::config::config_dir(),
             caller_context_id,
-        ));
+        );
         let id = self.host.alloc_pane_id();
+        app.bind_host_identity(id, caller_context_id);
         log::info!(
             "assistant: created headless pane {id} (not in the tile tree) for a headless send in context {caller_context_id} workspace {}",
             workspace_root.display()
@@ -4482,7 +4457,7 @@ impl PlexiApp {
                     incarnation: Default::default(),
                     pip_status: None,
                     id,
-                    runtime: crate::host::pane::ViewRuntime::Builtin(app),
+                    runtime: crate::host::pane::ViewRuntime::Builtin(Box::new(app)),
                     workspace_root,
                     permissions: crate::app::permissions::PluginPermissions::builtin(),
                     manifest_id: "assistant".to_string(),

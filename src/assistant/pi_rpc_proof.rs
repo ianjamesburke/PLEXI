@@ -179,7 +179,7 @@ fn installed_pi_rpc_prompt_stream_abort_resume() {
 }
 
 #[test]
-fn default_assistant_overlay_uses_the_covered_terminals_authority_slot() {
+fn assistant_open_preserves_the_terminal_authority_and_uses_a_distinct_pane() {
     let _experiments =
         crate::release::set_test_experiments(&[crate::release::ReleaseFeature::Assistant]);
     let mut harness = crate::testing::HostHarness::new();
@@ -195,10 +195,182 @@ fn default_assistant_overlay_uses_the_covered_terminals_authority_slot() {
         .app
         .find_view_pane_by_type("assistant", Some(context_id))
         .expect("opened the Assistant");
-    assert_eq!(assistant, terminal);
+    assert_ne!(assistant, terminal);
     let lookup = harness
         .app
-        .pane_authority(assistant)
-        .expect("grant at overlay's id");
+        .pane_authority(terminal)
+        .expect("terminal grant after Assistant opens");
     assert!(std::sync::Arc::ptr_eq(&authority, &lookup));
+    assert!(harness.app.terminal_incarnation(assistant).is_none());
+}
+
+#[test]
+#[ignore = "requires installed Pi 1.7 on PATH; uses an isolated offline fixture model"]
+fn installed_pi_rpc_prompt_stream_abort_resume_from_assistant_pane() {
+    use crate::app::view_trait::View;
+    use crate::broker::caller::PeerWitness;
+    use crate::broker::gate::PermissionMonitor;
+    use crate::host::env::{set_test_env, HostEnv};
+    use std::os::unix::fs::PermissionsExt;
+
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::Assistant]);
+    let mut harness = crate::testing::HostHarness::new();
+    let terminal = harness.add_focused_terminal();
+    let fixture = tempfile::tempdir().unwrap();
+    let extension = fixture.path().join("proof.ts");
+    std::fs::write(
+        &extension,
+        include_str!("../../tests/fixtures/pi-rpc-provider.ts"),
+    )
+    .unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let installed = installed_pi(&path);
+    let quote = |path: &Path| crate::host::shell::shell_quote(path.to_str().unwrap());
+    let wrapper = fixture.path().join("pi");
+    std::fs::write(&wrapper, format!(
+        "#!/bin/sh\nexport PI_OFFLINE=1 PLEXI_CLI_BIN=/usr/bin/false\nexec {} \"$@\" -e {} --provider rpc-proof --model fixture\n",
+        quote(&installed), quote(&extension)
+    )).unwrap();
+    std::fs::set_permissions(wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(fixture.path().to_owned()).chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
+    let _env = set_test_env(HostEnv::resolve(
+        [("HOME".into(), fixture.path().as_os_str().into())],
+        Some(path.into_string().unwrap()),
+        None,
+    ));
+    harness.app.open_assistant_pane();
+    let (pane, _) = harness
+        .app
+        .find_view_pane_by_type("assistant", None)
+        .unwrap();
+    assert_ne!(pane, terminal);
+    let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+    let assistant = harness.assistant_mut(pane);
+    let effects = assistant.model.submit_prompt("show select".into());
+    assistant.execute_effects(effects);
+    let pid = assistant.child_call_binding().expect("Pi child").pid;
+    let token = assistant
+        .pi
+        .as_ref()
+        .unwrap()
+        .process
+        .as_ref()
+        .unwrap()
+        .call_token()
+        .unwrap()
+        .to_owned();
+    let peer = PeerWitness::for_live_pids(&[pid]);
+    let caller = harness.app.classify_socket_peer(Some(&peer));
+    assert_eq!(caller.pane().unwrap().terminal_pane, pane);
+    let verified = monitor.authenticate_call(&caller, Some(&token)).unwrap();
+    assert_eq!(verified.pane_id, Some(pane));
+    let authority = harness.app.pane_authority(pane).unwrap();
+    assert!(!authority.grant().is_desktop());
+    assert_ne!(
+        harness.app.pane_principal(pane),
+        harness.app.pane_principal(terminal)
+    );
+
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(12));
+    loop {
+        let assistant = harness.assistant_mut(pane);
+        assistant.pump_pi();
+        if !assistant.pi.as_ref().unwrap().dialogs.is_empty() {
+            assistant.answer_pi_dialog(super::pi_events::DialogAnswer::Value("Green".into()));
+            break;
+        }
+        assert!(
+            assistant.model.streaming.in_flight,
+            "unexpected transcript: {:?}",
+            assistant.model.turns
+        );
+        assert!(Instant::now() < deadline, "Pi select dialog did not arrive");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    loop {
+        harness.run_frames(1);
+        if let Some(result) = harness
+            .app
+            .pane_results
+            .get(&pane)
+            .and_then(|state| state.committed.as_ref())
+        {
+            assert_eq!(result["turn"], 1);
+            assert_eq!(result["text"], "Pi RPC fixture reply.");
+            break;
+        }
+        assert!(Instant::now() < deadline, "Pi turn did not settle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(harness);
+    assert!(authority.is_revoked());
+    assert!(monitor.authenticate_call(&caller, Some(&token)).is_err());
+}
+
+fn installed_pi(path: &std::ffi::OsStr) -> std::path::PathBuf {
+    std::env::split_paths(path)
+        .map(|dir| dir.join("pi"))
+        .find(|pi| pi.is_absolute() && pi.is_file())
+        .expect("installed Pi on PATH")
+}
+
+#[test]
+#[ignore = "requires installed Pi 1.7 on PATH; uses an isolated offline fixture model"]
+fn installed_pi_rpc_prompt_stream_abort_resume_terminal_question_reports_needs_you() {
+    let mut harness = crate::testing::HostHarness::new();
+    let pane = harness.add_focused_terminal();
+    let fixture = tempfile::tempdir().unwrap();
+    let extension = fixture.path().join("proof.ts");
+    std::fs::write(
+        &extension,
+        include_str!("../../tests/fixtures/pi-rpc-provider.ts"),
+    )
+    .unwrap();
+    let package = crate::cli::agent::provision_pi_package(&crate::config::config_dir()).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let installed = installed_pi(&path);
+    let quote = |path: &Path| crate::host::shell::shell_quote(path.to_str().unwrap());
+    use std::os::unix::fs::PermissionsExt;
+    let launch = fixture.path().join("launch-pi");
+    std::fs::write(&launch, format!(
+        "#!/bin/sh\nexec /usr/bin/env -i HOME={} PATH={} TERM=xterm-256color PI_PROGRAM_STATUS=1 \
+         PLEXI_CLI_BIN=/usr/bin/false {} --offline --no-approve --no-session --agent-dir {} \
+         --no-extensions -e {} -e {} --provider rpc-proof --model fixture -- 'show native question'\n",
+        quote(fixture.path()),
+        crate::host::shell::shell_quote(path.to_str().unwrap()),
+        quote(&installed),
+        quote(&fixture.path().join("agent")),
+        quote(&package),
+        quote(&extension),
+    )).unwrap();
+    std::fs::set_permissions(&launch, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let command = format!("exec {}\r", quote(&launch));
+    harness
+        .terminal_backend(pane)
+        .process_command(egui_term::BackendCommand::Write(command.into_bytes()));
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(12));
+    loop {
+        harness.app.last_notify_poll = Instant::now() - Duration::from_secs(2);
+        harness.run_frames(1);
+        let terminal = harness.app.terminal_incarnation(pane).unwrap();
+        if let Some(report) = &terminal.reported_7501 {
+            if report.state == plexi_protocol::AgentState::NeedsYou {
+                assert_eq!(
+                    report.detail.as_deref(),
+                    Some("question: Which fixture color?")
+                );
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            let report = terminal.reported_7501.clone();
+            let tail = harness.terminal_backend(pane).capture_lines(12);
+            panic!("Pi did not report the question through OSC 7501: {report:?}; terminal tail {tail:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

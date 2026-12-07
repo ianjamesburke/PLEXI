@@ -25,6 +25,26 @@ fn assistant_pane_opens_and_renders() {
     println!("Screenshot saved to {}", evidence_png!());
 }
 
+#[test]
+fn screenshot_pi_assistant_waiting_for_approval() {
+    let profile = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut h = PlexiUiHarness::new_sized(1000.0, 720.0);
+    let context_id = h.with_app(|app| app.windows[app.active_window].context_id);
+    let mut assistant = crate::assistant::AssistantView::new_pi(
+        workspace.path().into(), profile.path(), context_id,
+    );
+    assistant.seed_pi_approval();
+    h.open_assistant_built(assistant, workspace.path().into());
+    h.run_steps(4);
+
+    let texts = painted_texts(&mut h);
+    painted_rect(&texts, "I’ll put the outline");
+    painted_rect(&texts, "Allow write?");
+    painted_rect(&texts, "Allow once");
+    h.save_screenshot(&evidence_png!()).expect("render failed");
+}
+
 /// Visual review for stints 0466/0380: a tool row whose input/output carry
 /// nested JSON strings must show decoded text (real newlines, real quotes)
 /// rather than `\n` / `\"` literals, and a shared slash-command row must

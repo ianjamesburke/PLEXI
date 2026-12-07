@@ -168,6 +168,20 @@ export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
       await refreshUi(ctx);
     });
 
+    pi.on("tool_call", async (event: any, ctx: any) => {
+      if (!active || !["bash", "edit", "write"].includes(event.toolName)) return;
+      const input = event.input ?? event.args;
+      const message = JSON.stringify(input, null, 2);
+      const confirmed = ctx.hasUI && !ctx.signal?.aborted &&
+        await ctx.ui.confirm(`Allow ${event.toolName}?`, message, {
+          signal: ctx.signal,
+          blockedKind: "permission",
+        });
+      if (!confirmed || ctx.signal?.aborted) {
+        return { block: true, reason: "Tool call was not approved by the user." };
+      }
+    });
+
     pi.on("before_agent_start", (event: any, ctx: any) => {
       if (!active) return;
       lastContext = ctx;

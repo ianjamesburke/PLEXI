@@ -1,18 +1,13 @@
 //! The one classification of a command-socket peer (stint 1285). It runs on
 //! the host thread, once per request, before any handler or stream service.
 
-use crate::broker::caller::{
-    PaneCaller, PeerWitness, SocketCaller, UnidentifiedReason,
-};
+use crate::broker::caller::{PaneCaller, PeerWitness, SocketCaller, UnidentifiedReason};
 
 use super::PlexiApp;
 
 impl PlexiApp {
-    /// Who `peer` is. The nearest recorded process that is exactly one
-    /// pane's terminal shell, by pid and kernel start time, names a pane
-    /// caller (a terminal covered by a view included). With no match, only a
-    /// walk that reached the OS root names an external caller. Everything
-    /// else is unidentified.
+    /// The nearest recorded terminal shell or builtin agent child, matched
+    /// by PID and kernel start time, identifies its pane.
     pub(crate) fn classify_socket_peer(&self, peer: Option<&PeerWitness>) -> SocketCaller {
         self.classify_socket_peer_excluding(peer, None)
     }
@@ -38,22 +33,32 @@ impl PlexiApp {
                     if excluded == Some(*visible_pane) {
                         return None;
                     }
-                    pane.terminal_incarnation()
+                    if let Some(terminal) = pane
+                        .terminal_incarnation()
                         .filter(|terminal| terminal.is_shell_process(hop.pid, hop.start))
-                        .map(|terminal| (window, *visible_pane, terminal))
+                    {
+                        return Some((window, *visible_pane, terminal.id, terminal.authority()));
+                    }
+                    let binding = pane.child_call_binding()?;
+                    (binding.pid == hop.pid && binding.start == hop.start).then_some((
+                        window,
+                        *visible_pane,
+                        *visible_pane,
+                        Some(binding.authority),
+                    ))
                 })
             });
-            let Some((window, visible_pane, terminal)) = matches.next() else {
+            let Some((window, visible_pane, pane_id, authority)) = matches.next() else {
                 continue;
             };
             if matches.next().is_some() {
                 return SocketCaller::Unidentified(UnidentifiedReason::Ambiguous);
             }
-            let Some(authority) = terminal.authority().cloned() else {
+            let Some(authority) = authority.cloned() else {
                 return SocketCaller::Unidentified(UnidentifiedReason::PaneWithoutAuthority);
             };
             return SocketCaller::Pane(PaneCaller {
-                terminal_pane: terminal.id,
+                terminal_pane: pane_id,
                 visible_pane,
                 context_id: window.context_id,
                 window_id: window.window_id,
@@ -63,9 +68,7 @@ impl PlexiApp {
             });
         }
         match peer.end {
-            crate::broker::caller::AncestryEnd::ReachedRoot => {
-                SocketCaller::External(peer.clone())
-            }
+            crate::broker::caller::AncestryEnd::ReachedRoot => SocketCaller::External(peer.clone()),
             end => SocketCaller::Unidentified(UnidentifiedReason::LineageIncomplete(end)),
         }
     }
