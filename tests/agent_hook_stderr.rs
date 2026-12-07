@@ -18,7 +18,7 @@ fn isolated_home() -> tempfile::TempDir {
         .prefix("px1812")
         .tempdir_in("/tmp")
         .unwrap();
-    let profile = home.path().join(".plexi");
+    let profile = home.path().join(".plexi-test-agent-hook");
     std::fs::create_dir(&profile).unwrap();
     std::fs::write(
         profile.join("config.toml"),
@@ -30,6 +30,10 @@ fn isolated_home() -> tempfile::TempDir {
 
 fn agent_command(home: &Path, verb: &str) -> Command {
     let socket = home.join("host.sock");
+    // A stale socket file keeps pane identity (same endpoint object) while refusing connections.
+    if !socket.exists() {
+        drop(UnixListener::bind(&socket).unwrap());
+    }
     let mut command = Command::new(common::plexi_binary());
     command
         .env_clear()
@@ -37,9 +41,11 @@ fn agent_command(home: &Path, verb: &str) -> Command {
         .env("PATH", "/usr/bin:/bin")
         // Model an inherited endpoint. An explicit --socket to an absent
         // path strips pane identity before dispatch.
-        .env("PLEXI_SOCKET", socket)
+        .env("PLEXI_SOCKET", &socket)
         .env("PLEXI_PANE_ID", "42")
         .current_dir(home)
+        .args(["--profile", "test-agent-hook", "--socket"])
+        .arg(&socket)
         .args(["agent", verb, "--agent", "claude-code"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -102,7 +108,8 @@ fn closed_stderr(command: &mut Command, force_epipe: bool) {
 }
 
 fn channel_log(home: &Path) -> String {
-    std::fs::read_to_string(home.join(".plexi/plexi.log")).expect("isolated profile log")
+    std::fs::read_to_string(home.join(".plexi-test-agent-hook/plexi.log"))
+        .expect("isolated profile log")
 }
 
 #[test]
@@ -134,7 +141,7 @@ fn cli_agent_report_preserves_connection_failure() {
         if closed.is_none() {
             let diagnostic = String::from_utf8_lossy(&output.stderr);
             assert!(
-                diagnostic.contains("could not connect to PLEXI_SOCKET"),
+                diagnostic.contains("Plexi is not responding"),
                 "{diagnostic}"
             );
         }

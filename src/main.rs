@@ -111,7 +111,7 @@ fn main() -> eframe::Result {
             symbol,
             selection,
         } => {
-            crate::config::set_profile(selection);
+            select_profile(selection);
             cli::trace::exit(cli::plugin_guide::run(
                 &bin,
                 topic.as_deref(),
@@ -125,7 +125,7 @@ fn main() -> eframe::Result {
     // against the endpoint this command addresses, before profile/workspace
     // setup or any pane default reads inherited identity. This is still
     // single-threaded process startup.
-    crate::config::set_profile(match &startup {
+    select_profile(match &startup {
         Startup::Run(run) => run.selection.clone(),
         Startup::Launch(launch) => launch.selection.clone(),
     });
@@ -2248,6 +2248,15 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+}
+
+fn select_profile(selection: config::ProfileSelection) {
+    if let Err(error) = config::require_source_profile(&selection) {
+        log::info!("startup: profile refused ({error})");
+        eprintln!("info: profile refused: {error}");
+        cli::trace::exit(1);
+    }
+    config::set_profile(selection);
 }
 
 /// What startup executes once the front end has ruled out display and usage

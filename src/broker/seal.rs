@@ -1,13 +1,14 @@
 //! Integrity for permission files.
 //!
-//! The per-profile host key authenticates grants, permissions and the audit
-//! chain tip in `host/seal-state.json`. An unsigned decision file or an
-//! audit with no authenticated tip is quarantined, including on first launch.
+//! Each profile has its own host key. It authenticates grant and permission
+//! files, audit records, and the audit and Needs-you tips in
+//! `host/seal-state.json`. The first launch quarantines unsigned decisions
+//! under the same rule as every later launch.
 //!
 //! If an existing key is unreadable, recovery rotates it and resets the
 //! decisions that cannot be verified.
-//! If the old item cannot be removed without a keychain prompt, the files stay
-//! where they are and no integrity alert is filed.
+//! If rotation requires keychain access, the host leaves the files in place,
+//! withholds their grants, and files a Keychain Needs-you item.
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;

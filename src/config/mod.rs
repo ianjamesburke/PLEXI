@@ -5,6 +5,7 @@ pub(crate) mod test_hooks;
 pub mod watcher;
 
 pub(crate) use profile_home::{profile_home, profile_home_or_exit};
+pub(crate) use profile_name::require_source_profile;
 pub use profile_name::{ProfileName, ProfileSelection};
 
 use serde::{Deserialize, Serialize};

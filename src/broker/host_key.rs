@@ -1,8 +1,8 @@
 //! Host seal key custody.
 //!
-//! The per-profile permission MAC key is a host credential. It is
-//! never written to `secrets.json` and is not readable with
-//! `plexi secret get`. The account namespace `plexi:host:*` is reserved.
+//! Each profile's MAC key is a host credential. Its account is derived from
+//! the canonical profile directory in the reserved `plexi:host:*` namespace.
+//! The host-only custody token gates reads and creation.
 //!
 //! `get` / `set` / `add_new` / `delete` store the account string unchanged.
 //!
@@ -14,14 +14,13 @@
 //!   that accepts and never handshakes must not hold `host start` until its
 //!   own deadline.
 //! - macOS stores it in the keychain under service `plexi-host-seal`.
-//!   In a numbered PR build, `PLEXI_KEYCHAIN_PATH` selects a throwaway
-//!   keychain file without falling back to the login keychain.
-//!   The `security` tool is not the creating
-//!   binary, so a direct keychain read does not yield the key. Startup
+//!   An installed numbered PR build uses an isolated profile store by
+//!   default. Its test-only keychain override selects a throwaway keychain.
+//!   Startup
 //!   disables keychain prompts so `host start` cannot block on Allow. A
 //!   read that fails with an auth or ACL status (`errSecAuthFailed` -25293
 //!   and the same class) is rotated: the old item is deleted without reading
-//!   its secret, and a new key is created. New items trust this plugin's
+//!   its secret, and a new key is created. New items trust the host binary's
 //!   designated requirement, attached when the item is created, so a
 //!   same-signer rebuild keeps access when that requirement is stable. An
 //!   ad-hoc signature changes every build, so the next launch rotates again.
