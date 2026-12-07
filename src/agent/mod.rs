@@ -1242,9 +1242,6 @@ pub struct AgentHost {
     /// agents specifically; fixing it is out of scope for Phase C and is
     /// flagged for a future stint.
     context_id: u64,
-    /// The profile whose monitor a workspace reload re-attaches to (`Some`
-    /// in production). `None` (tests) keeps the in-memory monitor.
-    grants_dir: Option<PathBuf>,
     outcome_tx: Sender<TurnOutcome>,
     outcome_rx: Receiver<TurnOutcome>,
 }
@@ -1265,7 +1262,6 @@ impl AgentHost {
             ai_broker,
             workspace_root,
             context_id: 0,
-            grants_dir: None,
             outcome_tx,
             outcome_rx,
         }
@@ -1276,7 +1272,7 @@ impl AgentHost {
     /// that rescans the plugin registry — so agents defined in a workspace that
     /// becomes active after boot are picked up. Detaches every current agent
     /// (removing its timeline subscriptions), keeps the live profile permission
-    /// monitor when `grants_dir` is set, and attaches the new root's agents. `None` =
+    /// monitor, and attaches the new root's agents. `None` =
     /// no active workspace = no agents. `context_id` is the host-observed
     /// active context (`WorkspaceRouter::active().context_id` at the call
     /// site) — stored unconditionally so `gated_dispatcher`'s connector-tool
@@ -1293,23 +1289,6 @@ impl AgentHost {
             }
         }
         self.agents.clear();
-        if let Some(dir) = &self.grants_dir {
-            // The profile monitor is the one live grant store (`runs`
-            // records scope allows here, subscriptions are admitted here).
-            // Replacing it from disk drops an allow whose seal save has not
-            // landed, and the next `agents.list` comes back as
-            // `permission_required` with no `agents` field. Keep that monitor.
-            match crate::broker::gate::PermissionMonitor::for_profile(dir) {
-                Ok(monitor) => self.monitor = monitor,
-                Err(error) => {
-                    log::error!("agent: workspace reload kept its grants unchanged: {error}");
-                }
-            }
-            log::info!(
-                "agent: workspace reload kept the live permission monitor ({} grant(s))",
-                self.monitor.grant_store().records().len()
-            );
-        }
         let Some(root) = workspace_root else {
             log::info!("agent: no active workspace — no agents attached");
             return;
@@ -1673,7 +1652,6 @@ impl AgentHost {
             Ok(monitor) => host.monitor = monitor,
             Err(error) => log::error!("agent: production host keeps a diskless monitor: {error}"),
         }
-        host.grants_dir = Some(config_dir);
         host
     }
 
@@ -2633,7 +2611,6 @@ default_tier = "low"
         let timeline = Arc::new(Mutex::new(PluginTimeline::default()));
         let mut host =
             AgentHost::new_for_test(timeline, Arc::new(InertAiBroker), ws.path().to_path_buf());
-        host.grants_dir = Some(profile.path().to_path_buf());
         host.monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
         let binding = crate::broker::ExactBinding {
             agent_run: None,

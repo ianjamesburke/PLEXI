@@ -2,7 +2,9 @@
 //!
 //! Each profile's MAC key is a host credential. Its account is derived from
 //! the canonical profile directory in the reserved `plexi:host:*` namespace.
-//! The host-only custody token gates reads and creation.
+//! The host-only custody token gates reads and creation. Two separate
+//! accounts hold authenticated authority records and use the same custody
+//! and create-only API. The highest authenticated sequence is current.
 //!
 //! `get` / `set` / `add_new` / `delete` store the account string unchanged.
 //!
@@ -118,6 +120,13 @@ pub(crate) fn key_unreadable(detail: &str) -> String {
 
 pub(crate) fn is_key_unreadable(error: &str) -> bool {
     error.starts_with(KEY_UNREADABLE_PREFIX)
+}
+
+const DEADLINE_EXCEEDED: &str = "keychain call exceeded the startup deadline";
+const RESULT_LOST: &str = "keychain call ended without a result";
+
+pub(super) fn outcome_unknown(error: &str) -> bool {
+    error.ends_with(DEADLINE_EXCEEDED) || error.ends_with(RESULT_LOST)
 }
 
 #[cfg(test)]
@@ -379,12 +388,10 @@ where
             remember_abandoned(handle);
             #[cfg(not(test))]
             drop(handle);
-            Err(key_unreadable(
-                "keychain call exceeded the startup deadline",
-            ))
+            Err(key_unreadable(DEADLINE_EXCEEDED))
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match handle.join() {
-            Ok(()) => Err(key_unreadable("keychain call ended without a result")),
+            Ok(()) => Err(key_unreadable(RESULT_LOST)),
             Err(panic) => std::panic::resume_unwind(panic),
         },
     }
@@ -544,6 +551,7 @@ struct StoredItem {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeychainBlock {
     None,
+    Add,
     /// Simulated in-place ACL edit block.
     SetAccess,
     /// Every keychain call, including an ACL edit.
@@ -554,6 +562,7 @@ enum KeychainBlock {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BlockKind {
     Call,
+    Add,
     SetAccess,
 }
 
@@ -650,13 +659,14 @@ impl MacFault {
     fn blocks(&self, kind: BlockKind) -> bool {
         match self.block {
             KeychainBlock::None => false,
+            KeychainBlock::Add => kind == BlockKind::Add,
             KeychainBlock::AnyCall => true,
             KeychainBlock::SetAccess => kind == BlockKind::SetAccess,
         }
     }
 }
 
-/// Mock keychain that blocks in an ACL edit or in every call.
+/// Mock keychain that blocks creation, ACL edits, or every call.
 ///
 /// Drop releases the wait, joins any startup call the deadline abandoned, and
 /// clears the gave-up flag so the next test can read the key. The guard holds
@@ -669,6 +679,10 @@ pub(crate) struct BlockingKeychain {
 
 #[cfg(test)]
 impl BlockingKeychain {
+    pub(crate) fn add() -> Self {
+        Self::arm(KeychainBlock::Add)
+    }
+
     pub(crate) fn set_access() -> Self {
         Self::arm(KeychainBlock::SetAccess)
     }
@@ -1213,7 +1227,7 @@ impl HostKeyBackend for MemoryBackend {
                 "Failed to connect to address `unix:path=/run/user/1000/bus`: No such file or directory (os error 2)",
             ));
         }
-        wait_out_keychain_block(BlockKind::Call);
+        wait_out_keychain_block(BlockKind::Add);
         let mut map = self
             .values
             .lock()

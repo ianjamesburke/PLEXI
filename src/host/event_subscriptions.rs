@@ -463,9 +463,8 @@ pub struct HostSubscribeRequest {
     /// context.
     pub workspace_root_override: Option<PathBuf>,
     /// Who the subscriber is, resolved by the transport (stint 1632). A pane
-    /// subscriber is evaluated under the meet of its grant's ceiling and the
-    /// host posture, so a pane's explicit deny is never weakened to a prompt
-    /// or a grant; there is no pane variant without its grant.
+    /// subscriber is evaluated under its grant's ceiling. A pane's explicit
+    /// deny takes precedence over a prompt or a grant.
     pub subscriber_authority: SubscriberAuthority,
     /// The subscriber's host-established context id, resolved the same way
     /// as `workspace_root_override` — the viewer side of `evaluate_reach`
@@ -724,9 +723,8 @@ pub enum HostSubscribeReply {
 
 /// Host-level subscription service for non-plugin actors (CLI agents reading
 /// subprocess stdout, host MCP clients). Evaluates against the profile's one
-/// live grant store (the permission monitor's, so a revoke there is seen at
-/// once) under the posture loaded from the profile dir, and holds a clone of
-/// the global timeline handle.
+/// live grant store in the permission monitor, so revocations take effect
+/// immediately. Holds a clone of the global timeline handle.
 ///
 /// Every transport routes through this so the host has one event permission
 /// model, one delivery queue, and one disconnect-cleanup path. The service
@@ -734,12 +732,11 @@ pub enum HostSubscribeReply {
 /// identity sourced from untrusted CLI arguments.
 pub struct HostSubscriptionService {
     monitor: Arc<crate::broker::gate::PermissionMonitor>,
-    posture: Option<PermissionPosture>,
     timeline: Arc<Mutex<PluginTimeline>>,
 }
 
 impl HostSubscriptionService {
-    /// Load the host grant store + posture from `config_dir` and bind the
+    /// Use the profile's shared permission monitor and bind the
     /// service to `timeline` (the global timeline in production).
     ///
     /// Deliberately takes no workspace/context — stint 0724 Phase D removed
@@ -758,15 +755,12 @@ impl HostSubscriptionService {
                 log::error!("HostSubscriptionService: no grant store: {error}");
                 crate::broker::gate::PermissionMonitor::ephemeral()
             });
-        let posture = PermissionPosture::load_from_config(config_dir);
         log::info!(
-            "HostSubscriptionService: {} grant record(s), posture={}",
-            monitor.grant_store().records().len(),
-            posture.is_some()
+            "HostSubscriptionService: {} grant record(s)",
+            monitor.grant_store().records().len()
         );
         Self {
             monitor,
-            posture,
             timeline,
         }
     }
@@ -782,7 +776,6 @@ impl HostSubscriptionService {
         monitor.seed_grants_for_test(grants, crate::broker::gate::TestGrantSeed::Live);
         Self {
             monitor,
-            posture: None,
             timeline,
         }
     }
@@ -791,12 +784,6 @@ impl HostSubscriptionService {
     #[cfg(test)]
     pub(crate) fn monitor(&self) -> &Arc<crate::broker::gate::PermissionMonitor> {
         &self.monitor
-    }
-
-    /// Reload posture from disk before evaluating a fresh subscription. The
-    /// grants are the monitor's live store and need no reload.
-    pub fn reload(&mut self, config_dir: &Path) {
-        self.posture = PermissionPosture::load_from_config(config_dir);
     }
 
     /// Allow a parent pane to watch its spawned child's lifecycle events.
@@ -911,11 +898,6 @@ impl HostSubscriptionService {
                 return None;
             }
         };
-        let posture = match (&self.posture, &ceiling) {
-            (Some(host), Some(pane)) => Some(host.clone().restricted_by(pane)),
-            (host, None) => host.clone(),
-            (None, Some(pane)) => Some(pane.clone()),
-        };
         // An empty expansion authorizes zero deliveries.
         let admitted = if req.event_names.is_empty() {
             Ok(crate::broker::permit::Coverage::new(
@@ -925,7 +907,7 @@ impl HostSubscriptionService {
         } else {
             admit_stream_members_for_resource(
                 &self.monitor,
-                posture.as_ref(),
+                ceiling.as_ref(),
                 req.workspace_root_override.as_deref(),
                 &req.publisher_plugin_id,
                 &subscriber,
@@ -1012,7 +994,7 @@ impl HostSubscriptionService {
                         resource_id: req.resource_id,
                         authority: req.subscriber_authority,
                         principal: subscriber,
-                        posture,
+                        posture: ceiling,
                         cancelled: req.cancelled,
                         reply: req.reply,
                     },
@@ -1313,7 +1295,7 @@ impl HostSubscriptionService {
         }
         let decision = evaluate_publish(
             &self.monitor.grant_store(),
-            self.posture.as_ref(),
+            None,
             req.workspace_root_override.as_deref(),
             &req.plugin_id,
             &publisher,

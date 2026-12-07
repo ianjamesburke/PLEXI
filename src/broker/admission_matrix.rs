@@ -140,6 +140,50 @@ pub(crate) const STATES: [GrantState; 10] = [
     GrantState::ManifestOnly,
 ];
 
+#[derive(Debug, Clone, Copy)]
+enum PersistenceProbe {
+    UnsignedFilePlanted,
+    OlderSealedFileRestored,
+    StampRemoved,
+    StampRemovedWithOlderSealedFileRestored,
+}
+
+const PERSISTENCE: [(PersistenceProbe, Outcome); 4] = [
+    (PersistenceProbe::UnsignedFilePlanted, Outcome::Ask),
+    (PersistenceProbe::OlderSealedFileRestored, Outcome::Ask),
+    (PersistenceProbe::StampRemoved, Outcome::Admit),
+    (PersistenceProbe::StampRemovedWithOlderSealedFileRestored, Outcome::Ask),
+];
+
+impl PersistenceProbe {
+    fn restart(self, profile: &Path, monitor: &PermissionMonitor) -> Arc<PermissionMonitor> {
+        let path = profile.join("grants.toml");
+        let remembered = std::fs::read_to_string(&path).unwrap();
+        match self {
+            Self::UnsignedFilePlanted => {
+                let (body, _) = remembered.rsplit_once("# plexi-mac:").unwrap();
+                std::fs::write(&path, body).unwrap();
+            }
+            Self::OlderSealedFileRestored | Self::StampRemovedWithOlderSealedFileRestored => {
+                let id = monitor.store().records()[0].grant_id.clone();
+                assert!(monitor.revoke_grant_id(&id).unwrap());
+                super::integrity::mark_clean_shutdown(profile);
+                std::fs::write(&path, remembered).unwrap();
+            }
+            Self::StampRemoved => {}
+        }
+        if matches!(self, Self::StampRemoved | Self::StampRemovedWithOlderSealedFileRestored) {
+            std::fs::remove_file(profile.join("permission-integrity.toml")).unwrap();
+        }
+        PermissionMonitor::reload_for_test(profile)
+    }
+
+    fn check(self, runtime: Runtime, observed: Outcome, expected: Outcome) {
+        println!("persistence {runtime:?} Remembered {self:?} {observed:?}");
+        assert_eq!(observed, expected, "{runtime:?} Remembered {self:?}");
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Admit,
@@ -894,6 +938,42 @@ fn agent_adapter_admission_matrix() {
     assert_eq!(checked, 70);
 }
 
+#[test]
+fn agent_remembered_persistence_matrix() {
+    let workspace = tempfile::tempdir().unwrap();
+    let principal = Principal::agent("agent:editor").unwrap();
+    let tool = "host.files.edit";
+    let admit = |monitor: &PermissionMonitor| {
+        monitor.admit_with_posture(
+            AdmitRequest {
+                call_id: "persistence-matrix",
+                tool,
+                input_json: r#"{"path":"notes.md","edit_fingerprint":"e1"}"#,
+                principal: &principal,
+                actor_scope: ActorScope::User,
+                trust_origin: "host",
+                workspace_root: workspace.path(),
+                context_id: 1,
+                package_id: "",
+                instance_id: 0,
+                target_type: TargetType::HostTool,
+            },
+            None,
+        )
+    };
+    for (probe, expected) in PERSISTENCE {
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().to_path_buf());
+        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+        assert_eq!(
+            drive_exact(&monitor, GrantState::Remembered, tool, &|_| admit(&monitor)),
+            Outcome::Admit
+        );
+        let reopened = probe.restart(profile.path(), &monitor);
+        probe.check(Runtime::Agent, outcome_of(&admit(&reopened)), expected);
+    }
+}
+
 /// Stream-backed cells use the socket entry and actual host workers. A new
 /// connection must ask even when the preceding connection was denied.
 #[cfg(unix)]
@@ -1168,15 +1248,7 @@ fn event_subscription_admission_matrix() {
     for runtime in [Runtime::Python, Runtime::Wasm] {
         let principal = plugin_subscriber(runtime);
         let checked = verify(runtime, &[Family::Events], ws, |_, target, state| {
-            let mut service = subscription_service();
-            if state == GrantState::ManifestOnly {
-                std::fs::write(
-                    ws.join("config.toml"),
-                    format!("[permissions]\ndefault_posture = \"ask\"\nallow = [{target:?}]\n"),
-                )
-                .unwrap();
-                service.reload(ws);
-            }
+            let service = subscription_service();
             let result = observe_stream(service.monitor(), &principal, ws, target, state, || {
                 classify_subscription(&service, ws, &principal, &SubscriberAuthority::Plugin)
             });
@@ -1398,18 +1470,11 @@ def view():
         }
     };
 
-    for (state, cell) in STATES.into_iter().zip(PY_CONSENT) {
-        let profile = ws.join(format!("profile-{state:?}"));
-        // The monitor is cached by the canonical path, so the folder exists first.
-        std::fs::create_dir_all(&profile).unwrap();
-        let _profile = crate::config::set_test_profile_dir(profile.clone());
-        let monitor = PermissionMonitor::for_profile(&profile).unwrap();
-        let declared: Vec<String> = plugin_declares(state)
+    let launch = |declares: bool| {
+        let declared: Vec<String> = declares
             .then(|| Capability::FsRead.as_str().to_string())
             .into_iter()
             .collect();
-        // A coarse row of the kind the launch mint wrote. It authorises nothing.
-        seed_plugin_capability(&monitor, PLUGIN, ws, "fs.read", GrantState::Remembered);
         let mut pane = LivePythonPane::launch_for_test(PythonLaunchConfig {
             plugin_id: PLUGIN.into(),
             plugin_dir: ws.to_path_buf(),
@@ -1431,6 +1496,16 @@ def view():
             context_id: 9,
         });
         wait_for_title(&mut pane, "ready");
+        pane
+    };
+    for (state, cell) in STATES.into_iter().zip(PY_CONSENT) {
+        let profile = ws.join(format!("profile-{state:?}"));
+        std::fs::create_dir_all(&profile).unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.clone());
+        let monitor = PermissionMonitor::for_profile(&profile).unwrap();
+        // A coarse row of the kind the launch mint wrote. It authorises nothing.
+        seed_plugin_capability(&monitor, PLUGIN, ws, "fs.read", GrantState::Remembered);
+        let mut pane = launch(plugin_declares(state));
         if state != GrantState::None {
             let message = serde_json::json!({"type": "file_read", "path": "probe.bin"});
             let decided = drive_exact(&monitor, state, "fs.read", &|_posture| {
@@ -1456,6 +1531,22 @@ def view():
             );
         }
     }
+    for (probe, expected) in PERSISTENCE {
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().to_path_buf());
+        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+        let pane = launch(true);
+        let message = serde_json::json!({"type": "file_read", "path": "probe.bin"});
+        assert_eq!(
+            drive_exact(&monitor, GrantState::Remembered, "fs.read", &|_| {
+                pane.admit_for_test("fs.read", &message)
+            }),
+            Outcome::Admit
+        );
+        drop(pane);
+        probe.restart(profile.path(), &monitor);
+        probe.check(Runtime::Python, read(&mut launch(true), 1), expected);
+    }
 }
 
 #[test]
@@ -1476,7 +1567,7 @@ fn wasm_file_write_admission_matrix() -> wasmtime::Result<()> {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wasm-fixtures/daw-engine.wasm");
     let capability = format!("fs:write:{}", ws.display());
     let monitor = PermissionMonitor::ephemeral();
-    let launch = || -> wasmtime::Result<WasmPane> {
+    let launch = |monitor: &PermissionMonitor| -> wasmtime::Result<WasmPane> {
         let (mut granted, blocked) = monitor.materialize_wasm_sets(
             &super::principal::PluginInstance::new(PLUGIN, None),
             &ws,
@@ -1525,7 +1616,7 @@ fn wasm_file_write_admission_matrix() -> wasmtime::Result<()> {
 
     seed_plugin_capability(&monitor, PLUGIN, &ws, &capability, GrantState::Remembered);
     let grant_id = monitor.store().records()[0].grant_id.clone();
-    let mut pane = launch()?;
+    let mut pane = launch(&monitor)?;
     let remembered = STATES
         .iter()
         .position(|state| *state == GrantState::Remembered)
@@ -1540,7 +1631,7 @@ fn wasm_file_write_admission_matrix() -> wasmtime::Result<()> {
         mixdown(&mut pane, "after-revoke", 2)?,
         WASM_OPEN_AFTER_REVOKE.outcome
     );
-    let mut reopened = launch()?;
+    let mut reopened = launch(&monitor)?;
     let revoked = STATES
         .iter()
         .position(|state| *state == GrantState::Revoked)
@@ -1565,6 +1656,15 @@ fn wasm_file_write_admission_matrix() -> wasmtime::Result<()> {
         "expected host write denial in the DAW status (file exists: {file_exists}), got {status:?}"
     );
     assert!(!file_exists, "denied FileWrite created {}", path.display());
+    for (probe, expected) in PERSISTENCE {
+        let profile = tempfile::tempdir()?;
+        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+        seed_plugin_capability(&monitor, PLUGIN, &ws, &capability, GrantState::Remembered);
+        monitor.store().try_save().unwrap();
+        let reopened = probe.restart(profile.path(), &monitor);
+        let outcome = mixdown(&mut launch(&reopened)?, &format!("{probe:?}"), 1)?;
+        probe.check(Runtime::Wasm, outcome, expected);
+    }
     Ok(())
 }
 
