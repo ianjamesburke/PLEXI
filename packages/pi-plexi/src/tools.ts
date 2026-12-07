@@ -63,7 +63,7 @@ export function buildPlexiTools(deps: PlexiToolDeps) {
     name: "plexi_pane_inspect",
     label: "Plexi Pane Inspect",
     description:
-      "Inspect a Plexi terminal or app pane by pane_id: reads structured pane info/state (`plexi pane state <id> --json`) and optionally captures terminal output lines (`plexi pane capture <id>`).",
+      "Inspect a Plexi terminal or app pane by pane_id. Optionally include terminal output with the structured pane state.",
     parameters: {
       type: "object",
       properties: {
@@ -89,24 +89,23 @@ export function buildPlexiTools(deps: PlexiToolDeps) {
       }
       const targetPaneId =
         typeof params?.pane_id === "number" ? params.pane_id : cfg.paneId!;
-      const stateRes = await client.getPaneState(targetPaneId);
-      let capturedText: string | undefined;
-      if (stateRes.ok && params?.capture) {
-        const capRes = await client.capturePane(
-          targetPaneId,
-          typeof params?.last_lines === "number" ? params.last_lines : 60,
-        );
-        if (!capRes.ok) {
-          return textResult({ ok: false, pane_id: targetPaneId, state: stateRes.data, error: capRes.error }, true);
-        }
-        capturedText = capRes.stdout;
+      const captureLines = params?.capture
+        ? (typeof params.last_lines === "number" ? params.last_lines : 60)
+        : undefined;
+      const stateRes = await client.getPaneState(targetPaneId, captureLines);
+      const { capture, ...state } = stateRes.data ?? {};
+      if (stateRes.ok && captureLines !== undefined && !Array.isArray(capture?.lines)) {
+        return textResult({
+          ok: false, pane_id: targetPaneId, state,
+          error: capture?.error ?? "Pane state response omitted terminal capture.",
+        }, true);
       }
       return textResult(
         {
           ok: stateRes.ok,
           pane_id: targetPaneId,
-          state: stateRes.data,
-          capture: capturedText,
+          state: stateRes.data === undefined ? undefined : state,
+          capture: capture === undefined ? undefined : `${JSON.stringify(capture, null, 2)}\n`,
           error: stateRes.error,
           error_code: stateRes.errorCode,
         },

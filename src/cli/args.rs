@@ -2576,6 +2576,9 @@ pub enum PaneCmd {
         /// default — no stale evaluation runs unless this is set.
         #[arg(long)]
         stale_after: Option<u64>,
+        /// Include terminal capture in the same host request for pi-plexi.
+        #[arg(long, hide = true)]
+        capture_lines: Option<usize>,
     },
     /// Manage host-managed named file slots for a pane.
     Slot {

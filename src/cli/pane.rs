@@ -1336,15 +1336,24 @@ fn validate_status_reply(content: &str) -> Result<(), String> {
 /// carries `claimed_state` (the pane's agent-authored `status` slot) and
 /// `observed_state` (host-derived liveness), always together — see
 /// `HostRequest::GetPaneState`. Returns 0 on success, 1 on error.
-pub fn pane_state_cli(pane_id: u64, stale_after_secs: Option<u64>, mode: OutputMode) -> i32 {
-    log::info!("pane_state:cli: pane_id={pane_id} stale_after_secs={stale_after_secs:?}");
+pub fn pane_state_cli(
+    pane_id: u64,
+    stale_after_secs: Option<u64>,
+    capture_lines: Option<usize>,
+    mode: OutputMode,
+) -> i32 {
+    log::info!("pane_state:cli: pane_id={pane_id} stale_after_secs={stale_after_secs:?} capture_lines={capture_lines:?}");
 
+    let mut payload = serde_json::json!({
+        "type": "get_pane_state",
+        "pane_id": pane_id,
+        "stale_after_secs": stale_after_secs,
+    });
+    if let Some(lines) = capture_lines {
+        payload["capture_lines"] = lines.into();
+    }
     let content = match super::request(
-        serde_json::json!({
-            "type": "get_pane_state",
-            "pane_id": pane_id,
-            "stale_after_secs": stale_after_secs,
-        }),
+        payload,
         "pane-state-response",
         "pane state",
         mode,

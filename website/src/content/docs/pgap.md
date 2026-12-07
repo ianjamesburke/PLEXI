@@ -843,6 +843,7 @@ Query the last-rendered UI state of a pane. Sent by `plexi pane state`. For view
 
 | Field | Type | Required |
 |-------|------|----------|
+| `capture_lines` | `integer?` | no |
 | `pane_id` | `integer` | yes |
 | `response_file` | `string` | yes |
 | `stale_after_secs` | `integer?` | no |

@@ -30,8 +30,8 @@ const HOST_SCOPED_READS = new Set(["plexi_pane_inspect", "plexi_app_tools"]);
 
 const NORMALIZED_BY_PI = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/u;
 
-async function workspaceReadPath(root: unknown, cwd: string, path: unknown): Promise<string | undefined> {
-  if (typeof root !== "string" || !isAbsolute(root) || !isAbsolute(cwd ?? "") || typeof path !== "string" || !path) {
+async function workspaceReadPath(root: unknown, path: unknown): Promise<string | undefined> {
+  if (typeof root !== "string" || !isAbsolute(root) || typeof path !== "string" || !path) {
     return;
   }
   // Pi expands these spellings and tries alternate filenames when its first
@@ -41,7 +41,8 @@ async function workspaceReadPath(root: unknown, cwd: string, path: unknown): Pro
     return;
   }
   try {
-    const [workspace, target] = await Promise.all([realpath(root), realpath(resolve(cwd, path))]);
+    const workspace = await realpath(root);
+    const target = await realpath(resolve(workspace, path));
     const fromRoot = relative(workspace, target);
     if (!isAbsolute(fromRoot) && fromRoot !== ".." && !fromRoot.startsWith(`..${sep}`)
         && !NORMALIZED_BY_PI.test(target) && target === target.normalize("NFD")
@@ -208,7 +209,7 @@ export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
         const pane = await client.getPaneInfo();
         // Pi's ls, grep and find default to the current directory; read requires a path.
         const requested = event.toolName === "read" ? input.path : input.path ?? ".";
-        const path = pane.ok && await workspaceReadPath(pane.data?.context_root, ctx.cwd, requested);
+        const path = pane.ok && await workspaceReadPath(pane.data?.context_root, requested);
         if (path) {
           input.path = path;
           return;

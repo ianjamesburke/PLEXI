@@ -683,7 +683,7 @@ test("Pi native read uses the live root and passes Pi the canonical file", async
   liveRoot = newRoot;
   await pi.emit("tool_call", { toolName: "read", input: { path: original } }, ctx);
   assert.deepEqual(dialogs, ["Allow read?"]);
-  const input = { path: alias, offset: 2 };
+  const input = { path: "alias.md", offset: 2 };
   await pi.emit("tool_call", { toolName: "read", input }, ctx);
   assert.deepEqual(dialogs, ["Allow read?"]);
   assert.deepEqual(input, { path: realpathSync(current), offset: 2 });
@@ -703,6 +703,30 @@ test("Assistant pane inspection uses host consent while terminal Pi still prompt
   assert.deepEqual(assistant.dialogs, ["Allow write?"]);
   const terminal = await toolGate("/workspace", false);
   assert.equal(await terminal.call("plexi_pane_inspect", { pane_id: 2 }), true);
+});
+
+test("Pi pane inspection requests state and capture together", async () => {
+  const { pi, tools } = makeFakePiHarness();
+  const calls = [];
+  createPiPlexiExtension({
+    env: { PLEXI_PANE_ID: "1", PLEXI_CONTEXT_ID: "10", PLEXI_SOCKET: "/tmp/isolated.sock", PLEXI_PI_ASSISTANT: "1" },
+    checkSocketExists: () => true,
+    runner: async (_bin, args) => {
+      if (args[0] === "pane" && ["state", "capture"].includes(args[1])) calls.push(args);
+      const payload = args[1] === "list" && args[0] === "pane" ? [{ id: 1, context_id: 10 }]
+        : args.includes("--capture-lines") ? { pane_id: 2, type: "terminal", capture: { lines: ["hello"] } }
+        : { pane_id: 2, type: "terminal" };
+      return { exitCode: 0, stdout: JSON.stringify(payload), stderr: "" };
+    },
+  })(pi);
+  await pi.emit("session_start", {}, {});
+  const result = await tools.get("plexi_pane_inspect").execute("inspect", { pane_id: 2, capture: true, last_lines: 10 });
+  assert.deepEqual(calls, [["pane", "state", "2", "--capture-lines", "10"]]);
+  assert.deepEqual(result.details, {
+    ok: true, pane_id: 2, state: { pane_id: 2, type: "terminal" },
+    capture: `${JSON.stringify({ lines: ["hello"] }, null, 2)}\n`,
+    error: undefined, error_code: undefined,
+  });
 });
 
 async function toolGate(cwd, response, assistant = false, sourceInfo = { source: "builtin" }) {

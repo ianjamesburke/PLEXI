@@ -191,7 +191,14 @@ impl PlexiApp {
                     });
                 }
                 let mut panes = Vec::new();
+                let assistant_context = origin
+                    .socket_caller()
+                    .and_then(|caller| self.assistant_socket_pane(caller))
+                    .map(|pane| pane.context_id);
                 for window in &self.windows {
+                    if assistant_context.is_some_and(|id| window.context_id != id) {
+                        continue;
+                    }
                     for (pane_id, pane) in window.panes.iter() {
                         let Some(tile) = window.tree.tiles.find_pane(pane_id) else {
                             continue;

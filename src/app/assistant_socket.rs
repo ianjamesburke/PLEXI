@@ -106,6 +106,11 @@ impl PlexiApp {
             PaneStatus { pane_id, .. } => {
                 (Some(*pane_id), scope.context_id, "Read pane status", false)
             }
+            RunSecrets { cwd, workspace_root, .. } => {
+                let target =
+                    self.assistant_run_context(scope.context_id, cwd, workspace_root.as_deref())?;
+                (None, target, "Request secrets for command", false)
+            }
 
             // These handlers already resolve their authority from the live
             // pane. Plugin calls select only from that context's registry.
@@ -145,8 +150,8 @@ impl PlexiApp {
         }
 
         let mut arguments = if read {
-            // Pane inspection can request both state and scrollback. They are
-            // two socket frames under the same disclosed read capability.
+            // Pane inspection can return both state and scrollback under
+            // the same disclosed read capability.
             json!({"type": "read_pane"})
         } else {
             serde_json::to_value(request).map_err(|error| denied(error.to_string()))?
@@ -166,10 +171,12 @@ impl PlexiApp {
             |id| format!("pane #{id} in {name} (context #{target_context})"),
         );
         let mut disclosure = format!("{action}\n{target_label}");
-        if !read {
-            if let Some(text) = arguments.get("text").and_then(|value| value.as_str()) {
-                disclosure.push_str(&format!("\n\n{}", crate::host::guest_text::shown(text)));
-            }
+        if let Some(text) = arguments
+            .get("text")
+            .or_else(|| arguments.get("command"))
+            .and_then(|value| value.as_str())
+        {
+            disclosure.push_str(&format!("\n\n{}", crate::host::guest_text::shown(text)));
         }
         let arguments = json!({
             "resource": resource,
@@ -215,6 +222,63 @@ impl PlexiApp {
                 Ok(())
             }
         }
+    }
+
+    fn assistant_run_context(
+        &self,
+        origin: u64,
+        cwd: &std::path::Path,
+        workspace_root: Option<&std::path::Path>,
+    ) -> Result<u64, Refusal> {
+        use crate::platform::path::canonical_or_self;
+
+        let cwd = canonical_or_self(cwd);
+        if workspace_root.is_some_and(|root| canonical_or_self(root) != cwd) {
+            return Err(denied(
+                "The command's workspace and working directory must match.",
+            ));
+        }
+        if self.context_authority_root(origin).as_ref() == Some(&cwd) {
+            return Ok(origin);
+        }
+        self.router
+            .iter()
+            .find(|context| Self::authority_root_for(&context.root) == cwd)
+            .map(|context| context.context_id)
+            .ok_or_else(|| denied("The command's context is unavailable."))
+    }
+
+    pub(super) fn assistant_click_is_within_pane(
+        &self,
+        pane_id: u64,
+        (window_index, tile): (usize, egui_tiles::TileId),
+        pos: egui::Pos2,
+    ) -> bool {
+        let window = &self.windows[window_index];
+        let builtin = window
+            .panes
+            .get(&pane_id)
+            .and_then(crate::host::pane::Pane::as_view)
+            .is_some_and(|pane| matches!(pane.runtime, crate::host::pane::ViewRuntime::Builtin(_)));
+        if !builtin {
+            // Canvas apps receive a pane-addressed event in their render path.
+            return true;
+        }
+
+        // Builtins use egui's window-wide pointer input. Bound it to the
+        // target's clipped presentation before queuing any absolute position.
+        window_index == self.active_window
+            && window.zoomed_pane.is_none_or(|zoomed| zoomed == tile)
+            && self.overlay_surface().is_none()
+            && self
+                .published_strips
+                .layout(window.context_id)
+                .and_then(|layout| layout.pane(pane_id))
+                .filter(|pane| pane.is_visible)
+                .is_some_and(|pane| {
+                    let rect = pane.hit_rect;
+                    rect.contains(pos) && pos.x < rect.max.x && pos.y < rect.max.y
+                })
     }
 }
 

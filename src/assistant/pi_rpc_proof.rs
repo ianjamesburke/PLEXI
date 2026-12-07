@@ -259,6 +259,156 @@ fn assistant_pi_cross_context_socket_consent() {
 }
 
 #[test]
+fn assistant_pi_fix_permission_list_only_reports_local_panes() {
+    use crate::broker::caller::PeerWitness;
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, pane, _, pid| {
+        harness.run_frames(2);
+        let request = json!({"type":"list_permission_requests"});
+        let outside = PeerWitness::for_live_pids(&[std::process::id()]);
+        let all = send(harness, request.clone(), Some(outside));
+        assert!(all["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == pane));
+        assert!(all["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] != pane));
+
+        let reply = send(harness, request, Some(PeerWitness::for_live_pids(&[pid])));
+        let panes = reply["panes"].as_array().unwrap();
+        assert_eq!(panes.len(), 1, "{reply}");
+        assert_eq!(panes[0]["id"], pane);
+    });
+}
+
+#[test]
+fn assistant_pi_fix_click_checks_target_and_refuses_outside_coordinates() {
+    use crate::broker::caller::PeerWitness;
+    use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, pane, _, pid| {
+        let foreign = *harness.app.windows[0]
+            .panes
+            .iter()
+            .find(|(_, pane)| pane.as_view().is_some())
+            .unwrap()
+            .0;
+        let peer = PeerWitness::for_live_pids(&[pid]);
+        let click = |harness: &mut crate::testing::HostHarness, pane_id, x| {
+            send(
+                harness,
+                json!({"type":"click_pane", "pane_id":pane_id, "x":x, "y":15.0}),
+                Some(peer.clone()),
+            )
+        };
+        assert_eq!(
+            click(harness, foreign, 15.0)["error_code"],
+            "approval_required"
+        );
+        harness.run_frames(2);
+        let outside = click(harness, pane, -100.0);
+        assert_eq!(outside["error_code"], "permission_denied", "{outside}");
+        assert!(!harness.app.pending_pane_inputs.contains_key(&pane));
+
+        let monitor = PermissionMonitor::for_profile(harness.profile_dir()).unwrap();
+        let pending = monitor.host_records().pending();
+        assert_eq!(pending.len(), 1);
+        monitor
+            .approve_pending(&pending[0].pending_request_id, ApprovalChoice::Once)
+            .unwrap();
+        assert!(harness.app.pane_navigate(foreign));
+        harness.run_frames(2);
+        let allowed = click(harness, foreign, 15.0);
+        assert_eq!(allowed["ok"], true, "{allowed}");
+        assert_eq!(
+            click(harness, foreign, 15.0)["error_code"],
+            "approval_required"
+        );
+    });
+}
+
+#[test]
+fn assistant_pi_fix_one_grant_reads_terminal_state_and_capture() {
+    use crate::broker::caller::PeerWitness;
+    use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, _, _, pid| {
+        let target = *harness.app.windows[0]
+            .panes
+            .iter()
+            .find(|(_, pane)| pane.as_terminal().is_some())
+            .unwrap()
+            .0;
+        let peer = PeerWitness::for_live_pids(&[pid]);
+        let inspect = |harness: &mut crate::testing::HostHarness| {
+            send(
+                harness,
+                json!({"type":"get_pane_state", "pane_id":target, "capture_lines":5}),
+                Some(peer.clone()),
+            )
+        };
+        assert_eq!(inspect(harness)["error_code"], "approval_required");
+        let monitor = PermissionMonitor::for_profile(harness.profile_dir()).unwrap();
+        let pending = monitor.host_records().pending();
+        assert_eq!(pending.len(), 1);
+        monitor
+            .approve_pending(&pending[0].pending_request_id, ApprovalChoice::Once)
+            .unwrap();
+        let reply = inspect(harness);
+        assert_eq!(reply["pane_id"], target);
+        assert!(reply["capture"]["lines"].is_array(), "{reply}");
+        assert!(monitor.host_records().pending().is_empty());
+        assert_eq!(inspect(harness)["error_code"], "approval_required");
+    });
+}
+
+#[test]
+fn assistant_pi_fix_local_run_secrets_reaches_secret_broker() {
+    use crate::broker::caller::PeerWitness;
+    use crate::broker::pane_authority::GrantSource;
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, _, root, pid| {
+        let root = root.canonicalize().unwrap();
+        let peer = PeerWitness::for_live_pids(&[pid]);
+        let run = |harness: &mut crate::testing::HostHarness, cwd: &Path| {
+            let workspace = crate::cli::resolve_commands_workspace_root(cwd);
+            send(
+                harness,
+                json!({"type":"run_secrets", "cwd":cwd,
+                "workspace_root":workspace, "command":"missing-2108-test-command"}),
+                Some(peer.clone()),
+            )
+        };
+        // A missing command exercises broker discovery and exits before any store access.
+        let reply = run(harness, &root);
+        assert_eq!(reply["status"], "error", "{reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("has no secret-bearing definition"),
+            "{reply}"
+        );
+
+        let foreign = root.parent().unwrap().join("secret-workspace");
+        std::fs::create_dir(&foreign).unwrap();
+        harness
+            .app
+            .new_context_at_path(foreign.clone(), GrantSource::DesktopInput);
+        let refused = run(harness, &foreign);
+        assert_eq!(refused["error_code"], "approval_required", "{refused}");
+    });
+}
+
+#[test]
 fn assistant_pi_launches_in_its_context_root() {
     with_assistant_pi_fixture(|_, _, root, _| {
         let deadline =

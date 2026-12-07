@@ -210,8 +210,10 @@ export class PlexiCliClient {
     return this.runJson<any>(["pane", "info"]);
   }
 
-  async getPaneState(paneId: number): Promise<CliResult<any>> {
-    return this.runJson<any>(["pane", "state", String(paneId)]);
+  async getPaneState(paneId: number, captureLines?: number): Promise<CliResult<any>> {
+    const args = ["pane", "state", String(paneId)];
+    if (captureLines !== undefined) args.push("--capture-lines", String(captureLines));
+    return this.runJson<any>(args);
   }
 
   async capturePane(paneId: number, lastLines = 80): Promise<CliResult<string>> {
