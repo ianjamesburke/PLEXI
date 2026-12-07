@@ -86,7 +86,7 @@ jobs:
               --skip ui_tests::tests::terminal::profile_ \
               --skip scenes::tests::scene_single \
               --skip app::registry::manifest_contract::tests::schema2_rejections_emit_info_with_plugin_field_and_reason \
-              --skip assistant::pi_rpc_proof::installed_pi_rpc_prompt_stream_abort_resume \
+              --skip assistant::pi_rpc_proof::installed_pi_rpc_ \
               --skip host::wasm_python::tests::real_cpython_bundle_resolves_but_is_abi_blocked \
               --skip file_browser::worker_tests::deep_copy_out_of_descriptors_child \
               --skip file_browser::worker_tests::deep_copy_holds_one_descriptor_per_level_child \

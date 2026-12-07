@@ -30,6 +30,31 @@ const ASSISTANT_PANE_REQUIRED: &[u8] = br#"{"error":{"code":"assistant_pane_requ
 const MAX_CONNECTIONS: usize = spend::MAX_ACTIVE_CALLS * 2;
 static PORT: OnceLock<u16> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PORT: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+}
+
+fn bound_port() -> Option<u16> {
+    #[cfg(test)]
+    if let Some(port) = TEST_PORT.get() {
+        return Some(port);
+    }
+    PORT.get().copied()
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_port<T>(port: u16, run: impl FnOnce() -> T) -> T {
+    struct RestorePort(Option<u16>);
+    impl Drop for RestorePort {
+        fn drop(&mut self) {
+            TEST_PORT.set(self.0);
+        }
+    }
+    let _restore = RestorePort(TEST_PORT.replace(Some(port)));
+    run()
+}
+
 /// Mark an Assistant RPC launch and publish the relay port when available
 /// and the Assistant's pane credential has been added. Clear inherited
 /// proxy settings for terminal launches.
@@ -40,10 +65,7 @@ pub(crate) fn configure_pane_env(env: &mut HashMap<String, String>, assistant_la
         return;
     }
     env.insert(ASSISTANT_VAR.into(), "1".into());
-    if let Some(port) = PORT
-        .get()
-        .filter(|_| env.contains_key("PLEXI_CALL_CREDENTIAL"))
-    {
+    if let Some(port) = bound_port().filter(|_| env.contains_key("PLEXI_CALL_CREDENTIAL")) {
         env.insert(PORT_VAR.into(), port.to_string());
     }
 }
@@ -109,6 +131,16 @@ impl Drop for ConnectionSlot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn relay_test_request(
+    stream: TcpStream,
+    monitor: &PermissionMonitor,
+    endpoint: &str,
+    key: &str,
+) -> io::Result<()> {
+    connection(stream, monitor, endpoint, |_| Ok(key.into()))
 }
 
 fn connection(
@@ -724,7 +756,7 @@ mod tests {
         use crate::pane_ops::construct::{probes, McpBearer, TerminalLaunch};
         use crate::pane_ops::create::PaneContextEnv;
 
-        let port = super::PORT.get_or_init(|| 41234).to_string();
+        let port = 41234;
         let profile = tempfile::tempdir().unwrap();
         let _profile = crate::config::set_test_profile_dir(profile.path().to_owned());
         let _host_env =
@@ -756,8 +788,11 @@ mod tests {
             "PLEXI_CALL_CREDENTIAL".into(),
             "fake-pane-credential".into(),
         )]);
-        super::configure_pane_env(&mut assistant_env, true);
-        assert_eq!(assistant_env.get("PLEXI_AI_PROXY_PORT"), Some(&port));
+        super::with_test_port(port, || super::configure_pane_env(&mut assistant_env, true));
+        assert_eq!(
+            assistant_env.get("PLEXI_AI_PROXY_PORT"),
+            Some(&port.to_string())
+        );
         assert_eq!(
             assistant_env.get("PLEXI_PI_ASSISTANT").map(String::as_str),
             Some("1")

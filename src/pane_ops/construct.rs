@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::app::PlexiApp;
-use crate::broker::gate::PermissionMonitor;
+use crate::broker::gate::{PermissionMonitor, ASSISTANT_AI_LEDGER_ID};
 use crate::broker::pane_authority::LivePaneAuthority;
 use crate::host::pane::{TerminalPane, TerminalSpawnError};
 use crate::host::shell;
@@ -160,14 +160,18 @@ impl PaneCredentials {
         credentials
     }
 
-    pub(crate) fn issue_call_only(
+    pub(crate) fn issue_assistant_call(
         authority: Arc<LivePaneAuthority>,
         monitor: Arc<PermissionMonitor>,
-        env: &mut std::process::Command,
+        env: &mut HashMap<String, String>,
     ) -> Self {
-        let token = monitor.issue_pane_credential(&authority);
-        env.env("PLEXI_CALL_CREDENTIAL", &token);
-        Self { call: Some((monitor, token)), mcp: None, authority }
+        let token = monitor.issue_pane_credential_for(&authority, ASSISTANT_AI_LEDGER_ID);
+        env.insert("PLEXI_CALL_CREDENTIAL".into(), token.clone());
+        Self {
+            call: Some((monitor, token)),
+            mcp: None,
+            authority,
+        }
     }
 
     pub(crate) fn authority(&self) -> &Arc<LivePaneAuthority> {

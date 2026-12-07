@@ -15,6 +15,7 @@ use crate::broker::pane_authority::{
 };
 use crate::pane_ops::construct::PaneCredentials;
 use crate::platform::process::{process_info, ProcStart};
+use crate::plexi_ai::pi_proxy;
 
 use super::pi_events::{dialog_response, DialogAnswer, Event, Translator};
 
@@ -75,13 +76,20 @@ impl PiProcess {
         let authority = LivePaneAuthority::admitted(grant);
         // Pi owns provider configuration in its agent directory. Pass no
         // inherited workspace secrets, provider keys, or parent-pane identity.
-        let env = [
+        let mut env: HashMap<_, _> = [
             "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL",
         ]
         .into_iter()
-        .filter_map(|name| crate::host::env::var(name).map(|value| (name, value)));
+        .filter_map(|name| crate::host::env::var(name).map(|value| (name.to_owned(), value)))
+        .collect();
+        env.insert("PLEXI_PANE_ID".into(), pane.to_string());
+        env.insert("PLEXI_CONTEXT_ID".into(), context.to_string());
         let cli = std::env::current_exe()
             .map_err(|err| format!("Cannot locate the Plexi binary for Pi tools: {err}"))?;
+        let credentials =
+            PaneCredentials::issue_assistant_call(authority.clone(), monitor, &mut env);
+        pi_proxy::scrub_provider_env(&mut env);
+        pi_proxy::configure_pane_env(&mut env, true);
         let mut command = crate::host::env::command("pi");
         command
             .env_clear()
@@ -91,8 +99,6 @@ impl PiProcess {
                 "PLEXI_SOCKET",
                 plexi_distribution::host_presence::endpoint_in(profile),
             )
-            .env("PLEXI_PANE_ID", pane.to_string())
-            .env("PLEXI_CONTEXT_ID", context.to_string())
             .env("PLEXI_CONTEXT_ROOT", &root)
             .current_dir(&root)
             .args(["--mode", "rpc", "--no-approve", "--agent-dir"])
@@ -106,8 +112,6 @@ impl PiProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0);
-        let credentials =
-            PaneCredentials::issue_call_only(authority.clone(), monitor, &mut command);
         let mut child = command.spawn().map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound && root.is_dir() {
                 "pi_not_installed: Install Pi with npm install -g @earendil-works/pi-coding-agent and put pi on PATH.".into()
