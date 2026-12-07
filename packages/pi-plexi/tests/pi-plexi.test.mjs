@@ -61,11 +61,11 @@ function makeFakePiHarness() {
   return { pi, tools, commands, listeners, virtualModels, providers };
 }
 
-test("pane Pi redirects OpenRouter without its provider key", () => {
+test("Assistant Pi redirects OpenRouter without its provider key", () => {
   const { pi, providers } = makeFakePiHarness();
   createPiPlexiExtension({
     env: {
-      PLEXI_PANE_ID: "42", PLEXI_AI_PROXY_PORT: "41234",
+      PLEXI_PI_ASSISTANT: "1", PLEXI_PANE_ID: "42", PLEXI_AI_PROXY_PORT: "41234",
       PLEXI_CALL_CREDENTIAL: "fake-pane-credential",
       OPENROUTER_API_KEY: "fake-provider-key",
     },
@@ -75,6 +75,17 @@ test("pane Pi redirects OpenRouter without its provider key", () => {
   assert.equal(config?.baseUrl, "http://127.0.0.1:41234/v1");
   assert.equal(config.headers["X-Plexi-Pane-Credential"], "fake-pane-credential");
   assert.equal(JSON.stringify(config).includes("fake-provider-key"), false);
+});
+
+test("unmarked pane Pi registers no providers with or without a proxy port", () => {
+  for (const proxyEnv of [{}, { PLEXI_AI_PROXY_PORT: "41234" }]) {
+    const { pi, providers } = makeFakePiHarness();
+    createPiPlexiExtension({
+      env: { PLEXI_PANE_ID: "42", PLEXI_CALL_CREDENTIAL: "fake-pane-credential", ...proxyEnv },
+      runner: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+    })(pi);
+    assert.equal(providers.size, 0);
+  }
 });
 
 const piTestCli = process.env.PLEXI_PI_TEST_CLI;
@@ -110,7 +121,8 @@ test("Pi 1.7 streams an Anthropic FAST model through chat completions with a cle
     writeFileSync(cliFixture, `#!/bin/sh\nif [ "$1" = config ]; then printf '%s\\n' '${JSON.stringify(modes)}'; else printf '%s\\n' '[]'; fi\n`, { mode: 0o700 });
     const env = {
       PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: agentDir, PLEXI_CLI_BIN: cliFixture,
-      PLEXI_PANE_ID: "42", PLEXI_AI_PROXY_PORT: `${proxy.address().port}`, PLEXI_CALL_CREDENTIAL: paneCredential,
+      PLEXI_PI_ASSISTANT: "1", PLEXI_PANE_ID: "42",
+      PLEXI_AI_PROXY_PORT: `${proxy.address().port}`, PLEXI_CALL_CREDENTIAL: paneCredential,
     };
     assert.ok(!Object.values(env).includes(fakeProviderKey));
     const extension = fileURLToPath(new URL("../extensions/index.ts", import.meta.url));
