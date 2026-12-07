@@ -214,6 +214,63 @@ fn assistant_context_delete_revokes_proxy_credential_and_stops_pi_before_disposa
     assert_assistant_removal_stops_pi(true);
 }
 
+#[test]
+fn assistant_pi_launches_in_its_context_root() {
+    use crate::app::view_trait::View;
+    use crate::broker::pane_authority::GrantSource;
+    use crate::host::env::{set_test_env, HostEnv};
+    use std::os::unix::fs::PermissionsExt;
+
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::Assistant]);
+    let mut harness = crate::testing::HostHarness::new();
+    harness.add_focused_terminal();
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    harness
+        .app
+        .new_context_at_path(root.clone(), GrantSource::DesktopInput);
+    assert_eq!(harness.app.router.active().root, root);
+
+    let wrapper = fixture.path().join("pi");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\n/bin/pwd -P > pi-cwd\n/bin/cat > /dev/null\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _env = set_test_env(HostEnv::resolve(
+        [("HOME".into(), fixture.path().as_os_str().into())],
+        Some(fixture.path().to_str().unwrap().to_owned()),
+        None,
+    ));
+    harness.app.open_assistant_pane();
+    let (pane, _) = harness
+        .app
+        .find_view_pane_by_type("assistant", None)
+        .unwrap();
+    let assistant = harness.assistant_mut(pane);
+    assistant.start_pi_turn("context-fixture", "fixture prompt".into());
+    assert!(assistant.child_call_binding().is_some(), "Pi started");
+    let deadline =
+        Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    loop {
+        if let Ok(cwd) = std::fs::read_to_string(root.join("pi-cwd")) {
+            if !cwd.is_empty() {
+                assert_eq!(Path::new(cwd.trim()), root.canonicalize().unwrap());
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Pi did not start in {}",
+            root.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn assert_assistant_removal_stops_pi(delete_context: bool) {
     use crate::broker::gate::PermissionMonitor;
     use crate::broker::pane_authority::GrantSource;

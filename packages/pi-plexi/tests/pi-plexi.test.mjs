@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -643,6 +643,52 @@ test("Pi tool gate asks for plexi_run and unlisted tools", async () => {
   assert.deepEqual(dialogs, ["Allow plexi_run?", "Allow new_extension_tool?"]);
 });
 
+test("Pi native read uses the live root and passes Pi the canonical file", async (t) => {
+  const base = mkdtempSync(join(tmpdir(), "pi-tool-live-scope-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const launchRoot = join(base, "launch");
+  const newRoot = join(base, "current");
+  mkdirSync(launchRoot);
+  mkdirSync(newRoot);
+  const original = join(launchRoot, "original.md");
+  const current = join(newRoot, "current.md");
+  const alias = join(newRoot, "alias.md");
+  writeFileSync(original, "launch scope");
+  writeFileSync(current, "current scope");
+  symlinkSync(current, alias);
+
+  const { pi } = makeFakePiHarness();
+  pi.registerTool({ name: "read", sourceInfo: { source: "builtin" } });
+  let liveRoot = launchRoot;
+  createPiPlexiExtension({
+    env: { PLEXI_CONTEXT_ROOT: launchRoot, PLEXI_PANE_ID: "1", PLEXI_CONTEXT_ID: "10", PLEXI_SOCKET: "/tmp/isolated.sock" },
+    checkSocketExists: () => true,
+    runner: async (_bin, args) => ({
+      exitCode: 0,
+      stdout: JSON.stringify(args[1] === "list" && args[0] === "pane"
+        ? [{ id: 1, context_id: 10 }]
+        : { context_root: liveRoot }),
+      stderr: "",
+    }),
+  })(pi);
+  const dialogs = [];
+  const ctx = { cwd: launchRoot, hasUI: true, ui: { async confirm(title) {
+    dialogs.push(title);
+    return false;
+  } } };
+  await pi.emit("session_start", {}, ctx);
+  await pi.emit("tool_call", { toolName: "read", input: { path: original } }, ctx);
+  assert.deepEqual(dialogs, []);
+
+  liveRoot = newRoot;
+  await pi.emit("tool_call", { toolName: "read", input: { path: original } }, ctx);
+  assert.deepEqual(dialogs, ["Allow read?"]);
+  const input = { path: alias, offset: 2 };
+  await pi.emit("tool_call", { toolName: "read", input }, ctx);
+  assert.deepEqual(dialogs, ["Allow read?"]);
+  assert.deepEqual(input, { path: realpathSync(current), offset: 2 });
+});
+
 test("Pi tool gate approves only boolean true", async () => {
   for (const response of ["false", "true", 1, {}, undefined, null, false, true]) {
     const { call } = await toolGate(undefined, response);
@@ -654,8 +700,15 @@ async function toolGate(cwd, response, sourceInfo = { source: "builtin" }) {
   const { pi, listeners } = makeFakePiHarness();
   for (const name of ["read", "ls", "grep", "find"]) pi.registerTool({ name, sourceInfo });
   createPiPlexiExtension({
-    env: { PLEXI_CONTEXT_ROOT: cwd },
-    runner: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+    env: cwd ? { PLEXI_PANE_ID: "1", PLEXI_CONTEXT_ID: "10", PLEXI_SOCKET: "/tmp/isolated.sock" } : {},
+    checkSocketExists: () => true,
+    runner: async (_bin, args) => ({
+      exitCode: 0,
+      stdout: JSON.stringify(args[1] === "list" && args[0] === "pane"
+        ? [{ id: 1, context_id: 10 }]
+        : { context_root: cwd }),
+      stderr: "",
+    }),
   })(pi);
   const dialogs = [];
   const ctx = { cwd, hasUI: true, ui: { async confirm(title) {
