@@ -70,6 +70,34 @@ impl ProfileSelection {
     }
 }
 
+/// Refuse profile-bearing invocations from Cargo's build output unless the
+/// caller named a disposable profile. Packaged source builds run elsewhere.
+pub(crate) fn require_source_profile(selection: &ProfileSelection) -> Result<(), String> {
+    let executable = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|error| format!("could not resolve the running executable: {error}"))?;
+    // OUT_DIR is <cargo profile>/build/plexi-<hash>/out.
+    let cargo_profile = std::path::Path::new(env!("OUT_DIR"))
+        .ancestors()
+        .nth(3)
+        .expect("Cargo places OUT_DIR below its build profile");
+    let cargo_profile = crate::platform::path::canonical_or_self(cargo_profile);
+    // A same-user copy of the binary elsewhere is out of scope for this guard. The seal covers that.
+    if !executable.starts_with(cargo_profile) {
+        return Ok(());
+    }
+    if let ProfileSelection::Named(name) = selection {
+        let name = name.as_str().to_ascii_lowercase();
+        if !matches!(name.as_str(), "alpha" | "beta" | "main" | "stable")
+            && !name.starts_with("rc-")
+            && !name.starts_with("pr-")
+        {
+            return Ok(());
+        }
+    }
+    Err("a cargo-built executable requires an explicit throwaway profile. Pass --profile <name> outside the release channels.".into())
+}
+
 /// A grammar-valid stand-in name derived from `raw`, for the migration hint.
 fn migration_example(raw: &str) -> String {
     let cleaned: String = raw

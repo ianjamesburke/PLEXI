@@ -11,20 +11,79 @@ use std::process::{Command, Output, Stdio};
 const PROFILE: &str = "t1604";
 
 fn run(home: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(common::plexi_binary());
+    fixture_command(home, Path::new(common::plexi_binary()))
+        .args(["--profile", PROFILE])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn fixture_command(home: &Path, executable: &Path) -> Command {
+    let mut command = Command::new(executable);
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("PLEXI_") {
             command.env_remove(key);
         }
     }
     command
-        .args(["--profile", PROFILE])
-        .args(args)
         .current_dir(home)
         .env("HOME", home)
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    command
+}
+
+#[test]
+fn source_tree_binary_requires_an_explicit_non_channel_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let executable = Path::new(common::plexi_binary());
+    for profile in [
+        &[][..],
+        &["--profile", "default"],
+        &["--profile", "BeTa"],
+        &["--profile", "pr-1604"],
+        &["--profile", "rc-010"],
+    ] {
+        let output = fixture_command(home.path(), executable)
+            .args(profile)
+            .args(["host", "status"])
+            .env("PLEXI_CHANNEL", "beta")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "{profile:?} opened a standing profile"
+        );
+        assert!(
+            stderr.contains("cargo-built executable requires"),
+            "{stderr}"
+        );
+    }
+    assert_eq!(home.path().read_dir().unwrap().count(), 0);
+    let named = run(home.path(), &["host", "status"]);
+    assert!(named.status.success(), "{named:?}");
+    assert!(
+        String::from_utf8_lossy(&named.stdout).contains(&format!(".plexi-{PROFILE}/notify.sock")),
+        "{named:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn executable_outside_cargo_output_can_use_its_channel_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let executable = home.path().join("plexi-alpha");
+    std::fs::hard_link(common::plexi_binary(), &executable).unwrap();
+    let output = fixture_command(home.path(), &executable)
+        .args(["host", "status"])
+        .env("PLEXI_CHANNEL", "beta")
         .output()
-        .unwrap()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(".plexi-alpha/notify.sock"),
+        "{output:?}"
+    );
 }
 
 /// A profile that still holds the pre-0.5 `apps/` folder, which profile
