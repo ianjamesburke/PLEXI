@@ -41,7 +41,7 @@ System:
   host          Start, stop or check a Plexi host from the CLI
   lease         Acquire capacity before starting work (paused: exit 2)
   config        Check your Plexi config file for errors
-  note          Capture, list, read, open, and delete notes
+  note          Capture, list, read, and delete notes
   doctor        Audit all installed plugins for capability and config gaps
   debug         Inspect what the host recorded: per-session flight traces
   demo          Interactive keybinding tutorial
