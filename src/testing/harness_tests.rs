@@ -12194,6 +12194,82 @@ fn plugin_text_input_keeps_text_typed_in_the_frame_its_pane_gains_focus() {
     assert_eq!(editor_text(&mut h, note), "", "the old owner receives nothing");
 }
 
+// -- stint 2136: search fields and the Assistant input -----------------------
+
+fn command_key(key: egui::Key) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    }
+}
+
+/// Cmd+F and the first query characters arrive in one delivery: the find
+/// bar keeps them and the body is untouched.
+#[test]
+fn find_bar_keeps_text_typed_in_the_frame_it_opens() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut h = HostHarness::new();
+    let note = open_focused_note(&mut h, tmp.path(), "hello");
+    frame_with_events(
+        &mut h,
+        vec![command_key(egui::Key::F), egui::Event::Text("abc".into())],
+    );
+    h.run_frames(1);
+    assert_eq!(h.text_editor_mut(note).test_find_query().as_deref(), Some("abc"));
+    assert!(!editor_text(&mut h, note).contains("abc"), "the body receives nothing");
+}
+
+/// Cmd+F in the file browser and the first query characters arrive in one
+/// delivery: the search field keeps them.
+#[test]
+fn file_browser_search_keeps_text_typed_in_the_frame_it_opens() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    h.run_frames(2);
+    frame_with_events(
+        &mut h,
+        vec![command_key(egui::Key::F), egui::Event::Text("abc".into())],
+    );
+    h.run_frames(1);
+    assert_eq!(note_semantics(&h, pane)["search_query"], "abc");
+}
+
+/// Cmd+0 and the first characters arrive in one delivery: a QuickNote that
+/// has been shown before keeps them.
+#[test]
+fn quick_note_keeps_text_typed_in_the_frame_it_reopens() {
+    let mut h = HostHarness::new();
+    h.app.open_quick_note_modal();
+    h.run_frames(2);
+    h.press_key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.run_frames(2);
+    assert!(!h.app.focus_stack.contains(&crate::app::FocusKind::QuickNote));
+    frame_with_events(
+        &mut h,
+        vec![command_key(egui::Key::Num0), egui::Event::Text("abc".into())],
+    );
+    h.run_frames(1);
+    assert_eq!(h.app.quick_note_text, "abc");
+}
+
+/// The first-ever Cmd+0 frame is also egui's sizing pass for the new modal
+/// `Area` (`request_discard` in `src/ui/overlay.rs`); the text still lands.
+#[test]
+fn quick_note_keeps_text_typed_in_the_frame_it_first_opens() {
+    let mut h = HostHarness::new();
+    h.run_frames(2);
+    frame_with_events(
+        &mut h,
+        vec![command_key(egui::Key::Num0), egui::Event::Text("abc".into())],
+    );
+    h.run_frames(1);
+    assert_eq!(h.app.quick_note_text, "abc");
+}
+
 /// Pressing Enter on a text file in the File Explorer opens it in the builtin
 /// text-editor as a split to the right of the explorer — never the OS opener
 /// (stint 0506 item 5).

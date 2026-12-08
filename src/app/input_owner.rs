@@ -32,6 +32,17 @@ pub(crate) enum InputOwner {
     Nobody,
 }
 
+impl InputOwner {
+    /// The registry key of the surfaces this owner holds, if it holds any.
+    fn surface_key(self) -> Option<SurfaceKey> {
+        match self {
+            InputOwner::Overlay(surface) => Some(SurfaceKey::Overlay(surface)),
+            InputOwner::Pane(pane_id) => Some(SurfaceKey::Pane(pane_id)),
+            InputOwner::OsUnfocused | InputOwner::Nobody => None,
+        }
+    }
+}
+
 /// The overlay surfaces that can own input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum OverlaySurface {
@@ -209,11 +220,7 @@ impl PlexiApp {
         let registry = crate::ui::focus::drain_text_surfaces(ctx);
         let previous = take_previous_surfaces(ctx);
 
-        let owner_key = match owner {
-            InputOwner::Overlay(surface) => Some(SurfaceKey::Overlay(surface)),
-            InputOwner::Pane(pane_id) => Some(SurfaceKey::Pane(pane_id)),
-            InputOwner::OsUnfocused | InputOwner::Nobody => None,
-        };
+        let owner_key = owner.surface_key();
 
         // A modal that traps focus keeps it on its own controls (stint 1493).
         // egui's Tab traversal walks every focusable widget in the frame, so
@@ -280,38 +287,13 @@ impl PlexiApp {
             }
         }
 
-        // Grant the owner its surface: explicit claim, else a default that
-        // appeared this frame, else keep a focused owner surface, else the
-        // owner's default. A default that appears (a field revealed with
-        // `autofocus`, or one whose autofocus just turned on) takes focus
-        // from a focused list row or button, so revealing an entry field
-        // and typing into it is one keypress (stint 2033).
+        // Grant the owner its surface by the one grant rule, `grant_target`.
         if let Some(key) = owner_key {
             let current = ctx.memory(|m| m.focused());
             let owner_changed = ctx.data(|data| {
                 data.get_temp::<InputOwner>(Id::new(PREVIOUS_OWNER_ID)) != Some(owner)
             });
-            let appeared_default = registry
-                .default_for(key)
-                .filter(|id| previous.default_for(key) != Some(*id) && current != Some(*id));
-            if let Some(id) = appeared_default {
-                log::info!("input_owner: default text surface {id:?} appeared for {owner:?}, granting focus");
-            }
-            let target = registry.claim_for(key).or(appeared_default).or_else(|| {
-                if current.is_some_and(|id| registry.is_surface_of(key, id)) {
-                    current
-                } else {
-                    registry.default_for(key).or_else(|| {
-                        let list_appeared = !previous.list_defaults.iter().any(|(owner, _)| *owner == key);
-                        if current.is_some() && !owner_changed && !list_appeared {
-                            return None;
-                        }
-                        registry.list_defaults.iter().find_map(|(owner, id)| {
-                            (*owner == key).then_some(*id)
-                        })
-                    })
-                }
-            });
+            let target = grant_target(&registry, &previous, key, current, owner_changed);
             if let Some(target) = target {
                 if current != Some(target) {
                     log::debug!("input_owner: granting egui focus {target:?} to {owner:?}");
@@ -496,45 +478,80 @@ pub(crate) fn pointer_admitted(ctx: &egui::Context) -> bool {
         .unwrap_or(true)
 }
 
-/// Grant egui focus to a surface as it registers, when its key is this
-/// frame's published owner (stint 2084). egui's `request_focus` takes effect
-/// immediately, so a surface registered before its widget draws reads this
-/// frame's events; waiting for the end-of-frame reconciler dropped every key
-/// typed in the frame an editor became the target. The rule is the
-/// reconciler's grant rule: a claim always wins; a default wins unless the
-/// owner already focuses one of its own surfaces (this frame's or last
-/// frame's registrations). The reconciler still runs and has the last word.
-#[expect(clippy::disallowed_methods)]
-pub(crate) fn grant_on_register(ctx: &egui::Context, key: SurfaceKey, id: Id, claim: bool) {
-    ctx.memory_mut(|memory| {
-        let owner_key = match memory
-            .data
-            .get_temp::<InputOwner>(Id::new(FRAME_INPUT_OWNER_ID))
+/// The one grant rule (stint 2136): the surface of `key`, the owner's key,
+/// that holds egui focus. An explicit claim, else a default that appeared
+/// this frame (a field revealed with `autofocus` takes focus from a focused
+/// list row or button, so revealing an entry field and typing into it is one
+/// keypress, stint 2033), else the owner's focused surface, else its default,
+/// else its list default when that list just appeared, the owner changed or
+/// nothing holds focus. `previous` is last frame's registry: a surface
+/// registered later in this frame still counts as the owner's.
+fn grant_target(
+    registry: &SurfaceRegistry,
+    previous: &SurfaceRegistry,
+    key: SurfaceKey,
+    current: Option<Id>,
+    owner_changed: bool,
+) -> Option<Id> {
+    let appeared_default = registry
+        .default_for(key)
+        .filter(|id| previous.default_for(key) != Some(*id) && current != Some(*id));
+    if let Some(id) = appeared_default {
+        log::info!("input_owner: default text surface {id:?} appeared for {key:?}, granting focus");
+    }
+    registry.claim_for(key).or(appeared_default).or_else(|| {
+        if current
+            .is_some_and(|id| registry.is_surface_of(key, id) || previous.is_surface_of(key, id))
         {
-            Some(InputOwner::Overlay(surface)) => SurfaceKey::Overlay(surface),
-            Some(InputOwner::Pane(pane_id)) => SurfaceKey::Pane(pane_id),
-            _ => return,
-        };
-        let focused = memory.focused();
-        if owner_key != key || focused == Some(id) {
+            return current;
+        }
+        registry.default_for(key).or_else(|| {
+            let list_appeared = !previous
+                .list_defaults
+                .iter()
+                .any(|(owner, _)| *owner == key);
+            if current.is_some() && !owner_changed && !list_appeared {
+                return None;
+            }
+            registry
+                .list_defaults
+                .iter()
+                .find_map(|(owner, id)| (*owner == key).then_some(*id))
+        })
+    })
+}
+
+/// Grant egui focus to a surface as it registers, by [`grant_target`], when
+/// its key is this frame's published owner (stint 2084). egui's
+/// `request_focus` takes effect immediately, so a surface registered before
+/// its widget draws reads this frame's events. The reconciler still runs
+/// and has the last word.
+#[expect(clippy::disallowed_methods)]
+pub(crate) fn grant_on_register(ctx: &egui::Context, key: SurfaceKey, id: Id) {
+    ctx.memory_mut(|memory| {
+        let owner = memory
+            .data
+            .get_temp::<InputOwner>(Id::new(FRAME_INPUT_OWNER_ID));
+        let current = memory.focused();
+        if owner.and_then(InputOwner::surface_key) != Some(key) || current == Some(id) {
             return;
         }
-        if let (false, Some(current)) = (claim, focused) {
-            let this_frame = Id::new(crate::ui::focus::TEXT_SURFACE_REGISTRY_ID);
-            let owns = |slot: Id| {
-                memory
-                    .data
-                    .get_temp::<SurfaceRegistry>(slot)
-                    .is_some_and(|r| r.is_surface_of(key, current))
-            };
-            if owns(this_frame) || owns(Id::new(PREVIOUS_SURFACES_ID)) {
-                return;
-            }
+        let registry = |slot: &str| {
+            memory
+                .data
+                .get_temp::<SurfaceRegistry>(Id::new(slot))
+                .unwrap_or_default()
+        };
+        let this_frame = registry(crate::ui::focus::TEXT_SURFACE_REGISTRY_ID);
+        let previous = registry(PREVIOUS_SURFACES_ID);
+        let owner_changed = memory
+            .data
+            .get_temp::<InputOwner>(Id::new(PREVIOUS_OWNER_ID))
+            != owner;
+        if grant_target(&this_frame, &previous, key, current, owner_changed) == Some(id) {
+            log::info!("input_owner: granting egui focus {id:?} at registration to {key:?}");
+            memory.request_focus(id);
         }
-        log::info!(
-            "input_owner: granting egui focus {id:?} at registration (claim={claim}) to {key:?}"
-        );
-        memory.request_focus(id);
     });
 }
 

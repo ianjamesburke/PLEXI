@@ -4257,108 +4257,10 @@ impl eframe::App for PlexiApp {
                 self.claimed_host_key_releases.insert(binding.1);
             }
         }
-        let mut early_modal_cmds: Vec<crate::app::view_trait::ViewCommand> = Vec::new();
-        let mut overlay_key_disposition = if modal_focus_open {
-            // Ownership-transfer (stint 0240): take this frame's input-intent
-            // events out of `ctx` once, hand them to the top `FocusKind`
-            // below, then give back whatever it didn't claim before rendering
-            // — see `src/app/input_router.rs`.
-            // The palette routes its whole delivery itself, in arrival
-            // order (stint 1391); every other owner gets the taken keys.
-            let mut router_input =
-                if self.focus_stack.top() == Some(FocusKind::CommandPalette) {
-                    crate::app::input_router::PlexiInput::synthetic(
-                        Vec::new(),
-                        ctx.input(|i| i.modifiers),
-                    )
-                } else {
-                    crate::app::input_router::PlexiInput::take_from(ctx)
-                };
-            // Step 0: QuickNote preemption (#1626).
-            // Cmd+0 is a high-priority action that must fire even when a non-critical
-            // modal is open. Consume the key here — before the overlay draw phase can
-            // absorb it via a focused TextEdit widget — then dismiss the non-critical
-            // modal and open QuickNote. Critical modals (ConfirmClose, CapabilityModal,
-            // ContextCloseConfirm) are not preemptable and fall through to handle_key.
-            let qn_binding = self.key_bindings.open_quick_note;
-            let qn_pressed = router_input.consume_key_exact(qn_binding.0, qn_binding.1);
-            if qn_pressed && self.is_quick_note_preemptable() {
-                self.dismiss_preemptable_modal();
-                self.open_quick_note_modal();
-                self.sync_command_palette_focus();
-                log::info!("quick_note: opened by preempting non-critical modal");
-                router_input.give_back(ctx);
-                crate::app::view_trait::KeyDisposition::Consumed
-            } else {
-                // Step 1: run the top overlay's handle_key through the
-                // `FocusOwner` trait (consumes its owned key events from this
-                // frame's ownership-transfer buffer, before any render).
-                let handler = self.focus_stack.top();
-                let disposition = match handler.and_then(FocusKind::owner) {
-                    Some(owner) => owner.handle_key(self, ctx, &mut router_input),
-                    None => crate::app::view_trait::KeyDisposition::Passthrough,
-                };
-                // Give back whatever this overlay didn't claim so the render
-                // pass below (a focused `TextEdit`'s own Text/Key consumption)
-                // still sees it — this refactor transfers ownership for the
-                // *first* consumer each frame, not for the whole frame.
-                router_input.give_back(ctx);
-                // Step 2: render the top overlay (visual only — key reads
-                // already done above). `handle_key` may have popped or replaced
-                // the top layer (NotesPicker/QuickNote/ContextDescription
-                // self-close), so re-read the current top rather than reusing
-                // the kind dispatched above.
-                if let Some(kind) = self.focus_stack.top() {
-                    if let Some(owner) = kind.owner() {
-                        // The modal's text surface takes focus as it registers,
-                        // against this owner, not last frame's (stint 2084).
-                        crate::app::input_owner::publish_frame_input_owner(
-                            ctx,
-                            self.host_input_owner(),
-                        );
-                        early_modal_cmds = owner.draw(self, ctx);
-                        if !ctx.will_discard() {
-                            self.focus_stack.note_drawn(kind, ctx.cumulative_pass_nr());
-                        }
-                    }
-                }
-                // The overlay may have self-closed (confirm-close confirmed/cancelled,
-                // palette picked an entry, rename committed). Re-sync so the layer is
-                // accurate for the rest of this frame.
-                self.sync_confirm_close_focus();
-                self.sync_context_close_focus();
-                self.sync_command_palette_focus();
-                self.sync_rename_pane_focus();
-                self.sync_shortcuts_focus();
-                self.sync_actions_menu_focus();
-                self.sync_context_rename_focus();
-                self.sync_text_input_focus();
-                self.sync_capability_modal_focus();
-                self.sync_event_consent_focus();
-                self.sync_raw_wasm_review_focus();
-                self.sync_unsaved_changes_focus();
-                // Text in the delivery that closed an overlay (in its key
-                // handler or its draw) was typed into it; egui leaves it in the
-                // input, and the surface behind takes focus at once, so it must
-                // not read it again (stint 2084).
-                if let Some(kind) = handler.filter(|kind| !self.focus_stack.contains(kind)) {
-                    let dropped = ctx.input_mut(|i| {
-                        let before = i.events.len();
-                        i.events.retain(|e| {
-                            !matches!(e, egui::Event::Text(_) | egui::Event::Paste(_))
-                        });
-                        before - i.events.len()
-                    });
-                    if dropped > 0 {
-                        log::info!(
-                            "focus: dropped {dropped} text events delivered to {kind:?} as it closed"
-                        );
-                    }
-                }
-                disposition
-            } // end else (non-preempted path)
+        let (mut overlay_key_disposition, early_modal_cmds) = if modal_focus_open {
+            self.run_modal_phase(ctx)
         } else {
-            crate::app::view_trait::KeyDisposition::Passthrough
+            (crate::app::view_trait::KeyDisposition::Passthrough, Vec::new())
         };
 
         // Host bindings own their chords before a plugin can classify raw key
@@ -4586,8 +4488,22 @@ impl eframe::App for PlexiApp {
         router_input.give_back(ctx);
         // The two ownership passes can claim interleaved key presses.
         shortcut_actions.sort_unstable_by_key(|&(position, _)| position);
+        let top_before_dispatch = self.focus_stack.top();
         for (_, action) in shortcut_actions {
             self.dispatch_host_action(action, ctx);
+        }
+        // A modal a host chord opened in this pass runs its phase now, so text
+        // typed after the chord in the same delivery reaches its field (stint
+        // 2136). The palette holds that input for its field itself
+        // (`finish_palette_opening`).
+        if let Some(kind) = self.focus_stack.top().filter(|kind| {
+            Some(*kind) != top_before_dispatch
+                && *kind != FocusKind::CommandPalette
+                && kind.owner().is_some()
+        }) {
+            log::info!("focus: {kind:?} opened by a host chord runs its modal phase this pass");
+            let (_, cmds) = self.run_modal_phase(ctx);
+            self.dispatch_notify_action_cmds(cmds);
         }
 
         if self.quit_coordinator.blocks_input() {
@@ -4697,6 +4613,120 @@ thread_local! {
 }
 
 impl PlexiApp {
+    /// The top modal's phase of a pass: QuickNote preemption, its key
+    /// handler, then its draw. Returns the key disposition and the commands
+    /// the draw produced.
+    fn run_modal_phase(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> (
+        crate::app::view_trait::KeyDisposition,
+        Vec<crate::app::view_trait::ViewCommand>,
+    ) {
+        let mut early_modal_cmds: Vec<crate::app::view_trait::ViewCommand> = Vec::new();
+        let disposition = {
+            // Ownership-transfer (stint 0240): take this frame's input-intent
+            // events out of `ctx` once, hand them to the top `FocusKind`
+            // below, then give back whatever it didn't claim before rendering
+            // — see `src/app/input_router.rs`.
+            // The palette routes its whole delivery itself, in arrival
+            // order (stint 1391); every other owner gets the taken keys.
+            let mut router_input =
+                if self.focus_stack.top() == Some(FocusKind::CommandPalette) {
+                    crate::app::input_router::PlexiInput::synthetic(
+                        Vec::new(),
+                        ctx.input(|i| i.modifiers),
+                    )
+                } else {
+                    crate::app::input_router::PlexiInput::take_from(ctx)
+                };
+            // Step 0: QuickNote preemption (#1626).
+            // Cmd+0 is a high-priority action that must fire even when a non-critical
+            // modal is open. Consume the key here — before the overlay draw phase can
+            // absorb it via a focused TextEdit widget — then dismiss the non-critical
+            // modal and open QuickNote. Critical modals (ConfirmClose, CapabilityModal,
+            // ContextCloseConfirm) are not preemptable and fall through to handle_key.
+            let qn_binding = self.key_bindings.open_quick_note;
+            let qn_pressed = router_input.consume_key_exact(qn_binding.0, qn_binding.1);
+            if qn_pressed && self.is_quick_note_preemptable() {
+                self.dismiss_preemptable_modal();
+                self.open_quick_note_modal();
+                self.sync_command_palette_focus();
+                log::info!("quick_note: opened by preempting non-critical modal");
+                router_input.give_back(ctx);
+                crate::app::view_trait::KeyDisposition::Consumed
+            } else {
+                // Step 1: run the top overlay's handle_key through the
+                // `FocusOwner` trait (consumes its owned key events from this
+                // frame's ownership-transfer buffer, before any render).
+                let handler = self.focus_stack.top();
+                let disposition = match handler.and_then(FocusKind::owner) {
+                    Some(owner) => owner.handle_key(self, ctx, &mut router_input),
+                    None => crate::app::view_trait::KeyDisposition::Passthrough,
+                };
+                // Give back whatever this overlay didn't claim so the render
+                // pass below (a focused `TextEdit`'s own Text/Key consumption)
+                // still sees it — this refactor transfers ownership for the
+                // *first* consumer each frame, not for the whole frame.
+                router_input.give_back(ctx);
+                // Step 2: render the top overlay (visual only — key reads
+                // already done above). `handle_key` may have popped or replaced
+                // the top layer (NotesPicker/QuickNote/ContextDescription
+                // self-close), so re-read the current top rather than reusing
+                // the kind dispatched above.
+                if let Some(kind) = self.focus_stack.top() {
+                    if let Some(owner) = kind.owner() {
+                        // The modal's text surface takes focus as it registers,
+                        // against this owner, not last frame's (stint 2084).
+                        crate::app::input_owner::publish_frame_input_owner(
+                            ctx,
+                            self.host_input_owner(),
+                        );
+                        early_modal_cmds = owner.draw(self, ctx);
+                        if !ctx.will_discard() {
+                            self.focus_stack.note_drawn(kind, ctx.cumulative_pass_nr());
+                        }
+                    }
+                }
+                // The overlay may have self-closed (confirm-close confirmed/cancelled,
+                // palette picked an entry, rename committed). Re-sync so the layer is
+                // accurate for the rest of this frame.
+                self.sync_confirm_close_focus();
+                self.sync_context_close_focus();
+                self.sync_command_palette_focus();
+                self.sync_rename_pane_focus();
+                self.sync_shortcuts_focus();
+                self.sync_actions_menu_focus();
+                self.sync_context_rename_focus();
+                self.sync_text_input_focus();
+                self.sync_capability_modal_focus();
+                self.sync_event_consent_focus();
+                self.sync_raw_wasm_review_focus();
+                self.sync_unsaved_changes_focus();
+                // Text in the delivery that closed an overlay (in its key
+                // handler or its draw) was typed into it; egui leaves it in the
+                // input, and the surface behind takes focus at once, so it must
+                // not read it again (stint 2084).
+                if let Some(kind) = handler.filter(|kind| !self.focus_stack.contains(kind)) {
+                    let dropped = ctx.input_mut(|i| {
+                        let before = i.events.len();
+                        i.events.retain(|e| {
+                            !matches!(e, egui::Event::Text(_) | egui::Event::Paste(_))
+                        });
+                        before - i.events.len()
+                    });
+                    if dropped > 0 {
+                        log::info!(
+                            "focus: dropped {dropped} text events delivered to {kind:?} as it closed"
+                        );
+                    }
+                }
+                disposition
+            } // end else (non-preempted path)
+        };
+        (disposition, early_modal_cmds)
+    }
+
     /// Dispatch host actions from both shortcuts and the command palette.
     pub(crate) fn dispatch_host_action(&mut self, action: Action, ctx: &egui::Context) {
         self.dispatch_input_action(action, ctx, self.input_origin());
