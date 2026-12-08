@@ -28,6 +28,7 @@ pub enum ReleaseFeature {
     Routines,
     AgentMesh,
     PluginAi,
+    AgentChildren,
 }
 
 impl ReleaseFeature {
@@ -49,6 +50,7 @@ impl ReleaseFeature {
         Self::Routines,
         Self::AgentMesh,
         Self::PluginAi,
+        Self::AgentChildren,
     ];
 
     /// The `[experiments]` config key and the name used by `plexi experiments`.
@@ -71,6 +73,7 @@ impl ReleaseFeature {
             Self::Routines => "routines",
             Self::AgentMesh => "agent_mesh",
             Self::PluginAi => "plugin_ai",
+            Self::AgentChildren => "agent_children",
         }
     }
 
@@ -97,6 +100,7 @@ impl ReleaseFeature {
             Self::Routines => "Scheduled commands (`routine`)",
             Self::AgentMesh => "Agent roles, spawning, teams and fleet control (`agent` beyond status hooks and worker completion)",
             Self::PluginAi => "AI calls from Python plugins (`ai.query`)",
+            Self::AgentChildren => "An agent spawned from a pane opens as that pane's child, not a split beside it",
         }
     }
 
@@ -149,7 +153,8 @@ impl ReleaseFeature {
             | Self::Daw
             | Self::MediaIo
             | Self::Accessibility
-            | Self::PluginAi => &[],
+            | Self::PluginAi
+            | Self::AgentChildren => &[],
         }
     }
 }

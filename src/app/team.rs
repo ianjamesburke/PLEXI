@@ -52,6 +52,28 @@ mod tests {
         std::fs::write(dir.join("test-team.toml"), toml::to_string(&team).unwrap()).unwrap();
         (h, workspace)
     }
+    /// Stint 2126: `agent_children` changes only `agent spawn` placement; a
+    /// team run keeps its portal-backed sub-context and members.
+    #[test]
+    fn team_run_with_agent_children_on_is_placed_as_today() {
+        use crate::release::ReleaseFeature;
+        let _x = crate::release::set_test_experiments(&[
+            ReleaseFeature::AgentMesh,
+            ReleaseFeature::AgentChildren,
+        ]);
+        let (mut h, workspace) = scripted_fixture();
+        let reply = crate::testing::reply::expect("children");
+        h.app.start_team(&json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace.join("out")}), &team_caller(), reply.as_str()).unwrap();
+        let root = h.app.team_runs[0].root_pane;
+        let team_ctx = h.app.windows[h.app.find_pane_in_any_window(root).unwrap().0].context_id;
+        assert!(h.app.conjoined_contexts.is_empty());
+        assert!(h.app.windows.iter().flat_map(|w| w.panes.values()).any(|p| p.portal_target() == Some(team_ctx)));
+        for (member, _) in &h.app.team_runs[0].members {
+            let win = h.app.find_pane_in_any_window(*member).unwrap().0;
+            assert_eq!(h.app.windows[win].context_id, team_ctx);
+        }
+    }
+
     #[test]
     fn team_timeout_keeps_members_and_revokes_runs_with_failed_report() {
         let (mut h, workspace) = scripted_fixture();

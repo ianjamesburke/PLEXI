@@ -1115,7 +1115,7 @@ impl PlexiApp {
         };
         let subcontext = match child_parent {
             Some(id) => {
-                let name = format!("agent-tools-{id}");
+                let name = Self::agent_children_context_name(id);
                 let under = self.agent_spawn_parent(
                     Some(id),
                     AgentOrigin::Window {

@@ -2424,6 +2424,12 @@ impl PlexiApp {
         })
     }
 
+    /// The child context a pane's agents share: `agent call` always, and
+    /// `agent spawn` with the `agent_children` experiment on.
+    pub(crate) fn agent_children_context_name(parent: PaneId) -> String {
+        format!("agent-tools-{parent}")
+    }
+
     /// The sub-context named `name` directly under `parent_ctx_id`, if any.
     pub(crate) fn agent_subcontext_under(&self, parent_ctx_id: u64, name: &str) -> Option<u64> {
         self.router
