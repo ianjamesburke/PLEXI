@@ -3177,8 +3177,11 @@ fn screenshot_palette_open_assistant_with_experiment_off() {
     type_palette_text(&mut h, "assistant");
     h.run_steps(2);
     let expected =
-        crate::release::feature_unavailable_text(crate::release::ReleaseFeature::Assistant);
-    assert!(expected.contains("`plexi-alpha experiments enable assistant`"));
+        crate::release::feature_unavailable_short_text(crate::release::ReleaseFeature::Assistant);
+    assert_eq!(
+        expected,
+        "Experiment off: `plexi-alpha experiments enable assistant`, then restart"
+    );
     let unavailable = h.with_app(|app| {
         app.host
             .picker(plexi_host_model::picker::PickerId::Palette)

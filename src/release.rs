@@ -148,9 +148,25 @@ pub fn feature_unavailable_text(feature: ReleaseFeature) -> String {
 /// current setting, so profile-independent help can show it.
 pub fn experiment_text(feature: ReleaseFeature, bin: &str) -> String {
     format!(
-        "{key} is an experiment: enable it with `{bin} experiments enable {key}`, then restart the host.",
-        key = feature.key()
+        "{key} is an experiment: enable it with {command}, then restart the host.",
+        key = feature.key(),
+        command = enable_command(feature, bin)
     )
+}
+
+/// [`feature_unavailable_text`] cut to fit one list row.
+pub fn feature_unavailable_short_text(feature: ReleaseFeature) -> String {
+    let command = enable_command(feature, &crate::cli::setup::cli_name());
+    let restart = if feature.requires_restart() {
+        ", then restart"
+    } else {
+        ""
+    };
+    format!("Experiment off: {command}{restart}")
+}
+
+fn enable_command(feature: ReleaseFeature, bin: &str) -> String {
+    format!("`{bin} experiments enable {}`", feature.key())
 }
 
 #[cfg(test)]

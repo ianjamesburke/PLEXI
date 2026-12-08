@@ -833,7 +833,7 @@ fn command_experiment_off(command: &PaletteCommand) -> Option<String> {
         crate::host::guest_text::shown(&command.command_id()),
         feature.key()
     );
-    Some(crate::release::feature_unavailable_text(feature))
+    Some(crate::release::feature_unavailable_short_text(feature))
 }
 
 #[cfg(test)]
@@ -5832,7 +5832,7 @@ default = true
                 h.app
                     .command_unavailability(&command, None, None)
                     .as_deref(),
-                Some(crate::release::feature_unavailable_text(feature).as_str())
+                Some(crate::release::feature_unavailable_short_text(feature).as_str())
             );
             assert!(logs.lines().iter().any(|line| line.starts_with("palette: ")
                 && line.contains(&format!("needs experiment {}, which is off", feature.key()))));
