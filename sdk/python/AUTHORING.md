@@ -778,6 +778,12 @@ Test-first. Define done by the test, not the code.
   rejected, and a plugin that sets it will not load. After `plexi view open .`, edit source and confirm the same pane id updates without
   reopening (check `plexi pane state <pane-id>` and the host log's `hot_reload`
   lines).
+- `plexi view open .` refuses a checkout whose id a bundled or installed
+  plugin already owns. To run the checkout as its own plugin, change
+  `[plugin] id` and the prefix of every `contributes.views` and
+  `contributes.commands` id to a new id such as `chess-dev`. Tool names in
+  code (`@tools.tool("chess.state")`) can stay: they are called as
+  `chess-dev`'s tools. The copy starts with no grants and its own state.
 - Final gate: `plexi plugin check .` renders the size matrix and validates the SDK
   v3 shape. There is no `plexi plugin build`.
 - `plexi plugin check` also reads `fixtures/state.json` when it exists. The file

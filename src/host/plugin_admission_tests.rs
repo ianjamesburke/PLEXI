@@ -97,10 +97,50 @@ fn workspace_plugin_with_a_bundled_id_never_shadows_the_bundled_one() {
         .skipped_reason("todo")
         .expect("workspace copy skipped");
     assert!(
-        skipped.error.contains("Change [plugin] id"),
+        skipped.error.contains(RUN_AS_OWN_PLUGIN),
         "{}",
         skipped.error
     );
+}
+
+/// Stint 2095: every refusal of a taken id names both renames a dev copy
+/// needs; changing only `[plugin] id` fails manifest validation.
+#[test]
+fn a_taken_id_refusal_names_the_id_and_every_contribution_prefix() {
+    let dir = PathBuf::from("/dev/todo");
+    let owner_dir = PathBuf::from("/owner/todo");
+    let refusals = [
+        Refusal::ShadowsBundled {
+            id: "todo".into(),
+            dir: dir.clone(),
+        },
+        Refusal::IdOwned {
+            id: "todo".into(),
+            owner_dir: owner_dir.clone(),
+            dir: dir.clone(),
+            source: RegistrySource::Global,
+        },
+        Refusal::IdOwned {
+            id: "todo".into(),
+            owner_dir,
+            dir: dir.clone(),
+            source: RegistrySource::LocalPlugin,
+        },
+        Refusal::InstallOverBundled {
+            id: "todo".into(),
+            dir,
+        },
+    ];
+    for refusal in refusals {
+        let text = refusal.to_string();
+        assert!(
+            text.ends_with(
+                "To run it as its own plugin, change [plugin] id and the prefix of every \
+                 contributes.views and contributes.commands id in its manifest.toml to the new id."
+            ),
+            "{text}"
+        );
+    }
 }
 
 /// A cloned repo's plugin is discovered with zero asks; starting it asks for
