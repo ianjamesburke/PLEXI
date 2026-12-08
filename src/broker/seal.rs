@@ -636,9 +636,11 @@ pub fn scrub_pane_env(env: &mut HashMap<String, String>, agent_pane: bool) {
         // `PLEXI_SOCKET` is the host's command endpoint, which lives inside the
         // profile. An agent needs it for `plexi agent done/report/spawn`; the
         // host authenticates callers by kernel peer identity, not by knowing
-        // the path, so it is the one profile-bearing value agents keep.
+        // the path. `PLEXI_PI_PACKAGE` names the channel's pi-plexi beside it,
+        // which the global Pi loader needs and which reveals nothing more.
         let profile_hit = agent_pane
             && name != "PLEXI_SOCKET"
+            && name != "PLEXI_PI_PACKAGE"
             && (name == "PLEXI_PROFILE"
                 || name == "PLEXI_CONFIG_DIR"
                 || value_has_profile(value, &profile_text)
@@ -1485,7 +1487,14 @@ mod tests {
         env.insert("PLEXI_PROFILE".into(), dir.path().display().to_string());
         env.insert("PLEXI_CHANNEL".into(), "pr-test".into());
         env.insert("OK".into(), "fine".into());
+        let package = format!("{}/pi-plexi", dir.path().display());
+        env.insert("PLEXI_PI_PACKAGE".into(), package.clone());
         scrub_pane_env(&mut env, true);
+        assert_eq!(
+            env.get("PLEXI_PI_PACKAGE"),
+            Some(&package),
+            "Pi in an agent pane loads its channel's pi-plexi through the global loader"
+        );
         assert_eq!(
             env.get("PLEXI_SOCKET").map(String::as_str),
             Some(format!("{}/notify.sock", dir.path().display()).as_str()),
