@@ -845,7 +845,11 @@ impl PlexiApp {
                     // of the agent's chats, so it is given no memory folder.
                     let root = run.execution_cwd.canonicalize().ok();
                     definition_source = crate::agent::source::DefinitionSource::of(&def, root)?;
-                    crate::cli::agent::build_agent_start_command(&def, harness.adapter(), Some(&task), None).ok()
+                    let entries = crate::config::PlexiConfig::load_with_workspace(
+                        crate::app::registry::resolve_agent_lookup_workspace_root(&run.execution_cwd).as_deref(),
+                    )
+                    .agent_entries();
+                    crate::cli::agent::build_agent_start_command(&def, harness.adapter(), Some(&task), None, &entries).ok()
                 } else {
                     None
                 };

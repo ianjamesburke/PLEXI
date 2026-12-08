@@ -197,8 +197,15 @@ impl ConfiguredAgentLaunch {
                 prompt_memory = Some(ensure_memory_dir(&definition)?);
             }
         }
-        let command =
-            build_agent_start_command(&definition, adapter, task, prompt_memory.as_deref())?;
+        let entries =
+            crate::config::PlexiConfig::load_with_workspace(workspace.as_deref()).agent_entries();
+        let command = build_agent_start_command(
+            &definition,
+            adapter,
+            task,
+            prompt_memory.as_deref(),
+            &entries,
+        )?;
         let command = match &claude_memory {
             Some(memory) => with_claude_auto_memory(&command, &memory.ensure_dir()?)?,
             None => with_auto_state_hooks(adapter, command),
