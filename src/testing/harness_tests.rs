@@ -12268,6 +12268,25 @@ fn quick_note_keeps_text_typed_in_the_frame_it_reopens() {
     assert_eq!(h.app.quick_note_text, "abc");
 }
 
+/// Only input after the opening chord belongs to the new modal: text typed
+/// before Cmd+0 in the same delivery never reaches QuickNote.
+#[test]
+fn quick_note_takes_only_text_typed_after_its_chord() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut h = HostHarness::new();
+    open_focused_note(&mut h, tmp.path(), "hello");
+    frame_with_events(
+        &mut h,
+        vec![
+            egui::Event::Text("xy".into()),
+            command_key(egui::Key::Num0),
+            egui::Event::Text("ab".into()),
+        ],
+    );
+    h.run_frames(1);
+    assert_eq!(h.app.quick_note_text, "ab");
+}
+
 /// The first-ever Cmd+0 frame is also egui's sizing pass for the new modal
 /// `Area` (`request_discard` in `src/ui/overlay.rs`); the text still lands.
 #[test]

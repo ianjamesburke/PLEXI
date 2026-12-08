@@ -60,6 +60,7 @@ fn is_input_intent(event: &egui::Event) -> bool {
 }
 
 /// Owned, frame-scoped buffer of input-intent events removed from `ctx`.
+#[derive(Clone)]
 pub(crate) struct PlexiInput {
     events: Vec<egui::Event>,
     positions: Vec<usize>,
@@ -300,6 +301,35 @@ impl PlexiInput {
             }
             true
         });
+    }
+
+    /// This buffer's events that arrived before delivery position `position`.
+    pub(crate) fn events_before(&self, position: usize) -> Vec<egui::Event> {
+        self.events
+            .iter()
+            .zip(&self.positions)
+            .filter(|(_, at)| **at < position)
+            .map(|(event, _)| event.clone())
+            .collect()
+    }
+
+    /// Take `events` out of `ctx` (each at its first match), so a consumer that
+    /// runs next sees only what is left; `give_back` returns them after.
+    pub(crate) fn hold_out(ctx: &egui::Context, events: Vec<egui::Event>) -> Self {
+        let mut pending = events;
+        let mut held = Vec::new();
+        let modifiers = ctx.input_mut(|i| {
+            i.events
+                .retain(|e| match pending.iter().position(|p| p == e) {
+                    Some(at) => {
+                        held.push(pending.remove(at));
+                        false
+                    }
+                    None => true,
+                });
+            i.modifiers
+        });
+        Self::synthetic(held, modifiers)
     }
 
     /// Return every event still owned by this buffer to `ctx` so consumers

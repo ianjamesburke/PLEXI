@@ -4486,24 +4486,41 @@ impl eframe::App for PlexiApp {
             overlay_open,
             self.show_shortcuts,
         ));
+        let delivered = (!shortcut_actions.is_empty()).then(|| router_input.clone());
         router_input.give_back(ctx);
         // The two ownership passes can claim interleaved key presses.
         shortcut_actions.sort_unstable_by_key(|&(position, _)| position);
         let top_before_dispatch = self.focus_stack.top();
-        for (_, action) in shortcut_actions {
+        let mut opened_at = None;
+        for (position, action) in shortcut_actions {
+            let top = self.focus_stack.top();
             self.dispatch_host_action(action, ctx);
+            if self.focus_stack.top() != top {
+                opened_at = Some(position);
+            }
         }
         // A modal a host chord opened in this pass runs its phase now, so text
         // typed after the chord in the same delivery reaches its field (stint
         // 2136). The palette holds that input for its field itself
         // (`finish_palette_opening`).
+        // Only input after the chord is the modal's: what came before it was
+        // typed to the old owner (an Enter there must not commit the modal).
         if let Some(kind) = self.focus_stack.top().filter(|kind| {
             Some(*kind) != top_before_dispatch
                 && *kind != FocusKind::CommandPalette
                 && kind.owner().is_some()
         }) {
-            log::info!("focus: {kind:?} opened by a host chord runs its modal phase this pass");
+            let before_opening = delivered
+                .zip(opened_at)
+                .map(|(delivered, at)| delivered.events_before(at))
+                .unwrap_or_default();
+            log::info!(
+                "focus: {kind:?} opened by a host chord runs its modal phase this pass; {} earlier input event(s) held out",
+                before_opening.len()
+            );
+            let held = crate::app::input_router::PlexiInput::hold_out(ctx, before_opening);
             let (_, cmds) = self.run_modal_phase(ctx);
+            held.give_back(ctx);
             self.dispatch_notify_action_cmds(cmds);
         }
 
