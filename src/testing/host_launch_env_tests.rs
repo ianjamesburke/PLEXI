@@ -50,7 +50,8 @@ fn play_host(out: &Path) {
     drop(shell);
 
     let (agent, _shell) = recording_shell(out, "agent");
-    HostHarness::write_agent_entry(&h.workspace_root(), "sleeper", "sleep 30");
+    // The agent lands in the new context, which new_context roots at HOME.
+    HostHarness::write_agent_entry(&dirs::home_dir().unwrap(), "sleeper", "sleep 30");
     h.inject_ipc(HostRequest::SpawnPane {
         type_id: "terminal".into(),
         layout: Some("split_h".into()),
