@@ -79,6 +79,13 @@ impl ReplyRegistry {
             .get(response_file)
             .map(|(_, stream)| crate::platform::ipc::peer_connected(stream))
     }
+    /// When the socket received the request that registered `response_file`.
+    pub(crate) fn registered_at(response_file: &str) -> Option<Instant> {
+        let guard = host_reply_streams()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(response_file).map(|(at, _)| *at)
+    }
     /// Associate `stream` with `response_file` so the subsequent
     /// [`write_response`] / [`write_json_response`] call answers over the open
     /// socket instead of touching the filesystem. Reject duplicate registrations

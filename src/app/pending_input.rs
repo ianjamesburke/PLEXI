@@ -13,9 +13,9 @@ use super::PlexiApp;
 use crate::rpc::write_json_response;
 use std::time::{Duration, Instant};
 
-/// How long a host key waits for a UI pass. Under the CLI's wait, so the caller
-/// reads this error rather than its own timeout, and anything the caller gave
-/// up on is already dropped here.
+/// How long a host key waits for a UI pass, counted from socket receipt. Under
+/// the CLI's wait, so the caller reads this error rather than its own timeout,
+/// and a key the caller gave up on can no longer be delivered.
 pub(crate) const HOST_KEY_DEADLINE: Duration = Duration::from_secs(3);
 const _: () = assert!(HOST_KEY_DEADLINE.as_secs() < crate::rpc::DEFAULT_TIMEOUT.as_secs());
 
@@ -32,7 +32,11 @@ impl PlexiApp {
             key: key.to_string(),
             batch,
             response_file: response_file.to_string(),
-            expires_at: Instant::now() + HOST_KEY_DEADLINE,
+            // From receipt, so a host that drains the request late still
+            // cannot deliver past the caller's wait; in-process callers have none.
+            expires_at: crate::rpc::ReplyRegistry::registered_at(response_file)
+                .unwrap_or_else(Instant::now)
+                + HOST_KEY_DEADLINE,
         });
         self.ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
@@ -98,37 +102,24 @@ impl PlexiApp {
         }
     }
 
-    /// Key and pointer batches go only to the input target; clicks and drags
-    /// only to a pane that still exists. Anything else would wait forever.
+    /// Input for a closed pane would wait forever. A live pane's input was
+    /// already acknowledged, so it waits for that pane's focus instead.
     fn drop_undeliverable_pane_input(&mut self) {
-        let target = self.pane_input_target();
-        let mut dropped = Vec::new();
-        self.pending_pane_inputs.retain(|pane, _| {
-            Some(*pane) == target || {
-                dropped.push(("input", *pane));
-                false
-            }
-        });
-        self.pending_pane_pointer_frames.retain(|pane, _| {
-            Some(*pane) == target || {
-                dropped.push(("pointer", *pane));
-                false
-            }
-        });
         let gone: Vec<_> = self
-            .pending_pane_clicks
+            .pending_pane_inputs
             .keys()
+            .chain(self.pending_pane_pointer_frames.keys())
+            .chain(self.pending_pane_clicks.keys())
             .chain(self.pending_pane_drags.keys())
             .copied()
             .filter(|pane| self.find_pane_in_any_window(*pane).is_none())
             .collect();
         for pane in gone {
+            self.pending_pane_inputs.remove(&pane);
+            self.pending_pane_pointer_frames.remove(&pane);
             self.pending_pane_clicks.remove(&pane);
             self.pending_pane_drags.remove(&pane);
-            dropped.push(("click", pane));
-        }
-        for (kind, pane) in dropped {
-            log::info!("pane_ipc: dropped queued {kind} for pane_id={pane}: it is closed or no longer focused");
+            log::info!("pane_ipc: dropped queued input for closed pane_id={pane}");
         }
     }
 }

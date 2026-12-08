@@ -2329,7 +2329,7 @@ pub fn host_key_cli(key: &str, mode: OutputMode) -> i32 {
         key.chars().count()
     );
     // The host replies once a UI pass takes the key, or with its own error at
-    // `HOST_KEY_DEADLINE`; it drops the key then, so a timeout here is final.
+    // `HOST_KEY_DEADLINE` from receipt, past which it can no longer deliver it.
     let reply = match super::request_reply(
         serde_json::json!({
             "type": "host_key",
@@ -2348,8 +2348,9 @@ pub fn host_key_cli(key: &str, mode: OutputMode) -> i32 {
     ) {
         log::warn!("host_key:cli: key={key:?} timed out: the host ran no pass to take or expire it");
         eprintln!(
-            "error: host key {key:?} not delivered: the host ran no pass within {}s; it discards the key and will not run it later",
-            crate::rpc::DEFAULT_TIMEOUT.as_secs()
+            "error: host key {key:?} not delivered: the host ran no pass within {}s; past its {}s deadline from receipt it will not run it",
+            crate::rpc::DEFAULT_TIMEOUT.as_secs(),
+            crate::app::pending_input::HOST_KEY_DEADLINE.as_secs()
         );
         return 1;
     }
