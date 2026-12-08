@@ -18,7 +18,7 @@ use super::backend::openrouter::{
     apply_usage_request, authorization_header, observe_chunk_usage, openrouter_endpoint,
 };
 use super::backend::BillingModel;
-use super::broker::{resolve_pi_openrouter_key, ApiKeyError, PROXY_KEY_MISSING};
+use super::broker::{resolve_pi_openrouter_key, ApiKeyError, KeySource, OpenRouterKey};
 use super::ledger::{LedgerRow, RunTags};
 use super::spend::{self, Caller};
 
@@ -140,14 +140,19 @@ pub(crate) fn relay_test_request(
     endpoint: &str,
     key: &str,
 ) -> io::Result<()> {
-    connection(stream, monitor, endpoint, |_| Ok(key.into()))
+    connection(stream, monitor, endpoint, |_| {
+        Ok(OpenRouterKey {
+            value: key.into(),
+            source: KeySource::GlobalSecret("OPENROUTER_API_KEY".into()),
+        })
+    })
 }
 
 fn connection(
     mut stream: TcpStream,
     monitor: &PermissionMonitor,
     endpoint: &str,
-    resolve_key: impl FnOnce(&std::path::Path) -> Result<String, ApiKeyError>,
+    resolve_key: impl FnOnce(&std::path::Path) -> Result<OpenRouterKey, ApiKeyError>,
 ) -> io::Result<()> {
     let RequestOutcome::Json { body, auth: pane } = mcp_http::read_json_post(
         &stream,
@@ -219,7 +224,7 @@ impl ProxyRequest<'_> {
         &self,
         stream: &mut TcpStream,
         mut body: Value,
-        resolve_key: impl FnOnce(&std::path::Path) -> Result<String, ApiKeyError>,
+        resolve_key: impl FnOnce(&std::path::Path) -> Result<OpenRouterKey, ApiKeyError>,
     ) -> Result<(u16, usize), Failure> {
         let scope = self.pane.scope();
         let config = PlexiConfig::load().ai.unwrap_or_default();
@@ -247,7 +252,16 @@ impl ProxyRequest<'_> {
         }
         apply_usage_request(&mut body);
         let started = Instant::now();
-        let response = post_upstream(self.endpoint, &key, &body)?;
+        let response = post_upstream(self.endpoint, &key, &body).inspect_err(|failure| {
+            if failure.code == "provider_key_rejected" {
+                log::info!(
+                    "pi_proxy: OpenRouter refused the key pane={} secret={:?} message={}",
+                    self.pane.pane_id(),
+                    key.source,
+                    failure.message
+                );
+            }
+        })?;
         let mut usage = Usage::default();
         let generation_id = response.header("X-Generation-Id").map(str::to_owned);
         let sse = response
@@ -287,7 +301,7 @@ impl ProxyRequest<'_> {
                     row_ts,
                     None,
                     id,
-                    key,
+                    key.value,
                 );
             }
         }
@@ -333,7 +347,11 @@ impl ProxyRequest<'_> {
     }
 }
 
-fn post_upstream(endpoint: &str, key: &str, body: &Value) -> Result<ureq::Response, Failure> {
+fn post_upstream(
+    endpoint: &str,
+    key: &OpenRouterKey,
+    body: &Value,
+) -> Result<ureq::Response, Failure> {
     let response = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout_connect(Duration::from_secs(10))
@@ -343,14 +361,20 @@ fn post_upstream(endpoint: &str, key: &str, body: &Value) -> Result<ureq::Respon
         .set("Content-Type", "application/json")
         .set("HTTP-Referer", "https://plexiapp.com")
         .set("X-Title", "Plexi")
-        .set("Authorization", &authorization_header(key))
+        .set("Authorization", &authorization_header(&key.value))
         .send_string(&body.to_string());
     match response {
         Ok(response) if response.status() == 200 => Ok(response),
-        Err(ureq::Error::Status(401 | 403, _)) => Err(Failure::new(
-            503,
+        // 403, not 5xx: Pi retries 429 and 5xx, and a refused key stays
+        // refused until a person replaces it.
+        Err(ureq::Error::Status(status @ (401 | 403), _)) => Err(Failure::new(
+            403,
             "provider_key_rejected",
-            PROXY_KEY_MISSING,
+            format!(
+                "provider_key_rejected: OpenRouter refused the key in {} (HTTP {status}). {}",
+                key.source,
+                key.source.replace_hint(&crate::cli::setup::cli_name())
+            ),
         )),
         Ok(_) | Err(ureq::Error::Status(_, _)) => Err(Failure::new(
             502,
@@ -507,7 +531,7 @@ mod tests {
     use crate::broker::pane_authority::{
         CredentialScope, GrantRequest, GrantSource, LivePaneAuthority, PaneAuthority,
     };
-    use crate::plexi_ai::broker::{resolve_pi_key_from_store, ApiKeyError};
+    use crate::plexi_ai::broker::{resolve_pi_key_from_store, ApiKeyError, OpenRouterKey};
     use crate::workspace::secrets::{keychain_user_name, InMemoryKeychain, NonDestructiveStore};
 
     const FAKE_KEY: &str = "provider-fixture-2107";
@@ -540,7 +564,7 @@ mod tests {
         endpoint: &str,
         credential: Option<&str>,
         model: &str,
-        resolve_key: impl FnOnce(&std::path::Path) -> Result<String, ApiKeyError>,
+        resolve_key: impl FnOnce(&std::path::Path) -> Result<OpenRouterKey, ApiKeyError>,
     ) -> (u16, String) {
         let proxy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = proxy.local_addr().unwrap();
@@ -658,6 +682,95 @@ mod tests {
         assert!(body.contains("\"code\":\"secret_unreadable\""), "{body}");
         assert!(body.contains("plexi:user:OPENROUTER_API_KEY"), "{body}");
         assert!(!body.contains("api_key_missing"), "{body}");
+    }
+
+    /// A key OpenRouter refuses names the stored secret and never reads as
+    /// missing; 403 so Pi does not retry it.
+    #[test]
+    fn pi_proxy_names_the_stored_secret_openrouter_refused() {
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().to_owned());
+        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+        let pane = test_pane(profile.path(), GrantSource::DesktopInput, 42);
+        pane.mark_live();
+        let credential = monitor.issue_pane_credential_for(&pane, ASSISTANT_AI_LEDGER_ID);
+        let store = InMemoryKeychain::new();
+        store
+            .add_new(&keychain_user_name("OPENROUTER_API_KEY"), FAKE_KEY)
+            .unwrap();
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            upstream.local_addr().unwrap()
+        );
+        let statuses = ["401 Unauthorized", "403 Forbidden"];
+        let provider = std::thread::spawn(move || {
+            for status in statuses {
+                let (mut socket, _) = upstream.accept().unwrap();
+                let mut request = BufReader::new(&mut socket);
+                let mut bytes = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            bytes = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                request.read_exact(&mut vec![0; bytes]).unwrap();
+                let body = "{\"error\":{\"message\":\"User not found.\"}}";
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        for status in statuses {
+            let (proxy_status, body) =
+                post_to_proxy(&monitor, &url, Some(&credential), "fake/model", |root| {
+                    resolve_pi_key_from_store(&monitor, root, &store)
+                });
+            assert_eq!(proxy_status, 403, "{status}: {body}");
+            assert!(
+                body.contains("\"code\":\"provider_key_rejected\""),
+                "{body}"
+            );
+            assert!(
+                body.contains(
+                    "OpenRouter refused the key in the global Plexi secret OPENROUTER_API_KEY"
+                ),
+                "{body}"
+            );
+            let advice = format!(
+                "`{} secret set OPENROUTER_API_KEY --global`",
+                crate::cli::setup::cli_name()
+            );
+            assert!(body.contains(&advice), "{body}");
+            assert!(!body.contains("api_key_missing"), "{body}");
+            assert!(!body.contains(FAKE_KEY), "{body}");
+        }
+        provider.join().unwrap();
+    }
+
+    #[test]
+    fn rejected_key_advice_uses_the_channel_cli() {
+        use crate::plexi_ai::broker::KeySource;
+        for bin in ["plexi", "plexi-alpha", "plexi-beta", "plexi-pr-3555"] {
+            assert_eq!(
+                KeySource::GlobalSecret("OPENROUTER_API_KEY".into()).replace_hint(bin),
+                format!("Replace it with `{bin} secret set OPENROUTER_API_KEY --global`.")
+            );
+            assert_eq!(
+                KeySource::WorkspaceSecret("openrouter_personal".into()).replace_hint(bin),
+                format!("Replace it with `{bin} secret set openrouter_personal` in this folder.")
+            );
+        }
     }
 
     #[test]

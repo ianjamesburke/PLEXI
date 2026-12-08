@@ -419,7 +419,7 @@ fn resolve_openrouter_api_key(workspace_root: Option<&std::path::Path>) -> Resul
             process_env.as_deref(),
             store,
         ) {
-            Ok(Some(key)) => return Ok(key),
+            Ok(Some(key)) => return Ok(key.value),
             Ok(None) => {}
             Err(error) => return Err(error.to_string()),
         }
@@ -437,7 +437,54 @@ fn resolve_openrouter_api_key(workspace_root: Option<&std::path::Path>) -> Resul
     )
 }
 
-pub(super) const PROXY_KEY_MISSING: &str = "api_key_missing: set the Plexi OpenRouter secret with `plexi secret set openrouter-api-key --global`";
+/// An OpenRouter key and where the lookup read it, so a refusal can name it.
+pub(crate) struct OpenRouterKey {
+    pub(crate) value: String,
+    pub(crate) source: KeySource,
+}
+
+impl std::fmt::Debug for OpenRouterKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenRouterKey")
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Which stored value an OpenRouter key came from, by name only.
+#[derive(Debug)]
+pub(crate) enum KeySource {
+    GlobalSecret(String),
+    WorkspaceSecret(String),
+    Env(String),
+}
+
+impl KeySource {
+    /// How the person puts a different key in its place with the CLI `bin`.
+    pub(crate) fn replace_hint(&self, bin: &str) -> String {
+        match self {
+            Self::GlobalSecret(name) => {
+                format!("Replace it with `{bin} secret set {name} --global`.")
+            }
+            Self::WorkspaceSecret(name) => {
+                format!("Replace it with `{bin} secret set {name}` in this folder.")
+            }
+            Self::Env(name) => format!("Change {name} in your shell profile."),
+        }
+    }
+}
+
+impl std::fmt::Display for KeySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GlobalSecret(name) => write!(f, "the global Plexi secret {name}"),
+            Self::WorkspaceSecret(name) => write!(f, "this folder's Plexi secret {name}"),
+            Self::Env(name) => write!(f, "the environment variable {name}"),
+        }
+    }
+}
+
+const PROXY_KEY_MISSING: &str = "api_key_missing: set the Plexi OpenRouter secret with `plexi secret set openrouter-api-key --global`";
 
 /// Why the brokered provider key is not available.
 #[derive(Debug)]
@@ -466,7 +513,7 @@ fn unreadable(account: &str, error: crate::workspace::secrets::SecretError) -> A
 pub(super) fn resolve_pi_openrouter_key(
     monitor: &crate::broker::gate::PermissionMonitor,
     workspace_root: &std::path::Path,
-) -> Result<String, ApiKeyError> {
+) -> Result<OpenRouterKey, ApiKeyError> {
     let host = crate::broker::custody::host_process()
         .map_err(|_| ApiKeyError::Missing(PROXY_KEY_MISSING.to_string()))?;
     let store = crate::workspace::secrets::system_store(&host);
@@ -477,7 +524,7 @@ pub(super) fn resolve_pi_key_from_store(
     monitor: &crate::broker::gate::PermissionMonitor,
     workspace_root: &std::path::Path,
     store: &dyn crate::workspace::secrets::NonDestructiveStore,
-) -> Result<String, ApiKeyError> {
+) -> Result<OpenRouterKey, ApiKeyError> {
     let missing = || ApiKeyError::Missing(PROXY_KEY_MISSING.to_string());
     match resolve_openrouter_api_key_from_store(
         monitor,
@@ -499,10 +546,10 @@ fn resolve_openrouter_api_key_from_store(
     workspace_root: Option<&std::path::Path>,
     process_env: Option<&str>,
     store: &dyn crate::workspace::secrets::NonDestructiveStore,
-) -> Result<Option<String>, ApiKeyError> {
+) -> Result<Option<OpenRouterKey>, ApiKeyError> {
     use crate::workspace::secrets::{
         bind_workspace, keychain_user_name, resolve_with_source, FolderAccess,
-        ResolveWithSourceOutcome, WorkspaceConfig, WorkspaceSecrets,
+        ResolveWithSourceOutcome, ResolvedSecretSource, WorkspaceConfig, WorkspaceSecrets,
     };
 
     // Set when `resolve_with_source`'s user-scope fallback step already read
@@ -539,7 +586,24 @@ fn resolve_openrouter_api_key_from_store(
                             "ai_broker: resolved {api_key_env} from workspace secrets source={:?}",
                             found.source
                         );
-                        return Ok(Some(found.value.to_string()));
+                        let source = match found.source {
+                            ResolvedSecretSource::GlobalCanonical => {
+                                KeySource::GlobalSecret(api_key_env.into())
+                            }
+                            ResolvedSecretSource::WorkspaceCanonical => {
+                                KeySource::WorkspaceSecret(api_key_env.into())
+                            }
+                            ResolvedSecretSource::WorkspaceRoute => KeySource::WorkspaceSecret(
+                                router
+                                    .route_for("host", api_key_env)
+                                    .unwrap_or(api_key_env)
+                                    .into(),
+                            ),
+                        };
+                        return Ok(Some(OpenRouterKey {
+                            value: found.value.to_string(),
+                            source,
+                        }));
                     }
                     ResolveWithSourceOutcome::PromptUser => {
                         if router.route_for("host", api_key_env).is_some() || !router.fallback {
@@ -596,7 +660,10 @@ fn resolve_openrouter_api_key_from_store(
     // the keychain fallback — it avoids the keychain-access prompt entirely.
     if let Some(env_val) = process_env {
         log::info!("ai_broker: resolved {api_key_env} from process env");
-        return Ok(Some(env_val.to_string()));
+        return Ok(Some(OpenRouterKey {
+            value: env_val.to_string(),
+            source: KeySource::Env(api_key_env.into()),
+        }));
     }
 
     if api_key_env == "OPENROUTER_API_KEY" {
@@ -613,7 +680,10 @@ fn resolve_openrouter_api_key_from_store(
                     log::info!(
                         "ai_broker: resolved OpenRouter key from global Plexi secret {name}"
                     );
-                    return Ok(Some(key.to_string()));
+                    return Ok(Some(OpenRouterKey {
+                        value: key.to_string(),
+                        source: KeySource::GlobalSecret(name.into()),
+                    }));
                 }
             }
         }
@@ -1399,7 +1469,9 @@ mod tests {
         process_env: Option<&str>,
         store: &dyn crate::workspace::secrets::NonDestructiveStore,
     ) -> Result<Option<String>, String> {
-        resolve_typed(api_key_env, workspace_root, process_env, store).map_err(|e| e.to_string())
+        resolve_typed(api_key_env, workspace_root, process_env, store)
+            .map(|key| key.map(|key| key.value))
+            .map_err(|e| e.to_string())
     }
 
     #[cfg(target_os = "macos")]
@@ -1408,7 +1480,7 @@ mod tests {
         workspace_root: Option<&std::path::Path>,
         process_env: Option<&str>,
         store: &dyn crate::workspace::secrets::NonDestructiveStore,
-    ) -> Result<Option<String>, ApiKeyError> {
+    ) -> Result<Option<super::OpenRouterKey>, ApiKeyError> {
         let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
         if let Some((root, cfg)) = workspace_root.and_then(|root| {
             let cfg = crate::workspace::secrets::WorkspaceConfig::load(root).ok()??;
