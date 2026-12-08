@@ -252,6 +252,21 @@ impl Capability {
         }
     }
 
+    /// The experiment that must be on before the host serves this capability
+    /// to a plugin of this runtime. Mirrors the runtime gates in
+    /// `wasm_python` (cli.operations, mcp.client, Python ai.query) and
+    /// `apply_media_release_gate`; install and `plugin check` read it to warn.
+    pub fn experiment(self, python: bool) -> Option<crate::release::ReleaseFeature> {
+        use crate::release::ReleaseFeature;
+        match self {
+            Self::CliOperations => Some(ReleaseFeature::CliOperations),
+            Self::McpClient => Some(ReleaseFeature::McpClient),
+            Self::AiQuery if python => Some(ReleaseFeature::PluginAi),
+            cap if Self::MEDIA_IO.contains(&cap) => Some(ReleaseFeature::MediaIo),
+            _ => None,
+        }
+    }
+
     /// Returns true for capabilities that require explicit first-run user consent.
     /// These are withheld (treated as Yellow) when no stored decision exists,
     /// so the plugin must send a CapabilityRequest to trigger the consent modal.

@@ -138,10 +138,10 @@ pub fn feature_unavailable_message(feature: ReleaseFeature) -> String {
     feature_unavailable_text(feature)
 }
 
-/// The user-facing unavailable text without the block-log side effect, for
-/// static surfaces such as generated help.
+/// The user-facing unavailable text without the block-log side effect,
+/// naming the CLI of the running channel.
 pub fn feature_unavailable_text(feature: ReleaseFeature) -> String {
-    experiment_text(feature, "plexi")
+    experiment_text(feature, &crate::cli::setup::cli_name())
 }
 
 /// How to turn `feature` on with the binary `bin`. States no profile's
@@ -239,6 +239,12 @@ mod tests {
 
     #[test]
     fn unavailable_text_names_the_enable_command() {
+        let _channel = crate::config::set_test_channel("pr-3503");
+        assert_eq!(
+            feature_unavailable_text(ReleaseFeature::AgentsDashboard),
+            "command_view is an experiment: enable it with `plexi-pr-3503 experiments enable command_view`, then restart the host."
+        );
+        let _channel = crate::config::set_test_channel("stable");
         assert_eq!(
             feature_unavailable_text(ReleaseFeature::AgentsDashboard),
             "command_view is an experiment: enable it with `plexi experiments enable command_view`, then restart the host."
