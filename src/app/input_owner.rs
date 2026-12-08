@@ -512,6 +512,48 @@ pub(crate) fn pointer_admitted(ctx: &egui::Context) -> bool {
         .unwrap_or(true)
 }
 
+/// Grant egui focus to a surface as it registers, when its key is this
+/// frame's published owner (stint 2084). egui's `request_focus` takes effect
+/// immediately, so a surface registered before its widget draws reads this
+/// frame's events; waiting for the end-of-frame reconciler dropped every key
+/// typed in the frame an editor became the target. The rule is the
+/// reconciler's grant rule: a claim always wins; a default wins unless the
+/// owner already focuses one of its own surfaces (this frame's or last
+/// frame's registrations). The reconciler still runs and has the last word.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn grant_on_register(ctx: &egui::Context, key: SurfaceKey, id: Id, claim: bool) {
+    ctx.memory_mut(|memory| {
+        let owner_key = match memory
+            .data
+            .get_temp::<InputOwner>(Id::new(FRAME_INPUT_OWNER_ID))
+        {
+            Some(InputOwner::Overlay(surface)) => SurfaceKey::Overlay(surface),
+            Some(InputOwner::Pane(pane_id)) => SurfaceKey::Pane(pane_id),
+            _ => return,
+        };
+        let focused = memory.focused();
+        if owner_key != key || focused == Some(id) {
+            return;
+        }
+        if let (false, Some(current)) = (claim, focused) {
+            let this_frame = Id::new(crate::ui::focus::TEXT_SURFACE_REGISTRY_ID);
+            let owns = |slot: Id| {
+                memory
+                    .data
+                    .get_temp::<SurfaceRegistry>(slot)
+                    .is_some_and(|r| r.is_surface_of(key, current))
+            };
+            if owns(this_frame) || owns(Id::new(PREVIOUS_SURFACES_ID)) {
+                return;
+            }
+        }
+        log::info!(
+            "input_owner: granting egui focus {id:?} at registration (claim={claim}) to {key:?}"
+        );
+        memory.request_focus(id);
+    });
+}
+
 /// `Some(true)` when this frame's published owner is `pane_id`, `Some(false)`
 /// when another owner was published, `None` when nothing was published
 /// (isolated widget renders that are not a host frame).

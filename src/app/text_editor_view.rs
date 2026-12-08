@@ -140,9 +140,12 @@ pub struct TextEditorView {
     /// claiming the pane's text surface so host pane-nav keys are no longer
     /// swallowed. Cleared when the user clicks back into the editor.
     input_released: bool,
-    /// Set by `handle_key` when `Enter` or `i` re-enters the body editor from
-    /// `input_released` so the next `ui` pass claims the editor surface.
+    /// Set when the next `ui` pass must claim the editor surface: `Enter` or
+    /// `i` re-entering from `input_released`, or a closed prompt.
     reclaim_editor_focus: bool,
+    /// The key that re-entered edit mode. Its own events are removed before
+    /// the editor reads this frame's input; text typed after it is kept.
+    reentry_key: Option<egui::Key>,
     last_save_result: Option<String>,
     last_drop_result: Option<serde_json::Value>,
     /// Result of the most recent link activation (kind, target, outcome).
@@ -322,6 +325,7 @@ impl TextEditorView {
             editor_focused: false,
             input_released: false,
             reclaim_editor_focus: false,
+            reentry_key: None,
             last_save_result: None,
             last_drop_result: None,
             last_link_activation: None,
@@ -2642,6 +2646,11 @@ impl View for TextEditorView {
                 log::info!("text_editor: keyboard re-entered edit mode");
                 self.input_released = false;
                 self.reclaim_editor_focus = true;
+                self.reentry_key = Some(if enter_pressed {
+                    egui::Key::Enter
+                } else {
+                    egui::Key::I
+                });
                 return KeyDisposition::Consumed;
             }
         }
@@ -2728,17 +2737,12 @@ impl View for TextEditorView {
         }
         if self.reclaim_editor_focus {
             self.reclaim_editor_focus = false;
-            ui.input_mut(|i| {
-                i.events.retain(|e| {
-                    !matches!(
-                        e,
-                        egui::Event::Key {
-                            key: egui::Key::Enter | egui::Key::I,
-                            ..
-                        } | egui::Event::Text(_)
-                    )
-                });
-            });
+            if let Some(reentry) = self.reentry_key.take() {
+                let removed = ui.input_mut(|i| remove_reentry_key(&mut i.events, reentry));
+                log::info!(
+                    "notes_editor: discarded {removed} input events: re-entry key {reentry:?}"
+                );
+            }
             crate::ui::focus::claim_text_surface(
                 ui.ctx(),
                 crate::ui::focus::SurfaceKey::Pane(ctx.pane_id),
@@ -2762,6 +2766,19 @@ impl View for TextEditorView {
             && ui.ctx().memory(|memory| {
                 memory.has_focus(find_input_id) || memory.has_focus(replace_input_id)
             });
+        if owns_input && !self.input_released && !editor_focused && !find_focused {
+            let dropped = ui.input(|i| {
+                i.events
+                    .iter()
+                    .filter(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_)))
+                    .count()
+            });
+            if dropped > 0 {
+                log::info!(
+                    "notes_editor: dropped {dropped} text events: pane owns input but editor lacks egui focus"
+                );
+            }
+        }
 
         // App-level shortcuts, consumed out of the frame's event queue before
         // the editor widget (which reads the same queue) can see them. Gated
@@ -3365,6 +3382,27 @@ impl View for TextEditorView {
 
 /// Stable 64-bit FNV-1a content hash: deterministic across builds/releases,
 /// so asset names derived from it stay stable forever.
+/// Remove the key press that re-entered edit mode and, for `i`, the text it
+/// typed. Returns how many events were removed.
+fn remove_reentry_key(events: &mut Vec<egui::Event>, reentry: egui::Key) -> usize {
+    let before = events.len();
+    let press = events
+        .iter()
+        .position(|e| matches!(e, egui::Event::Key { key, pressed: true, .. } if *key == reentry));
+    if let Some(index) = press {
+        events.remove(index);
+    }
+    if reentry == egui::Key::I {
+        if let Some(index) = events
+            .iter()
+            .position(|e| matches!(e, egui::Event::Text(t) if t == "i"))
+        {
+            events.remove(index);
+        }
+    }
+    before - events.len()
+}
+
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for byte in bytes {
