@@ -341,6 +341,50 @@ fn assert_assistant_removal_stops_pi(delete_context: bool) {
     }
 }
 
+/// Stint 2124: an install from before the `[agents]` table opens the
+/// Assistant, sends, and reads a paste-ready `[agents.default]` and the file.
+#[test]
+fn assistant_without_a_default_entry_shows_the_paste_ready_entry() {
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::Assistant]);
+    let mut harness = crate::testing::HostHarness::new();
+    harness.add_focused_terminal();
+    harness.app.open_assistant_pane();
+    let (pane, _) = harness
+        .app
+        .find_view_pane_by_type("assistant", None)
+        .unwrap();
+    let assistant = harness.assistant_mut(pane);
+    assistant.agent_entries = |_| crate::config::AgentEntries::default();
+    assistant.model.composer = "hello".into();
+    let effects = assistant.model.submit();
+    assistant.execute_effects(effects);
+
+    let expected = format!(
+        "no [agents.default] entry in {}; none are configured. Add this to it:\n{}",
+        crate::config::config_path().display(),
+        crate::config::default_agent_snippet()
+    );
+    assert!(
+        assistant
+            .model
+            .turns
+            .iter()
+            .any(|turn| turn.text.contains(&expected)),
+        "{:?}",
+        assistant
+            .model
+            .turns
+            .iter()
+            .map(|turn| &turn.text)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        assistant.pi.as_ref().unwrap().process.is_none(),
+        "no Pi starts without an entry"
+    );
+}
+
 /// Stint 2124: the Assistant starts Pi on its `default` entry's flags, and
 /// `/model <entry>` switches the running Pi over RPC with no virtual model.
 #[test]

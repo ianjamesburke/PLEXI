@@ -1448,6 +1448,15 @@ mod tests {
             missing.starts_with("agent_entry_invalid: no [agents.default] entry"),
             "{missing}"
         );
+        // The plugin's error carries the paste-ready entry and the file.
+        assert!(
+            missing.ends_with(&format!(
+                "{}; none are configured. Add this to it:\n{}",
+                crate::config::config_path().display(),
+                crate::config::default_agent_snippet()
+            )),
+            "{missing}"
+        );
     }
 
     #[test]

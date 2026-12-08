@@ -220,8 +220,29 @@ const KNOWN_NOTIFICATIONS: &[&str] = &["enabled", "focus_mode", "sound"];
 const KNOWN_AI: &[&str] = &["per_app_daily_usd", "global_daily_usd", "client"];
 /// `[agents]` keys removed by the named-entry cut. Never read; only named in errors.
 const RETIRED_AGENT_KEYS: &[&str] = &["low", "medium", "high"];
-const RETIRED_MODELS_ERROR: &str =
-    "was removed; use named [agents.<name>] entries (harness = \"pi\", provider, model, thinking)";
+
+/// The `[agents.default]` table the shipped template writes, paste-ready.
+pub fn default_agent_snippet() -> String {
+    let template: toml::Table = CONFIG_TEMPLATE
+        .parse()
+        .expect("scripts/default-config.toml parses");
+    let entry = template
+        .get("agents")
+        .and_then(|agents| agents.get(DEFAULT_AGENT_ENTRY))
+        .expect("scripts/default-config.toml ships [agents.default]");
+    format!(
+        "[agents.{DEFAULT_AGENT_ENTRY}]\n{}",
+        toml::to_string(entry).expect("serialize [agents.default]")
+    )
+}
+
+/// Why a removed key no longer works, with the entry that replaces it.
+fn retired_key_error(path: &str) -> String {
+    format!(
+        "was removed; use named [agents.<name>] entries. Add this to {path}:\n{}",
+        default_agent_snippet()
+    )
+}
 const KNOWN_MARKETPLACE: &[&str] = &[
     "registry_url",
     "cdn_url",
@@ -629,7 +650,7 @@ fn key_diagnostics(table: &toml::Table, path: &Path, path_str: &str) -> Vec<Conf
         diags.push(ConfigDiagnostic::InvalidValue {
             path: path_str.clone(),
             key: "models".into(),
-            error: RETIRED_MODELS_ERROR.into(),
+            error: retired_key_error(&path_str),
         });
     }
     if let Some(toml::Value::Table(t)) = table.get("keybindings") {
@@ -644,7 +665,7 @@ fn key_diagnostics(table: &toml::Table, path: &Path, path_str: &str) -> Vec<Conf
                 diags.push(ConfigDiagnostic::InvalidValue {
                     path: path_str.clone(),
                     key: format!("agents.{key}"),
-                    error: "was removed; use a named [agents.<name>] entry".into(),
+                    error: retired_key_error(&path_str),
                 });
             } else {
                 diags.push(ConfigDiagnostic::UnknownKey {
@@ -1110,10 +1131,19 @@ impl AgentEntries {
             } else {
                 format!("configured entries: {}", names.join(", "))
             };
-            format!(
-                "no [agents.{name}] entry in ~/{}/config.toml; {configured}",
-                workspace_channel_dir()
-            )
+            let path = config_path();
+            if name == DEFAULT_AGENT_ENTRY {
+                format!(
+                    "no [agents.{name}] entry in {}; {configured}. Add this to it:\n{}",
+                    path.display(),
+                    default_agent_snippet()
+                )
+            } else {
+                format!(
+                    "no [agents.{name}] entry in {}; {configured}",
+                    path.display()
+                )
+            }
         })?;
         entry
             .validate()
@@ -3586,14 +3616,39 @@ mod tests {
     fn unknown_or_missing_agent_entry_errors_name_the_key_file_and_entries() {
         let entries = AgentEntries::from_toml(PI_DEFAULT);
         let err = entries.resolve(Some("c-large")).unwrap_err();
-        assert!(err.contains("no [agents.c-large] entry in ~/"), "{err}");
+        let path = config_path().display().to_string();
+        assert!(
+            err.contains(&format!("no [agents.c-large] entry in {path}")),
+            "{err}"
+        );
+        assert!(
+            !err.contains("Add this"),
+            "only a missing default gets the snippet: {err}"
+        );
         assert!(
             err.contains("config.toml; configured entries: default"),
             "{err}"
         );
+        // An install from before the [agents] table: the error is paste-ready.
         let err = AgentEntries::default().resolve(None).unwrap_err();
-        assert!(err.contains("no [agents.default] entry"), "{err}");
-        assert!(err.contains("none are configured"), "{err}");
+        assert!(
+            err.contains(&format!(
+                "no [agents.default] entry in {path}; none are configured. Add this to it:\n"
+            )),
+            "{err}"
+        );
+        let snippet = err.split_once("Add this to it:\n").unwrap().1;
+        assert_eq!(snippet, default_agent_snippet());
+        let pasted = AgentEntries::from_toml(snippet);
+        assert!(
+            matches!(pasted.resolve(None), Ok(AgentEntry::Pi(_))),
+            "{snippet}"
+        );
+        assert_eq!(
+            pasted.pi(None).unwrap(),
+            AgentEntries::from_toml(CONFIG_TEMPLATE).pi(None).unwrap(),
+            "the snippet is the shipped default"
+        );
     }
 
     #[test]
@@ -3634,6 +3689,14 @@ mod tests {
             );
             assert!(
                 rendered.contains(&format!("{}: {key} was removed; use", path.display())),
+                "{text}: {rendered}"
+            );
+            assert!(
+                rendered.contains(&format!(
+                    "Add this to {}:\n{}",
+                    path.display(),
+                    default_agent_snippet()
+                )),
                 "{text}: {rendered}"
             );
             assert!(rendered.contains("[agents.<name>]"), "{text}: {rendered}");
