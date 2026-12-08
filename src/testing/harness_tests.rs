@@ -12226,6 +12226,8 @@ fn find_bar_keeps_text_typed_in_the_frame_it_opens() {
         vec![command_key(egui::Key::F), egui::Event::Text("abc".into())],
     );
     h.run_frames(1);
+    h.render_png(crate::ui_tests::evidence_png!())
+        .expect("render the find bar");
     assert_eq!(h.text_editor_mut(note).test_find_query().as_deref(), Some("abc"));
     assert!(!editor_text(&mut h, note).contains("abc"), "the body receives nothing");
 }
@@ -12261,6 +12263,8 @@ fn quick_note_keeps_text_typed_in_the_frame_it_reopens() {
         vec![command_key(egui::Key::Num0), egui::Event::Text("abc".into())],
     );
     h.run_frames(1);
+    h.render_png(crate::ui_tests::evidence_png!())
+        .expect("render QuickNote");
     assert_eq!(h.app.quick_note_text, "abc");
 }
 
