@@ -186,7 +186,7 @@ pub fn resolve_with_source(
     store: &dyn NonDestructiveStore,
 ) -> Result<ResolveWithSourceOutcome, SecretError> {
     resolve_using(workspace, plugin_id, canonical_name, router, |account| {
-        store.try_get(account)
+        store.get(account)
     })
 }
 
@@ -419,7 +419,10 @@ mod tests {
         let report = reconcile(&scanned, &[], &store);
         assert_eq!(report.renamed.len(), 1, "{report:?}");
         assert!(
-            store.get("plexi:ws-1:openrouter-api-key").is_none(),
+            store
+                .get("plexi:ws-1:openrouter-api-key")
+                .unwrap()
+                .is_none(),
             "precondition: the legacy account was renamed"
         );
 

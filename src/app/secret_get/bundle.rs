@@ -421,15 +421,15 @@ mod tests {
     }
 
     impl NonDestructiveStore for RecordingStore {
-        fn get(&self, account: &str) -> Option<Zeroizing<String>> {
+        fn get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
             self.reads.lock().unwrap().push(account.into());
-            account
+            Ok(account
                 .starts_with("plexi:user:")
-                .then(|| Zeroizing::new("global-canary".into()))
+                .then(|| Zeroizing::new("global-canary".into())))
         }
 
         fn get_interactive(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
-            let value = self.get(account);
+            let value = self.get(account)?;
             if account == "plexi:ws:LOCKED" {
                 return Err(SecretError::Backend("authentication denied".into()));
             }

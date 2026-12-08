@@ -5,7 +5,7 @@
 # (stable) instead of a per-build cdhash (ad-hoc). macOS keys keychain "Always
 # Allow" ACLs off the designated requirement, so an ad-hoc bundle re-prompts for
 # keychain access after every rebuild — that is why the AI broker's
-# OPENROUTER_API_KEY read (service "plexi") re-asks each install. A stable
+# OPENROUTER_API_KEY read (service "plexi-<channel>") re-asks each install. A stable
 # identity fixes the requirement and stops the re-prompt.
 #
 # Idempotent: exits 0 if a valid "Plexi Dev" codesigning identity already exists.

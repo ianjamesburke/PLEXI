@@ -56,6 +56,7 @@ mod index;
 pub(crate) use mac_keychain::open_test_keychain;
 #[cfg(all(target_os = "macos", not(test)))]
 pub(crate) use store::keychain_call_lock;
+pub(crate) use store::client_gone;
 pub use store::{DeleteOutcome, NonDestructiveStore, SecretStore};
 #[cfg(all(target_os = "macos", not(test)))]
 pub(crate) use store::keychain_path_override;
@@ -91,8 +92,20 @@ pub use file::{init_workspace, renew_workspace_id, write_default_route, write_te
 
 // ── Keychain naming ──────────────────────────────────────────────────────────
 
-/// Keychain generic-password service every Plexi secret is stored under.
-pub const KEYCHAIN_SERVICE: &str = "plexi";
+/// Keychain generic-password service this channel's secrets live under:
+/// `plexi` for stable, `plexi-<channel>` otherwise, the profile directory's
+/// rule. macOS gives an item's value only to the channel whose signature
+/// created it, so channels never share items. The channel is the running
+/// binary's own, never one inherited from a pane's environment.
+pub fn keychain_service() -> String {
+    keychain_service_for(crate::config::build_channel().as_deref())
+}
+
+fn keychain_service_for(channel: Option<&str>) -> String {
+    plexi_distribution::host_presence::profile_dir_name(channel.unwrap_or("stable"))
+        .trim_start_matches('.')
+        .to_string()
+}
 
 fn workspace_account(workspace_id: &str, friendly: &str) -> String {
     format!("plexi:{workspace_id}:{friendly}")
@@ -197,5 +210,16 @@ mod tests {
             keychain_user_name("github_token"),
             "plexi:user:github_token"
         );
+    }
+
+    #[test]
+    fn each_channel_has_its_own_keychain_service() {
+        assert_eq!(keychain_service_for(None), "plexi");
+        assert_eq!(keychain_service_for(Some("stable")), "plexi");
+        assert_eq!(keychain_service_for(Some("alpha")), "plexi-alpha");
+        assert_eq!(keychain_service_for(Some("beta")), "plexi-beta");
+        assert_eq!(keychain_service_for(Some("pr-3545")), "plexi-pr-3545");
+        let _channel = crate::config::set_test_channel("pr-77");
+        assert_eq!(keychain_service(), "plexi-pr-77");
     }
 }

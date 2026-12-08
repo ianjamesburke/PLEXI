@@ -565,7 +565,7 @@ mod tests {
             bind_workspace(&monitor, &store, &new, &copy, 0),
             Ok(FolderAccess::Empty { new_id: true })
         ));
-        assert!(store.get(&format!("plexi:{old}:NAME")).is_some());
+        assert!(store.get(&format!("plexi:{old}:NAME")).unwrap().is_some());
 
         // Another folder's file reached through a link is not changed.
         let linked = parent.path().join("linked");

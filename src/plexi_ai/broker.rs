@@ -673,7 +673,7 @@ fn resolve_openrouter_api_key_from_store(
             }
             let account = keychain_user_name(name);
             let stored = store
-                .try_get(&account)
+                .get(&account)
                 .map_err(|error| unreadable(&account, error))?;
             if let Some(key) = stored {
                 if !key.is_empty() {
@@ -1850,17 +1850,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     impl<'a> crate::workspace::secrets::NonDestructiveStore for CountingStore<'a> {
-        fn get(&self, account: &str) -> Option<zeroize::Zeroizing<String>> {
-            *self
-                .calls
-                .lock()
-                .unwrap()
-                .entry(account.to_string())
-                .or_insert(0) += 1;
-            self.inner.get(account)
-        }
-
-        fn try_get(
+        fn get(
             &self,
             account: &str,
         ) -> Result<Option<zeroize::Zeroizing<String>>, crate::workspace::secrets::SecretError>
@@ -1871,7 +1861,7 @@ mod tests {
                 .unwrap()
                 .entry(account.to_string())
                 .or_insert(0) += 1;
-            self.inner.try_get(account)
+            self.inner.get(account)
         }
 
         fn add_new(

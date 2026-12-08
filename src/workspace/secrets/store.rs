@@ -10,8 +10,6 @@
 use crate::config::test_hooks::KEYCHAIN_PATH;
 use zeroize::Zeroizing;
 
-#[cfg(all(target_os = "macos", not(test)))]
-use super::KEYCHAIN_SERVICE;
 #[cfg(test)]
 use std::collections::HashMap;
 
@@ -21,20 +19,14 @@ use std::collections::HashMap;
 /// destructive op in a migration is a compile error, not a review catch.
 /// `account` is the full namespaced key (e.g. `plexi:abc-123:openai_prod`).
 pub trait NonDestructiveStore: Send + Sync {
-    /// Background read that folds a backend error into `None`. Use
-    /// [`Self::try_get`] wherever "unreadable" and "not set" need different
-    /// handling.
-    fn get(&self, account: &str) -> Option<Zeroizing<String>>;
-    /// Background read (no authentication UI) that keeps backend errors, so a
-    /// refused item never reads as a missing one.
-    // shortcut: a backend without its own `try_get` still folds read errors into `None`; give each backend one before it ships.
-    fn try_get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
-        Ok(self.get(account))
-    }
+    /// Background read (no authentication UI). `Ok(None)` means no item; a
+    /// backend failure, such as a refused keychain item, is an error so it
+    /// never reads as a missing secret. Each caller decides what it means.
+    fn get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError>;
     /// Explicit or permission-admitted read. Unlike background `get`, errors
     /// must reach the caller and must never trigger fallback to another scope.
     fn get_interactive(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
-        Ok(self.get(account))
+        self.get(account)
     }
     /// Check the requesting client's liveness immediately before the read.
     fn get_interactive_while(
@@ -195,7 +187,7 @@ fn item_refused_message(account: &str, keychain: &str, status: i32) -> String {
     match status {
         -25308 => format!("{refused}: the keychain is locked and Plexi does not show an unlock dialog for a background read. Unlock the keychain, then retry"),
         -128 => format!("{refused}: access was cancelled at the keychain dialog. Retry and allow access"),
-        _ => format!("{refused}. The item's access list trusts only the Plexi channel or build that created it, and `secret set` from another channel does not change that list. Add this Plexi app to the item's Access Control in Keychain Access"),
+        _ => format!("{refused}. The item's access list trusts only the build that created it, and a build of this channel signed differently is not that build. Add this Plexi app to the item's Access Control in Keychain Access"),
     }
 }
 
@@ -354,11 +346,7 @@ impl NonDestructiveStore for MacKeychain {
         })
     }
 
-    fn get(&self, account: &str) -> Option<Zeroizing<String>> {
-        self.try_get(account).unwrap_or(None)
-    }
-
-    fn try_get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
+    fn get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
         let _lock = keychain_call_lock();
         super::mac_keychain::read(&super::mac_keychain::SecurityFramework, account, false)
             .inspect_err(|error| {
@@ -405,8 +393,9 @@ impl NonDestructiveStore for MacKeychain {
         let _lock = keychain_call_lock();
         let accounts = super::mac_keychain::scan(&super::mac_keychain::SecurityFramework)?;
         log::info!(
-            "workspace_secrets::scan: found {} keychain item(s) under service '{KEYCHAIN_SERVICE}'",
-            accounts.len()
+            "workspace_secrets::scan: found {} keychain item(s) under service '{}'",
+            accounts.len(),
+            super::keychain_service()
         );
         Ok(accounts)
     }
@@ -595,28 +584,9 @@ impl Default for InMemoryKeychain {
 
 #[cfg(test)]
 impl NonDestructiveStore for InMemoryKeychain {
-    fn get(&self, account: &str) -> Option<Zeroizing<String>> {
+    fn get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
         note_test_store_call();
         TEST_VALUE_READS.with(|count| count.set(count.get() + 1));
-        if [&self.unreadable, &self.refused].contains(&&Some(account.to_string())) {
-            return None;
-        }
-        if let Ok(mut hook) = self.stale_read.lock() {
-            if hook.as_ref().is_some_and(|(a, _)| a == account) {
-                let (_, stale) = hook.take().expect("checked above");
-                return Some(Zeroizing::new(stale));
-            }
-        }
-        self.store
-            .lock()
-            .ok()?
-            .get(account)
-            .cloned()
-            .map(Zeroizing::new)
-    }
-
-    fn try_get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
-        let value = self.get(account);
         if self.refused.as_deref() == Some(account) {
             return Err(SecretError::ItemRefused {
                 account: account.to_string(),
@@ -624,7 +594,20 @@ impl NonDestructiveStore for InMemoryKeychain {
                 status: -25293,
             });
         }
-        Ok(value)
+        if self.unreadable.as_deref() == Some(account) {
+            return Ok(None);
+        }
+        if let Ok(mut hook) = self.stale_read.lock() {
+            if hook.as_ref().is_some_and(|(a, _)| a == account) {
+                let (_, stale) = hook.take().expect("checked above");
+                return Ok(Some(Zeroizing::new(stale)));
+            }
+        }
+        let store = self
+            .store
+            .lock()
+            .map_err(|e| SecretError::Backend(format!("mutex poisoned: {e}")))?;
+        Ok(store.get(account).cloned().map(Zeroizing::new))
     }
 
     fn add_new(&self, account: &str, value: &str) -> Result<(), SecretError> {
@@ -752,7 +735,7 @@ impl DeleteOnlyStore {
 
 #[cfg(test)]
 impl NonDestructiveStore for DeleteOnlyStore {
-    fn get(&self, account: &str) -> Option<Zeroizing<String>> {
+    fn get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
         panic!("removal must not read {account}")
     }
     fn get_interactive(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
@@ -893,7 +876,7 @@ mod tests {
             "expected AlreadyExists, got {err:?}"
         );
         assert_eq!(
-            store.get("plexi:user:AGE").map(|v| v.to_string()),
+            store.get("plexi:user:AGE").unwrap().map(|v| v.to_string()),
             Some("first".to_string()),
             "a refused add must not change the stored value"
         );
@@ -910,14 +893,14 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(
-            store.get("plexi:user:X").map(|v| v.to_string()),
+            store.get("plexi:user:X").unwrap().map(|v| v.to_string()),
             Some("current".to_string()),
             "a refused guarded delete must leave the value untouched"
         );
 
         store.delete_if_value("plexi:user:X", "current").unwrap();
         assert!(
-            store.get("plexi:user:X").is_none(),
+            store.get("plexi:user:X").unwrap().is_none(),
             "matching value deletes"
         );
         // Already gone — success, nothing to lose.
@@ -1083,7 +1066,7 @@ impl CredentialManager {
 
 #[cfg(all(windows, not(test)))]
 impl NonDestructiveStore for CredentialManager {
-    fn get(&self, account: &str) -> Option<Zeroizing<String>> {
+    fn get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
         use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
         use windows_sys::Win32::Security::Credentials::{
             CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC,
@@ -1096,12 +1079,15 @@ impl NonDestructiveStore for CredentialManager {
         let ok = unsafe { CredReadW(wide.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) };
         if ok == 0 {
             let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(ERROR_NOT_FOUND as i32) {
-                log::warn!(
-                    "workspace_secrets::CredentialManager::get: CredReadW('{target}') failed: {error}"
-                );
+            if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+                return Ok(None);
             }
-            return None;
+            log::warn!(
+                "workspace_secrets::CredentialManager::get: CredReadW('{target}') failed: {error}"
+            );
+            return Err(SecretError::Backend(format!(
+                "CredReadW('{target}') failed: {error}"
+            )));
         }
         // SAFETY: CredReadW returned TRUE, so `credential` points at one
         // OS-allocated CREDENTIALW that stays valid until the CredFree below.
@@ -1118,7 +1104,7 @@ impl NonDestructiveStore for CredentialManager {
         };
         // SAFETY: frees the block CredReadW allocated; `value` owns its bytes.
         unsafe { CredFree(credential as *const core::ffi::c_void) };
-        Some(Zeroizing::new(value))
+        Ok(Some(Zeroizing::new(value)))
     }
 
     fn add_new(&self, account: &str, value: &str) -> Result<(), SecretError> {
@@ -1128,7 +1114,7 @@ impl NonDestructiveStore for CredentialManager {
         // check cannot be pushed into the backend. A concurrent writer landing
         // between this read and the write below still wins. The window is
         // irreducible here; do not document it as closed.
-        if self.get(account).is_some() {
+        if self.get(account)?.is_some() {
             return Err(SecretError::AlreadyExists(account.to_string()));
         }
         Self::write(account, value)
@@ -1137,7 +1123,7 @@ impl NonDestructiveStore for CredentialManager {
     fn delete_if_value(&self, account: &str, expected: &str) -> Result<(), SecretError> {
         // Read-compare-delete, with the same irreducible gap as `add_new` and
         // as the macOS path above.
-        match self.get(account) {
+        match self.get(account)? {
             None => Ok(()), // already gone — nothing to lose
             Some(current) if current.as_str() == expected => Self::remove(account).map(|_| ()),
             Some(_) => Err(SecretError::ValueChanged(account.to_string())),

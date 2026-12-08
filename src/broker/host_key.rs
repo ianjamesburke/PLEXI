@@ -146,7 +146,7 @@ pub(crate) fn keychain_status_is_unreadable(code: i32) -> bool {
 }
 
 /// Service name on macOS and the Credential Manager prefix on Windows.
-/// Distinct from the user-secret service `plexi`.
+/// Distinct from every channel's user-secret service (`keychain_service`).
 #[cfg(all(any(target_os = "macos", windows), not(test)))]
 const HOST_SERVICE: &str = "plexi-host-seal";
 
@@ -2272,9 +2272,11 @@ mod tests {
         );
         assert!(system_store(crate::broker::custody::TEST_HOST)
             .get("plexi:host:permission-mac")
+            .unwrap()
             .is_none());
         assert!(system_store(crate::broker::custody::TEST_HOST)
             .get("permission-mac")
+            .unwrap()
             .is_none());
         assert!(!dir.path().join("secrets.json").exists());
         let label = keychain_item_label("plexi:host:permission-mac:abcd");
@@ -2299,6 +2301,7 @@ mod tests {
         assert!(get(TEST_HOST, account).unwrap().is_none());
         assert!(system_store(crate::broker::custody::TEST_HOST)
             .get(account)
+            .unwrap()
             .is_none());
     }
 

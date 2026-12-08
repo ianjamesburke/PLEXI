@@ -528,18 +528,11 @@ impl LiveStore<'_> {
 }
 
 impl NonDestructiveStore for LiveStore<'_> {
-    fn get(&self, account: &str) -> Option<Zeroizing<String>> {
+    fn get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
         if !self.check_client() {
-            return None;
+            return Err(crate::workspace::secrets::client_gone());
         }
         self.inner.get(account)
-    }
-
-    fn try_get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
-        if !self.check_client() {
-            return Ok(None);
-        }
-        self.inner.try_get(account)
     }
 
     fn get_interactive(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
@@ -1815,7 +1808,12 @@ mod list_tests {
         let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
         let name = "PANE_CONCURRENT_1280";
         let account = secrets::keychain_user_name(name);
-        let stored = || secrets::system_store(crate::broker::custody::TEST_HOST).get(&account).unwrap();
+        let stored = || {
+            secrets::system_store(crate::broker::custody::TEST_HOST)
+                .get(&account)
+                .unwrap()
+                .unwrap()
+        };
         let (a, first) = pane_set(&mut h, &peer, name, "first-pane-canary");
         let (b, second) = pane_set(&mut h, &peer, name, "second-pane-canary");
         assert_ne!(first, second);
@@ -1890,6 +1888,7 @@ mod list_tests {
             secrets::system_store(crate::broker::custody::TEST_HOST)
                 .get(&secrets::keychain_user_name(name))
                 .unwrap()
+                .unwrap()
                 .as_str(),
             "surviving-canary"
         );
@@ -1911,11 +1910,18 @@ mod list_tests {
             .unwrap();
         let (b, second) = pane_set(&mut h, &peer, name, "later-canary");
         assert_ne!(first, second);
-        assert!(secrets::system_store(crate::broker::custody::TEST_HOST).get(&account).is_none());
+        assert!(secrets::system_store(crate::broker::custody::TEST_HOST)
+            .get(&account)
+            .unwrap()
+            .is_none());
         resume.send(()).unwrap();
         assert_eq!(read_client(a, name)["status"], "ok");
         assert_eq!(
-            secrets::system_store(crate::broker::custody::TEST_HOST).get(&account).unwrap().as_str(),
+            secrets::system_store(crate::broker::custody::TEST_HOST)
+                .get(&account)
+                .unwrap()
+                .unwrap()
+                .as_str(),
             "original-canary"
         );
         monitor
@@ -1923,7 +1929,11 @@ mod list_tests {
             .unwrap();
         assert_eq!(read_client(b, name)["status"], "ok");
         assert_eq!(
-            secrets::system_store(crate::broker::custody::TEST_HOST).get(&account).unwrap().as_str(),
+            secrets::system_store(crate::broker::custody::TEST_HOST)
+                .get(&account)
+                .unwrap()
+                .unwrap()
+                .as_str(),
             "later-canary"
         );
         assert_eq!(super::worker_test::join().0, 1);
@@ -2264,7 +2274,7 @@ mod release_tests {
     }
 
     impl NonDestructiveStore for ActsDuringRead {
-        fn get(&self, account: &str) -> Option<Zeroizing<String>> {
+        fn get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
             self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             match self.during {
                 DuringRead::Nothing => {}
@@ -2673,9 +2683,9 @@ mod cli_tests {
         let mut f = Fixture::new(None);
         let account = secrets::keychain_user_name(&f.name);
         let store = secrets::system_store(crate::broker::custody::TEST_HOST);
-        assert!(store.get(&account).is_none());
+        assert!(store.get(&account).unwrap().is_none());
         let (set, ask) = f.set("set", "outside-lifecycle-canary");
-        assert!(store.get(&account).is_none());
+        assert!(store.get(&account).unwrap().is_none());
         f.decide(&ask, ApprovalChoice::Once);
         finish(set, 0);
         assert_eq!(join().0, 1);
@@ -2687,11 +2697,11 @@ mod cli_tests {
         assert_eq!(join().0, 1);
         let delete = f.command("delete").spawn().unwrap();
         let ask = f.accept(None);
-        assert!(store.get(&account).is_some());
+        assert!(store.get(&account).unwrap().is_some());
         f.decide(&ask, ApprovalChoice::Once);
         finish(delete, 0);
         assert_eq!(join().0, 1);
-        assert!(store.get(&account).is_none());
+        assert!(store.get(&account).unwrap().is_none());
         assert!(f.monitor.host_records().open().is_empty());
     }
 
@@ -2777,6 +2787,7 @@ mod cli_tests {
         fn stored(&self) -> zeroize::Zeroizing<String> {
             secrets::system_store(crate::broker::custody::TEST_HOST)
                 .get(&secrets::keychain_user_name(&self.name))
+                .unwrap()
                 .unwrap()
         }
 
