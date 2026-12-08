@@ -9,7 +9,6 @@ import {
 import { PlexiCliClient, type ExecRunner } from "../src/cli-client.ts";
 import { PlexiEventSubscriber } from "../src/events.ts";
 import {
-  markPiPlexiPackageActive,
   registerPiLifecycle,
   sendPiHook,
   type PiHookPayload,
@@ -65,7 +64,6 @@ export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
     const env = options.env ?? process.env;
     registerOpenRouterProxy(pi, env);
     const modelModes = registerModelModes(pi);
-    markPiPlexiPackageActive();
 
     let attachConfig: AttachConfig = detectAttachment(env, {
       checkSocketExists: options.checkSocketExists,

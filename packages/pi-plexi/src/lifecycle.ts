@@ -1,13 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 
-// Older hook installs check this marker when they receive an event.
-const PACKAGE_ACTIVE = "__PLEXI_PI_PACKAGE_ACTIVE__";
-
-export function markPiPlexiPackageActive(): void {
-  (globalThis as Record<string, unknown>)[PACKAGE_ACTIVE] = true;
-}
-
 function contextSessionId(ctx: any): string {
   try {
     const id = ctx?.sessionManager?.getSessionId?.();
