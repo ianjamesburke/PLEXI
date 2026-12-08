@@ -1088,7 +1088,7 @@ impl AssistantRenderer {
             return None;
         }
         if model.picker_active() {
-            let matches = commands::filter_commands(&model.picker_query());
+            let matches = commands::filter_commands(&model.picker_query(), model.pi_mode);
             if !matches.is_empty() {
                 if model.picker_selected >= matches.len() {
                     model.picker_selected = matches.len() - 1;
@@ -1165,7 +1165,7 @@ impl AssistantRenderer {
         composer_rect: egui::Rect,
         max_h: f32,
     ) {
-        let matches = commands::filter_commands(&model.picker_query());
+        let matches = commands::filter_commands(&model.picker_query(), model.pi_mode);
         if matches.is_empty() {
             return;
         }

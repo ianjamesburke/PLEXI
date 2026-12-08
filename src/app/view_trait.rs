@@ -32,8 +32,20 @@ pub struct ViewEmitter {
     pub(crate) incarnation: crate::host::pane::ViewIncarnation,
 }
 
+/// The kernel identity and authority of a builtin view's live agent process.
+pub struct ChildCallBinding<'a> {
+    pub(crate) pid: u32,
+    pub(crate) start: crate::platform::process::ProcStart,
+    pub(crate) authority: &'a std::sync::Arc<crate::broker::pane_authority::LivePaneAuthority>,
+}
+
 /// Commands a plugin can issue back to the system.
 pub enum ViewCommand {
+    AssistantTurnResult {
+        pane_id: Option<u64>,
+        turn_id: String,
+        body: serde_json::Value,
+    },
     Fleet(crate::app::agents_view::FleetAction),
     /// A right-click on an item asks for the host actions menu at `at`
     /// (stint 1940). The host stamps the pane when it drains the command.
@@ -290,6 +302,7 @@ impl ViewCommand {
             Self::ExposeTools { .. } => "ExposeTools",
             Self::ToolResult { .. } => "ToolResult",
             Self::PluginEventRequest { .. } => "PluginEventRequest",
+            Self::AssistantTurnResult { .. } => "AssistantTurnResult",
             Self::AssistantHostTool { .. } => "AssistantHostTool",
             Self::SpawnView { .. } => "SpawnView",
             Self::SpawnPane { .. } => "SpawnPane",
@@ -395,6 +408,13 @@ pub trait View: Send {
 
     /// Bind host-owned runtime identity before any external work is serviced.
     fn bind_host_identity(&mut self, _pane_id: u64, _context_id: u64) {}
+
+    fn child_call_binding(&self) -> Option<ChildCallBinding<'_>> {
+        None
+    }
+
+    /// Revoke the bound child's authority and stop it at logical pane removal.
+    fn stop_bound_child(&mut self) {}
 
     /// Pump asynchronous work while the plugin's context is off-screen.
     fn background_tick(&mut self) {}

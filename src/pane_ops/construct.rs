@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::app::PlexiApp;
-use crate::broker::gate::PermissionMonitor;
+use crate::broker::gate::{PermissionMonitor, ASSISTANT_AI_LEDGER_ID};
 use crate::broker::pane_authority::LivePaneAuthority;
 use crate::host::pane::{TerminalPane, TerminalSpawnError};
 use crate::host::shell;
@@ -107,6 +107,8 @@ impl PaneCredentials {
     ) -> Self {
         let binding = authority.clone();
         let pane_id = binding.pane_id();
+        env.remove("PLEXI_CALL_CREDENTIAL");
+        crate::plexi_ai::pi_proxy::configure_pane_env(env, false);
         if binding.grant().posture().is_err() {
             log::info!("pane_env: pane {pane_id} is sealed; no credential issued");
             let credentials = Self {
@@ -156,6 +158,20 @@ impl PaneCredentials {
         #[cfg(test)]
         probes::published(&credentials, env);
         credentials
+    }
+
+    pub(crate) fn issue_assistant_call(
+        authority: Arc<LivePaneAuthority>,
+        monitor: Arc<PermissionMonitor>,
+        env: &mut HashMap<String, String>,
+    ) -> Self {
+        let token = monitor.issue_pane_credential_for(&authority, ASSISTANT_AI_LEDGER_ID);
+        env.insert("PLEXI_CALL_CREDENTIAL".into(), token.clone());
+        Self {
+            call: Some((monitor, token)),
+            mcp: None,
+            authority,
+        }
     }
 
     pub(crate) fn authority(&self) -> &Arc<LivePaneAuthority> {
@@ -310,6 +326,12 @@ impl PlexiApp {
             "construct_terminal: pane_id={pane_id} open_in_plexi={open_in_plexi} open_shim={open_shim}"
         );
         env.extend(worker_env);
+        if env
+            .get("PLEXI_AGENT_HARNESS")
+            .is_some_and(|harness| harness == "pi")
+        {
+            crate::plexi_ai::pi_proxy::scrub_provider_env(&mut env);
+        }
         let shell_path = shell::detect_shell();
         let args = shell::default_shell_args(&shell_path, agent_pane);
         let mut settings = egui_term::BackendSettings {

@@ -972,6 +972,7 @@ pub struct SessionCredential {
     pub token: String,
     pub actor_id: String,
     binding: CredentialBinding,
+    ai_ledger_id: Option<&'static str>,
 }
 
 /// What a call credential authenticates as. A pane credential holds only its
@@ -1000,6 +1001,13 @@ pub enum IdentityError {
     Missing,
     Mismatch,
     StaleCredential,
+}
+
+pub(crate) const ASSISTANT_AI_LEDGER_ID: &str = "assistant";
+
+pub(crate) enum PiProxyAuthError {
+    Unauthorized,
+    Forbidden { pane_id: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -6788,10 +6796,15 @@ impl PermissionMonitor {
 
     #[cfg(test)]
     pub fn issue_credential(&self, pane_id: Option<u64>, actor_id: &str) -> String {
-        self.insert_credential(actor_id, CredentialBinding::Fixed { pane_id })
+        self.insert_credential(actor_id, CredentialBinding::Fixed { pane_id }, None)
     }
 
-    fn insert_credential(&self, actor_id: &str, binding: CredentialBinding) -> String {
+    fn insert_credential(
+        &self,
+        actor_id: &str,
+        binding: CredentialBinding,
+        ai_ledger_id: Option<&'static str>,
+    ) -> String {
         let token = format!("cred_{}", uuid::Uuid::new_v4());
         let pane_id = binding.pane_id();
         self.credentials
@@ -6803,6 +6816,7 @@ impl PermissionMonitor {
                     token: token.clone(),
                     actor_id: actor_id.to_string(),
                     binding,
+                    ai_ledger_id,
                 },
             );
         log::info!(
@@ -6818,10 +6832,46 @@ impl PermissionMonitor {
         &self,
         binding: &std::sync::Arc<super::pane_authority::LivePaneAuthority>,
     ) -> String {
+        self.issue_pane_credential_for(binding, "pi")
+    }
+
+    /// The host stamps the AI identity at issue. Only the native Assistant's
+    /// RPC launcher may issue a credential with the `assistant` identity.
+    pub(crate) fn issue_pane_credential_for(
+        &self,
+        binding: &std::sync::Arc<super::pane_authority::LivePaneAuthority>,
+        ai_ledger_id: &'static str,
+    ) -> String {
         self.insert_credential(
             binding.principal().actor_id(),
             CredentialBinding::Pane(binding.clone()),
+            Some(ai_ledger_id),
         )
+    }
+
+    /// Resolve the host-issued Assistant identity for a live incarnation.
+    pub(crate) fn authenticate_pi_proxy(
+        &self,
+        token: &str,
+    ) -> Result<std::sync::Arc<super::pane_authority::LivePaneAuthority>, PiProxyAuthError> {
+        use super::pane_authority::Lifecycle;
+
+        // shortcut: Assistant-pane-only, no grant; upgrade to a scoped ai grant through the evaluator with peer-authenticated transport (stint 2113)
+        // shortcut: bearer over loopback TCP is not peer-authenticated, so a same-user process holding the token can spend within caps; upgrade to a peer-authenticated Unix-socket transport (follow-up stint)
+        let creds = self.credentials.lock().unwrap_or_else(|e| e.into_inner());
+        let credential = creds.get(token).ok_or(PiProxyAuthError::Unauthorized)?;
+        match &credential.binding {
+            CredentialBinding::Pane(live) if live.lifecycle() == Lifecycle::Live => {
+                if credential.ai_ledger_id == Some(ASSISTANT_AI_LEDGER_ID) {
+                    Ok(live.clone())
+                } else {
+                    Err(PiProxyAuthError::Forbidden {
+                        pane_id: live.pane_id(),
+                    })
+                }
+            }
+            _ => Err(PiProxyAuthError::Unauthorized),
+        }
     }
 
     /// The incarnation a live call credential was issued from.

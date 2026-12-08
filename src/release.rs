@@ -148,7 +148,7 @@ pub fn feature_unavailable_text(feature: ReleaseFeature) -> String {
 /// current setting, so profile-independent help can show it.
 pub fn experiment_text(feature: ReleaseFeature, bin: &str) -> String {
     format!(
-        "{key} is an experiment. Turn it on with: {bin} experiments enable {key}",
+        "{key} is an experiment: enable it with `{bin} experiments enable {key}`, then restart the host.",
         key = feature.key()
     )
 }
@@ -241,7 +241,7 @@ mod tests {
     fn unavailable_text_names_the_enable_command() {
         assert_eq!(
             feature_unavailable_text(ReleaseFeature::AgentsDashboard),
-            "command_view is an experiment. Turn it on with: plexi experiments enable command_view"
+            "command_view is an experiment: enable it with `plexi experiments enable command_view`, then restart the host."
         );
     }
 

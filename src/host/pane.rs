@@ -794,12 +794,25 @@ impl Pane {
         }
     }
 
-    /// Revoke the credentials of every terminal in this slot, covered or
-    /// not, at the slot's logical removal.
+    /// The registered child of a builtin view under this slot's ID.
+    pub(crate) fn child_call_binding(&self) -> Option<crate::app::view_trait::ChildCallBinding<'_>> {
+        let view = self.as_view()?;
+        let current = match &view.runtime {
+            ViewRuntime::Builtin(runtime) => runtime.child_call_binding(),
+            _ => None,
+        };
+        current.or_else(|| view.overlay_replaced.as_deref()?.child_call_binding())
+    }
+
+    /// Revoke terminal and builtin child credentials at logical removal,
+    /// including those of any covered pane.
     pub(crate) fn revoke_credentials(&mut self) {
         match self {
             Pane::Terminal(t) => t.revoke_credentials(),
             Pane::View(view) => {
+                if let ViewRuntime::Builtin(runtime) = &mut view.runtime {
+                    runtime.stop_bound_child();
+                }
                 if let Some(covered) = view.overlay_replaced.as_deref_mut() {
                     covered.revoke_credentials();
                 }

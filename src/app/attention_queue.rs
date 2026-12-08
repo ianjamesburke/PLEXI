@@ -45,6 +45,43 @@ pub(crate) fn open_needs_you_items() -> Vec<crate::broker::gate::NeedsYouRecord>
     items
 }
 
+/// File a question or blocked run that pane `pane_id` raised about itself,
+/// bound to that pane's incarnation so no later pane reusing its number can
+/// read it back (stint 1285).
+pub(crate) fn file_pane_needs_you(
+    monitor: &PermissionMonitor,
+    owner: crate::broker::principal::PanePrincipal,
+    pane_id: u64,
+    kind: NeedsYouKind,
+    summary: String,
+    session_id: Option<String>,
+    explicit_ask: bool,
+) -> Result<String, String> {
+    let filed = monitor.file_needs_you_with_details(
+        crate::broker::gate::NeedsYouFile {
+            kind,
+            actor: crate::broker::principal::RecordOwner::Pane(owner),
+            resource: format!("pane:{pane_id}"),
+            summary,
+            expires_at: None,
+            run_tag: session_id
+                .clone()
+                .or_else(|| Some(format!("pane:{pane_id}"))),
+        },
+        Some(crate::broker::gate::NeedsYouDetails {
+            pane_id: Some(pane_id),
+            session_id,
+            explicit_ask,
+            ..Default::default()
+        }),
+    );
+    match &filed {
+        Ok(id) => log::info!("needs_you: pane {pane_id} filed {} as {id}", kind.as_str()),
+        Err(error) => log::info!("needs_you: could not file for pane {pane_id}: {error}"),
+    }
+    filed
+}
+
 pub(crate) fn retire_requester_approvals(app: &PlexiApp, panes: &[u64], context: Option<u64>) {
     if let Some(monitor) = PermissionMonitor::loaded(&crate::config::config_dir()) {
         let owners: Vec<_> = panes

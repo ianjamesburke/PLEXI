@@ -408,9 +408,7 @@ impl PlexiApp {
         }
     }
 
-    /// File a question or blocked run that pane `pane_id` raised about
-    /// itself, bound to that pane's terminal incarnation so the pane, and no
-    /// later pane reusing its number, can read it back (stint 1285).
+    /// [`super::attention_queue::file_pane_needs_you`] as the live pane `pane_id`.
     fn file_pane_needs_you(
         &self,
         pane_id: plexi_host_model::model::PaneId,
@@ -422,34 +420,21 @@ impl PlexiApp {
         let owner = self
             .pane_principal(pane_id)
             .ok_or("pane has no live authority")?;
-        let filed =
+        let monitor =
             crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
-                .map_err(|error| error.to_string())
-                .and_then(|monitor| {
-                    monitor.file_needs_you_with_details(
-                        crate::broker::gate::NeedsYouFile {
-                            kind,
-                            actor: crate::broker::principal::RecordOwner::Pane(owner),
-                            resource: format!("pane:{pane_id}"),
-                            summary,
-                            expires_at: None,
-                            run_tag: session_id
-                                .clone()
-                                .or_else(|| Some(format!("pane:{pane_id}"))),
-                        },
-                        Some(crate::broker::gate::NeedsYouDetails {
-                            pane_id: Some(pane_id),
-                            session_id,
-                            explicit_ask,
-                            ..Default::default()
-                        }),
-                    )
-                });
-        match &filed {
-            Ok(id) => log::info!("needs_you: pane {pane_id} filed {} as {id}", kind.as_str()),
-            Err(error) => log::info!("needs_you: could not file for pane {pane_id}: {error}"),
-        }
-        filed
+                .map_err(|error| {
+                    log::info!("needs_you: could not file for pane {pane_id}: {error}");
+                    error.to_string()
+                })?;
+        super::attention_queue::file_pane_needs_you(
+            &monitor,
+            owner,
+            pane_id,
+            kind,
+            summary,
+            session_id,
+            explicit_ask,
+        )
     }
 
     fn withdraw_exited_agent_attention(&mut self, pane_id: u64) {

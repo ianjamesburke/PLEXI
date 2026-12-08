@@ -3979,7 +3979,7 @@ pub(crate) fn bind_saved_claude_memory(
 
 const PI_LIFECYCLE_EXTENSION: &str = include_str!("../../packages/pi-plexi/src/lifecycle.ts");
 
-fn provision_pi_package(profile: &Path) -> Result<PathBuf, String> {
+pub(crate) fn provision_pi_package(profile: &Path) -> Result<PathBuf, String> {
     use include_dir::{Dir, include_dir};
 
     static TREES: [(&str, Dir<'static>); 4] = [

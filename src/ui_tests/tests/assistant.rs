@@ -25,6 +25,43 @@ fn assistant_pane_opens_and_renders() {
     println!("Screenshot saved to {}", evidence_png!());
 }
 
+fn with_pi_approval_fixture(check: impl FnOnce(&mut PlexiUiHarness)) {
+    let profile = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut h = PlexiUiHarness::new_sized(1000.0, 720.0);
+    let context_id = h.with_app(|app| app.windows[app.active_window].context_id);
+    let mut assistant = crate::assistant::AssistantView::new_pi(
+        workspace.path().into(),
+        profile.path(),
+        context_id,
+    );
+    assistant.seed_pi_approval();
+    h.open_assistant_built(assistant, workspace.path().into());
+    h.run_steps(4);
+    check(&mut h);
+}
+
+#[test]
+fn pi_assistant_approval_uses_action_modal() {
+    with_pi_approval_fixture(|h| {
+        let texts = painted_texts(h);
+        painted_rect(&texts, "I’ll put the outline");
+        painted_rect(&texts, "Allow write?");
+        painted_rect(&texts, "Allow once");
+        assert!(
+            h.with_app(|app| crate::ui::layout_report::snapshot(&app.ctx)
+                .iter()
+                .any(|row| row.surface == "modal_action" && row.actions.len() == 2))
+        );
+    });
+}
+
+#[test]
+fn screenshot_pi_assistant_waiting_for_approval() {
+    let path = evidence_png!();
+    with_pi_approval_fixture(|h| h.save_screenshot(&path).expect("render failed"));
+}
+
 /// Visual review for stints 0466/0380: a tool row whose input/output carry
 /// nested JSON strings must show decoded text (real newlines, real quotes)
 /// rather than `\n` / `\"` literals, and a shared slash-command row must

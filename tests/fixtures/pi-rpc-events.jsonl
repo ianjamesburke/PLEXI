@@ -1,0 +1,11 @@
+{"type":"agent_start"}
+{"assistantMessageEvent":{"contentIndex":0,"delta":"Pi RPC fixture reply.","type":"text_delta"},"type":"message_update","usage":{"cacheRead":0,"cacheWrite":0,"cost":{"cacheRead":0,"cacheWrite":0,"input":0,"output":0,"total":0},"input":0,"output":0,"totalTokens":0}}
+{"aborted":true,"type":"agent_settled"}
+{"args":{},"toolCallId":"call_proof_confirm","toolName":"proof_confirm","type":"tool_execution_start"}
+{"id":"c0ab343f-b881-4ad4-a287-43972ac161b6","message":"RPC proof only","method":"confirm","title":"Run the fixture tool?","type":"extension_ui_request"}
+{"confirmed":false,"id":"c0ab343f-b881-4ad4-a287-43972ac161b6","type":"extension_ui_response"}
+{"isError":true,"result":{"content":[{"text":"Fixture declined","type":"text"}],"details":{}},"toolCallId":"call_proof_confirm","toolName":"proof_confirm","type":"tool_execution_end"}
+{"args":{},"toolCallId":"call_proof_select","toolName":"proof_select","type":"tool_execution_start"}
+{"id":"c3f3a58d-28f9-43b6-a9b8-9fc410aa1500","method":"select","options":["Blue","Green"],"title":"Choose a fixture color","type":"extension_ui_request"}
+{"id":"c3f3a58d-28f9-43b6-a9b8-9fc410aa1500","type":"extension_ui_response","value":"Green"}
+{"durationMs":1,"isError":false,"result":{"content":[{"text":"Green","type":"text"}],"details":{}},"toolCallId":"call_proof_select","toolName":"proof_select","type":"tool_execution_end"}

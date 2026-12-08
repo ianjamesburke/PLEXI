@@ -280,6 +280,7 @@ pub enum AssistantEffect {
     ShowHistory,
     RewindConversation(String),
     CompactConversation,
+    PiSessionCommand(ParsedCommand),
     ExportConversation,
     /// `/thoughts`: persist the flipped show-thoughts preference.
     PersistShowThoughts(bool),
@@ -341,6 +342,7 @@ pub(crate) fn new_turn_id() -> String {
 /// Pure Assistant state: one active conversation + composer + streaming.
 #[derive(Debug)]
 pub struct AssistantModel {
+    pub(super) pi_mode: bool,
     pub conversation_id: String,
     /// User-visible name for this session, persisted across restarts.
     pub session_name: Option<String>,
@@ -392,6 +394,7 @@ impl AssistantModel {
     /// Resume an existing conversation.
     pub fn resume(conversation_id: String, turns: Vec<Turn>) -> Self {
         Self {
+            pi_mode: false,
             conversation_id,
             session_name: None,
             turns,
@@ -771,6 +774,15 @@ impl AssistantModel {
             cmd.name,
             cmd.args.len()
         );
+        if !commands::available(&cmd.name, self.pi_mode) {
+            return self.push_error(format!("/{} is unavailable in the Pi Assistant.", cmd.name));
+        }
+        if self.pi_mode
+            && matches!(cmd.name.as_str(), "clear" | "new" | "resume" | "compact")
+            && !(cmd.name == "resume" && cmd.args.is_empty())
+        {
+            return vec![AssistantEffect::PiSessionCommand(cmd.clone())];
+        }
         match cmd.name.as_str() {
             // Fresh context in a new conversation; the prior transcript
             // stays on disk and is resumable.
@@ -812,8 +824,10 @@ impl AssistantModel {
                 effects
             }
             "help" => {
-                self.turns
-                    .push(Turn::now(TurnRole::Local, commands::help_text()));
+                self.turns.push(Turn::now(
+                    TurnRole::Local,
+                    commands::help_text(self.pi_mode),
+                ));
                 vec![AssistantEffect::SessionWrite {
                     conversation_id: self.conversation_id.clone(),
                 }]

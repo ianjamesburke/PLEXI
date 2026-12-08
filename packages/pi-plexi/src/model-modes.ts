@@ -1,3 +1,5 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+
 /** Built-in safe targets used until Plexi config has been read. */
 export const DEFAULT_MODEL_MODES = [
   { id: "fast", name: "FAST", provider: "openrouter", model: "deepseek/deepseek-v4.1-flash", thinking: "low" },
@@ -5,6 +7,44 @@ export const DEFAULT_MODEL_MODES = [
 ] as const;
 type Mode = { id: "fast" | "slow"; name: "FAST" | "SLOW"; provider: string; model: string; thinking: string };
 const THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
+
+const PROXY_UNAVAILABLE = "ai_proxy_unavailable: Plexi's OpenRouter broker is unreachable. Open a new Plexi pane and set the host secret with `plexi secret set openrouter-api-key --global`.";
+
+export function registerOpenRouterProxy(pi: any, env: Record<string, string | undefined>) {
+  if (env.PLEXI_PI_ASSISTANT !== "1" || !env.PLEXI_PANE_ID) return;
+  const port = Number(env.PLEXI_AI_PROXY_PORT);
+  const credential = env.PLEXI_CALL_CREDENTIAL;
+  const ready = Number.isInteger(port) && port > 0 && port <= 65535 && Boolean(credential);
+  const proxy = {
+    baseUrl: `http://127.0.0.1:${ready ? port : 0}/v1`,
+    apiKey: "plexi-host-proxy",
+    headers: ready ? { "X-Plexi-Pane-Credential": credential } : {},
+  };
+  pi.registerProvider("openrouter", proxy);
+  pi.on("session_start", (_event: unknown, ctx: ExtensionContext) => {
+    // Pi's URL override leaves each built-in model's protocol intact.
+    // Build the chat-only proxy catalog from Pi's resolved OpenRouter models.
+    const catalog = ctx.modelRegistry?.getModelsOfType("chat", "openrouter");
+    if (!catalog?.length) return;
+    pi.registerProvider("openrouter", {
+      ...proxy,
+      models: catalog.map((model) => ({
+        ...model,
+        baseUrl: proxy.baseUrl,
+        api: "openai-completions",
+        compat: model.api === "openai-completions" ? model.compat : undefined,
+      })),
+    });
+  });
+  pi.on("message_end", (event: any) => {
+    const message = event.message;
+    if (message.role === "assistant" && message.provider === "openrouter" &&
+        message.stopReason === "error" && /connection error|fetch failed|ECONNREFUSED/i.test(message.errorMessage ?? "")) {
+      return { message: { ...message, errorMessage: PROXY_UNAVAILABLE } };
+    }
+  });
+}
+
 export function modesFromConfig(value: any): Mode[] | undefined {
   if (!value || typeof value !== "object") return undefined;
   const modes = DEFAULT_MODEL_MODES.map((fallback) => {

@@ -106,18 +106,16 @@ fn two_windows_mut(
     }
 }
 
-/// Revoke the credentials of every pane in a window being removed, at its
-/// logical removal: background disposal of the window may run much later.
+/// Revoke pane credentials and stop bound builtin children at logical removal.
+/// Background disposal of the window may run much later.
 fn revoke_window_pane_credentials(window: &mut Window) {
     for pane in window.panes.values_mut() {
         pane.revoke_credentials();
     }
 }
 
-/// Dispose of logically removed windows off the UI thread. Every pane's
-/// credentials are revoked here, synchronously, before disposal is
-/// scheduled: a removed pane authenticates nothing however long its
-/// backend takes to drop (stint 1632).
+/// Dispose of logically removed windows off the UI thread after synchronous
+/// credential revocation and builtin child shutdown (stint 1632).
 fn dispose_removed_windows(mut windows: Vec<Window>, what: &'static str) {
     for window in &mut windows {
         revoke_window_pane_credentials(window);
@@ -1906,14 +1904,13 @@ impl PlexiApp {
         let revision = self.context_scope_revisions.entry(context_id).or_default();
         *revision += 1;
         log::info!("set_context_root: context {context_id} scope revision {revision}");
-        for terminal in self
-            .windows
-            .iter()
+        for pane in self.windows.iter()
             .filter(|window| window.context_id == context_id)
             .flat_map(|window| window.panes.values())
-            .filter_map(crate::host::pane::Pane::terminal_incarnation)
         {
-            if let Some(authority) = terminal.authority() {
+            if let Some(authority) = pane.terminal_incarnation().and_then(|terminal| terminal.authority())
+                .or_else(|| pane.child_call_binding().map(|binding| binding.authority))
+            {
                 authority.publish_scope(scoped_root.clone());
             }
         }

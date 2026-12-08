@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import {
@@ -26,6 +29,7 @@ function makeFakePiHarness() {
   const commands = new Map();
   const listeners = new Map();
   const virtualModels = [];
+  const providers = new Map();
 
   const pi = {
     events: {
@@ -34,6 +38,7 @@ function makeFakePiHarness() {
     },
     getAllTools() { return [...tools.values()]; },
     registerVirtualModel(model) { virtualModels.push(model); },
+    registerProvider(name, config) { providers.set(name, config); },
     registerTool(def) {
       assert.equal(tools.has(def.name), false, `duplicate tool ${def.name}`);
       tools.set(def.name, def);
@@ -53,8 +58,95 @@ function makeFakePiHarness() {
     },
   };
 
-  return { pi, tools, commands, listeners, virtualModels };
+  return { pi, tools, commands, listeners, virtualModels, providers };
 }
+
+test("Assistant Pi redirects OpenRouter without its provider key", () => {
+  const { pi, providers } = makeFakePiHarness();
+  createPiPlexiExtension({
+    env: {
+      PLEXI_PI_ASSISTANT: "1", PLEXI_PANE_ID: "42", PLEXI_AI_PROXY_PORT: "41234",
+      PLEXI_CALL_CREDENTIAL: "fake-pane-credential",
+      OPENROUTER_API_KEY: "fake-provider-key",
+    },
+    runner: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+  })(pi);
+  const config = providers.get("openrouter");
+  assert.equal(config?.baseUrl, "http://127.0.0.1:41234/v1");
+  assert.equal(config.headers["X-Plexi-Pane-Credential"], "fake-pane-credential");
+  assert.equal(JSON.stringify(config).includes("fake-provider-key"), false);
+});
+
+test("unmarked pane Pi registers no providers with or without a proxy port", () => {
+  for (const proxyEnv of [{}, { PLEXI_AI_PROXY_PORT: "41234" }]) {
+    const { pi, providers } = makeFakePiHarness();
+    createPiPlexiExtension({
+      env: { PLEXI_PANE_ID: "42", PLEXI_CALL_CREDENTIAL: "fake-pane-credential", ...proxyEnv },
+      runner: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+    })(pi);
+    assert.equal(providers.size, 0);
+  }
+});
+
+const piTestCli = process.env.PLEXI_PI_TEST_CLI;
+test("Pi 1.7 streams an Anthropic FAST model through chat completions with a clean child environment and agent dir", {
+  skip: !piTestCli,
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-plexi-proxy-"));
+  const home = join(root, "home"), agentDir = join(root, "agent");
+  const fakeProviderKey = "fixture-provider-key-2107";
+  const paneCredential = "fake-pane-credential";
+  const fastModel = "anthropic/claude-sonnet-4.6";
+  let observed;
+  const proxy = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    observed = { url: request.url, headers: request.headers, body: Buffer.concat(chunks).toString() };
+    const event = {
+      id: "fake", object: "chat.completion.chunk", created: 1, model: fastModel,
+      choices: [{ index: 0, delta: { role: "assistant", content: "fake proxy response" }, finish_reason: "stop" }],
+    };
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`);
+  });
+  try {
+    await new Promise((resolve, reject) => proxy.once("error", reject).listen(0, "127.0.0.1", resolve));
+    mkdirSync(home);
+    mkdirSync(agentDir);
+    const cliFixture = join(root, "plexi-config-fixture");
+    const modes = {
+      fast: { provider: "openrouter", model: fastModel, thinking: "off" },
+      slow: { provider: "openrouter", model: "openai/gpt-4.1-mini", thinking: "off" },
+    };
+    writeFileSync(cliFixture, `#!/bin/sh\nif [ "$1" = config ]; then printf '%s\\n' '${JSON.stringify(modes)}'; else printf '%s\\n' '[]'; fi\n`, { mode: 0o700 });
+    const env = {
+      PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: agentDir, PLEXI_CLI_BIN: cliFixture,
+      PLEXI_PI_ASSISTANT: "1", PLEXI_PANE_ID: "42",
+      PLEXI_AI_PROXY_PORT: `${proxy.address().port}`, PLEXI_CALL_CREDENTIAL: paneCredential,
+    };
+    assert.ok(!Object.values(env).includes(fakeProviderKey));
+    const extension = fileURLToPath(new URL("../extensions/index.ts", import.meta.url));
+    const child = spawn(process.execPath, [piTestCli, "--offline", "--agent-dir", agentDir, "--no-extensions", "--no-mcp", "-e", extension, "--model", "plexi/fast", "-p", "hello"], {
+      cwd: root, env, stdio: ["ignore", "pipe", "pipe"], timeout: 15_000,
+    });
+    let output = "";
+    child.stdout.on("data", (chunk) => { output += chunk; });
+    child.stderr.on("data", (chunk) => { output += chunk; });
+    const status = await new Promise((resolve, reject) => child.once("error", reject).once("close", resolve));
+    assert.equal(status, 0, output);
+    assert.match(output, /fake proxy response/);
+    assert.equal(observed.url, "/v1/chat/completions");
+    assert.equal(observed.headers["x-plexi-pane-credential"], paneCredential);
+    assert.equal(JSON.parse(observed.body).model, fastModel);
+    assert.ok(!JSON.stringify(observed).includes(fakeProviderKey));
+    const files = readdirSync(agentDir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile());
+    assert.ok(files.length > 0);
+    for (const file of files) assert.ok(!readFileSync(join(file.parentPath, file.name)).includes(fakeProviderKey));
+  } finally {
+    proxy.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("model modes load resolved config through the channel-aware Plexi CLI", async () => {
   const { pi, commands, virtualModels } = makeFakePiHarness();
@@ -243,27 +335,6 @@ test("Acceptance 2, 3, 4, 5, 6, 7: workspace overview, app tool calls, event str
         stderr: "",
       };
     }
-    if (cmd === "needs-you ask") {
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
-          ok: true,
-          id: "ny_q2",
-          item: {
-            id: "ny_q2",
-            kind: "question",
-            summary: "Pick crop preset",
-            choices: ["16:9", "9:16"],
-          },
-          continuation: {
-            run_id: "corr-2",
-            state: "waiting_user",
-            needs_you_id: "ny_q2",
-          },
-        }),
-        stderr: "",
-      };
-    }
     if (cmd === "plugin call") {
       return {
         exitCode: 0,
@@ -382,24 +453,6 @@ test("Acceptance 2, 3, 4, 5, 6, 7: workspace overview, app tool calls, event str
   assert.equal(pollRes.details.events.length, 1);
   assert.equal(pollRes.details.events[0].revision_after, "rev-2");
 
-  // Ask a structured question without waiting
-  const askRes = await tools.get("plexi_needs_you_ask").execute(
-    "call-2",
-    {
-      summary: "Pick crop preset",
-      resource: "intro",
-      choices: ["16:9", "9:16"],
-      preview_refs: ["clip:intro@0..3000ms"],
-      correlation_id: "corr-2",
-      expected_revision: "rev-1",
-      wait_for_answer: false,
-    },
-    undefined,
-    undefined,
-    fakeCtx,
-  );
-  assert.equal(askRes.details.id, "ny_q2");
-
   // Call mutating app tool with operation_id and verify continuation completion is recorded
   const callRes = await tools.get("plexi_app_call").execute(
     "call-3",
@@ -448,64 +501,149 @@ test("Acceptance 2, 3, 4, 5, 6, 7: workspace overview, app tool calls, event str
   );
 });
 
-for (const end of ["answer", "abort", "lost"]) {
-  const abort = end === "abort";
-  test(`ask waits by default until: ${end}`, async () => {
-    const { pi, tools } = makeFakePiHarness();
-    const controller = new AbortController();
-    let open = false;
-    let answer;
-    const calls = [];
-    const runner = async (_bin, args) => {
-      calls.push(args);
-      let data = { ok: true };
-      if (args[0] === "pane" && args[1] === "list") data = [{ id: 1, context_id: 10 }];
-      if (args[0] === "needs-you") {
-        switch (args[1]) {
-          case "ask":
-            open = true;
-            data = { ok: true, id: "ny_wait", item: {} };
-            break;
-          case "show":
-            data = answer === "gone"
-              ? { ok: false, error: "unknown needs-you item or continuation ny_wait" }
-              : { ok: true, item: answer ? { resolution: "approved", answer } : {} };
-            break;
-          case "complete":
-            assert.deepEqual(args.slice(2), ["ny_wait", "--state", "canceled"]);
-            open = false;
-            break;
-        }
-      }
-      return { exitCode: 0, stdout: JSON.stringify(data), stderr: "" };
-    };
-    createPiPlexiExtension({
-      env: { PLEXI_SOCKET: "/tmp/isolated.sock", PLEXI_PANE_ID: "1", PLEXI_CONTEXT_ID: "10" },
-      checkSocketExists: () => true,
-      runner,
-    })(pi);
-    await pi.emit("session_start", {}, {});
-    const tool = tools.get("plexi_needs_you_ask");
-    let settled = false;
-    const result = tool.execute("ask", { summary: "Tea or coffee?", choices: ["Tea", "Coffee"] },
-      controller.signal, undefined, {}).then((res) => { settled = true; return res; });
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(open, true);
-    assert.equal(settled, false);
-    assert.ok(calls.some((args) => args.join(" ") === "needs-you show ny_wait"));
-    if (abort) controller.abort();
-    else answer = end === "lost" ? "gone" : "Coffee";
-    const response = await result;
-    if (end === "lost") {
-      assert.equal(response.details.status, "lost");
-    } else if (abort) {
-      assert.equal(response.details.status, "canceled");
-      assert.equal(open, false);
-    } else {
-      assert.equal(response.details.status, "answered");
-      assert.equal(response.details.answer, "Coffee");
-    }
-  });
+test("asks through Pi select and input without running a Plexi command", async () => {
+  const { pi, tools } = makeFakePiHarness();
+  const calls = [];
+  const runner = async (_bin, args) => {
+    calls.push(args);
+    return { exitCode: 0, stdout: "{}", stderr: "" };
+  };
+  createPiPlexiExtension({ env: {}, runner })(pi);
+  await pi.emit("session_start", {}, {});
+  calls.length = 0;
+
+  const tool = tools.get("plexi_needs_you_ask");
+  const ctx = { hasUI: true, ui: {
+    async select(title, choices, options) {
+      assert.equal(title, "Tea or coffee?");
+      assert.deepEqual(choices, ["Tea", "Coffee"]);
+      assert.equal(options.blockedKind, "question");
+      return "Coffee";
+    },
+    async input(title, _placeholder, options) {
+      assert.equal(title, "How do you take it?");
+      assert.equal(options.blockedKind, "question");
+      return "Black";
+    },
+  } };
+  for (const [params, answer] of [
+    [{ summary: "Tea or coffee?", choices: ["Tea", "Coffee"] }, "Coffee"],
+    [{ summary: "How do you take it?" }, "Black"],
+  ]) {
+    const result = await tool.execute("ask", params, undefined, undefined, ctx);
+    assert.equal(result.details.answer, answer);
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("Pi confirms side-effecting tools and blocks a denied call", async () => {
+  const { pi, listeners } = makeFakePiHarness();
+  createPiPlexiExtension({ env: {}, runner: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) })(pi);
+  const dialogs = [];
+  const ctx = { hasUI: true, ui: { async confirm(title, message, options) {
+    dialogs.push([title, message, options.blockedKind]);
+    return false;
+  } } };
+  await pi.emit("session_start", {}, ctx);
+  const offer = { toolName: "write", input: { path: "notes.md", content: "draft" } };
+  const decisions = await Promise.all((listeners.get("tool_call") ?? []).map((handle) => handle(offer, ctx)));
+  assert.ok(decisions.some((decision) => decision?.block));
+  assert.equal(dialogs.length, 1);
+  assert.match(dialogs[0][1], /notes\.md/);
+  assert.equal(dialogs[0][2], "permission");
+});
+
+test("Pi tool gate asks for reads outside the pane workspace", async (t) => {
+  const base = mkdtempSync(join(tmpdir(), "pi-tool-scope-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const cwd = join(base, "workspace");
+  const outside = join(base, "workspace-other");
+  mkdirSync(cwd);
+  mkdirSync(outside);
+  writeFileSync(join(cwd, "notes.md"), "within scope");
+  writeFileSync(join(outside, "notes.md"), "outside scope");
+  symlinkSync(join(outside, "notes.md"), join(cwd, "link.md"));
+
+  const { call, dialogs } = await toolGate(cwd);
+  await call("read", { path: "notes.md" });
+  assert.deepEqual(dialogs, []);
+  for (const path of [join(outside, "notes.md"), "../workspace-other/notes.md", "link.md"]) {
+    assert.equal(await call("read", { path }), true, path);
+  }
+  assert.deepEqual(dialogs, Array(3).fill("Allow read?"));
+});
+
+test("Pi tool gate lets Pi's own ls, grep and find search inside the workspace", async (t) => {
+  const base = mkdtempSync(join(tmpdir(), "pi-tool-scope-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const cwd = join(base, "workspace");
+  const outside = join(base, "workspace-other");
+  mkdirSync(join(cwd, "src"), { recursive: true });
+  mkdirSync(outside);
+  symlinkSync(outside, join(cwd, "link"));
+
+  const { call, dialogs } = await toolGate(cwd);
+  for (const [tool, input] of [
+    ["ls", {}],
+    ["ls", { path: "src" }],
+    ["grep", { pattern: "todo" }],
+    ["grep", { pattern: "todo", path: "src", glob: "*.ts" }],
+    ["find", { pattern: "*.md" }],
+    ["find", { pattern: "*.md", path: "." }],
+  ]) {
+    assert.equal(await call(tool, input), false, `${tool} ${JSON.stringify(input)}`);
+  }
+  assert.deepEqual(dialogs, []);
+  for (const [tool, path] of [["ls", outside], ["grep", "../workspace-other"], ["find", "link"]]) {
+    assert.equal(await call(tool, { pattern: "x", path }), true, `${tool} ${path}`);
+  }
+  assert.deepEqual(dialogs, ["Allow ls?", "Allow grep?", "Allow find?"]);
+});
+
+test("Pi tool gate asks for read-only tools that an extension replaced", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-tool-scope-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const { call, dialogs } = await toolGate(cwd, undefined, { source: "extension" });
+  for (const tool of ["read", "ls", "grep", "find"]) {
+    assert.equal(await call(tool, { pattern: "x", path: "." }), true, tool);
+  }
+  assert.deepEqual(dialogs, ["Allow read?", "Allow ls?", "Allow grep?", "Allow find?"]);
+});
+
+test("Pi tool gate asks for plexi_run and unlisted tools", async () => {
+  const { call, dialogs } = await toolGate();
+  assert.equal(await call("plexi_run", { command: "hello" }), true);
+  assert.equal(await call("new_extension_tool", {}), true);
+  assert.deepEqual(dialogs, ["Allow plexi_run?", "Allow new_extension_tool?"]);
+});
+
+test("Pi tool gate approves only boolean true", async () => {
+  for (const response of ["false", "true", 1, {}, undefined, null, false, true]) {
+    const { call } = await toolGate(undefined, response);
+    assert.equal(await call("write", { path: "notes.md" }), response !== true, String(response));
+  }
+});
+
+async function toolGate(cwd, response, sourceInfo = { source: "builtin" }) {
+  const { pi, listeners } = makeFakePiHarness();
+  for (const name of ["read", "ls", "grep", "find"]) pi.registerTool({ name, sourceInfo });
+  createPiPlexiExtension({
+    env: { PLEXI_CONTEXT_ROOT: cwd },
+    runner: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+  })(pi);
+  const dialogs = [];
+  const ctx = { cwd, hasUI: true, ui: { async confirm(title) {
+    dialogs.push(title);
+    return response;
+  } } };
+  await pi.emit("session_start", {}, ctx);
+  return {
+    dialogs,
+    async call(toolName, input) {
+      const decisions = await Promise.all(listeners.get("tool_call").map((fn) => fn({ toolName, input }, ctx)));
+      return decisions.some((decision) => decision?.block);
+    },
+  };
 }
 
 test("the native Pi lifecycle reports each event once with its original payload", async () => {
@@ -875,28 +1013,18 @@ test("Stint 1026: orient reports registered agents from the one gather it alread
   assert.match(skill, /agent registry/, "Orient first must name the registry step");
 });
 
-test("an ask without choices returns at once so the person can reply in the pane", async () => {
+test("abort cancels an open Pi question", async () => {
   const { pi, tools } = makeFakePiHarness();
-  const calls = [];
-  const runner = async (_bin, args) => {
-    calls.push(args.slice(0, 2).join(" "));
-    let data = { ok: true };
-    if (args[0] === "pane" && args[1] === "list") data = [{ id: 1, context_id: 10 }];
-    if (args[1] === "ask") data = { ok: true, id: "ny_typed", item: {} };
-    // The desktop has no text field for this record: it never resolves while Pi's turn is open.
-    if (args[1] === "show") data = { ok: true, item: calls.length > 40 ? { resolution: "denied" } : {} };
-    return { exitCode: 0, stdout: JSON.stringify(data), stderr: "" };
-  };
-  createPiPlexiExtension({
-    env: { PLEXI_SOCKET: "/tmp/isolated.sock", PLEXI_PANE_ID: "1", PLEXI_CONTEXT_ID: "10" },
-    checkSocketExists: () => true,
-    runner,
-  })(pi);
+  createPiPlexiExtension({ env: {}, runner: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) })(pi);
   await pi.emit("session_start", {}, {});
-  const response = await tools.get("plexi_needs_you_ask").execute(
-    "ask", { summary: "What should I name this file?", allow_free_text: true, timeout_ms: 20 }, undefined, undefined, {});
-  assert.equal(response.details.status, "waiting_user");
-  assert.match(response.details.next_step, /end your turn/i);
-  assert.ok(!calls.includes("needs-you show"), "must not poll an ask the desktop cannot answer");
-  assert.ok(!calls.includes("needs-you complete"));
+  const controller = new AbortController();
+  const answer = tools.get("plexi_needs_you_ask").execute(
+    "ask", { summary: "Name this file" }, controller.signal, undefined,
+    { hasUI: true, ui: { input(_title, _placeholder, options) {
+      assert.equal(options.signal, controller.signal);
+      return new Promise((resolve) => options.signal.addEventListener("abort", () => resolve(undefined)));
+    } } },
+  );
+  controller.abort();
+  assert.equal((await answer).details.status, "canceled");
 });

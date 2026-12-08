@@ -231,6 +231,7 @@ impl PlexiApp {
         for win in &self.windows {
             for (pane_id, pane) in win.panes.iter() {
                 let Some(authority) = pane.terminal_incarnation().and_then(|t| t.authority())
+                    .or_else(|| pane.child_call_binding().map(|binding| binding.authority))
                 else {
                     continue;
                 };
