@@ -4915,7 +4915,7 @@ mod tests {
                     instance_id: 4,
                     target_type: TargetType::Capability,
                 },
-                "sysmon-pane requests: ai.query",
+                &crate::broker::ask::Ask::capability("ai.query", None),
             )
         };
         let wasm_asks = |monitor: &Arc<PermissionMonitor>| {

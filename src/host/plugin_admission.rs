@@ -462,22 +462,18 @@ impl Subject {
         }
     }
 
-    fn disclosure(&self) -> String {
-        match self {
-            Self::Copy { id, dir } => format!(
-                "Load plugin {} from {}? It is not bundled with Plexi. Allow only a plugin you \
-                 wrote or trust. Allowing covers this plugin id in this profile, including later \
-                 edits or reinstalls of it.",
-                shown(id),
-                dir.display()
-            ),
-            Self::Folder { id, folder } => format!(
-                "Trust plugins in {}? {} asked to load from there. Trusting the folder lets Plexi \
-                 load any plugin in it, including later changes. Trust only a folder you control.",
-                folder.display(),
-                shown(id)
-            ),
-        }
+    /// The ask a load files (stint 2038): the plugin id and the place the
+    /// decision binds, the profile's plugin folder for an installed copy or
+    /// the folder to trust.
+    fn ask(&self, profile_plugins: &Path) -> crate::broker::ask::Ask {
+        let (package, path) = match self {
+            Self::Copy { id, .. } => (id, profile_plugins),
+            Self::Folder { id, folder } => (id, folder.as_path()),
+        };
+        crate::broker::ask::Ask::new(vec![crate::broker::ask::Scope::Load {
+            package: package.clone(),
+            path: path.to_path_buf(),
+        }])
     }
 
     fn waiting(&self) -> Refusal {
@@ -657,13 +653,12 @@ impl PluginAdmission {
             return Err(refusal.to_string());
         };
         let principal = subject.principal();
-        let disclosure = subject.disclosure();
         let basis = match subject {
             Subject::Copy { .. } => Basis::ProfileAllow,
             Subject::Folder { .. } => Basis::TrustedFolder,
         };
         let decision =
-            monitor.begin_plugin_start(subject.admit_request(&plugins, &principal), &disclosure);
+            monitor.begin_plugin_start(subject.admit_request(&plugins, &principal), &subject.ask(&plugins));
         match decision {
             PluginStartDecision::Allowed(guard) => start(mint(plugin, basis, Some(guard))),
             PluginStartDecision::Required { pending_request_id } => {
@@ -773,7 +768,7 @@ impl PluginAdmission {
         let plugins = self.plugins_folder();
         let decision = monitor.begin_plugin_start(
             subject.admit_request(&plugins, &principal),
-            &subject.disclosure(),
+            &subject.ask(&plugins),
         );
         match decision {
             PluginStartDecision::Allowed(_) => {}

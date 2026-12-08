@@ -313,8 +313,8 @@ fn sandboxed_plugin_gets_a_correlated_result_after_approval_while_the_window_is_
         e2e.launches().is_empty(),
         "nothing runs before the decision"
     );
-    let text = E2e::pending()[0].input_summary.clone();
-    assert!(text.contains("full authority"), "{text}");
+    let text = E2e::pending()[0].ask.lines().join("\n").clone();
+    assert!(text.contains("Plexi does not sandbox"), "{text}");
     E2e::monitor()
         .approve_pending(&id, ApprovalChoice::Once)
         .unwrap();
@@ -557,6 +557,14 @@ fn a_parked_operation_shows_waiting_on_its_pane_until_decided() {
     let first = e2e.wait_for_approval(pane, false);
     let state = pane_state(&mut e2e.h, pane);
     assert_eq!(state["waiting_on_you"]["id"], first, "{state}");
+    // Stint 2038: the same typed scopes the overlay shows.
+    let wait = &state["waiting_on_you"];
+    assert_eq!(wait["scopes"][0]["verb"], "run", "{state}");
+    assert!(
+        wait["scopes"][0]["commands"][0]["argv"].is_array(),
+        "{state}"
+    );
+    assert_eq!(wait["lifetimes"][0], "once", "{state}");
 
     let peer = crate::broker::caller::PeerWitness::capture(std::process::id());
     let refused = super::socket_policy_tests::send(

@@ -490,7 +490,7 @@ impl AssistantView {
             .focus_surface(SurfaceKey::Pane(ctx.pane_id))
             .consent_input(input)
             .show(ui.ctx(), ctx.colors, |ui| {
-                typography::modal_body(ui, &pending.input_summary, ctx.colors);
+                typography::modal_body(ui, &pending.ask.lines().join("\n"), ctx.colors);
             });
         let choice = match response.selected {
             Some("once") => Some(ApprovalChoice::Once),

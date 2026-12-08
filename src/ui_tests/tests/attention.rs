@@ -264,11 +264,9 @@ fn unapproved_secret_folder_ask_names_the_other_folder_and_counts() {
     for shown in [
         "Let this folder use saved secrets?".to_string(),
         "Saved secrets (workspace)".to_string(),
-        "project copy It has the same workspace id as".to_string(),
-        format!("It has the same workspace id as {}.", root.display()),
-        "3 saved secrets would be shared with it.".to_string(),
+        format!("Same workspace id as {}.", root.display()),
+        "Shares 3 saved secrets.".to_string(),
         "Its own files ask for 1 secret by name".to_string(),
-        "reopen terminals already open in it".to_string(),
     ] {
         assert!(painted.iter().any(|text| text.contains(&shown)), "{shown}: {painted:?}");
     }
@@ -512,6 +510,7 @@ fn screenshot_attention_queue_all_states_themes() {
         .into_iter()
         .enumerate()
         .map(|(i, category)| QueueBar {
+            ask: None,
             id: format!("fixture-{i}"),
             category,
             pane_id: i as u64 + 1,

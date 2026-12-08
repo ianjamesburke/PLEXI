@@ -2706,7 +2706,7 @@ fn screenshot_plugin_waiting_on_approval() {
                 instance_id: pane,
                 target_type: crate::broker::TargetType::Capability,
             },
-            "first-render-refusal requests: ai.query",
+            &crate::broker::ask::Ask::capability("ai.query", None),
         );
         let Admission::Required { pending_request_id } = admission else {
             panic!("the request asks");

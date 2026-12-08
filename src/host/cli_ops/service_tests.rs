@@ -463,27 +463,32 @@ fn approved_once_returns_a_correlated_result_and_the_disclosure_names_ambient_au
         .is_empty());
     let pending = rig.pending();
     assert_eq!(pending.len(), 1);
-    let text = &pending[0].input_summary;
-    for needle in [
-        "ops-app",
-        "fixture.echo",
-        "full authority",
-        "does not confine",
-        "self-declared",
-    ] {
-        assert!(
-            text.contains(needle),
-            "disclosure must mention {needle}: {text}"
+    let [crate::broker::ask::Scope::Run {
+        resolved: Some(resolved),
+        commands,
+        declares: Some(_),
+        ..
+    }] = pending[0].ask.scopes.as_slice()
+    else {
+        panic!(
+            "one Run scope with its program and declared claims: {:?}",
+            pending[0].ask
         );
+    };
+    assert_eq!(resolved.path, rig.bin.canonicalize().unwrap());
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert!(
+        commands[0].argv.iter().any(|arg| arg == "hi"),
+        "{commands:?}"
+    );
+    assert_eq!(
+        pending[0].workspace_root,
+        rig.workspace.canonicalize().unwrap()
+    );
+    let text = pending[0].ask.lines().join("\n");
+    for needle in ["not enforced", "Plexi does not sandbox"] {
+        assert!(text.contains(needle), "the ask must say {needle}: {text}");
     }
-    assert!(
-        text.contains(rig.workspace.canonicalize().unwrap().to_str().unwrap()),
-        "{text}"
-    );
-    assert!(
-        text.contains(rig.bin.canonicalize().unwrap().to_str().unwrap()),
-        "{text}"
-    );
     assert!(
         rig.launches().is_empty(),
         "nothing runs before the decision"
@@ -669,7 +674,7 @@ fn a_first_ask_does_not_claim_a_change() {
     assert!(rig
         .submit("f", "fixture.echo", json!({"word": "x"}))
         .is_empty());
-    assert!(!rig.pending()[0].input_summary.contains("CHANGED"));
+    assert!(!rig.pending()[0].ask.lines().join("\n").contains("CHANGED"));
 }
 
 #[test]
@@ -1200,8 +1205,10 @@ fn consent_is_not_confinement() {
         )
         .is_empty());
     assert!(rig.pending()[0]
-        .input_summary
-        .contains("does not confine it"));
+        .ask
+        .lines()
+        .join("\n")
+        .contains("Plexi does not sandbox"));
     rig.decide(ApprovalChoice::Once);
     let reply = rig.replies(1).remove(0);
     assert_eq!(reply["data"]["content"], "outside the workspace", "{reply}");

@@ -360,6 +360,9 @@ pub struct NeedsYouRecord {
     pub details: Option<NeedsYouDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    /// An approval's typed scopes and offered lifetimes (stint 2038).
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<super::ask::Ask>,
 }
 
 impl NeedsYouRecord {
@@ -689,7 +692,10 @@ pub struct PendingView {
     pub tool: String,
     pub resource_id: Option<String>,
     pub args_fingerprint: String,
-    pub input_summary: String,
+    /// The workspace the decision binds.
+    pub workspace_root: PathBuf,
+    /// What the ask would allow, and the lifetimes the broker accepts.
+    pub ask: super::ask::Ask,
     pub allow_tool: bool,
     pub context_id: Option<u64>,
     pub instance_id: Option<u64>,
@@ -700,7 +706,7 @@ struct Pending {
     id: String,
     binding: ExactBinding,
     tool: String,
-    input_summary: String,
+    ask: super::ask::Ask,
     created_at: i64,
 }
 
@@ -2049,50 +2055,54 @@ impl PermissionMonitor {
         self.admit_inner(req, posture, None, None)
     }
 
-    /// Admit a request whose approval shows `disclosure` in place of its
-    /// argument JSON. Display only, never part of a binding.
-    pub(super) fn admit_disclosed(&self, req: AdmitRequest<'_>, disclosure: &str) -> Admission {
-        self.admit_inner(req, None, Some(disclosure), None)
+    /// Admit a request whose approval shows `ask`, built by the filer from
+    /// the values it binds (stint 2038).
+    pub(super) fn admit_asked(&self, req: AdmitRequest<'_>, ask: &super::ask::Ask) -> Admission {
+        self.admit_inner(req, None, Some(ask), None)
     }
 
-    /// Admit one typed CLI operation. `disclosure` is the text the approval
-    /// shows the human in place of the raw argument JSON: it names the plugin,
-    /// workspace, executable, operation and the native program's ambient
-    /// authority. It is display only and never part of a binding.
-    pub fn admit_cli_operation(&self, req: AdmitRequest<'_>, disclosure: &str) -> Admission {
+    /// Admit one typed CLI operation. `ask` names the program, its exact
+    /// argv and what it declares; the binding covers each of them.
+    pub fn admit_cli_operation(&self, req: AdmitRequest<'_>, ask: &super::ask::Ask) -> Admission {
         debug_assert!(req.tool.starts_with(CLI_OPERATION_TOOL_PREFIX));
         debug_assert!(req.target_type == TargetType::CliOperation);
-        self.admit_inner(req, None, Some(disclosure), None)
+        self.admit_inner(req, None, Some(ask), None)
     }
 
     /// Decide a plugin consent capability (stint 1489) as [`Self::admit`]
-    /// does: nothing is claimed. `disclosure` is the prompt text, so the
-    /// Permissions plugin shows the words the pane shows. Display only.
+    /// does: nothing is claimed.
     #[cfg(test)]
-    pub fn admit_plugin_capability(&self, req: AdmitRequest<'_>, disclosure: &str) -> Admission {
+    pub fn admit_plugin_capability(
+        &self,
+        req: AdmitRequest<'_>,
+        ask: &super::ask::Ask,
+    ) -> Admission {
         debug_assert!(req.principal.actor_type() == ActorType::Plugin);
         debug_assert!(req.target_type == TargetType::Capability);
-        self.admit_inner(req, None, Some(disclosure), None)
+        self.admit_inner(req, None, Some(ask), None)
     }
 
     /// [`Self::admit_for_use`] for one use of a plugin consent capability
-    /// (stint 1238). `disclosure` is the prompt text, as in
-    /// [`Self::admit_plugin_capability`].
-    pub(crate) fn admit_plugin_use(&self, req: AdmitRequest<'_>, disclosure: &str) -> UseDecision {
+    /// (stint 1238).
+    pub(crate) fn admit_plugin_use(
+        &self,
+        req: AdmitRequest<'_>,
+        ask: &super::ask::Ask,
+    ) -> UseDecision {
         debug_assert!(req.principal.actor_type() == ActorType::Plugin);
         debug_assert!(req.target_type == TargetType::Capability);
-        self.admit_disclosed_use(req, None, disclosure)
+        self.admit_asked_use(req, None, ask)
     }
 
-    /// Claim one use through the normal pending decision flow, with a
-    /// host-written description in place of the raw argument JSON.
-    pub(crate) fn admit_disclosed_use(
+    /// Claim one use through the normal pending decision flow, showing the
+    /// filer's typed `ask`.
+    pub(crate) fn admit_asked_use(
         &self,
         req: AdmitRequest<'_>,
         posture: Option<&crate::broker::PermissionPosture>,
-        disclosure: &str,
+        ask: &super::ask::Ask,
     ) -> UseDecision {
-        self.admit_use(req, posture, Some(disclosure), None)
+        self.admit_use(req, posture, Some(ask), None)
     }
 
     /// [`Self::admit_plugin_use`] for a pane with no room to wait on another
@@ -2164,7 +2174,7 @@ impl PermissionMonitor {
         &self,
         req: AdmitRequest<'_>,
         posture: Option<&crate::broker::PermissionPosture>,
-        disclosure: Option<&str>,
+        ask: Option<&super::ask::Ask>,
         before_claim: Option<&dyn Fn() -> bool>,
     ) -> UseDecision {
         let Ok(fingerprint) = fingerprint_args(req.input_json) else {
@@ -2185,7 +2195,7 @@ impl PermissionMonitor {
             if before_claim.is_some() {
                 return UseDecision::Denied;
             }
-            match self.admit_inner(req, posture, disclosure, None) {
+            match self.admit_inner(req, posture, ask, None) {
                 Admission::Required { pending_request_id } => {
                     return UseDecision::Required { pending_request_id }
                 }
@@ -2425,7 +2435,7 @@ impl PermissionMonitor {
     pub fn begin_plugin_start(
         &self,
         req: AdmitRequest<'_>,
-        disclosure: &str,
+        ask: &super::ask::Ask,
     ) -> PluginStartDecision<'_> {
         debug_assert!(req.target_type == TargetType::Package);
         let Ok(fingerprint) = fingerprint_args(req.input_json) else {
@@ -2461,7 +2471,7 @@ impl PermissionMonitor {
                     target_type: req.target_type,
                 },
                 None,
-                Some(disclosure),
+                Some(ask),
                 None,
             ) {
                 Admission::Required { pending_request_id } => {
@@ -2541,7 +2551,7 @@ impl PermissionMonitor {
         &self,
         req: AdmitRequest<'_>,
         posture: Option<&crate::broker::PermissionPosture>,
-        disclosure: Option<&str>,
+        ask: Option<&super::ask::Ask>,
         agent_run: Option<&super::AgentRunScope>,
     ) -> Admission {
         let resource_class = snake(&req.target_type);
@@ -2616,59 +2626,16 @@ impl PermissionMonitor {
                 }
             }
             Decision::Ask => {
-                let outside_secret = (req.target_type == TargetType::Secret
-                    && req.principal.actor_type() == ActorType::External
-                    && super::command_secret_tool(req.tool))
-                .then(|| {
-                    let input: serde_json::Value =
-                        serde_json::from_str(req.input_json).unwrap_or_default();
-                    let caller = input["caller"].as_str().unwrap_or(req.principal.actor_id());
-                    let resource = binding.resource_id.as_deref().unwrap_or(req.tool);
-                    let mut summary =
-                        format!("Allow {caller} to use {} once on {resource}", req.tool);
-                    if let Some(route) = input["route_name"].as_str() {
-                        summary.push_str(&format!(" for environment variable {route}"));
-                    }
-                    summary
-                });
-                let bundle = (req.target_type == TargetType::Secret && req.tool == "secret.exec")
-                    .then(|| {
-                        let input: serde_json::Value =
-                            serde_json::from_str(req.input_json).unwrap_or_default();
-                        let command = input["command"].as_str();
-                        let verb = command
-                            .map(|id| format!("run {id}"))
-                            .unwrap_or_else(|| "run a command with secrets".into());
-                        format!(
-                            "Allow {} to use {verb} once in {} with {}",
-                            req.principal.label(),
-                            input["scope"].as_str().unwrap_or(""),
-                            input["names"]
-                        )
-                    });
-                let pane_inventory = (req.target_type == TargetType::Secret
-                    && req.tool == "secret.list"
-                    && req.principal.actor_type() == ActorType::Pane)
-                    .then(|| {
-                        let input: serde_json::Value = serde_json::from_str(req.input_json).ok()?;
-                        Some(format!(
-                            "{}\n{}",
-                            input["name"].as_str()?,
-                            input["scope"].as_str()?,
-                        ))
-                    })
-                    .flatten();
-                let disclosure = disclosure
-                    .or(pane_inventory.as_deref())
-                    .or(bundle.as_deref())
-                    .or(outside_secret.as_deref());
+                let ask = ask
+                    .cloned()
+                    .unwrap_or_else(|| super::ask::Ask::from_request(req.tool, req.input_json));
                 // A decision takes this lock first, so nobody can decide the
                 // request before its `ask` row is in the audit chain. Secret
                 // tools already hold it from `_filing`.
                 let _publishing = _filing.is_none().then(|| {
                     self.decision_lock.lock().unwrap_or_else(|e| e.into_inner())
                 });
-                let id = self.persist_pending(&binding, req.tool, req.input_json, disclosure);
+                let id = self.persist_pending(&binding, req.tool, ask);
                 trace("ask", mechanism, &format!("pending={id}"));
                 let _ = self.audit_with(
                     &AuditFact {
@@ -2700,8 +2667,7 @@ impl PermissionMonitor {
         &self,
         binding: &ExactBinding,
         tool: &str,
-        input_json: &str,
-        disclosure: Option<&str>,
+        mut ask: super::ask::Ask,
     ) -> String {
         let id = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -2722,19 +2688,21 @@ impl PermissionMonitor {
                 id
             } else {
                 let id = format!("req_{}", uuid::Uuid::new_v4());
+                ask.lifetimes = offered(binding, tool);
                 log::info!(
-                    "permission_monitor: pending {id} actor={} tool={} resource={:?}",
+                    "permission_monitor: pending {id} actor={} actor_kind={:?} tool={} resource={:?} scopes=[{}] lifetimes={:?}",
                     binding.actor.id(),
+                    binding.actor.kind(),
                     tool,
-                    binding.resource_id
+                    binding.resource_id,
+                    ask.verb_counts(),
+                    ask.lifetimes
                 );
                 let row = Pending {
                     id: id.clone(),
                     binding: binding.clone(),
                     tool: tool.to_string(),
-                    input_summary: disclosure
-                        .map(str::to_string)
-                        .unwrap_or_else(|| summarize(input_json)),
+                    ask,
                     created_at: self.now_secs(),
                 };
                 self.upsert_approval_needs_you(&row);
@@ -2868,60 +2836,9 @@ impl PermissionMonitor {
         };
         let owner = pending.binding.owner();
         self.store().ensure_owner_active(&owner)?;
-        if pending.binding.target_type == TargetType::Secret
-            && pending.tool == "secret.exec"
-            && !matches!(choice, ApprovalChoice::Once | ApprovalChoice::Deny)
-        {
-            return Err(
-                "A secret environment requires a one-use decision for this invocation.".into(),
-            );
-        }
-        if choice == ApprovalChoice::AllowTool
-            && pending.binding.target_type != TargetType::PluginConnector
-        {
-            return Err("tool allowance is only available for plugin tools".to_string());
-        }
-        if pending.binding.actor.kind() == ActorType::External
-            && pending.binding.target_type == TargetType::Secret
-            && super::command_secret_tool(&pending.tool)
-            && choice == ApprovalChoice::Session
-        {
-            return Err("An outside terminal needs a one-use approval for this secret.".into());
-        }
-        if pending.binding.actor.kind() == ActorType::External
-            && pending.tool == <super::permit::ReadDashboard as super::permit::Operation>::NAME
-            && matches!(choice, ApprovalChoice::Session | ApprovalChoice::Always)
-        {
-            return Err("An outside terminal needs a one-use approval to read a dashboard.".into());
-        }
-        if !choice.allowed_for(&owner) {
-            log::info!("permission_monitor: refused {choice:?} on {pending_id} for {owner}");
-            return Err(match owner.grant_lifetime() {
-                super::principal::GrantLifetime::Pane => {
-                    "a pane grant lasts until this pane closes"
-                }
-                _ => "an outside process can be decided once or for this session",
-            }
-            .to_string());
-        }
-        // Plugin code is allowed for one exact copy or folder, or not at all
-        // (stint 1398); a once or session load has no meaning for a scan. A
-        // folder's use of saved secrets is the same kind of decision.
-        if is_standing_place(&pending.binding)
-            && matches!(
-                choice,
-                ApprovalChoice::Once | ApprovalChoice::Session | ApprovalChoice::AllowTool
-            )
-        {
-            let what = if pending.binding.target_type == TargetType::Package {
-                "loading a plugin"
-            } else {
-                "a folder's use of saved secrets"
-            };
-            return Err(format!(
-                "{what} is allowed or denied, never once: choose Allow or Deny"
-            ));
-        }
+        refusal(&pending.binding, &pending.tool, choice).inspect_err(|error| {
+            log::info!("permission_monitor: refused {choice:?} on {pending_id}: {error}");
+        })?;
         if matches!(choice, ApprovalChoice::Deny | ApprovalChoice::DenyAlways) {
             let grant_id = if choice == ApprovalChoice::DenyAlways {
                 let evidence = evidence.ok_or("deny always needs the person's decision")?;
@@ -3325,6 +3242,7 @@ impl PermissionMonitor {
                 resolution: None,
                 details: details.clone(),
                 answer: None,
+                ask: None,
             };
             log::info!(
                 "needs_you: filed {} kind={} actor={} resource={}",
@@ -4359,7 +4277,7 @@ impl PermissionMonitor {
                     || pending.tool == "secret.exec")
                 && super::command_secret_tool(&pending.tool)
             {
-                pending.input_summary.clone()
+                pending.ask.summary()
             } else {
                 format!("Allow {}", pending.tool)
             },
@@ -4369,6 +4287,7 @@ impl PermissionMonitor {
             resolution: None,
             details: Some(details.clone()),
             answer: None,
+            ask: Some(pending.ask.clone()),
         };
         log::info!(
             "needs_you: filed {} kind={} actor={} resource={}",
@@ -5163,6 +5082,7 @@ impl PermissionMonitor {
                     resolution: None,
                     details: item.details,
                     answer: None,
+                ask: None,
                 },
             );
         }
@@ -5212,6 +5132,7 @@ impl PermissionMonitor {
                     resolution: None,
                     details: None,
                     answer: None,
+                ask: None,
                 },
             );
         self.remember_origin(&id);
@@ -5255,7 +5176,7 @@ impl PermissionMonitor {
                 };
                 Some(super::needs_you_store::RestoredPending {
                     tool: row.tool.clone(),
-                    input_summary: row.input_summary.clone(),
+                    input_summary: row.ask.summary(),
                     binding: row.binding.clone(),
                 })
             } else {
@@ -7815,7 +7736,8 @@ fn pending_view(row: &Pending) -> PendingView {
         tool: row.tool.clone(),
         resource_id: row.binding.resource_id.clone(),
         args_fingerprint: row.binding.args_fingerprint.clone(),
-        input_summary: row.input_summary.clone(),
+        workspace_root: row.binding.workspace_root.clone(),
+        ask: row.ask.clone(),
         allow_tool: row.binding.target_type == TargetType::PluginConnector,
         context_id: row.binding.context_id,
         instance_id: row.binding.instance_id,
@@ -7826,6 +7748,83 @@ fn pending_view(row: &Pending) -> PendingView {
 /// remembered decisions are plugin-wide and settle sibling asks.
 fn is_plugin_capability(binding: &ExactBinding) -> bool {
     binding.actor.kind() == ActorType::Plugin && binding.target_type == TargetType::Capability
+}
+
+/// Why the broker refuses `choice` for an ask on `binding`, before any
+/// grant is written. The one home of the lifetime rules: [`offered`] reads it.
+fn refusal(binding: &ExactBinding, tool: &str, choice: ApprovalChoice) -> Result<(), String> {
+    let owner = binding.owner();
+    if binding.target_type == TargetType::Secret
+        && tool == "secret.exec"
+        && !matches!(choice, ApprovalChoice::Once | ApprovalChoice::Deny)
+    {
+        return Err("A secret environment requires a one-use decision for this invocation.".into());
+    }
+    if choice == ApprovalChoice::AllowTool && binding.target_type != TargetType::PluginConnector {
+        return Err("tool allowance is only available for plugin tools".to_string());
+    }
+    if binding.actor.kind() == ActorType::External
+        && binding.target_type == TargetType::Secret
+        && super::command_secret_tool(tool)
+        && choice == ApprovalChoice::Session
+    {
+        return Err("An outside terminal needs a one-use approval for this secret.".into());
+    }
+    if binding.actor.kind() == ActorType::External
+        && tool == <super::permit::ReadDashboard as super::permit::Operation>::NAME
+        && matches!(choice, ApprovalChoice::Session | ApprovalChoice::Always)
+    {
+        return Err("An outside terminal needs a one-use approval to read a dashboard.".into());
+    }
+    if !choice.allowed_for(&owner) {
+        return Err(match owner.grant_lifetime() {
+            super::principal::GrantLifetime::Pane => "a pane grant lasts until this pane closes",
+            _ => "an outside process can be decided once or for this session",
+        }
+        .to_string());
+    }
+    // Plugin code is allowed for one exact copy or folder, or not at all
+    // (stint 1398); a once or session load has no meaning for a scan. A
+    // folder's use of saved secrets is the same kind of decision.
+    if is_standing_place(binding)
+        && matches!(
+            choice,
+            ApprovalChoice::Once | ApprovalChoice::Session | ApprovalChoice::AllowTool
+        )
+    {
+        let what = if binding.target_type == TargetType::Package {
+            "loading a plugin"
+        } else {
+            "a folder's use of saved secrets"
+        };
+        return Err(format!(
+            "{what} is allowed or denied, never once: choose Allow or Deny"
+        ));
+    }
+    Ok(())
+}
+
+/// The lifetimes an allow on `binding` may take, narrowest first: each
+/// lifetime choice [`refusal`] accepts. `AllowTool` widens arguments, not
+/// time, so it is not a lifetime.
+pub(super) fn offered(binding: &ExactBinding, tool: &str) -> Vec<super::ask::Lifetime> {
+    use super::ask::Lifetime;
+    let pane = binding.owner().pane().is_some();
+    [
+        ApprovalChoice::Once,
+        ApprovalChoice::Session,
+        ApprovalChoice::Always,
+    ]
+    .into_iter()
+    .filter(|choice| refusal(binding, tool, *choice).is_ok())
+    .map(|choice| match choice {
+        ApprovalChoice::Session if pane => Lifetime::Pane,
+        ApprovalChoice::Session => Lifetime::Session,
+        ApprovalChoice::Always if is_standing_place(binding) => Lifetime::Standing,
+        ApprovalChoice::Always => Lifetime::Days30,
+        _ => Lifetime::Once,
+    })
+    .collect()
 }
 
 /// A decision about a place that stands until revoked: never once, and with
@@ -7855,14 +7854,6 @@ fn same_pending(row: &Pending, binding: &ExactBinding) -> bool {
         && row.binding.instance_id == binding.instance_id
         && row.binding.context_id == binding.context_id
         && row.binding.workspace_root == binding.workspace_root
-}
-
-fn summarize(input_json: &str) -> String {
-    let mut text = input_json.chars().take(180).collect::<String>();
-    if input_json.chars().count() > 180 {
-        text.push('…');
-    }
-    text
 }
 
 /// Tool-name prefix of every CLI operation request: `cli.op.read` and
@@ -10255,7 +10246,7 @@ mod tests {
                 instance_id: pane,
                 target_type: TargetType::Capability,
             },
-            "probe requests: net.http",
+            &crate::broker::ask::Ask::capability("net.http", Some("api.example")),
         )
     }
 
@@ -10647,7 +10638,7 @@ mod tests {
                 instance_id: 4,
                 target_type: TargetType::CliOperation,
             },
-            "Board wants to run task.set",
+            &crate::broker::ask::Ask::default(),
         ));
         let asks = [agent, pane_send, plugin_tool, capability, cli_operation];
         drop(monitor);
@@ -10686,7 +10677,7 @@ mod tests {
                     instance_id: 4,
                     target_type: TargetType::CliOperation,
                 },
-                "Board wants to run a task operation",
+                &crate::broker::ask::Ask::default(),
             )
         };
         let a = r#"{"cli_operation_id":"task.set","binding":"task.set#bind-1","values":{"priority":"p1"}}"#;

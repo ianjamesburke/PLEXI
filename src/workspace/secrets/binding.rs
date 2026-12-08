@@ -146,7 +146,7 @@ impl HeldFolder {
 
     /// File the folder's ask, or reuse the one waiting.
     pub(crate) fn ask(&self, monitor: &PermissionMonitor) -> FolderAsk {
-        monitor.ask_secret_folder(&self.folder, &self.id, &self.disclosure())
+        monitor.ask_secret_folder(&self.folder, &self.id, &self.typed_ask())
     }
 
     /// As [`Self::ask`], for work that only wants the secrets in passing: no
@@ -176,27 +176,29 @@ impl HeldFolder {
         format!("It has the same workspace id as {}.", other.display())
     }
 
-    fn disclosure(&self) -> String {
-        let shared = match self.saved {
-            Some(0) => "No secrets are saved under that id.".into(),
-            Some(1) => "1 saved secret would be shared with it.".into(),
-            Some(n) => format!("{n} saved secrets would be shared with it."),
-            None => "Plexi could not count the saved secrets it would share.".into(),
-        };
-        let wanted = match self.wanted {
-            Some(0) => String::new(),
-            Some(n) => format!(
-                " Its own files ask for {n} secret{} by name, which can include global ones.",
-                if n == 1 { "" } else { "s" }
-            ),
-            None => " Plexi could not read which secrets its own files ask for.".into(),
-        };
-        format!(
-            "{}\n{} {shared}{wanted} Allow only a project you put there yourself, then reopen \
-             terminals already open in it.",
-            self.folder.display(),
-            self.other(),
-        )
+    /// The folder's ask: every secret saved under its id, in this folder,
+    /// with what the host counted and the folder that already holds the id.
+    fn typed_ask(&self) -> crate::broker::ask::Ask {
+        use crate::broker::ask::{Ask, Fact, Scope};
+        let mut ask = Ask::new(vec![Scope::Secret {
+            names: Vec::new(),
+            place: self.folder.display().to_string(),
+            env: None,
+            change: None,
+        }]);
+        if let Some(other) = self.original().or(self.others.first()) {
+            ask.facts.push(Fact::SameIdAs {
+                folder: other.clone(),
+                present: other.exists(),
+            });
+        }
+        ask.facts.push(Fact::SavedSecrets { count: self.saved });
+        if self.wanted != Some(0) {
+            ask.facts.push(Fact::FilesAskFor {
+                count: self.wanted,
+            });
+        }
+        ask
     }
 
     /// Why nothing was used, and the ways out that work now.
@@ -282,7 +284,7 @@ mod tests {
             };
             let unasked = held.message(monitor);
             held.ask(monitor);
-            ([unasked, held.message(monitor)], held.disclosure())
+            ([unasked, held.message(monitor)], held.typed_ask().lines().join("\n"))
         };
         let keeps_values = |(messages, ask): ([String; 2], String)| {
             for message in messages {

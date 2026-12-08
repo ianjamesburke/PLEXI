@@ -513,13 +513,11 @@ impl CliOpService {
         })
         .to_string();
         let call_id = format!("cliop_{request_id}_{}", uuid::Uuid::new_v4().simple());
-        let disclosure = Disclosure {
-            plugin_id: &who.plugin_id,
-            operation_id: &admitted.decl.id,
+        let ask = Disclosure {
             mode,
-            workspace: &admitted.workspace,
             executable: &admitted.identity.path,
             executable_sha256: &admitted.identity.sha256,
+            argv: &admitted.argv_check,
             authority: &admitted.decl.authority,
             changed_since_approval: env
                 .monitor
@@ -538,7 +536,7 @@ impl CliOpService {
                         })
                 }),
         }
-        .text();
+        .ask();
         let admission = env.monitor.admit_cli_operation(
             AdmitRequest {
                 call_id: &call_id,
@@ -556,7 +554,7 @@ impl CliOpService {
                 instance_id: who.pane_id,
                 target_type: TargetType::CliOperation,
             },
-            &disclosure,
+            &ask,
         );
         match admission {
             Admission::Denied { code: why } => Err(fail(
@@ -810,15 +808,15 @@ fn binding_digest(
     hex(&Sha256::digest(canonical.to_string().as_bytes()))
 }
 
-/// What the approval surface shows. Built once, from host-verified facts, so
-/// the seeded scene and the live prompt cannot drift apart.
+/// What a CLI operation approval shows (stint 2038): the program, its exact
+/// argv, and what it declares. Built once, from host-verified facts, so the
+/// seeded scene and the live prompt cannot drift apart. The operation binding digest covers the
+/// program, its hash and the definition; the fingerprint covers the values.
 pub struct Disclosure<'a> {
-    pub plugin_id: &'a str,
-    pub operation_id: &'a str,
     pub mode: OperationMode,
-    pub workspace: &'a Path,
     pub executable: &'a Path,
     pub executable_sha256: &'a str,
+    pub argv: &'a [std::ffi::OsString],
     pub authority: &'a crate::app::cli_operation::AuthorityDecl,
     /// This operation was approved before and something it was approved against
     /// (program, plugin package or definition) is different now.
@@ -826,40 +824,35 @@ pub struct Disclosure<'a> {
 }
 
 impl Disclosure<'_> {
-    /// The plugin id is a claim by the package, not proof of what the program
-    /// does, and the native program is not confined by anything declared here.
-    pub fn text(&self) -> String {
-        let scopes = |items: &[String]| {
-            if items.is_empty() {
-                "none".to_string()
-            } else {
-                items.join(", ")
-            }
-        };
-        let changed = if self.changed_since_approval {
-            "CHANGED SINCE YOU APPROVED THIS: the program, the plugin package or the operation definition is different. "
-        } else {
-            ""
-        };
-        format!(
-            "{changed}App \"{plugin}\" (name is self-declared) asks to run operation \"{op}\" ({mode}) in workspace {ws}. \
-             Program: {exe} (sha256 {sha}). It declares: read {read}; write {write}; network {net}. \
-             This runs a native program with your user account's full authority. Plexi does not confine it, \
-             and the declaration above is not enforced.",
-            changed = changed,
-            plugin = self.plugin_id,
-            op = self.operation_id,
-            mode = match self.mode {
-                OperationMode::Read => "read",
-                OperationMode::Mutate => "changes data",
-            },
-            ws = self.workspace.display(),
-            exe = self.executable.display(),
-            sha = &self.executable_sha256[..self.executable_sha256.len().min(12)],
-            read = scopes(&self.authority.fs_read),
-            write = scopes(&self.authority.fs_write),
-            net = scopes(&self.authority.net_hosts),
-        )
+    /// The declared read, write and network scopes are claims: the native
+    /// program is not confined by them.
+    pub fn ask(&self) -> crate::broker::ask::Ask {
+        use crate::broker::ask::{Ask, Command, Declared, Mark, Resolved, Scope};
+        let program = self.executable.file_name().map_or_else(
+            || self.executable.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        Ask::new(vec![Scope::Run {
+            program,
+            resolved: Some(Resolved {
+                path: self.executable.to_path_buf(),
+                sha256: self.executable_sha256.to_string(),
+            }),
+            commands: vec![Command {
+                argv: self
+                    .argv
+                    .iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect(),
+                changes: self.mode == OperationMode::Mutate,
+                mark: self.changed_since_approval.then_some(Mark::Changed),
+            }],
+            declares: Some(Declared {
+                fs_read: self.authority.fs_read.clone(),
+                fs_write: self.authority.fs_write.clone(),
+                net_hosts: self.authority.net_hosts.clone(),
+            }),
+        }])
     }
 }
 

@@ -50,7 +50,7 @@ fn the_ask_is_allow_or_deny_and_allow_does_not_expire() {
     let dir = tempfile::tempdir().unwrap();
     let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
     let root = folder("copy");
-    let ask = || monitor.ask_secret_folder(&root, "ws", "Let it?");
+    let ask = || monitor.ask_secret_folder(&root, "ws", &crate::broker::ask::Ask::default());
     let FolderAsk::Waiting(pending) = ask() else { panic!("asks") };
     assert_eq!(ask(), FolderAsk::Waiting(pending.clone()), "one ask per folder and id");
     for choice in [ApprovalChoice::Once, ApprovalChoice::Session] {
@@ -82,7 +82,7 @@ fn the_ask_is_allow_or_deny_and_allow_does_not_expire() {
 #[test]
 fn a_cancelled_ask_is_not_a_refusal() {
     let monitor = PermissionMonitor::ephemeral();
-    let FolderAsk::Waiting(pending) = monitor.ask_secret_folder(&folder("a"), "ws", "x") else {
+    let FolderAsk::Waiting(pending) = monitor.ask_secret_folder(&folder("a"), "ws", &crate::broker::ask::Ask::default()) else {
         panic!("asks")
     };
     monitor.cancel_pending(&pending).unwrap();

@@ -1705,7 +1705,7 @@ fn external_secret_get_asks_and_returns_no_value() {
     let peer = witness(std::process::id(), AncestryEnd::ReachedRoot);
     let (client, ask) = live_secret(&mut h, get.clone(), &peer);
     assert_eq!(ask.actor_id, crate::broker::principal::EXTERNAL_ID);
-    assert!(ask.input_summary.contains("terminal outside Plexi"));
+    assert!(ask.ask.lines().join("\n").contains("terminal outside Plexi"));
     let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
     monitor
         .approve_pending(&ask.pending_request_id, ApprovalChoice::Once)
@@ -1777,7 +1777,7 @@ fn detached_secret_get_asks() {
         )
         .unwrap();
     assert_eq!(read_client(client, "detached deny")["reason"], "denied");
-    assert!(ask.input_summary.contains("detached"));
+    assert!(ask.ask.lines().join("\n").contains("detached"));
 }
 
 #[test]
@@ -1837,9 +1837,17 @@ fn external_secret_set_and_delete_ask_then_apply_once() {
         let (client, ask) = live_secret(&mut h, request.clone(), &peer);
         assert_eq!(ask.tool, format!("secret.{op}"));
         assert_eq!(ask.resource_id.unwrap(), format!("plexi:user:{name}"));
+        let change = match op {
+            "set" => "set ",
+            "delete" => "delete ",
+            _ => "",
+        };
         assert_eq!(
-            ask.input_summary,
-            format!("Allow a terminal outside Plexi to use secret.{op} once on plexi:user:{name}")
+            ask.ask.lines(),
+            [
+                format!("Secret {change}{name} in global"),
+                "Asked by a terminal outside Plexi.".to_string(),
+            ]
         );
         assert_eq!(
             system_store(crate::broker::custody::TEST_HOST)
@@ -2089,7 +2097,7 @@ fn a_rewritten_workspace_id_reads_and_writes_nothing_before_allow() {
     for (op, request) in [("get", get), ("set", set), ("delete", delete)] {
         let (client, ask) = live_secret(&mut h, request, &peer);
         assert_eq!(ask.tool, USE_FOLDER_TOOL, "{op}");
-        assert!(!ask.input_summary.contains("KEY_1878"), "{op}");
+        assert!(!ask.ask.lines().join("\n").contains("KEY_1878"), "{op}");
         monitor
             .approve_pending(&ask.pending_request_id, ApprovalChoice::Deny)
             .unwrap();
@@ -2895,7 +2903,9 @@ fn an_outside_dashboard_read_card_offers_only_once_and_deny() {
         .iter()
         .filter(|item| {
             matches!(&item.source, crate::app::attention_queue::QueueSource::BrokerPending { .. })
-                && item.command_text.contains("agents.dashboard.read")
+                && item.ask.as_ref().is_some_and(|ask| {
+                    matches!(ask.scopes.as_slice(), [crate::broker::ask::Scope::Read { .. }])
+                })
         })
         .map(|item| item.options.iter().map(|o| o.key.clone()).collect())
         .collect();
