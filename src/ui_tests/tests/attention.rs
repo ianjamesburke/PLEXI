@@ -1300,3 +1300,32 @@ fn screenshot_attention_mailbox_empty_asks_results_narrow_and_scaled() {
         let _ = std::fs::remove_file(&shot);
     }
 }
+
+/// Stint 2153: a global agent definition that no longer loads reaches the
+/// attention queue as the launch notice, naming the agent directory.
+#[test]
+fn screenshot_attention_queue_agent_not_loaded() {
+    let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
+    let agent = crate::config::config_dir()
+        .join("agents")
+        .join("chess-opponent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(agent.join("AGENT.md"), "prompt").unwrap();
+    std::fs::write(
+        agent.join("settings.toml"),
+        "[agent]\nid = \"chess-opponent\"\ndisplay_name = \"Chess\"\ndefault_tier = \"medium\"\n",
+    )
+    .unwrap();
+
+    h.with_app_mut(|app| {
+        app.surface_retired_data_notices();
+        app.sync_attention_queue();
+        app.attention_queue.open = true;
+        app.sync_attention_queue_layer();
+    });
+    h.run_steps(4);
+    let texts = painted_texts(&mut h);
+    painted_rect(&texts, "Agent not loaded");
+    h.save_screenshot(&evidence_png!())
+        .expect("render attention queue screenshot");
+}

@@ -1956,3 +1956,46 @@ fn host_condition_notices_show_once_across_launches_and_clear_when_resolved() {
     );
     assert_eq!(std::fs::read(&workspace).unwrap(), layout);
 }
+
+/// Stint 2153: a global agent definition that no longer loads is reported at
+/// launch with its path and the fix, and the file is left untouched.
+#[test]
+fn an_agent_definition_that_fails_to_load_notifies_at_launch() {
+    let profile_dir = tempfile::tempdir().unwrap();
+    let profile = profile_dir.path().to_path_buf();
+    let agent = profile.join("agents").join("chess-opponent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(agent.join("AGENT.md"), "prompt").unwrap();
+    let settings =
+        "[agent]\nid = \"chess-opponent\"\ndisplay_name = \"Chess\"\ndefault_tier = \"medium\"\n";
+    std::fs::write(agent.join("settings.toml"), settings).unwrap();
+
+    let mut h = HostHarness::from_profile_dir(profile.clone());
+    h.app.notifications_enabled = false;
+    h.app.surface_retired_data_notices();
+    let notice = h
+        .app
+        .pending_notifications
+        .iter()
+        .find(|n| n.title == "Agent not loaded")
+        .expect("a definition that fails to load is reported");
+    assert!(
+        notice.body.contains(&agent.display().to_string()),
+        "{}",
+        notice.body
+    );
+    assert!(
+        notice.body.contains("default_tier was removed"),
+        "{}",
+        notice.body
+    );
+    assert!(
+        notice.body.contains("agent = \"default\""),
+        "{}",
+        notice.body
+    );
+    assert_eq!(
+        std::fs::read_to_string(agent.join("settings.toml")).unwrap(),
+        settings
+    );
+}
