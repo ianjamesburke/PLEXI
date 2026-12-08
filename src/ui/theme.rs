@@ -222,6 +222,7 @@ impl Colors {
         let accent = parse_hex_or(&cfg.accent, Color32::from_rgb(0x7a, 0xa2, 0xf7));
         let tint = |c: Color32, alpha| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha);
         let shadow = parse_hex_or(&cfg.bg_darkest, Color32::from_rgb(0x0c, 0x0e, 0x14));
+        let terminal_bg = parse_hex_or(&cfg.terminal_bg, Color32::from_rgb(0x1a, 0x1b, 0x26));
         Self {
             state_working: parse_hex_or(
                 &cfg.state_working
@@ -245,9 +246,10 @@ impl Colors {
             bg_darkest: parse_hex_or(&cfg.bg_darkest, Color32::from_rgb(0x16, 0x16, 0x1e)),
             bg_sidebar: parse_hex_or(&cfg.bg_sidebar, Color32::from_rgb(0x16, 0x16, 0x1e)),
             bg_toolbar: parse_hex_or(&cfg.bg_toolbar, Color32::from_rgb(0x16, 0x16, 0x1e)),
-            terminal_bg: parse_hex_or(&cfg.terminal_bg, Color32::from_rgb(0x1a, 0x1b, 0x26)),
+            terminal_bg,
             tile_bg: bg_hover,
-            code_bg: Color32::from_rgb(0x13, 0x14, 0x1c),
+            // Monospace text reads on the terminal surface, the one every preset keeps legible.
+            code_bg: terminal_bg,
             bg_hover,
             bg_elevated: bg_hover,
             bg_sidebar_hover: parse_hex_or(
@@ -1496,6 +1498,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Stint 2043: the permission ask body draws `text_primary` on `code_bg`.
+    #[test]
+    fn code_bg_text_is_legible_on_every_preset() {
+        let need = crate::ui::foreground::Role::SmallText.minimum();
+        let failures: Vec<String> = preset_names()
+            .iter()
+            .filter_map(|name| {
+                let colors = Colors::from_config(&preset_colors(name).unwrap());
+                let ratio = contrast(luminance(colors.text_primary), luminance(colors.code_bg));
+                (ratio < need).then(|| format!("{name}: {ratio:.2}"))
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "text_primary on code_bg below {need}:1:\n{}",
+            failures.join("\n")
+        );
     }
 
     /// Stint 0528 contrast floor: primary labels rendered in the secondary
