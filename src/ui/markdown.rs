@@ -72,6 +72,8 @@ fn styled(
     ui.scope(|ui| {
         let s = ui.style_mut();
         s.visuals.override_text_color = Some(text_color);
+        // Code blocks clear the override and fall back to this stroke.
+        s.visuals.widgets.noninteractive.fg_stroke.color = text_color;
         s.visuals.extreme_bg_color = code_fill;
         s.visuals.code_bg_color = code_fill;
         s.visuals.hyperlink_color = colors.accent;
@@ -139,7 +141,7 @@ mod tests {
                     ui,
                     &mut cache,
                     &colors,
-                    "Run:\n\n```\nls -la src/\n```\n\nIt accepts `--color`.",
+                    "Run:\n\n```\nls -la src/\n```\n\n```sh\necho hi\n```\n\nIt accepts `--color`.",
                     colors.text_primary,
                     16.0,
                 );
@@ -149,28 +151,31 @@ mod tests {
             for clipped in &out.shapes {
                 collect(&clipped.shape, &mut rects, &mut texts);
             }
-            let text = texts
-                .iter()
-                .find(|t| t.galley.text().contains("ls -la"))
-                .unwrap_or_else(|| panic!("{name}: fenced code not painted"));
-            let block = rects
-                .iter()
-                .find(|r| r.rect.contains_rect(text.visual_bounding_rect()))
-                .unwrap_or_else(|| panic!("{name}: no code block fill behind the code"));
-            let sep = ratio(block.fill, colors.bg_active);
-            if sep < SEPARATION {
-                failures.push(format!("{name}: code block on bubble {sep:.2}"));
-            }
-            for section in &text.galley.job.sections {
-                let fg = text.override_text_color.unwrap_or(section.format.color);
-                let fg = if fg == egui::Color32::PLACEHOLDER {
-                    text.fallback_color
-                } else {
-                    fg
-                };
-                let r = ratio(fg, block.fill);
-                if r < 4.5 {
-                    failures.push(format!("{name}: code text on code block {r:.2}"));
+            // An untagged fence and one in a language egui_extras doesn't know.
+            for needle in ["ls -la", "echo hi"] {
+                let text = texts
+                    .iter()
+                    .find(|t| t.galley.text().contains(needle))
+                    .unwrap_or_else(|| panic!("{name}: fenced `{needle}` not painted"));
+                let block = rects
+                    .iter()
+                    .find(|r| r.rect.contains_rect(text.visual_bounding_rect()))
+                    .unwrap_or_else(|| panic!("{name}: no code block fill behind `{needle}`"));
+                let sep = ratio(block.fill, colors.bg_active);
+                if sep < SEPARATION {
+                    failures.push(format!("{name}: `{needle}` block on bubble {sep:.2}"));
+                }
+                for section in &text.galley.job.sections {
+                    let fg = text.override_text_color.unwrap_or(section.format.color);
+                    let fg = if fg == egui::Color32::PLACEHOLDER {
+                        text.fallback_color
+                    } else {
+                        fg
+                    };
+                    let r = ratio(fg, block.fill);
+                    if r < 4.5 {
+                        failures.push(format!("{name}: `{needle}` text on its block {r:.2}"));
+                    }
                 }
             }
             let inline_bg = texts
