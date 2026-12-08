@@ -1317,6 +1317,13 @@ pub enum HostRequest {
         pane_only: bool,
         response_file: String,
     },
+    /// Open a config.toml in Plexi's text editor beside the calling pane
+    /// (`plexi config edit` from a pane), the route Cmd+, takes. The host
+    /// picks the file from `scope` and the caller's context; no path is sent.
+    ConfigOpen {
+        scope: ConfigScope,
+        response_file: String,
+    },
     /// List items waiting on the human. The host expires due items first.
     ListNeedsYou { response_file: String },
     /// Resolve one needs-you item. Approving a click approval is refused:
@@ -2097,6 +2104,16 @@ pub enum PathTokenMode {
     Replace,
     /// Write the path verbatim at the cursor position.
     Append,
+}
+
+/// Which config.toml a config command targets.
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigScope {
+    /// The workspace config inside a workspace, otherwise the global one.
+    Effective,
+    Global,
+    Workspace,
 }
 
 /// Where `HostRequest::FileOpen` places the handler pane, relative to its

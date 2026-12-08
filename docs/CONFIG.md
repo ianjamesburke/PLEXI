@@ -60,7 +60,7 @@ plexi config list --json           Same, as a JSON array.
 plexi config get KEY               Print a value from the selected config file.
 plexi config get --json agents     Print the merged [agents.<name>] entries as JSON.
 plexi config set KEY=VALUE ...     Write one or more keys in-place (e.g. theme.preset=dracula).
-plexi config edit                  Open config.toml in $EDITOR.
+plexi config edit                  Open config.toml in Plexi's text editor (from a pane) or $EDITOR.
 plexi config check                 Validate known keys and TOML syntax.
 plexi config reset                 Back up config.toml → config.toml.bak and write the default template.
 ```

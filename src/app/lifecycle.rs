@@ -1634,6 +1634,12 @@ impl PlexiApp {
                 };
                 self.serve_file_open(&request, &origin, response_file);
             }
+            plexi_protocol::HostRequest::ConfigOpen {
+                scope,
+                response_file,
+            } => {
+                self.serve_config_open(*scope, &origin, response_file);
+            }
             plexi_protocol::HostRequest::ListNeedsYou { response_file } => {
                 self.observe_needs_you(&origin, "list", None, None, response_file);
             }

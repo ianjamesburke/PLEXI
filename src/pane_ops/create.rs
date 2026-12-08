@@ -3500,16 +3500,26 @@ impl PlexiApp {
         path: PathBuf,
         cwd_override: Option<PathBuf>,
     ) {
-        if self.plugin_blocked("text-editor") {
-            return;
-        }
+        // Every failure is logged (and core-only shows its notice) inside.
+        let _ = self.open_config_editor(path, cwd_override);
+    }
+
+    /// [`Self::open_config_in_editor_with_cwd`] for a caller that answers
+    /// someone: the editor pane and whether it was already open, or why
+    /// nothing opened.
+    pub(crate) fn open_config_editor(
+        &mut self,
+        path: PathBuf,
+        cwd_override: Option<PathBuf>,
+    ) -> Result<(PaneId, bool), String> {
+        self.require_plugin("text-editor")?;
         if let Some(pane_id) = self.find_open_text_editor_pane_any_window(&path) {
             log::info!(
                 "open_config: {} already open in pane {pane_id}, focusing",
                 path.display()
             );
             self.pane_navigate(pane_id);
-            return;
+            return Ok((pane_id, true));
         }
         let args = [path.display().to_string()];
         let pane_id = self.host.next_pane_id();
@@ -3519,15 +3529,19 @@ impl PlexiApp {
             &args,
             cwd_override,
         ) {
-            Ok(existing) => log::info!(
-                "open_config: {} opened in text-editor pane {}",
-                path.display(),
-                existing.unwrap_or(pane_id)
-            ),
-            Err(e) => log::error!(
-                "open_config: could not open {} in the text editor: {e}",
-                path.display()
-            ),
+            Ok(existing) => {
+                let pane = existing.unwrap_or(pane_id);
+                log::info!(
+                    "open_config: {} opened in text-editor pane {pane}",
+                    path.display()
+                );
+                Ok((pane, existing.is_some()))
+            }
+            Err(e) => {
+                let error = format!("could not open {} in the text editor: {e}", path.display());
+                log::error!("open_config: {error}");
+                Err(error)
+            }
         }
     }
 

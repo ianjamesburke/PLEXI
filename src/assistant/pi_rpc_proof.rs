@@ -1441,3 +1441,62 @@ fn installed_pi_rpc_prompt_stream_abort_resume_terminal_question_reports_needs_y
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// Stint 2123: the Assistant's Pi is default-deny for `config_open`. It is
+/// classified as the Assistant pane, a view, so the host refuses it and
+/// nothing opens. A stand-in `pi` that only stays alive gives it a pid.
+#[test]
+fn the_assistants_pi_cannot_open_config_through_the_socket() {
+    use crate::app::view_trait::View;
+    use crate::broker::caller::PeerWitness;
+    use crate::host::env::{set_test_env, HostEnv};
+    use std::os::unix::fs::PermissionsExt;
+
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::Assistant]);
+    let mut harness = crate::testing::HostHarness::new();
+    harness.add_focused_terminal();
+    let fixture = tempfile::tempdir().unwrap();
+    let pi = fixture.path().join("pi");
+    std::fs::write(&pi, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _env = set_test_env(HostEnv::resolve(
+        [("HOME".into(), fixture.path().as_os_str().into())],
+        Some(format!("{}:/usr/bin:/bin", fixture.path().display())),
+        None,
+    ));
+    harness.app.open_assistant_pane();
+    let (pane, _) = harness
+        .app
+        .find_view_pane_by_type("assistant", None)
+        .unwrap();
+    let assistant = harness.assistant_mut(pane);
+    let effects = assistant.model.submit_prompt("hello".into());
+    assistant.execute_effects(effects);
+    let pid = assistant
+        .child_call_binding()
+        .expect("the stand-in Pi is bound")
+        .pid;
+    let peer = PeerWitness::for_live_pids(&[pid]);
+    let caller = harness.app.classify_socket_peer(Some(&peer));
+    assert_eq!(caller.pane().unwrap().terminal_pane, pane);
+
+    let panes = |h: &crate::testing::HostHarness| {
+        h.app.windows.iter().map(|w| w.panes.len()).sum::<usize>()
+    };
+    let before = panes(&harness);
+    let reply = crate::testing::socket_policy_tests::send(
+        &mut harness,
+        json!({"type": "config_open", "scope": "global"}),
+        Some(peer),
+    );
+    assert_eq!(reply["error_code"], "caller_not_terminal", "{reply}");
+    assert_eq!(panes(&harness), before, "nothing opened for the Assistant");
+    assert!(
+        !crate::app::socket_policy::ASSISTANT_TOOLS
+            .iter()
+            .any(|(tool, _)| tool.contains("config")),
+        "no Assistant host tool reaches config_open"
+    );
+    harness.app.close_pane_by_id(pane);
+}
