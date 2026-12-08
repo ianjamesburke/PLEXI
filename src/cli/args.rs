@@ -3875,8 +3875,14 @@ mod tests {
         assert!(root
             .find_subcommand("notes")
             .is_some_and(|c| c.is_hide_set()));
-        let help = root.find_subcommand("note").unwrap().get_long_about().unwrap();
-        assert!(help.to_string().contains("plexi open <path from note list>"));
+        let help = root
+            .find_subcommand("note")
+            .unwrap()
+            .get_long_about()
+            .unwrap();
+        assert!(help
+            .to_string()
+            .contains("plexi open <path from note list>"));
         assert!(root
             .find_subcommand("note")
             .is_some_and(|c| !c.is_hide_set()));
