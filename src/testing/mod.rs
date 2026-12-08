@@ -122,6 +122,17 @@ pub(crate) fn open_bundled_view(
     args: &[String],
     workspace: std::path::PathBuf,
 ) -> Result<PaneId, String> {
+    open_bundled_view_with_layout(app, id, None, args, workspace)
+}
+
+/// [`open_bundled_view`] with an explicit placement (`overlay`, `tab`, `split_h`).
+pub(crate) fn open_bundled_view_with_layout(
+    app: &mut PlexiApp,
+    id: &str,
+    layout: Option<&str>,
+    args: &[String],
+    workspace: std::path::PathBuf,
+) -> Result<PaneId, String> {
     if !crate::cli::install_host::is_bundled_plugin_id(id) {
         return Err(format!("unknown bundled plugin '{id}'"));
     }
@@ -131,7 +142,8 @@ pub(crate) fn open_bundled_view(
         app.registries = crate::app::registry_views::RegistryViews::new_with_global(&plugins);
     }
     let before = HostSnapshot::from_plugin(app).open_panes;
-    let focused = app.launch_view_by_id_with_layout(id, None, args, Some(workspace))?;
+    let focused =
+        app.launch_view_by_id_with_layout(id, layout.map(str::to_string), args, Some(workspace))?;
     HostSnapshot::from_plugin(app)
         .open_panes
         .into_iter()

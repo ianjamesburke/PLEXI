@@ -63,7 +63,7 @@ impl PlexiApp {
         let Some(Pane::View(app)) = self.windows[win_idx].pop_overlay(pane_id) else {
             return false;
         };
-        let (plugin_id, type_id) = overlay_close_ids(&app.manifest_id, app.runtime.type_id());
+        let (plugin_id, type_id) = view_close_ids(&app.manifest_id, app.runtime.type_id());
         log::info!(
             "view_closed: plugin_id={plugin_id} type_id={type_id} pane_id={pane_id} reason=overlay_restored"
         );
@@ -112,13 +112,13 @@ impl PlexiApp {
     }
 }
 
-/// Catalog id vs runtime kind for an overlay close.
+/// Catalog id vs runtime kind for a view close (overlay restore or `close_tile`).
 ///
 /// Spawn events already split these: `plugin_id` is the manifest (`balls`) and
 /// `type_id` is the runtime (`python-wasm`). Copying `runtime.type_id()` into
 /// both fields made `plexi demo` wait forever for Balls to close. Builtins
 /// often use the same string for both, so the split is a no-op for them.
-fn overlay_close_ids(manifest_id: &str, runtime_type_id: &str) -> (String, String) {
+fn view_close_ids(manifest_id: &str, runtime_type_id: &str) -> (String, String) {
     (manifest_id.to_string(), runtime_type_id.to_string())
 }
 
@@ -908,6 +908,22 @@ impl PlexiApp {
             },
             context_root.as_deref(),
         );
+        if let Some(Pane::View(app)) = &removed_pane {
+            let (plugin_id, type_id) = view_close_ids(&app.manifest_id, app.runtime.type_id());
+            log::info!(
+                "view_closed: plugin_id={plugin_id} type_id={type_id} pane_id={unlinked_id} reason=closed"
+            );
+            crate::host::event_log::emit_scoped(
+                crate::host::event_log::HostEvent::ViewClosed {
+                    plugin_id,
+                    type_id,
+                    pane_id: unlinked_id,
+                    reason: Some("closed".to_string()),
+                    timestamp: crate::host::event_log::now_timestamp(),
+                },
+                context_root.as_deref(),
+            );
+        }
         let closed_pane_id = Some(unlinked_id);
 
         // ctx borrow is released — reap any routine live-run record for this
@@ -2864,12 +2880,12 @@ mod squad_tree_tests {
 }
 
 #[cfg(test)]
-mod overlay_close_ids_tests {
-    use super::overlay_close_ids;
+mod view_close_ids_tests {
+    use super::view_close_ids;
 
     #[test]
     fn wasm_close_keeps_catalog_id_distinct_from_runtime() {
-        let (plugin_id, type_id) = overlay_close_ids("balls", "python-wasm");
+        let (plugin_id, type_id) = view_close_ids("balls", "python-wasm");
         assert_eq!(plugin_id, "balls");
         assert_eq!(type_id, "python-wasm");
     }
