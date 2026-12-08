@@ -6,7 +6,8 @@
 //! copied folder, or one whose id was edited, has no row.
 //!
 //! A person's Allow writes a `user` row. The first save under a new id writes
-//! a `workspace` row.
+//! a `workspace` row. `workspace` rows written by the removed upgrade seed
+//! (shipped on beta) stay valid; nothing deletes them.
 //!
 //! Removing a row leaves a [`REMOVED_FOLDER_TOOL`] block behind, so the folder
 //! comes back only by a click.

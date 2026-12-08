@@ -1373,6 +1373,8 @@ mod tests {
         std::fs::write(&audit, format!("{row}\n")).unwrap();
         store_tip(TEST_HOST, &audit, &format!("1:{}", sha256_hex(row.as_bytes()))).unwrap();
         verify_audit(TEST_HOST, &audit).unwrap();
+        // The older host quit cleanly, so no dirty-shutdown fault can mask a seed.
+        crate::broker::integrity::mark_clean_shutdown(dir);
 
         let layout = crate::workspace::WorkspaceFile {
             version: 3,
