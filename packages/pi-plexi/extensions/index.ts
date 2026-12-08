@@ -1,6 +1,6 @@
 import { realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { modesFromConfig, registerModelModes, registerOpenRouterProxy } from "../src/model-modes.ts";
+import { registerOpenRouterProxy } from "../src/openrouter-proxy.ts";
 import {
   detectAttachment,
   verifyLiveIdentity,
@@ -54,8 +54,8 @@ export interface PiPlexiExtensionOptions {
 
 export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
   return function registerPiPlexi(pi: any) {
-    // Pi resolves virtual models before session_start. Claim early registration
-    // on Pi's runtime-local event bus so reload and session replacement can rebind.
+    // Claim registration on Pi's runtime-local event bus so reload and
+    // session replacement can rebind.
     const claimEvent = "plexi:claim-extension";
     let claimed = false;
     pi.events?.emit(claimEvent, () => { claimed = true; });
@@ -63,17 +63,11 @@ export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
     pi.events?.on(claimEvent, (claim: () => void) => claim());
     const env = options.env ?? process.env;
     registerOpenRouterProxy(pi, env);
-    const modelModes = registerModelModes(pi);
 
     let attachConfig: AttachConfig = detectAttachment(env, {
       checkSocketExists: options.checkSocketExists,
     });
     const client = new PlexiCliClient(attachConfig, options.runner);
-    const modelModesReady = client.getModelModes().then((result) => {
-      const modes = result.ok ? modesFromConfig(result.data) : undefined;
-      if (modes) modelModes.setModes(modes);
-      else console.warn(`[pi-plexi] model mode config unavailable; using built-in defaults (${result.error || "invalid models config"})`);
-    });
     let lastContext: any = undefined;
 
     const refreshUi = async (ctx?: any) => {
@@ -94,7 +88,6 @@ export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
     let active = false;
 
     const registerCommands = () => {
-      modelModes.registerCommands();
       pi.registerCommand?.("plexi-status", {
         description: "Refresh and display the live Plexi workspace overview and widget.",
         handler: async (_args: string, ctx: any) => {
@@ -160,7 +153,6 @@ export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
         active = true;
       }
       lastContext = ctx;
-      await modelModesReady;
       attachConfig = detectAttachment(env, {
         checkSocketExists: options.checkSocketExists,
       });

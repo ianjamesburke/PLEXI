@@ -557,9 +557,10 @@ fn a_team_run_claiming_a_caller_pane_is_refused_by_name() {
 fn an_outside_process_may_open_an_agent_pane() {
     let mut h = HostHarness::new();
     h.add_test_pane();
+    HostHarness::write_agent_entry(&h.workspace_root(), "sleeper", "sleep 30");
     let token = crate::rpc::response_file("socket-policy-test", "json");
     let request = serde_json::json!({"type": "spawn_pane", "type_id": "terminal", "args": [],
-        "agent_cmd": "sleep 30", "boot_timeout_secs": 60.0, "response_file": token});
+        "agent": "sleeper", "boot_timeout_secs": 60.0, "response_file": token});
     let _client = open_request(&h, &request.to_string(), Some(&outside()));
     h.run_frames(2);
     let parked: Vec<_> = h

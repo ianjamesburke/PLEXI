@@ -45,7 +45,7 @@ use crate::platform::text;
 use crate::plexi_ai::broker::{AiBroker, AiBrokerRequest, ReasoningEffort};
 use crate::plexi_ai::turn_loop::TurnDelta;
 use crate::plexi_ai::CancelToken;
-use plexi_protocol::{AiMessage, AiTool, ModelTier, PayloadMode, TriggerMode};
+use plexi_protocol::{AiMessage, AiTool, PayloadMode, TriggerMode};
 
 /// Owned streaming delta forwarded from the broker worker thread to the UI
 /// thread (`TurnDelta` borrows from the stream buffer and cannot cross the
@@ -735,6 +735,9 @@ pub struct AssistantView {
     /// in production; tests inject their own so parallel host frames cannot
     /// overwrite what they read (stint 1736).
     pane_snapshot: fn() -> Arc<Vec<crate::plexi_ai::broker::PaneContext>>,
+    /// Source of the `[agents.<name>]` entries for a workspace root. The live
+    /// config in production; tests inject their own.
+    agent_entries: fn(&Path) -> crate::config::AgentEntries,
     profile_dir: PathBuf,
     agent_registry: AgentRegistry,
     skill_registry: SkillRegistry,
@@ -870,6 +873,12 @@ fn wildcard_stream_refusal(
     ))
 }
 
+/// The live `[agents.<name>]` entries for `root`: global config with the
+/// workspace config over it.
+fn live_agent_entries(root: &Path) -> crate::config::AgentEntries {
+    crate::config::PlexiConfig::load_with_workspace(Some(root)).agent_entries()
+}
+
 impl AssistantView {
     fn service_settings_watches(
         &mut self,
@@ -962,8 +971,9 @@ impl AssistantView {
         let pi = pi_runtime::PiSession::new(context_id, workspace_root.clone());
         Self::build(
             workspace_root,
-            Arc::new(crate::plexi_ai::broker::LiveAiBroker::with_model_modes(
-                None, crate::config::PlexiConfig::default().resolved_model_modes(),
+            Arc::new(crate::plexi_ai::broker::LiveAiBroker::with_agents(
+                None,
+                crate::config::AgentEntries::default(),
             )),
             profile_dir,
             crate::host::plugin_timeline::global(),
@@ -1066,6 +1076,7 @@ impl AssistantView {
             workspace_root,
             context_id,
             pane_snapshot: crate::plexi_ai::broker::get_pane_snapshot,
+            agent_entries: live_agent_entries,
             profile_dir: profile_dir.to_path_buf(),
             agent_registry,
             skill_registry,
@@ -1274,7 +1285,7 @@ impl AssistantView {
                 AssistantEffect::ShowAudit => self.cmd_show_audit(),
                 AssistantEffect::ShowSettings => self.cmd_show_settings(),
                 AssistantEffect::OpenModelPicker => self.open_model_picker(),
-                AssistantEffect::SetSessionModel(tier) => self.set_session_model(tier),
+                AssistantEffect::SetSessionModel(entry) => self.set_session_model(&entry),
                 AssistantEffect::ListAgents => self.cmd_list_agents(),
                 AssistantEffect::SwitchAgent(id) => self.cmd_switch_agent(&id),
                 AssistantEffect::InspectAgent(id) => self.cmd_inspect_agent(&id),
@@ -2267,32 +2278,7 @@ impl AssistantView {
                 })
                 .cloned()
         });
-        // Session tier, with a skill-declared floor (stint 0459): a skill that
-        // knows its work needs a stronger model (frontmatter `tier:`) raises a
-        // *default-sourced* tier for the turns it drives. An explicit user
-        // choice — `/model` session override or a configured tier — always
-        // wins; only the installed default is escalated.
-        let tier_is_default_sourced = self.session_overrides.model_tier.is_none()
-            && self.settings.model.tier.source.scope == settings::SettingsScope::Default;
-        let mut tier = self.session_overrides.model_tier.unwrap_or({
-            if tier_is_default_sourced {
-                agent.default_tier
-            } else {
-                self.settings.model.tier.value
-            }
-        });
-        if let Some(floor) = selected_skill.as_ref().and_then(|skill| skill.tier) {
-            if tier_is_default_sourced && floor > tier {
-                log::info!(
-                    "assistant[{conversation_id}]: skill '{}' raised default tier {} -> {} (skill-tier-floor)",
-                    selected_skill.as_ref().map(|s| s.name.as_str()).unwrap_or("?"),
-                    tier.as_str(),
-                    floor.as_str(),
-                );
-                tier = floor;
-            }
-        }
-        let concrete_model = agent.model_routes.for_tier(tier).cloned();
+        let agent_entry = self.session_agent_entry(&agent);
         let is_plugin_build_turn = selected_skill
             .as_ref()
             .is_some_and(|skill| skill.name == skills::APP_BUILD_SKILL_NAME);
@@ -2363,11 +2349,7 @@ impl AssistantView {
         let request = AiBrokerRequest {
             plugin_id: "assistant".to_string(),
             caller: crate::plexi_ai::spend::Caller::HostTurn,
-            model_mode: match tier {
-                ModelTier::High => crate::plexi_ai::broker::ModelMode::Slow,
-                ModelTier::Low | ModelTier::Medium => crate::plexi_ai::broker::ModelMode::Fast,
-            },
-            concrete_model,
+            agent: agent_entry,
             reasoning_effort: effort,
             system,
             messages: messages.unwrap_or_else(|| self.history_messages()),
@@ -2381,14 +2363,12 @@ impl AssistantView {
             kind,
         };
         log::info!(
-            "assistant[{conversation_id}]: dispatching agent={} tier={} route={} effort={} messages={} tools={} client={:?} kind={}",
+            "assistant[{conversation_id}]: dispatching agent={} entry={} effort={} messages={} tools={} client={:?} kind={}",
             agent.id,
-            request.model_mode.as_str(),
             request
-                .concrete_model
-                .as_ref()
-                .map(|route| format!("{}/{}", route.provider, route.model))
-                .unwrap_or_else(|| "tier-default".to_string()),
+                .agent
+                .as_deref()
+                .unwrap_or(crate::config::DEFAULT_AGENT_ENTRY),
             request
                 .reasoning_effort
                 .map(ReasoningEffort::label)
@@ -3420,26 +3400,16 @@ impl AssistantView {
             .map(|entry| entry.source.label())
             .collect::<Vec<_>>()
             .join(", ");
-        let routes = [ModelTier::Low, ModelTier::Medium, ModelTier::High]
-            .into_iter()
-            .filter_map(|tier| {
-                agent
-                    .model_routes
-                    .for_tier(tier)
-                    .map(|route| format!("{}={}/{}", tier.as_str(), route.provider, route.model))
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
         let shadow_details = self
             .agent_registry
             .shadowed(id)
             .iter()
             .map(|entry| {
                 format!(
-                    "- {} [{}], tier={}, description={}, path={}, tools={}, skills={}, hooks={}",
+                    "- {} [{}], entry={}, description={}, path={}, tools={}, skills={}, hooks={}",
                     entry.display_name,
                     entry.source.label(),
-                    entry.default_tier.as_str(),
+                    entry.agent.as_deref().unwrap_or(crate::config::DEFAULT_AGENT_ENTRY),
                     if entry.description.is_empty() {
                         "none"
                     } else {
@@ -3458,13 +3428,12 @@ impl AssistantView {
             .collect::<Vec<_>>()
             .join("\n");
         let text = format!(
-            "**Agent `{}`**\n\n- Name: {}\n- Source: {}\n- Description: {}\n- Default tier: {}\n- Routes: {}\n- Effort: {}\n- Tools: {}\n- Skills: {}\n- Hooks: {}\n- Shadowed sources: {}",
+            "**Agent `{}`**\n\n- Name: {}\n- Source: {}\n- Description: {}\n- Agent entry: {}\n- Effort: {}\n- Tools: {}\n- Skills: {}\n- Hooks: {}\n- Shadowed sources: {}",
             agent.id,
             agent.display_name,
             agent.source.label(),
             if agent.description.is_empty() { "none" } else { &agent.description },
-            agent.default_tier.as_str(),
-            if routes.is_empty() { "tier defaults" } else { &routes },
+            agent.agent.as_deref().unwrap_or(crate::config::DEFAULT_AGENT_ENTRY),
             agent.effort.map(ReasoningEffort::label).unwrap_or("auto"),
             format_setting_ids(&agent.tools),
             format_setting_ids(&agent.skills),
@@ -3518,7 +3487,7 @@ impl AssistantView {
             std::fs::write(
                 dir.join("settings.toml"),
                 format!(
-                    "[agent]\nid = \"{id}\"\ndisplay_name = \"{id}\"\ndefault_tier = \"medium\"\n\n[permissions]\ndefault_posture = \"ask\"\n"
+                    "[agent]\nid = \"{id}\"\ndisplay_name = \"{id}\"\n\n[permissions]\ndefault_posture = \"ask\"\n"
                 ),
             )
         })();
@@ -3944,43 +3913,93 @@ impl AssistantView {
         }
     }
 
-    fn set_session_model(&mut self, tier: ModelTier) {
-        self.session_overrides.model_tier = Some(tier);
+    /// The Pi entries configured for this workspace.
+    fn current_agent_entries(&self) -> crate::config::AgentEntries {
+        (self.agent_entries)(&self.workspace_root)
+    }
+
+    /// `/model <entry>`: run this session on a configured Pi entry. A running
+    /// Pi switches now; otherwise the next start uses it.
+    fn set_session_model(&mut self, entry: &str) {
+        let entries = self.current_agent_entries();
+        let target = match entries.pi(Some(entry)) {
+            Ok(target) => target,
+            Err(error) => {
+                log::info!(
+                    "assistant[{}]: /model {entry} refused: {error}",
+                    self.model.conversation_id
+                );
+                let names = entries.pi_names();
+                let choices = if names.is_empty() {
+                    "none are configured".to_string()
+                } else {
+                    names.join(", ")
+                };
+                let effects = self
+                    .model
+                    .push_error(format!("{error}. Pi entries: {choices}."));
+                self.execute_effects(effects);
+                return;
+            }
+        };
+        if let Some(process) = self.pi.as_ref().and_then(|pi| pi.process.as_ref()) {
+            if let Err(error) = process.set_model(&target) {
+                let effects = self.model.push_error(error);
+                self.execute_effects(effects);
+                return;
+            }
+        }
+        self.session_overrides.agent = Some(entry.to_string());
         self.reload_settings();
         log::info!(
-            "assistant[{}]: session model tier changed to {}",
+            "assistant[{}]: session agent entry changed to {entry} ({}/{})",
             self.model.conversation_id,
-            tier.as_str()
+            target.provider,
+            target.model
         );
         let effects = self.model.push_local_note(format!(
-            "Model tier set to `{}` for this session.",
-            tier.as_str()
+            "Model set to `{entry}` ({}/{}, thinking {}) for this session.",
+            target.provider, target.model, target.thinking
         ));
         self.execute_effects(effects);
     }
 
-    /// The model tier that would drive the next turn: a session/user override
-    /// wins, otherwise the active agent's default. `reload_settings` must have
-    /// run so `self.settings` is current.
-    fn resolved_model_tier(&self) -> ModelTier {
-        let configured = &self.settings.model.tier;
-        if self.session_overrides.model_tier.is_some()
-            || configured.source.scope != settings::SettingsScope::Default
-        {
-            configured.value
-        } else if let Some(agent) = self.active_agent() {
-            agent.default_tier
-        } else {
-            configured.value
-        }
+    /// The entry the next turn runs on: a session or settings choice wins,
+    /// then the agent's own `agent` entry, then `default` (`None`).
+    /// `reload_settings` must have run so `self.settings` is current.
+    fn session_agent_entry(&self, agent: &crate::agent::AgentDefinition) -> Option<String> {
+        self.settings
+            .model
+            .agent
+            .value
+            .clone()
+            .or_else(|| agent.agent.clone())
+    }
+
+    /// The resolved entry name of the next turn.
+    fn resolved_agent_entry(&self) -> String {
+        let agent = self.active_agent();
+        self.settings
+            .model
+            .agent
+            .value
+            .clone()
+            .or_else(|| agent.and_then(|agent| agent.agent.clone()))
+            .unwrap_or_else(|| crate::config::DEFAULT_AGENT_ENTRY.to_string())
+    }
+
+    /// The Pi target the Assistant's Pi process runs on.
+    pub(crate) fn session_pi_target(&self) -> Result<crate::config::PiTarget, String> {
+        let entry = self.resolved_agent_entry();
+        self.current_agent_entries().pi(Some(&entry))
     }
 
     /// `/model` (no args): open the interactive model/agent picker.
     fn open_model_picker(&mut self) {
         self.reload_settings();
         self.reload_agents();
-        let current_tier = self.resolved_model_tier();
-        let tiers = vec![ModelTier::Low, ModelTier::Medium, ModelTier::High];
+        let current_entry = self.resolved_agent_entry();
+        let entries = self.current_agent_entries().pi_names();
         let agents = self
             .agent_registry
             .agents()
@@ -3989,20 +4008,23 @@ impl AssistantView {
                 display_name: agent.display_name.clone(),
             })
             .collect();
-        self.model.open_model_picker(current_tier, tiers, agents);
+        self.model.open_model_picker(current_entry, entries, agents);
     }
 
     fn cmd_show_settings(&mut self) {
         self.reload_settings();
-        let tier = &self.settings.model.tier;
+        let entry = &self.settings.model.agent;
         let mut text = format!(
-            "**Assistant settings**\n\n- Model tier: `{}` ({})\n\
+            "**Assistant settings**\n\n- Agent entry: `{}` ({})\n\
              - Permission posture: `{}` ({})\n\
              - Enabled tools: {} ({})\n\
              - Memory: {} ({})\n\
              - Enabled hooks: {} ({})\n",
-            tier.value.as_str(),
-            tier.source.description(),
+            entry
+                .value
+                .as_deref()
+                .unwrap_or(crate::config::DEFAULT_AGENT_ENTRY),
+            entry.source.description(),
             self.settings.permissions.posture.value.as_str(),
             self.settings.permissions.posture.source.description(),
             format_setting_ids(&self.settings.tools.enabled.value),
@@ -4450,13 +4472,13 @@ impl AssistantView {
         match std::mem::take(&mut self.model.overlay) {
             AssistantOverlay::ModelPicker {
                 selected,
-                tiers,
+                entries,
                 agents,
                 ..
             } => {
-                if selected < tiers.len() {
-                    self.set_session_model(tiers[selected]);
-                } else if let Some(choice) = agents.get(selected - tiers.len()) {
+                if let Some(entry) = entries.get(selected) {
+                    self.set_session_model(entry);
+                } else if let Some(choice) = agents.get(selected - entries.len()) {
                     let id = choice.id.clone();
                     self.cmd_switch_agent(&id);
                 }
@@ -5522,7 +5544,22 @@ mod tests {
 
     /// Assistant whose grants + audit live in the (temp) workspace dir.
     fn test_app(ws: &Path) -> AssistantView {
-        AssistantView::new(ws.to_path_buf(), MockBroker::ok("echo: ok"), ws, 1)
+        let mut app = AssistantView::new(ws.to_path_buf(), MockBroker::ok("echo: ok"), ws, 1);
+        app.agent_entries = test_agent_entries;
+        app
+    }
+
+    /// Pi entries `deep`, `default` and `quick`, plus a `claude` command entry.
+    fn test_agent_entries(_root: &Path) -> crate::config::AgentEntries {
+        let pi = |name: &str, model: &str| {
+            format!("[agents.{name}]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"{model}\"\nthinking = \"low\"\n")
+        };
+        crate::config::AgentEntries::from_toml(&format!(
+            "{}{}{}[agents.claude]\ncommand = \"claude\"\n",
+            pi("default", "test/default"),
+            pi("deep", "test/deep"),
+            pi("quick", "test/quick"),
+        ))
     }
 
     include!("turn_lifecycle_tests.rs");
@@ -5693,18 +5730,13 @@ mod tests {
     }
 
     #[test]
-    fn scoped_and_session_model_tiers_route_active_agent_concretely() {
+    fn scoped_and_session_entries_route_the_active_agent() {
         let ws = tempfile::tempdir().unwrap();
         let assistant_settings_dir = ws
             .path()
             .join(crate::config::workspace_channel_dir())
             .join("agents");
         std::fs::create_dir_all(&assistant_settings_dir).unwrap();
-        std::fs::write(
-            assistant_settings_dir.join("settings.toml"),
-            "[model]\ntier = \"medium\"\n",
-        )
-        .unwrap();
         let agent_dir = ws.path().join("agents").join("writer");
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::write(agent_dir.join("AGENT.md"), "Writer system prompt").unwrap();
@@ -5714,19 +5746,10 @@ mod tests {
 [agent]
 id = "writer"
 display_name = "Writer"
-default_tier = "high"
+agent = "quick"
 effort = "medium"
 [permissions]
 default_posture = "ask"
-[models.high]
-provider = "openrouter"
-model = "anthropic/test"
-[models.medium]
-provider = "openrouter"
-model = "anthropic/medium"
-[models.low]
-provider = "openrouter"
-model = "anthropic/low"
 [tools]
 enabled = ["allowed.tool"]
 "#,
@@ -5734,41 +5757,51 @@ enabled = ["allowed.tool"]
         .unwrap();
         let broker = Arc::new(CapturingBroker::default());
         let mut app = AssistantView::new(ws.path().to_path_buf(), broker.clone(), ws.path(), 9199);
+        app.agent_entries = test_agent_entries;
         register_echo_provider(9199, &["allowed.tool", "denied.tool"], 9199);
 
-        app.model.composer = "/agent writer".to_string();
-        let effects = app.model.submit();
-        app.execute_effects(effects);
-        app.model.composer = "hello".to_string();
-        let effects = app.model.submit();
-        app.execute_effects(effects);
+        let turn = |app: &mut AssistantView, text: &str| {
+            app.model.composer = text.to_string();
+            let effects = app.model.submit();
+            app.execute_effects(effects);
+        };
+        turn(&mut app, "/agent writer");
+        turn(&mut app, "hello");
         wait_for_turn(&mut app);
-
-        app.model.composer = "/model low".to_string();
-        let effects = app.model.submit();
-        app.execute_effects(effects);
-        app.model.composer = "hello again".to_string();
-        let effects = app.model.submit();
-        app.execute_effects(effects);
+        std::fs::write(
+            assistant_settings_dir.join("settings.toml"),
+            "[model]\nagent = \"deep\"\n",
+        )
+        .unwrap();
+        app.reload_settings();
+        turn(&mut app, "hello again");
+        wait_for_turn(&mut app);
+        turn(&mut app, "/model default");
+        turn(&mut app, "and again");
         wait_for_turn(&mut app);
 
         let seen = broker.seen.lock().unwrap();
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 3);
         assert_eq!(
             seen[0].system,
             format!(
                 "Writer system prompt\n\n{GROUNDING_RULE}\n\nCompaction status: No compaction is running."
             )
         );
-        assert_eq!(seen[0].model_mode, crate::plexi_ai::broker::ModelMode::Fast);
         assert_eq!(
-            seen[0].concrete_model.as_ref().unwrap().model,
-            "anthropic/medium"
+            seen[0].agent.as_deref(),
+            Some("quick"),
+            "the agent's own entry"
         );
-        assert_eq!(seen[1].model_mode, crate::plexi_ai::broker::ModelMode::Fast);
         assert_eq!(
-            seen[1].concrete_model.as_ref().unwrap().model,
-            "anthropic/low"
+            seen[1].agent.as_deref(),
+            Some("deep"),
+            "a settings scope wins"
+        );
+        assert_eq!(
+            seen[2].agent.as_deref(),
+            Some("default"),
+            "the session wins"
         );
         assert_eq!(seen[1].reasoning_effort, Some(ReasoningEffort::Medium));
         let tool_names = seen[1]
@@ -5871,7 +5904,7 @@ enabled = ["allowed.tool"]
             std::fs::write(
                 dir.join("settings.toml"),
                 format!(
-                    "[agent]\nid = \"writer\"\ndisplay_name = \"{name}\"\ndescription = \"{description}\"\ndefault_tier = \"medium\"\n\n[permissions]\ndefault_posture = \"ask\"\n"
+                    "[agent]\nid = \"writer\"\ndisplay_name = \"{name}\"\ndescription = \"{description}\"\n\n[permissions]\ndefault_posture = \"ask\"\n"
                 ),
             )
             .unwrap();
@@ -7934,14 +7967,14 @@ enabled = ["allowed.tool"]
         let local_path = workspace_agents.join("settings.local.toml");
         let mut app = test_app(ws.path());
 
-        app.model.composer = "/model high".to_string();
+        app.model.composer = "/model deep".to_string();
         let effects = app.model.submit();
         app.execute_effects(effects);
 
-        assert_eq!(app.session_overrides.model_tier, Some(ModelTier::High));
-        assert_eq!(app.settings.model.tier.value, ModelTier::High);
+        assert_eq!(app.session_overrides.agent.as_deref(), Some("deep"));
+        assert_eq!(app.settings.model.agent.value.as_deref(), Some("deep"));
         assert_eq!(
-            app.settings.model.tier.source.scope,
+            app.settings.model.agent.source.scope,
             settings::SettingsScope::Session
         );
         assert!(app
@@ -7968,43 +8001,44 @@ enabled = ["allowed.tool"]
         assert!(app.model.turns.is_empty());
         drop(app);
 
-        std::fs::write(&settings_path, "[model]\ntier = \"low\"\n").unwrap();
+        std::fs::write(&settings_path, "[model]\nagent = \"quick\"\n").unwrap();
         let reopened = test_app(ws.path());
         assert!(reopened.settings_errors.is_empty());
         assert!(reopened.model.turns.is_empty());
     }
 
     #[test]
-    fn model_without_args_opens_picker_on_resolved_tier() {
+    fn model_without_args_opens_picker_on_resolved_entry() {
         let ws = tempfile::tempdir().unwrap();
         let settings_path = ws.path().join("agents/settings.toml");
         std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
-        std::fs::write(&settings_path, "[model]\ntier = \"low\"\n").unwrap();
+        std::fs::write(&settings_path, "[model]\nagent = \"quick\"\n").unwrap();
         let mut app = test_app(ws.path());
 
         app.model.composer = "/model".to_string();
         let effects = app.model.submit();
         app.execute_effects(effects);
 
-        // The picker opens with the cursor on the resolved tier (low, index 0)
-        // and the current agent listed. No text row is pushed.
+        // The picker opens with the cursor on the resolved entry (quick,
+        // index 2 of the Pi entries) and the current agent listed. Command
+        // entries are not offered. No text row is pushed.
         assert!(
             app.model.turns.is_empty(),
             "picker opens instead of a text row"
         );
         let AssistantOverlay::ModelPicker {
             selected,
-            current_tier,
-            tiers,
+            current_entry,
+            entries,
             agents,
             ..
         } = &app.model.overlay
         else {
             panic!("expected the model picker overlay to be open");
         };
-        assert_eq!(*current_tier, ModelTier::Low);
-        assert_eq!(*selected, 0);
-        assert_eq!(tiers.len(), 3);
+        assert_eq!(current_entry, "quick");
+        assert_eq!(*selected, 2);
+        assert_eq!(entries, &["deep", "default", "quick"]);
         assert!(
             agents.iter().any(|a| a.id == "default"),
             "the default agent is listed"
@@ -8012,7 +8046,7 @@ enabled = ["allowed.tool"]
     }
 
     #[test]
-    fn model_picker_confirm_sets_the_selected_tier() {
+    fn model_picker_confirm_sets_the_selected_entry() {
         let ws = tempfile::tempdir().unwrap();
         let mut app = test_app(ws.path());
 
@@ -8020,22 +8054,45 @@ enabled = ["allowed.tool"]
         let effects = app.model.submit();
         app.execute_effects(effects);
 
-        // Default resolves to `medium` (index 1); one step down lands on
-        // `high` (index 2). Confirm follows the same path as `/model high`.
+        // No choice resolves to `default` (index 1); one step down lands on
+        // `quick` (index 2). Confirm follows the same path as `/model quick`.
         assert_eq!(app.model.overlay_selected(), 1);
         app.model.overlay_move_down();
         assert_eq!(app.model.overlay_selected(), 2);
         app.confirm_overlay(Some(crate::broker::consent::DecisionEvidence::for_test("permissions-manager", "apply")));
 
         assert!(!app.model.overlay_active(), "overlay closes on confirm");
-        assert_eq!(app.session_overrides.model_tier, Some(ModelTier::High));
+        assert_eq!(app.session_overrides.agent.as_deref(), Some("quick"));
         assert!(app
             .model
             .turns
             .last()
             .unwrap()
             .text
-            .contains("Model tier set to"));
+            .contains("Model set to `quick` (openrouter/test/quick"));
+    }
+
+    #[test]
+    fn model_command_refuses_unknown_and_command_entries_naming_the_pi_entries() {
+        let ws = tempfile::tempdir().unwrap();
+        let mut app = test_app(ws.path());
+        for (name, reason) in [
+            ("turbo", "no [agents.turbo] entry"),
+            ("claude", "[agents.claude] is a command entry"),
+        ] {
+            app.model.composer = format!("/model {name}");
+            let effects = app.model.submit();
+            app.execute_effects(effects);
+            let last = app.model.turns.last().unwrap();
+            assert_eq!(last.role, TurnRole::Error, "{name}");
+            assert!(last.text.contains(reason), "{name}: {}", last.text);
+            assert!(
+                last.text.contains("Pi entries: deep, default, quick."),
+                "{}",
+                last.text
+            );
+            assert_eq!(app.session_overrides.agent, None, "{name}: nothing changed");
+        }
     }
 
     #[test]

@@ -8,7 +8,6 @@ use std::collections::VecDeque;
 
 use super::commands::{self, ParsedCommand};
 use crate::plexi_ai::broker::ReasoningEffort;
-use plexi_protocol::ModelTier;
 
 /// Who produced a transcript row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -266,8 +265,8 @@ pub enum AssistantEffect {
     ShowSettings,
     /// `/model` (no args): open the interactive model/agent picker overlay.
     OpenModelPicker,
-    /// `/model low|medium|high`: override the model tier for this session.
-    SetSessionModel(ModelTier),
+    /// `/model <entry>`: run this session on that `[agents.<name>]` Pi entry.
+    SetSessionModel(String),
     ListAgents,
     SwitchAgent(String),
     InspectAgent(String),
@@ -312,13 +311,14 @@ pub struct GrantRow {
 pub enum AssistantOverlay {
     #[default]
     None,
-    /// `/model`: pick a session model tier or switch the active agent. The
-    /// flattened selection runs over `tiers` first, then `agents`.
+    /// `/model`: pick a session `[agents.<name>]` Pi entry or switch the
+    /// active agent. The flattened selection runs over `entries` first, then
+    /// `agents`.
     ModelPicker {
         selected: usize,
-        current_tier: ModelTier,
+        current_entry: String,
         active_agent_id: String,
-        tiers: Vec<ModelTier>,
+        entries: Vec<String>,
         agents: Vec<AgentChoice>,
     },
     /// `/permissions` and `/revoke`: review persisted grants and re-decide
@@ -479,27 +479,30 @@ impl AssistantModel {
         !matches!(self.overlay, AssistantOverlay::None)
     }
 
-    /// Open the model/agent picker. `current_tier` is the resolved session
-    /// tier; the cursor lands on its row. Callers pass the full tier list and
+    /// Open the model/agent picker. `current_entry` is the resolved session
+    /// entry; the cursor lands on its row. Callers pass the Pi entry names and
     /// the current agent roster.
     pub fn open_model_picker(
         &mut self,
-        current_tier: ModelTier,
-        tiers: Vec<ModelTier>,
+        current_entry: String,
+        entries: Vec<String>,
         agents: Vec<AgentChoice>,
     ) {
-        let selected = tiers.iter().position(|t| *t == current_tier).unwrap_or(0);
+        let selected = entries
+            .iter()
+            .position(|entry| *entry == current_entry)
+            .unwrap_or(0);
         log::info!(
-            "assistant[{}]: model picker opened, current tier={current_tier:?}, {} tier(s), {} agent(s)",
+            "assistant[{}]: model picker opened, current entry={current_entry}, {} entr(ies), {} agent(s)",
             self.conversation_id,
-            tiers.len(),
+            entries.len(),
             agents.len()
         );
         self.overlay = AssistantOverlay::ModelPicker {
             selected,
-            current_tier,
+            current_entry,
             active_agent_id: self.active_agent_id.clone(),
-            tiers,
+            entries,
             agents,
         };
     }
@@ -521,7 +524,9 @@ impl AssistantModel {
     pub fn overlay_len(&self) -> usize {
         match &self.overlay {
             AssistantOverlay::None => 0,
-            AssistantOverlay::ModelPicker { tiers, agents, .. } => tiers.len() + agents.len(),
+            AssistantOverlay::ModelPicker {
+                entries, agents, ..
+            } => entries.len() + agents.len(),
             AssistantOverlay::PermissionsManager { grants, .. } => grants.len(),
         }
     }
@@ -883,29 +888,10 @@ impl AssistantModel {
             }
             "export" => vec![AssistantEffect::ExportConversation],
             "model" if cmd.args.is_empty() => vec![AssistantEffect::OpenModelPicker],
-            "model" => {
-                let tier = match cmd.args.as_str() {
-                    "low" => Some(ModelTier::Low),
-                    "medium" => Some(ModelTier::Medium),
-                    "high" => Some(ModelTier::High),
-                    _ => None,
-                };
-                match tier {
-                    Some(tier) => vec![AssistantEffect::SetSessionModel(tier)],
-                    None => {
-                        self.turns.push(Turn::now(
-                            TurnRole::Error,
-                            format!(
-                                "Invalid model tier '{}'. Expected low | medium | high.",
-                                cmd.args
-                            ),
-                        ));
-                        vec![AssistantEffect::SessionWrite {
-                            conversation_id: self.conversation_id.clone(),
-                        }]
-                    }
-                }
-            }
+            // The shell checks the name against the configured entries.
+            "model" => vec![AssistantEffect::SetSessionModel(
+                cmd.args.trim().to_string(),
+            )],
             "agent" if cmd.args.is_empty() => vec![AssistantEffect::ListAgents],
             "agent" => {
                 let mut parts = cmd.args.split_whitespace();
@@ -1710,19 +1696,23 @@ mod tests {
     fn model_picker_overlay_navigates_and_cancels() {
         let mut model = AssistantModel::fresh();
         model.open_model_picker(
-            ModelTier::Medium,
-            vec![ModelTier::Low, ModelTier::Medium, ModelTier::High],
+            "default".to_string(),
+            vec![
+                "deep".to_string(),
+                "default".to_string(),
+                "quick".to_string(),
+            ],
             vec![AgentChoice {
                 id: "default".to_string(),
                 display_name: "Plexi Assistant".to_string(),
             }],
         );
-        // Cursor lands on the current tier (medium = index 1).
+        // Cursor lands on the current entry (default = index 1).
         assert_eq!(model.overlay_selected(), 1);
-        assert_eq!(model.overlay_len(), 4); // 3 tiers + 1 agent
+        assert_eq!(model.overlay_len(), 4); // 3 entries + 1 agent
 
         model.overlay_move_down();
-        assert_eq!(model.overlay_selected(), 2); // high
+        assert_eq!(model.overlay_selected(), 2); // quick
         model.overlay_move_down();
         assert_eq!(model.overlay_selected(), 3); // agent row
         model.overlay_move_down();
@@ -1772,38 +1762,15 @@ mod tests {
     }
 
     #[test]
-    fn model_with_valid_tier_requests_a_session_override() {
+    fn model_with_an_entry_name_requests_a_session_override() {
         let mut model = AssistantModel::fresh();
 
-        let effects = submitted(&mut model, "/model high");
+        let effects = submitted(&mut model, "/model deep");
 
         assert_eq!(
             effects,
-            vec![AssistantEffect::SetSessionModel(
-                plexi_protocol::ModelTier::High
-            )]
+            vec![AssistantEffect::SetSessionModel("deep".to_string())]
         );
-    }
-
-    #[test]
-    fn model_rejects_invalid_tier_without_requesting_a_mutation() {
-        let mut model = AssistantModel::fresh();
-
-        let effects = submitted(&mut model, "/model turbo");
-
-        assert!(
-            !effects
-                .iter()
-                .any(|effect| matches!(effect, AssistantEffect::SetSessionModel(_))),
-            "invalid tier must not request a settings mutation: {effects:?}"
-        );
-        assert_eq!(model.turns.last().unwrap().role, TurnRole::Error);
-        assert!(model
-            .turns
-            .last()
-            .unwrap()
-            .text
-            .contains("low | medium | high"));
     }
 
     #[test]

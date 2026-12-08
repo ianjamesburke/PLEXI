@@ -5733,16 +5733,11 @@ impl LivePythonPane {
         refusal: super::plugin_ai_query::Refusal,
         error: String,
     ) {
-        let mode = message
-            .get("mode")
-            .and_then(Value::as_str)
-            .and_then(|mode| crate::plexi_ai::broker::ModelMode::parse(mode).ok());
         let level = self.ai_refusal_level(refusal.category());
         super::plugin_ai_query::trace_refusal(
             level,
             &self.plugin_id,
             super::plugin_ai_query::CallId::next(),
-            mode,
             refusal,
         );
         self.send_ai_response(
@@ -8191,14 +8186,13 @@ fn ai_request_id(message: &Value) -> &str {
         .unwrap_or_default()
 }
 
-/// An `ai_query` message parsed for the broker. `mode` is `fast` or `slow`;
-/// `messages` a list of `{role, content}` string pairs.
+/// An `ai_query` message parsed for the broker. `messages` is a list of
+/// `{role, content}` string pairs; the call runs on `[agents.default]`.
 fn python_ai_query(
     plugin_id: &str,
     message: &Value,
 ) -> Result<super::plugin_ai_query::PluginAiQuery, String> {
     let field = |key: &str| message.get(key).and_then(Value::as_str).unwrap_or_default();
-    let mode = crate::plexi_ai::broker::ModelMode::parse(field("mode"))?;
     let Some(items) = message.get("messages").and_then(Value::as_array) else {
         return Err("ai.query: messages must be a list of {role, content}".to_string());
     };
@@ -8217,7 +8211,6 @@ fn python_ai_query(
         .collect::<Result<Vec<_>, String>>()?;
     Ok(super::plugin_ai_query::PluginAiQuery {
         plugin_id: plugin_id.to_string(),
-        mode,
         system: field("system").to_string(),
         messages,
     })
@@ -15186,7 +15179,7 @@ default = true
                     .map(|cap| cap.as_str().to_string())
                     .collect();
                 let message = if family == Family::Ai {
-                    json!({"type": "ai_query", "mode": "fast", "messages": []})
+                    json!({"type": "ai_query", "messages": []})
                 } else {
                     json!({"type": "http_request", "url": "https://api.test/x"})
                 };

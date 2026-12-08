@@ -101,6 +101,15 @@ impl Translator {
             {
                 Some(Event::TurnResult(TurnResult::Completed))
             }
+            Some("response")
+                if record["id"] == super::pi_runtime::MODEL_REQUEST_ID
+                    && record["success"] == false =>
+            {
+                let message = record["error"].as_str().unwrap_or("Pi refused the model");
+                Some(Event::Error(format!(
+                    "Pi could not switch the model: {message}"
+                )))
+            }
             Some("response") if record["id"] == "plexi-session" => {
                 Some(Event::Session(Self::session_reply(&record)))
             }

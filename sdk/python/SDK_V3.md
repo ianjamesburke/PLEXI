@@ -181,7 +181,6 @@ class AiMessage:
 @dataclass
 class AiQuery:
     request_id: str  # plugin-assigned, echoed back in AiResponse event
-    model_tier: str  # "low" | "medium" | "high"
     system: str
     messages: list  # list[AiMessage]
     # → ai-query-effect

@@ -3191,7 +3191,7 @@ impl PlexiApp {
                         );
                     }
                 }
-                self.reply_spawn_pane(&spec, &launch_result.map(|()| response_pane_id));
+                self.reply_spawn_pane(&spec, None, &launch_result.map(|()| response_pane_id));
             }
             plexi_protocol::HostRequest::SendToPane {
                 pane_id,
@@ -6011,7 +6011,7 @@ impl PlexiApp {
                         response_file,
                         serde_json::json!({
                             "ok": false,
-                            "error": "agent ask requires an agent terminal. Start one with `plexi pane new --agent <tier-alias>` and run `plexi agent ask` there.",
+                            "error": "agent ask requires an agent terminal. Start one with `plexi pane new --agent [<entry>]` and run `plexi agent ask` there.",
                         }),
                     );
                     return;
@@ -7118,7 +7118,7 @@ impl PlexiApp {
                 // Never from the queue: an agent boot owes its caller a reply
                 // on a response file, and a queued spawn has no live caller.
                 // `pane new --agent` requires PLEXI_SOCKET for this reason.
-                agent_cmd: None,
+                agent: None,
                 boot_timeout_secs: None,
                 worktree: val["worktree"].as_str().map(str::to_string),
                 result_schema: val.get("result_schema").cloned().filter(|v| !v.is_null()),

@@ -3,7 +3,6 @@
 [agent]
 id = "default"
 display_name = "Default agent"
-default_tier = "medium"
 description = "The workspace's default agent, launched on the Pi harness"
 
 [harness]

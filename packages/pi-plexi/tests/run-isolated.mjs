@@ -22,7 +22,7 @@ const realPi = join(userInfo().homedir, '.pi');
 const before = snapshot(realPi);
 const scratch = mkdtempSync(join(tmpdir(), 'pi-plexi-tests-'));
 mkdirSync(join(scratch, 'agent'));
-const result = spawnSync(process.execPath, ['--test', './tests/pi-plexi.test.mjs', './tests/model-modes.test.mjs'], {
+const result = spawnSync(process.execPath, ['--test', './tests/pi-plexi.test.mjs'], {
   cwd: new URL('..', import.meta.url),
   env: { ...process.env, HOME: scratch, PI_CODING_AGENT_DIR: join(scratch, 'agent') },
   stdio: 'inherit',

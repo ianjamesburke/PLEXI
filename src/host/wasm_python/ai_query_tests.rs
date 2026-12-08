@@ -13,21 +13,18 @@ use serde_json::json;
 use super::consent_tests::{
     launch, monitor, press_on_prompt, prompt, python, title, wait_for_prompt, wait_for_title,
 };
-use crate::config::{AiConfig, ResolvedModelMode, ResolvedModelModes};
+use crate::config::{AgentEntries, AiConfig};
 use crate::plexi_ai::backend::{AiBackend, AiBackendError, AiBackendRequest, StreamEvent};
-use crate::plexi_ai::broker::{
-    AiBroker, AiBrokerRequest, AiBrokerResponse, LiveAiBroker, ModelMode,
-};
+use crate::plexi_ai::broker::{AiBroker, AiBrokerRequest, AiBrokerResponse, LiveAiBroker};
 use crate::plexi_ai::spend::Caller;
 use crate::testing::HostHarness;
 use plexi_host_model::model::PaneId;
 
 const PLUGIN: &str = "ai-probe";
-const FAST_MODEL: &str = "test/fast-model";
-const SLOW_MODEL: &str = "test/slow-model";
+const DEFAULT_MODEL: &str = "test/default-model";
 
-/// A plugin that sends `AiQuery("q1", <mode>, ...)` with the message `<text>`
-/// when the host delivers the UI action `ask:<mode>:<text>`, asks for the
+/// A plugin that sends `AiQuery("q1", ...)` with the message `<text>`
+/// when the host delivers the UI action `ask:<text>`, asks for the
 /// capability on `request`, and shows each answer in its title.
 fn write_ai_plugin(dir: &std::path::Path, declares_ai_query: bool) {
     let capabilities = if declares_ai_query {
@@ -54,8 +51,8 @@ fn write_ai_plugin(dir: &std::path::Path, declares_ai_query: bool) {
          \x20   return [SetTitle(\"ready\")]\n\n\
          def update(event):\n\
          \x20   if isinstance(event, UiAction) and event.handler_id.startswith(\"ask:\"):\n\
-         \x20       _, mode, text = event.handler_id.split(\":\", 2)\n\
-         \x20       return [AiQuery(\"q1\", mode, \"be brief\", [AiMessage(\"user\", text)])]\n\
+         \x20       _, text = event.handler_id.split(\":\", 1)\n\
+         \x20       return [AiQuery(\"q1\", \"be brief\", [AiMessage(\"user\", text)])]\n\
          \x20   if isinstance(event, UiAction) and event.handler_id == \"crash\":\n\
          \x20       raise MemoryError(\"crash\")\n\
          \x20   if isinstance(event, UiAction) and event.handler_id == \"request\":\n\
@@ -113,9 +110,9 @@ impl Probe {
         grant_always_in(&mut self.h, self.pane)
     }
 
-    /// The plugin sends its `AiQuery` in `mode`.
-    fn ask(&mut self, mode: &str) {
-        ask_in(&mut self.h, self.pane, mode, "hi");
+    /// The plugin sends its `AiQuery`.
+    fn ask(&mut self) {
+        ask_in(&mut self.h, self.pane, "hi");
     }
 
     /// Pump until the `AiResponse` reaches the guest; `(content, error)`.
@@ -123,8 +120,8 @@ impl Probe {
         reply_in(&mut self.h, self.pane)
     }
 
-    fn ask_and_reply(&mut self, mode: &str) -> (String, String) {
-        self.ask(mode);
+    fn ask_and_reply(&mut self) -> (String, String) {
+        self.ask();
         let reply = self.reply();
         python(&mut self.h, self.pane).title = Some("ready".to_string());
         reply
@@ -139,9 +136,9 @@ fn grant_always_in(h: &mut HostHarness, pane: PaneId) -> String {
 }
 
 /// The plugin in `pane` sends its `AiQuery` carrying `text`.
-fn ask_in(h: &mut HostHarness, pane: PaneId, mode: &str, text: &str) {
+fn ask_in(h: &mut HostHarness, pane: PaneId, text: &str) {
     python(h, pane)
-        .send_to_runtime(&json!({"type": "ui_action", "handler_id": format!("ask:{mode}:{text}")}));
+        .send_to_runtime(&json!({"type": "ui_action", "handler_id": format!("ask:{text}")}));
 }
 
 fn reply_in(h: &mut HostHarness, pane: PaneId) -> (String, String) {
@@ -158,7 +155,7 @@ fn reply_in(h: &mut HostHarness, pane: PaneId) -> (String, String) {
 /// Records every request; answers with a fixed reply.
 #[derive(Default)]
 struct RecordingBroker {
-    seen: Mutex<Vec<(String, ModelMode)>>,
+    seen: Mutex<Vec<(String, Option<String>)>>,
     callers: Mutex<Vec<(Caller, usize, bool)>>,
 }
 
@@ -176,7 +173,7 @@ impl AiBroker for RecordingBroker {
         self.seen
             .lock()
             .unwrap()
-            .push((request.plugin_id, request.model_mode));
+            .push((request.plugin_id, request.agent));
         AiBrokerResponse::ok("recorded".to_string(), 1, 1)
     }
 }
@@ -222,21 +219,15 @@ impl AiBackend for CountingBackend {
     }
 }
 
-fn modes() -> ResolvedModelModes {
-    let mode = |model: &str| ResolvedModelMode {
-        provider: "openrouter".to_string(),
-        model: model.to_string(),
-        thinking: "off".to_string(),
-    };
-    ResolvedModelModes {
-        fast: mode(FAST_MODEL),
-        slow: mode(SLOW_MODEL),
-    }
+fn entries() -> AgentEntries {
+    AgentEntries::from_toml(&format!(
+        "[agents.default]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"{DEFAULT_MODEL}\"\nthinking = \"off\"\n[agents.other]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"test/other\"\nthinking = \"off\"\n"
+    ))
 }
 
 fn live_broker(ai: Option<AiConfig>) -> (Arc<CountingBackend>, Arc<dyn AiBroker>) {
     let backend = Arc::new(CountingBackend::default());
-    let broker = LiveAiBroker::with_test_backend(ai, modes(), backend.clone());
+    let broker = LiveAiBroker::with_test_backend(ai, entries(), backend.clone());
     (backend, Arc::new(broker))
 }
 
@@ -261,7 +252,7 @@ fn ledger_rows() -> Vec<serde_json::Value> {
 fn python_ai_query_without_a_grant_asks_and_deny_refuses_before_the_broker() {
     let broker = Arc::new(RecordingBroker::default());
     let mut probe = Probe::launch(true, broker.clone());
-    probe.ask("fast");
+    probe.ask();
     wait_for_prompt(&mut probe.h, probe.pane, "ai.query");
     probe.h.run_frames(5);
     assert_eq!(
@@ -285,18 +276,18 @@ fn python_ai_query_without_a_grant_asks_and_deny_refuses_before_the_broker() {
 }
 
 /// No grant: "Grant once" sends exactly the request it was shown for to the
-/// broker, in the mode the plugin chose.
+/// broker, on the default entry: a plugin never names one.
 #[test]
 fn python_ai_query_grant_once_reaches_the_broker() {
     let broker = Arc::new(RecordingBroker::default());
     let mut probe = Probe::launch(true, broker.clone());
-    probe.ask("slow");
+    probe.ask();
     wait_for_prompt(&mut probe.h, probe.pane, "ai.query");
     press_on_prompt(&mut probe.h, probe.pane, egui::Key::Enter, false);
     assert_eq!(probe.reply(), ("recorded".to_string(), "None".to_string()));
     assert_eq!(
         *broker.seen.lock().unwrap(),
-        vec![(PLUGIN.to_string(), ModelMode::Slow)]
+        vec![(PLUGIN.to_string(), None)]
     );
     assert_eq!(
         *broker.callers.lock().unwrap(),
@@ -311,28 +302,9 @@ fn python_ai_query_grant_once_reaches_the_broker() {
 fn python_ai_query_undeclared_is_refused_without_asking() {
     let broker = Arc::new(RecordingBroker::default());
     let mut probe = Probe::launch(false, broker.clone());
-    probe.ask("fast");
+    probe.ask();
     let (_, error) = probe.reply();
     assert_eq!(error, "missing capability ai.query");
-    assert!(
-        prompt(&mut probe.h, probe.pane).is_none(),
-        "nobody is asked"
-    );
-    assert!(broker.seen.lock().unwrap().is_empty(), "no broker call");
-}
-
-/// An unknown mode is refused before anyone is asked, naming the accepted
-/// values.
-#[test]
-fn python_ai_query_unknown_mode_is_refused_naming_accepted_values() {
-    let broker = Arc::new(RecordingBroker::default());
-    let mut probe = Probe::launch(true, broker.clone());
-    probe.ask("medium");
-    let (_, error) = probe.reply();
-    assert!(
-        error.contains("\"medium\"") && error.contains("accepted values: fast, slow"),
-        "{error}"
-    );
     assert!(
         prompt(&mut probe.h, probe.pane).is_none(),
         "nobody is asked"
@@ -346,7 +318,7 @@ fn python_ai_query_without_ai_config_returns_ai_config_missing() {
     let (backend, broker) = live_broker(None);
     let mut probe = Probe::launch(true, broker);
     probe.grant_always();
-    let (content, error) = probe.ask_and_reply("fast");
+    let (content, error) = probe.ask_and_reply();
     assert_eq!(content, "None");
     assert!(error.starts_with("ai_config_missing"), "{error}");
     assert_eq!(backend.calls.load(Ordering::SeqCst), 0, "no provider call");
@@ -362,7 +334,7 @@ fn python_ai_query_over_the_per_plugin_cap_is_refused_without_a_provider_call() 
     }));
     let mut probe = Probe::launch(true, broker);
     probe.grant_always();
-    let (content, error) = probe.ask_and_reply("fast");
+    let (content, error) = probe.ask_and_reply();
     assert_eq!(content, "None");
     assert!(
         error.contains("budget_exceeded")
@@ -377,23 +349,26 @@ fn python_ai_query_over_the_per_plugin_cap_is_refused_without_a_provider_call() 
     );
 }
 
-/// Granted: the reply reaches the plugin, `fast` and `slow` resolve to their
-/// configured models, and each call's ledger row names the plugin.
+/// Granted: the reply reaches the plugin, the call runs on the
+/// `[agents.default]` entry's model, and each ledger row names the plugin.
 #[test]
-fn python_ai_query_reply_reaches_the_plugin_and_the_ledger_names_it_per_mode() {
+fn python_ai_query_reply_reaches_the_plugin_and_the_ledger_names_the_default_entry_model() {
     let (backend, broker) = live_broker(Some(AiConfig::default()));
     let mut probe = Probe::launch(true, broker);
     probe.grant_always();
-    for (mode, model) in [("fast", FAST_MODEL), ("slow", SLOW_MODEL)] {
-        let (content, error) = probe.ask_and_reply(mode);
-        assert_eq!(content, "summary", "{mode}: reply delivered");
-        assert_eq!(error, "None", "{mode}");
+    for call in 1..=2 {
+        let (content, error) = probe.ask_and_reply();
+        assert_eq!(content, "summary", "call {call}: reply delivered");
+        assert_eq!(error, "None", "call {call}");
         let rows = ledger_rows();
         let row = rows.last().expect("a ledger row per call");
-        assert_eq!(row["plugin_id"], PLUGIN, "{mode}: attributed to the plugin");
         assert_eq!(
-            row["model"], model,
-            "{mode} resolves to its configured model"
+            row["plugin_id"], PLUGIN,
+            "call {call}: attributed to the plugin"
+        );
+        assert_eq!(
+            row["model"], DEFAULT_MODEL,
+            "call {call} runs on [agents.default]"
         );
     }
     assert_eq!(backend.calls.load(Ordering::SeqCst), 2);
@@ -453,7 +428,7 @@ fn python_ai_query_reply_for_a_relaunched_guest_is_dropped() {
     });
     let mut probe = Probe::launch(true, broker.clone());
     probe.grant_always();
-    probe.ask("fast");
+    probe.ask();
     pump_until(
         &mut probe.h,
         "the old guest's call to reach the broker",
@@ -466,7 +441,7 @@ fn python_ai_query_reply_for_a_relaunched_guest_is_dropped() {
         .expect("relaunch the guest");
     wait_for_title(&mut probe.h, probe.pane, "ready");
 
-    let (_, error) = probe.ask_and_reply("fast");
+    let (_, error) = probe.ask_and_reply();
     assert!(
         error.starts_with("ai_busy: "),
         "a relaunch does not free the old call's place: {error}"
@@ -485,7 +460,7 @@ fn python_ai_query_reply_for_a_relaunched_guest_is_dropped() {
     );
 
     assert_eq!(
-        probe.ask_and_reply("fast"),
+        probe.ask_and_reply(),
         ("fresh".to_string(), "None".to_string()),
         "the new guest's own call is answered"
     );
@@ -501,8 +476,7 @@ fn python_ai_query_malformed_request_traces_no_plugin_content() {
     python(&mut probe.h, probe.pane).handle_ai_query(&json!({
         "type": "ai_query",
         "request_id": "q1",
-        "mode": "fast",
-        "system": "SECRET-SYSTEM",
+                "system": "SECRET-SYSTEM",
         "messages": [{"role": "user", "content": 7, "note": "SECRET-PROMPT"}],
     }));
     let lines = logs.lines();
@@ -517,7 +491,7 @@ fn python_ai_query_malformed_request_traces_no_plugin_content() {
     assert_eq!(trace.len(), 1, "{lines:#?}");
     assert!(
         trace[0].starts_with(&format!("ai.query: plugin={PLUGIN} call="))
-            && trace[0].ends_with(" mode=fast outcome=refused category=invalid_request"),
+            && trace[0].ends_with(" outcome=refused category=invalid_request"),
         "{}",
         trace[0]
     );
@@ -538,7 +512,7 @@ fn python_ai_query_with_the_experiment_off_reaches_nothing() {
         crate::release::set_test_experiments(&[]),
     );
     let logs = crate::testing::test_log::capture();
-    let (content, error) = probe.ask_and_reply("fast");
+    let (content, error) = probe.ask_and_reply();
     assert_eq!(content, "None");
     assert!(
         error.contains("plugin_ai is an experiment")
@@ -552,14 +526,14 @@ fn python_ai_query_with_the_experiment_off_reaches_nothing() {
     assert_eq!(
         logs.lines()
             .iter()
-            .filter(|line| line.contains("mode=fast outcome=refused category=experiment_off"))
+            .filter(|line| line.contains("outcome=refused category=experiment_off"))
             .count(),
         1
     );
     drop(logs);
 
     probe.grant_always();
-    let (_, error) = probe.ask_and_reply("fast");
+    let (_, error) = probe.ask_and_reply();
     assert!(error.contains("plugin_ai is an experiment"), "{error}");
 
     python(&mut probe.h, probe.pane)
@@ -582,7 +556,7 @@ fn python_ai_query_with_the_experiment_off_reaches_nothing() {
 fn python_ai_query_admitted_before_the_experiment_went_off_does_not_run() {
     let broker = Arc::new(RecordingBroker::default());
     let mut probe = Probe::launch(true, broker.clone());
-    probe.ask("fast");
+    probe.ask();
     wait_for_prompt(&mut probe.h, probe.pane, "ai.query");
     let _off = crate::release::set_test_experiments(&[]);
     press_on_prompt(&mut probe.h, probe.pane, egui::Key::Enter, false);
@@ -597,7 +571,7 @@ fn python_ai_query_revoked_after_its_admission_does_not_run() {
     let broker = Arc::new(RecordingBroker::default());
     let mut probe = Probe::launch(true, broker.clone());
     let message = json!({
-        "type": "ai_query", "request_id": "q1", "mode": "fast", "system": "", "messages": [],
+        "type": "ai_query", "request_id": "q1", "system": "", "messages": [],
     });
     let grant_id = probe.grant_always();
     let admitted = python(&mut probe.h, probe.pane)
@@ -622,7 +596,7 @@ fn python_ai_query_spend_refusals_reach_the_plugin() {
 
     let (release, gate) = mpsc::channel();
     *backend.gate.lock().unwrap() = Some(gate);
-    probe.ask("fast");
+    probe.ask();
     pump_until(&mut probe.h, "the first call to reach the provider", |_| {
         backend.calls.load(Ordering::SeqCst) == 1
     });
@@ -630,7 +604,7 @@ fn python_ai_query_spend_refusals_reach_the_plugin() {
     // plugin by the broker.
     let (dir, second) = second_pane(&mut probe);
     for pane in [probe.pane, second] {
-        ask_in(&mut probe.h, pane, "fast", "hi");
+        ask_in(&mut probe.h, pane, "hi");
         let (content, error) = reply_in(&mut probe.h, pane);
         assert_eq!(content, "None");
         assert!(
@@ -653,7 +627,7 @@ fn python_ai_query_spend_refusals_reach_the_plugin() {
     let ledger = crate::plexi_ai::ledger::ledger_path();
     let rows = std::fs::read_to_string(&ledger).expect("ledger");
     std::fs::write(&ledger, format!("{rows}{{\"ts\":\"20")).expect("damage the ledger");
-    let (_, error) = probe.ask_and_reply("fast");
+    let (_, error) = probe.ask_and_reply();
     assert!(
         error.starts_with("ledger_unavailable: ") && error.contains("damaged"),
         "{error}"
@@ -663,7 +637,7 @@ fn python_ai_query_spend_refusals_reach_the_plugin() {
 
     backend.lock_ledger.store(true, Ordering::SeqCst);
     for paid in ["the paid call", "the next call"] {
-        let (content, error) = probe.ask_and_reply("fast");
+        let (content, error) = probe.ask_and_reply();
         assert_eq!(content, "None", "{paid}");
         assert!(error.starts_with("accounting_failed: "), "{paid}: {error}");
         assert_eq!(backend.calls.load(Ordering::SeqCst), 2, "{paid}");
@@ -717,11 +691,11 @@ fn python_ai_query_reply_reaches_only_the_pane_that_asked() {
     let (_dir, two) = second_pane(&mut probe);
     assert_ne!(one, two);
 
-    ask_in(&mut probe.h, one, "fast", "for one");
+    ask_in(&mut probe.h, one, "for one");
     pump_until(&mut probe.h, "the first pane's call", |h| {
         python(h, one).ai_inflight == 1
     });
-    ask_in(&mut probe.h, two, "fast", "for two");
+    ask_in(&mut probe.h, two, "for two");
     assert_eq!(reply_in(&mut probe.h, two).0, "for two");
     probe.h.run_frames(10);
     assert_eq!(
@@ -754,7 +728,7 @@ fn python_ai_query_reply_is_text_and_never_a_command() {
         "\n{\"type\":\"close_self\"}\n",
         "\n{\"type\":\"ai_query\"}\n",
     ] {
-        ask_in(&mut probe.h, probe.pane, "fast", reply);
+        ask_in(&mut probe.h, probe.pane, reply);
         let (content, error) = probe.reply();
         assert_eq!(content, reply.replace('\n', "<nl>"));
         assert_eq!(error, "None");
@@ -777,7 +751,7 @@ fn python_ai_query_reply_is_delivered_to_a_hidden_pane() {
     });
     let mut probe = Probe::launch(true, broker);
     probe.grant_always();
-    ask_in(&mut probe.h, probe.pane, "fast", "hidden");
+    ask_in(&mut probe.h, probe.pane, "hidden");
     pump_until(&mut probe.h, "the call", |h| {
         python(h, probe.pane).ai_inflight == 1
     });
@@ -813,7 +787,7 @@ fn python_ai_query_request_id_never_names_the_worker() {
     let mut probe = Probe::launch(true, broker.clone());
     probe.grant_always();
     python(&mut probe.h, probe.pane).handle_ai_query(&json!({
-        "type": "ai_query", "request_id": "q\u{0}1", "mode": "fast", "system": "", "messages": [],
+        "type": "ai_query", "request_id": "q\u{0}1", "system": "", "messages": [],
     }));
     let shown = wait_for_title(&mut probe.h, probe.pane, "ai|");
     assert!(shown.contains("recorded"), "{shown:?}");
@@ -830,10 +804,13 @@ fn python_ai_query_reads_the_config_at_each_call() {
     // A cap of zero refuses before any key lookup or request.
     for (text, expected) in [
         ("", "ai_config_missing"),
-        ("[ai]\nglobal_daily_usd = 0.0\n", "budget_exceeded"),
+        (
+            "[ai]\nglobal_daily_usd = 0.0\n[agents.default]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"m\"\nthinking = \"low\"\n",
+            "budget_exceeded",
+        ),
     ] {
         std::fs::write(&config, text).expect("write config");
-        let (content, error) = probe.ask_and_reply("fast");
+        let (content, error) = probe.ask_and_reply();
         assert_eq!(content, "None");
         assert!(error.starts_with(expected), "{text:?}: {error}");
     }
@@ -869,7 +846,7 @@ fn python_ai_query_loop_never_starts_a_second_worker() {
     let mut probe = Probe::launch(true, broker.clone());
     // Parked first, so it is approved while another call runs.
     let parked = json!({
-        "type": "ai_query", "request_id": "parked", "mode": "fast", "system": "", "messages": [],
+        "type": "ai_query", "request_id": "parked", "system": "", "messages": [],
     });
     probe.grant_always();
     let admitted = python(&mut probe.h, probe.pane)
@@ -877,8 +854,7 @@ fn python_ai_query_loop_never_starts_a_second_worker() {
         .expect("admitted under the standing grant");
     for n in 0..50 {
         python(&mut probe.h, probe.pane).handle_ai_query(&json!({
-            "type": "ai_query", "request_id": format!("r{n}"), "mode": "fast",
-            "system": "", "messages": [],
+            "type": "ai_query", "request_id": format!("r{n}"),             "system": "", "messages": [],
         }));
     }
     python(&mut probe.h, probe.pane).run_consented("ai.query", &parked, None, admitted);
@@ -908,7 +884,7 @@ fn python_ai_query_repeated_refusals_log_once() {
     let logs = crate::testing::test_log::capture();
     for _ in 0..50 {
         let pane = python(&mut probe.h, probe.pane);
-        pane.handle_ai_query(&json!({"type": "ai_query", "request_id": "q1", "mode": "fast"}));
+        pane.handle_ai_query(&json!({"type": "ai_query", "request_id": "q1"}));
         pane.handle_capability_request(
             &json!({"type": "capability_request", "capability": "ai.query"}),
         );
@@ -926,16 +902,8 @@ fn python_ai_query_repeated_refusals_log_once() {
         Arc::new(RecordingBroker::default()),
         crate::release::set_test_experiments(&[]),
     );
-    let (_, error) = probe.ask_and_reply("fast");
+    let (_, error) = probe.ask_and_reply();
     assert_eq!(error, "missing capability ai.query");
-}
-
-/// A plugin's mode is echoed short, whatever its size.
-#[test]
-fn python_ai_query_unknown_mode_echo_is_bounded() {
-    let error = ModelMode::parse(&"\u{202e}".repeat(1_000_000)).expect_err("unknown mode");
-    assert!(error.len() < 1024, "{} bytes", error.len());
-    assert!(error.contains("accepted values: fast, slow"), "{error}");
 }
 
 struct PanickingBroker;
@@ -956,7 +924,7 @@ fn python_ai_query_worker_panic_still_answers() {
     let mut probe = Probe::launch(true, Arc::new(PanickingBroker));
     probe.grant_always();
     for _ in 0..2 {
-        let (content, error) = probe.ask_and_reply("fast");
+        let (content, error) = probe.ask_and_reply();
         assert_eq!(content, "None");
         assert!(error.starts_with("ai_call_failed: "), "{error}");
         assert_eq!(python(&mut probe.h, probe.pane).ai_inflight, 0);
@@ -971,7 +939,7 @@ fn python_ai_query_for_a_dead_guest_does_not_run() {
     let mut probe = Probe::launch(true, broker.clone());
     probe.grant_always();
     let message = json!({
-        "type": "ai_query", "request_id": "q1", "mode": "fast", "system": "", "messages": [],
+        "type": "ai_query", "request_id": "q1", "system": "", "messages": [],
     });
     let admit = |probe: &mut Probe| {
         python(&mut probe.h, probe.pane)

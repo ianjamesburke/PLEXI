@@ -855,7 +855,7 @@ impl PlexiApp {
             target_context: None,
             context_name: None,
             name: None,
-            agent_cmd: None,
+            agent: None,
             boot_timeout_secs: None,
             worktree: None,
             result_schema: None,

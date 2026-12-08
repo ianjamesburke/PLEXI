@@ -499,7 +499,7 @@ mod waiter_tests {
             ..Default::default()
         };
         let boot = open::AgentBootRequest {
-            command: "fixture".to_string(),
+            entry: "fixture".to_string(),
             timeout_secs: Some(1.0),
         };
         let code = match entry.as_str() {

@@ -1535,8 +1535,8 @@ def test_a_late_answer_never_rebinds_a_newer_request_for_the_name(tmp_path):
 
 
 def test_ai_query_effect_wire_and_ai_response_event(tmp_path):
-    """Stint 1450: AiQuery goes out as `ai_query` with the mode the plugin
-    chose; the host's `ai_response` comes back as an AiResponse event."""
+    """Stint 1450: AiQuery goes out as `ai_query` with no model choice; the
+    host's `ai_response` comes back as an AiResponse event."""
     app = tmp_path / "ai_asker.py"
     app.write_text(textwrap.dedent("""
         from plexi_sdk import state
@@ -1545,7 +1545,7 @@ def test_ai_query_effect_wire_and_ai_response_event(tmp_path):
         from plexi_sdk.ui import Text
 
         def init(size, args):
-            return [AiQuery("q1", "slow", "be brief", [
+            return [AiQuery("q1", "be brief", [
                 AiMessage("user", "hi"), {"role": "assistant", "content": "yo"},
             ])]
 
@@ -1564,7 +1564,6 @@ def test_ai_query_effect_wire_and_ai_response_event(tmp_path):
         assert _find_events(events, "ai_query") == [{
             "type": "ai_query",
             "request_id": "q1",
-            "mode": "slow",
             "system": "be brief",
             "messages": [
                 {"role": "user", "content": "hi"},
@@ -1671,7 +1670,7 @@ class TestUnsupportedEffectsFailLoudly:
                 proc.kill()
 
     def test_ai_query_with_a_malformed_message_is_refused(self, tmp_path):
-        err = self._run(tmp_path, "AiQuery('r', 'fast', '', ['hi'])")
+        err = self._run(tmp_path, "AiQuery('r', '', ['hi'])")
         assert "AiQuery messages[0] must be" in err
 
     def test_malformed_ai_message_keeps_prompt_out_of_the_fatal_report(self, tmp_path):
@@ -1680,7 +1679,7 @@ class TestUnsupportedEffectsFailLoudly:
         # echoed plugin line cannot contain it.
         fatal = self._fatal(
             tmp_path,
-            "AiQuery('r', 'fast', '', [AiMessage('user', 'ok'), "
+            "AiQuery('r', '', [AiMessage('user', 'ok'), "
             "{'role': 1, 'content': 'PROMPT-' + 'LEAK-MARKER'}])",
         )
         assert "PROMPT-LEAK-MARKER" not in fatal["message"]

@@ -21,8 +21,12 @@ use plexi_host_model::model::PaneId;
 
 /// Who hears how a launch ended, once.
 pub(crate) enum LaunchReply {
-    /// A terminal `spawn_pane`, answered through its spec.
-    Terminal(Box<PaneLaunchSpec>),
+    /// A terminal `spawn_pane`, answered through its spec and resolved
+    /// `--agent` launch.
+    Terminal(
+        Box<PaneLaunchSpec>,
+        Option<crate::app::launch_spec::AgentBootSpec>,
+    ),
     /// An `agent call`, whose reply depends on the pane it got.
     AgentCall(AgentCallFollowUp),
     /// A test that reads the result directly.
@@ -221,7 +225,9 @@ impl PlexiApp {
         launched: Result<PaneId, LaunchRefused>,
     ) {
         match reply {
-            LaunchReply::Terminal(spec) => self.answer_terminal_launch(&spec, launched),
+            LaunchReply::Terminal(spec, agent) => {
+                self.answer_terminal_launch(&spec, agent.as_ref(), launched)
+            }
             LaunchReply::AgentCall(follow_up) => self.finish_agent_tool_call(follow_up, launched),
             #[cfg(test)]
             LaunchReply::Capture(slot) => *slot.borrow_mut() = Some(launched),

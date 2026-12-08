@@ -499,7 +499,7 @@ fn agent_worker_spawned_into_an_empty_context_leaves_window_settled() {
     std::fs::write(agent.join("AGENT.md"), "Test agent").expect("AGENT.md");
     std::fs::write(
         agent.join("settings.toml"),
-        "[agent]\nid = \"settle-test\"\ndisplay_name = \"Settle test\"\ndefault_tier = \"medium\"\n[harness]\ncli = \"claude\"\n",
+        "[agent]\nid = \"settle-test\"\ndisplay_name = \"Settle test\"\n[harness]\ncli = \"claude\"\n",
     )
     .expect("settings.toml");
     assert!(

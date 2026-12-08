@@ -184,7 +184,7 @@ fn write_lifecycle_agent(ws: &Path, posture: &str) {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("AGENT.md"), "Lifecycle test agent").unwrap();
     std::fs::write(dir.join("settings.toml"), format!(
-        "[agent]\nid = \"lifecycle\"\ndisplay_name = \"Lifecycle\"\ndefault_tier = \"medium\"\n[permissions]\ndefault_posture = \"{posture}\"\n"
+        "[agent]\nid = \"lifecycle\"\ndisplay_name = \"Lifecycle\"\n[permissions]\ndefault_posture = \"{posture}\"\n"
     )).unwrap();
 }
 

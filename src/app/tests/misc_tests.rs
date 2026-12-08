@@ -409,7 +409,7 @@ fn pane_send_socket_approval(disconnect: bool, standing: bool) {
     let agent = ws.join(".plexi/agents/socket-test");
     std::fs::create_dir_all(&agent).unwrap();
     std::fs::write(agent.join("AGENT.md"), "Test agent").unwrap();
-    std::fs::write(agent.join("settings.toml"), "[agent]\nid = \"socket-test\"\ndisplay_name = \"Socket test\"\ndefault_tier = \"medium\"\n[harness]\ncli = \"claude\"\n[permissions]\ndefault_posture = \"allow\"\nask = [\"pane.send\"]\n").unwrap();
+    std::fs::write(agent.join("settings.toml"), "[agent]\nid = \"socket-test\"\ndisplay_name = \"Socket test\"\n[harness]\ncli = \"claude\"\n[permissions]\ndefault_posture = \"allow\"\nask = [\"pane.send\"]\n").unwrap();
     let (caller, _) = h
         .app
         .spawn_agent_worker_pane(
@@ -931,7 +931,7 @@ fn spawn_pane_new_window_uses_caller_context_not_active() {
         target_context: None,
         context_name: None,
         name: None,
-        agent_cmd: None,
+        agent: None,
         boot_timeout_secs: None,
         worktree: None,
         result_schema: None,
@@ -1017,7 +1017,7 @@ fn spawn_pane_tab_anchors_to_from_pane_window_not_active() {
         target_context: None,
         context_name: None,
         name: None,
-        agent_cmd: None,
+        agent: None,
         boot_timeout_secs: None,
         worktree: None,
         result_schema: None,
@@ -1108,7 +1108,7 @@ fn spawn_pane_seeds_root_in_empty_window() {
         target_context: None,
         context_name: None,
         name: Some("seeded".to_string()),
-        agent_cmd: None,
+        agent: None,
         boot_timeout_secs: None,
         worktree: None,
         result_schema: None,
@@ -1484,7 +1484,7 @@ fn external_spawn_uses_supplied_cwd_for_plugin_workspace() {
         target_context: None,
         context_name: None,
         name: None,
-        agent_cmd: None,
+        agent: None,
         boot_timeout_secs: None,
         worktree: None,
         result_schema: None,
@@ -1573,7 +1573,7 @@ fn file_browser_spawn_binds_caller_before_cross_context_focus_redirect() {
         target_context: None,
         context_name: None,
         name: None,
-        agent_cmd: None,
+        agent: None,
         boot_timeout_secs: None,
         worktree: None,
         result_schema: None,
@@ -1762,7 +1762,7 @@ fn file_browser_explicit_directory_artifact_keeps_requested_root() {
                     target_context: None,
                     context_name: None,
                     name: None,
-                    agent_cmd: None,
+                    agent: None,
                     boot_timeout_secs: None,
                     worktree: None,
                     result_schema: None,

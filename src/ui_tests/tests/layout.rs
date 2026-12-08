@@ -627,7 +627,7 @@ fn launch_plan_tab_drag_and_back_invalidates_a_container_anchor() {
             target_context: None,
             context_name: None,
             name: None,
-            agent_cmd: None,
+            agent: None,
             boot_timeout_secs: None,
             worktree: None,
             result_schema: None,

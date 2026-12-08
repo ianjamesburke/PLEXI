@@ -11789,7 +11789,7 @@ fn blank_text_editor_open_acquires_input_focus() {
         target_context: None,
         context_name: None,
         name: None,
-        agent_cmd: None,
+        agent: None,
         boot_timeout_secs: None,
         worktree: None,
         result_schema: None,
@@ -14149,26 +14149,29 @@ mod routine_firing {
         let active_win_before = h.app.active_window;
         let main_panes_before = h.app.windows[0].panes.len();
         let response = crate::testing::reply::expect("ctx-name-spawn");
-        h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, HostRequest::SpawnPane {
-            type_id: "terminal".to_string(),
-            layout: Some("split_h".to_string()),
-            args: vec!["true".to_string()],
-            from_pane_id: None,
-            request_id: None,
-            response_file: Some(response.clone()),
-            ephemeral: false,
-            cwd: None,
-            no_focus: false,
-            path: None,
-            workspace_root: None,
-            target_context: None,
-            context_name: Some("work".to_string()),
-            name: None,
-            agent_cmd: None,
-            boot_timeout_secs: None,
-            worktree: None,
-            result_schema: None,
-        });
+        h.app.handle_pane_ipc_request(
+            crate::broker::caller::RequestOrigin::HostSystem,
+            HostRequest::SpawnPane {
+                type_id: "terminal".to_string(),
+                layout: Some("split_h".to_string()),
+                args: vec!["true".to_string()],
+                from_pane_id: None,
+                request_id: None,
+                response_file: Some(response.clone()),
+                ephemeral: false,
+                cwd: None,
+                no_focus: false,
+                path: None,
+                workspace_root: None,
+                target_context: None,
+                context_name: Some("work".to_string()),
+                name: None,
+                agent: None,
+                boot_timeout_secs: None,
+                worktree: None,
+                result_schema: None,
+            },
+        );
 
         let reply = crate::testing::reply::json(&response);
         let pane_id = reply["pane_id"]
@@ -14199,26 +14202,29 @@ mod routine_firing {
         let panes_before = h.app.windows[0].panes.len();
 
         let response = crate::testing::reply::expect("ctx-name-missing");
-        h.app.handle_pane_ipc_request(crate::broker::caller::RequestOrigin::HostSystem, HostRequest::SpawnPane {
-            type_id: "terminal".to_string(),
-            layout: Some("split_h".to_string()),
-            args: vec!["true".to_string()],
-            from_pane_id: None,
-            request_id: None,
-            response_file: Some(response.clone()),
-            ephemeral: false,
-            cwd: None,
-            no_focus: false,
-            path: None,
-            workspace_root: None,
-            target_context: None,
-            context_name: Some("ghost".to_string()),
-            name: None,
-            agent_cmd: None,
-            boot_timeout_secs: None,
-            worktree: None,
-            result_schema: None,
-        });
+        h.app.handle_pane_ipc_request(
+            crate::broker::caller::RequestOrigin::HostSystem,
+            HostRequest::SpawnPane {
+                type_id: "terminal".to_string(),
+                layout: Some("split_h".to_string()),
+                args: vec!["true".to_string()],
+                from_pane_id: None,
+                request_id: None,
+                response_file: Some(response.clone()),
+                ephemeral: false,
+                cwd: None,
+                no_focus: false,
+                path: None,
+                workspace_root: None,
+                target_context: None,
+                context_name: Some("ghost".to_string()),
+                name: None,
+                agent: None,
+                boot_timeout_secs: None,
+                worktree: None,
+                result_schema: None,
+            },
+        );
 
         let reply = crate::testing::reply::json(&response);
         let err = reply["error"].as_str().expect("must reply with an error");
@@ -14641,6 +14647,7 @@ mod agent_boot {
         agent_cmd: &str,
         boot_timeout_secs: Option<f64>,
     ) -> String {
+        HostHarness::write_agent_entry(dir, "agent", agent_cmd);
         let response = crate::testing::reply::expect("agent-spawn");
         h.inject_ipc(HostRequest::SpawnPane {
             type_id: "terminal".to_string(),
@@ -14657,7 +14664,7 @@ mod agent_boot {
             target_context: None,
             context_name: None,
             name: Some("agent".to_string()),
-            agent_cmd: Some(agent_cmd.to_string()),
+            agent: Some("agent".to_string()),
             boot_timeout_secs,
             worktree: None,
             result_schema: None,
@@ -14921,7 +14928,7 @@ mod agent_boot {
             target_context: None,
             context_name: None,
             name: None,
-            agent_cmd: Some("c-large".to_string()),
+            agent: Some("deep".to_string()),
             boot_timeout_secs: None,
             worktree: None,
             result_schema: None,
@@ -14930,8 +14937,97 @@ mod agent_boot {
 
         assert_eq!(
             crate::testing::reply::json(&response)["error"].as_str(),
-            Some("agent_cmd is only supported for terminal spawns")
+            Some("agent is only supported for terminal spawns")
         );
+    }
+
+    /// Send `pane new --agent <entry>` the way the CLI does.
+    fn spawn_entry(h: &mut HostHarness, dir: &std::path::Path, entry: &str) -> String {
+        let response = crate::testing::reply::expect("agent-entry-spawn");
+        h.inject_ipc(HostRequest::SpawnPane {
+            type_id: "terminal".to_string(),
+            layout: Some("split_h".to_string()),
+            args: vec![],
+            from_pane_id: None,
+            request_id: None,
+            response_file: Some(response.clone()),
+            ephemeral: false,
+            cwd: Some(dir.to_string_lossy().into_owned()),
+            no_focus: false,
+            path: None,
+            workspace_root: None,
+            target_context: None,
+            context_name: None,
+            name: None,
+            agent: Some(entry.to_string()),
+            boot_timeout_secs: Some(600.0),
+            worktree: None,
+            result_schema: None,
+        });
+        h.run_frames(2);
+        response
+    }
+
+    /// Stint 2124: `pane new --agent` and the Assistant read one
+    /// `[agents.<name>]` table. A Pi entry launches `pi` on its target, a
+    /// command entry its command, no name means `default`, and an unknown
+    /// name is refused naming the entries.
+    #[test]
+    fn agent_entries_resolve_the_same_for_pane_new_and_the_assistant() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut h = HostHarness::new();
+        h.app.set_context_root(tmp.path().to_path_buf(), None);
+        let config = crate::config::workspace_config_path(tmp.path());
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config,
+            "[agents.default]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"vendor/quick\"\nthinking = \"low\"\n\n\
+             [agents.deep]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"vendor/deep\"\nthinking = \"high\"\n\n\
+             [agents.sleeper]\ncommand = \"sleep 30\"\n",
+        )
+        .unwrap();
+        let typed = |h: &HostHarness| -> Vec<String> {
+            h.app
+                .pending_agent_boots
+                .iter()
+                .map(|boot| boot.agent_cmd.clone())
+                .collect()
+        };
+
+        // A bare `--agent` sends "default" (cli::args); the Assistant with no
+        // `/model` and no persona entry runs `default` too.
+        let profile = tempfile::tempdir().expect("profile");
+        let assistant =
+            crate::assistant::AssistantView::new_pi(tmp.path().to_path_buf(), profile.path(), 1);
+        let target = assistant.session_pi_target().expect("default Pi entry");
+        assert_eq!(target.model, "vendor/quick");
+        spawn_entry(&mut h, tmp.path(), "default");
+        assert_eq!(
+            typed(&h),
+            ["pi --provider openrouter --model vendor/quick --thinking low"]
+        );
+
+        spawn_entry(&mut h, tmp.path(), "deep");
+        spawn_entry(&mut h, tmp.path(), "sleeper");
+        assert_eq!(
+            typed(&h)[1..],
+            [
+                "pi --provider openrouter --model vendor/deep --thinking high".to_string(),
+                "sleep 30".to_string()
+            ]
+        );
+
+        let refused = spawn_entry(&mut h, tmp.path(), "c-large");
+        let error = crate::testing::reply::json(&refused)["error"]
+            .as_str()
+            .expect("refused")
+            .to_string();
+        assert!(error.contains("no [agents.c-large] entry"), "{error}");
+        assert!(
+            error.contains("configured entries: deep, default, sleeper"),
+            "{error}"
+        );
+        assert_eq!(typed(&h).len(), 3, "a refused entry launches nothing");
     }
 
     // -- host-observed boot detection ---------------------------------------
@@ -18174,7 +18270,7 @@ mod pane_worktree_tests {
             target_context: None,
             context_name: None,
             name: Some("wt-clean".to_string()),
-            agent_cmd: None,
+            agent: None,
             boot_timeout_secs: None,
             worktree: Some("feature/0668-clean".to_string()),
             result_schema: None,
@@ -18253,7 +18349,7 @@ mod pane_worktree_tests {
             target_context: None,
             context_name: None,
             name: Some("wt-dirty".to_string()),
-            agent_cmd: None,
+            agent: None,
             boot_timeout_secs: None,
             worktree: Some("feature/0668-dirty".to_string()),
             result_schema: None,
@@ -18328,7 +18424,7 @@ mod pane_worktree_tests {
             target_context: None,
             context_name: None,
             name: Some("wt-ahead".to_string()),
-            agent_cmd: None,
+            agent: None,
             boot_timeout_secs: None,
             worktree: Some("feature/0668-ahead".to_string()),
             result_schema: None,
@@ -18413,7 +18509,7 @@ mod pane_result_harness_tests {
             target_context: None,
             context_name: None,
             name: Some("worker".to_string()),
-            agent_cmd: None,
+            agent: None,
             boot_timeout_secs: None,
             worktree: None,
             result_schema: Some(schema),
@@ -22338,7 +22434,6 @@ fn restored_agent_pane_enforces_permission_posture_on_pane_send() {
         r#"[agent]
 id = "lead"
 display_name = "Lead"
-default_tier = "medium"
 
 [harness]
 cli = "claude"
@@ -22502,7 +22597,6 @@ fn pane_send_allow_once_unblocks_parked_call_and_consumes_grant() {
         r#"[agent]
 id = "lead"
 display_name = "Lead"
-default_tier = "medium"
 
 [harness]
 cli = "claude"
@@ -22604,7 +22698,6 @@ fn pane_send_allow_once_retry_consumes_grant_and_succeeds() {
         r#"[agent]
 id = "lead"
 display_name = "Lead"
-default_tier = "medium"
 
 [harness]
 cli = "claude"

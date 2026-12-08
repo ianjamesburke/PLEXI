@@ -63,7 +63,7 @@ For an interactive agent without a registry role, use the host-confirmed
 launch and submit sequence:
 
 ```bash
-ID=$(plexi pane new --agent <tier-alias> -n "<name>" --no-focus)
+ID=$(plexi pane new --agent [<entry>] -n "<name>" --no-focus)
 plexi pane send "$ID" "<brief>" --submit
 ```
 

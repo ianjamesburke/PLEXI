@@ -475,8 +475,8 @@ fn dispatch_cli_step(
                 agent,
                 boot_timeout,
             } => {
-                let agent = agent.map(|command| crate::cli::AgentBootRequest {
-                    command,
+                let agent = agent.map(|entry| crate::cli::AgentBootRequest {
+                    entry,
                     timeout_secs: boot_timeout,
                 });
                 let layout = layout_from_flags(down, left, up, right, tab, window, overlay)

@@ -941,6 +941,23 @@ impl HostHarness {
         }
     }
 
+    /// Add a command `[agents.<name>]` entry to `root`'s workspace config, so
+    /// `pane new --agent <name>` in a context rooted there types `command`.
+    pub fn write_agent_entry(root: &std::path::Path, name: &str, command: &str) {
+        let path = crate::config::workspace_config_path(root);
+        std::fs::create_dir_all(path.parent().expect("config dir")).expect("mkdir config dir");
+        let mut config: toml::Table = std::fs::read_to_string(&path)
+            .map(|text| text.parse().expect("workspace config parses"))
+            .unwrap_or_default();
+        let agents = config
+            .entry("agents")
+            .or_insert_with(|| toml::Table::new().into())
+            .as_table_mut()
+            .expect("[agents] is a table");
+        agents.insert(name.into(), toml::toml! { command = command }.into());
+        std::fs::write(&path, toml::to_string(&config).expect("serialize")).expect("write config");
+    }
+
     /// The harness's scratch workspace root.
     pub fn workspace_root(&self) -> std::path::PathBuf {
         self._workspace_dir.path().to_path_buf()

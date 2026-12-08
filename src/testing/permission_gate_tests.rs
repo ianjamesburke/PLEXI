@@ -2429,7 +2429,7 @@ fn agent_spawned_pane_does_not_get_human_authority() {
         "agent pane must not be human-owned"
     );
 
-    // 2. Agent pane spawns a plain terminal pane via `pane new` (no `agent_cmd`,
+    // 2. Agent pane spawns a plain terminal pane via `pane new` (no `agent`,
     //    only `from_pane_id: Some(agent_pane)` / peer ancestry). It must ALSO not be human-owned.
     let agent_pid = h.terminal_backend(agent_pane).child_pid();
     let spawn_child_reply = crate::testing::reply::expect("spawn-child");

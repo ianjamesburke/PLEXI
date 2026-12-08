@@ -23,7 +23,6 @@ use crate::ui::text_field::TextArea;
 use crate::ui::theme::Colors;
 
 use crate::broker::Decision;
-use plexi_protocol::ModelTier;
 
 use super::commands;
 
@@ -1327,18 +1326,18 @@ impl AssistantRenderer {
                             .auto_shrink([false, true])
                             .show(ui, |ui| match &model.overlay {
                                 AssistantOverlay::ModelPicker {
-                                    current_tier,
+                                    current_entry,
                                     active_agent_id,
-                                    tiers,
+                                    entries,
                                     agents,
                                     ..
                                 } => Self::draw_model_picker_rows(
                                     ui,
                                     colors,
                                     selected,
-                                    *current_tier,
+                                    current_entry,
                                     active_agent_id,
-                                    tiers,
+                                    entries,
                                     agents,
                                 ),
                                 AssistantOverlay::PermissionsManager { grants, .. } => {
@@ -1354,15 +1353,15 @@ impl AssistantRenderer {
         ui: &mut egui::Ui,
         colors: &Colors,
         selected: usize,
-        current_tier: ModelTier,
+        current_entry: &str,
         active_agent_id: &str,
-        tiers: &[ModelTier],
+        entries: &[String],
         agents: &[super::model::AgentChoice],
     ) {
-        Self::overlay_section_label(ui, colors, "Model tier");
-        for (i, tier) in tiers.iter().enumerate() {
-            let mut row = ListRow::new(tier.as_str()).selected(i == selected);
-            if *tier == current_tier {
+        Self::overlay_section_label(ui, colors, "Model");
+        for (i, entry) in entries.iter().enumerate() {
+            let mut row = ListRow::new(entry).selected(i == selected);
+            if entry == current_entry {
                 row = row.chip("current");
             }
             let resp = row.show(ui, colors);
@@ -1372,7 +1371,7 @@ impl AssistantRenderer {
         }
         Self::overlay_section_label(ui, colors, "Agent");
         for (j, agent) in agents.iter().enumerate() {
-            let idx = tiers.len() + j;
+            let idx = entries.len() + j;
             let mut row = ListRow::new(&agent.display_name)
                 .secondary(&agent.id)
                 .selected(idx == selected);

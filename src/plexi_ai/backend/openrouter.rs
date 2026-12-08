@@ -28,7 +28,6 @@ use std::sync::mpsc;
 use std::thread;
 
 use super::{AiBackend, AiBackendError, AiBackendRequest, RawToolCall, StreamEvent};
-use plexi_protocol::ModelTier;
 
 /// A JSON number as a token count. Missing or null stays `None` — callers
 /// must not substitute `0`, which is indistinguishable from "the provider
@@ -331,7 +330,7 @@ fn stream_openai_compatible(
         body["tools"] = serde_json::Value::Array(tools_json);
     }
 
-    apply_reasoning_config(&mut body, request.model_tier, request.reasoning_effort);
+    apply_reasoning_config(&mut body, request.reasoning_effort);
 
     let body_str = match serde_json::to_string(&body) {
         Ok(s) => s,
@@ -679,19 +678,13 @@ fn reasoning_delta(choice: &serde_json::Value) -> Option<&str> {
         .filter(|r| !r.is_empty())
 }
 
-fn apply_reasoning_config(
-    body: &mut serde_json::Value,
-    tier: Option<ModelTier>,
-    effort: Option<super::ReasoningEffort>,
-) {
-    if let Some(effort) = effort {
-        if effort == super::ReasoningEffort::Off {
-            body["reasoning"] = serde_json::json!({ "enabled": false });
-        } else {
-            body["reasoning"] = serde_json::json!({ "effort": effort.label() });
+fn apply_reasoning_config(body: &mut serde_json::Value, effort: Option<super::ReasoningEffort>) {
+    match effort {
+        Some(super::ReasoningEffort::Off) => {
+            body["reasoning"] = serde_json::json!({ "enabled": false })
         }
-    } else if tier == Some(ModelTier::Low) {
-        body["reasoning"] = serde_json::json!({ "enabled": false });
+        Some(effort) => body["reasoning"] = serde_json::json!({ "effort": effort.label() }),
+        None => {}
     }
 }
 
@@ -741,7 +734,6 @@ mod tests {
         let mut body = serde_json::json!({});
         apply_reasoning_config(
             &mut body,
-            Some(ModelTier::Low),
             Some(crate::plexi_ai::backend::ReasoningEffort::High),
         );
         assert_eq!(body["reasoning"], serde_json::json!({"effort": "high"}));
@@ -752,7 +744,6 @@ mod tests {
         let mut body = serde_json::json!({});
         apply_reasoning_config(
             &mut body,
-            Some(ModelTier::Low),
             Some(crate::plexi_ai::backend::ReasoningEffort::Off),
         );
         assert_eq!(body["reasoning"], serde_json::json!({"enabled": false}));

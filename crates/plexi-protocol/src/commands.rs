@@ -671,15 +671,16 @@ pub enum HostRequest {
         /// starts with a human-readable label instead of the default shell title.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
-        /// When set, the host types this shell command into the newly spawned
-        /// terminal and withholds the spawn response until the agent running
-        /// there reports itself idle. Sent by `plexi pane new --agent`, whose
-        /// contract is that a printed pane id means "ready for a brief".
-        /// Terminal spawns only; passed through to the shell verbatim.
+        /// When set, the `[agents.<name>]` config entry the host launches in
+        /// the newly spawned terminal; it withholds the spawn response until
+        /// the agent running there reports itself idle. Sent by
+        /// `plexi pane new --agent`, whose contract is that a printed pane id
+        /// means "ready for a brief". Terminal spawns only. A name with no
+        /// entry is an error naming the configured entries.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        agent_cmd: Option<String>,
+        agent: Option<String>,
         /// How long the host waits for that first idle self-report before
-        /// answering with a typed timeout. Requires `agent_cmd`.
+        /// answering with a typed timeout. Requires `agent`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         boot_timeout_secs: Option<f64>,
         /// When set, the host creates or checks out a git worktree for this
@@ -1585,7 +1586,7 @@ pub enum HostRequest {
     OpenUrl { url: String },
     /// v3.3 brokered AI call. Requires `ai.query` capability.
     ///
-    /// The host routes this to the active Plexi AI backend, appends an
+    /// The host runs it on the user's `[agents.default]` Pi entry, appends an
     /// `AgentTurn` row to `ai-ledger.jsonl`, and replies with
     /// `PlexiEvent::AiResponse { request_id, content, tokens_in, tokens_out, error }`.
     ///
@@ -1595,7 +1596,6 @@ pub enum HostRequest {
     /// `HostRequest::ExposeTools`.
     AiQuery {
         request_id: String,
-        model_tier: ModelTier,
         system: String,
         messages: Vec<AiMessage>,
         tools: Vec<AiTool>,
@@ -2313,18 +2313,16 @@ mod tests {
 
     #[test]
     fn ai_query_drawcommand_round_trips_serde() {
-        let json = r#"{"type":"ai_query","request_id":"req-1","model_tier":"medium","system":"You are helpful.","messages":[{"role":"user","content":"hi"}],"tools":[]}"#;
+        let json = r#"{"type":"ai_query","request_id":"req-1","system":"You are helpful.","messages":[{"role":"user","content":"hi"}],"tools":[]}"#;
         let cmd: HostRequest = serde_json::from_str(json).expect("deserialise");
         match &cmd {
             HostRequest::AiQuery {
                 request_id,
-                model_tier,
                 system,
                 messages,
                 tools,
             } => {
                 assert_eq!(request_id, "req-1");
-                assert_eq!(*model_tier, ModelTier::Medium);
                 assert_eq!(system, "You are helpful.");
                 assert_eq!(messages.len(), 1);
                 assert_eq!(messages[0].role, "user");
@@ -2337,10 +2335,6 @@ mod tests {
         assert!(
             serialised.contains(r#""type":"ai_query""#),
             "wire tag missing: {serialised}"
-        );
-        assert!(
-            serialised.contains(r#""model_tier":"medium""#),
-            "model_tier missing: {serialised}"
         );
     }
 
@@ -2399,8 +2393,7 @@ mod tests {
     fn ai_query_missing_required_field_fails_deserialise() {
         // No `tools` field — must fail because the field is required
         // (no `#[serde(default)]` on it).
-        let json =
-            r#"{"type":"ai_query","request_id":"r","model_tier":"low","system":"","messages":[]}"#;
+        let json = r#"{"type":"ai_query","request_id":"r","system":"","messages":[]}"#;
         let result: Result<HostRequest, _> = serde_json::from_str(json);
         assert!(
             result.is_err(),

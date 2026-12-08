@@ -1272,7 +1272,6 @@ fn event_subscription_admission_matrix() {
 [agent]
 id = "matrix-agent"
 display_name = "Matrix Agent"
-default_tier = "low"
 
 [permissions]
 default_posture = "ask"
@@ -2299,7 +2298,7 @@ fn open_path_request(
         target_context: None,
         context_name: None,
         name: None,
-        agent_cmd: None,
+        agent: None,
         boot_timeout_secs: None,
         worktree: None,
         result_schema: None,

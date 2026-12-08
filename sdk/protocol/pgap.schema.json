@@ -162,15 +162,6 @@
           ],
           "type": "string"
         },
-        "ModelTier": {
-          "description": "Coarse model tier requested by the plugin. The host maps each tier to a\nconcrete model identifier per backend (spec §ai.query):\n  - `Low`    → Haiku\n  - `Medium` → Sonnet\n  - `High`   → Opus",
-          "enum": [
-            "low",
-            "medium",
-            "high"
-          ],
-          "type": "string"
-        },
         "NotificationAction": {
           "description": "An action attached to a Notify command.",
           "properties": {
@@ -1429,8 +1420,8 @@
           "additionalProperties": false,
           "description": "Unified pane spawn primitive (#592). Supersedes SpawnView for new plugins.\nRequires `panes.spawn` capability.\n`layout`: one of \"split_h\", \"split_right\", \"split_v\", \"split_below\", \"split_above\", \"split_left\", \"overlay\",\n  \"new_window\" (terminal only — creates a new spatial grid window to the right\n  of the current context row instead of splitting the active pane),\n  \"tab\" (terminal only — adds a new tab alongside the focused pane, wrapping\n  both in a Tabs container if needed; use after `pane focus` to target a window).\n  \"overlay_pane\" and \"background\" are reserved but not yet implemented.\nA spawned child that needs to report completion back to its spawner does\nso over the event bus: it calls `EmitEvent` with `<plugin>::completed` and\nthe spawner reads it via `SubscribePluginEvents`. There is no JSON-pipe\nreply channel (the legacy `--pipe=<id>` coupling was removed in 0327).\nHost responds: `PlexiEvent::PaneSpawned { pane_id }` on success,\n              `PlexiEvent::PaneSpawnError { reason }` on failure.",
           "properties": {
-            "agent_cmd": {
-              "description": "When set, the host types this shell command into the newly spawned\nterminal and withholds the spawn response until the agent running\nthere reports itself idle. Sent by `plexi pane new --agent`, whose\ncontract is that a printed pane id means \"ready for a brief\".\nTerminal spawns only; passed through to the shell verbatim.",
+            "agent": {
+              "description": "When set, the `[agents.<name>]` config entry the host launches in\nthe newly spawned terminal; it withholds the spawn response until\nthe agent running there reports itself idle. Sent by\n`plexi pane new --agent`, whose contract is that a printed pane id\nmeans \"ready for a brief\". Terminal spawns only. A name with no\nentry is an error naming the configured entries.",
               "type": [
                 "string",
                 "null"
@@ -1444,7 +1435,7 @@
               "type": "array"
             },
             "boot_timeout_secs": {
-              "description": "How long the host waits for that first idle self-report before\nanswering with a typed timeout. Requires `agent_cmd`.",
+              "description": "How long the host waits for that first idle self-report before\nanswering with a typed timeout. Requires `agent`.",
               "format": "double",
               "type": [
                 "number",
@@ -4035,16 +4026,13 @@
         },
         {
           "additionalProperties": false,
-          "description": "v3.3 brokered AI call. Requires `ai.query` capability.\n\nThe host routes this to the active Plexi AI backend, appends an\n`AgentTurn` row to `ai-ledger.jsonl`, and replies with\n`PlexiEvent::AiResponse { request_id, content, tokens_in, tokens_out, error }`.\n\nAll fields are required — no `serde(default)`. `tools` may be empty;\nnon-empty `tools` causes the broker to dispatch through a tool loop\n(#399) — the AI can call tools on any pane that exposed them via\n`HostRequest::ExposeTools`.",
+          "description": "v3.3 brokered AI call. Requires `ai.query` capability.\n\nThe host runs it on the user's `[agents.default]` Pi entry, appends an\n`AgentTurn` row to `ai-ledger.jsonl`, and replies with\n`PlexiEvent::AiResponse { request_id, content, tokens_in, tokens_out, error }`.\n\nAll fields are required — no `serde(default)`. `tools` may be empty;\nnon-empty `tools` causes the broker to dispatch through a tool loop\n(#399) — the AI can call tools on any pane that exposed them via\n`HostRequest::ExposeTools`.",
           "properties": {
             "messages": {
               "items": {
                 "$ref": "#/$defs/AiMessage"
               },
               "type": "array"
-            },
-            "model_tier": {
-              "$ref": "#/$defs/ModelTier"
             },
             "request_id": {
               "type": "string"
@@ -4066,7 +4054,6 @@
           "required": [
             "type",
             "request_id",
-            "model_tier",
             "system",
             "messages",
             "tools"

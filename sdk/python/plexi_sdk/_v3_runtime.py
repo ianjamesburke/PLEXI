@@ -1445,7 +1445,6 @@ class PluginRuntime:
             _emit({
                 "type": "ai_query",
                 "request_id": str(effect.request_id),
-                "mode": effect.mode,
                 "system": effect.system,
                 "messages": [_ai_message_wire(i, m) for i, m in enumerate(effect.messages)],
             })

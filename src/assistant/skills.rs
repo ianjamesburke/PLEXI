@@ -50,10 +50,6 @@ pub struct SkillDefinition {
     pub instructions: String,
     pub source: SkillSource,
     pub path: PathBuf,
-    /// Optional model-tier floor (frontmatter `tier:`). When the session tier
-    /// is still the installed default, dispatch escalates to at least this
-    /// tier for turns that load the skill; an explicit user tier always wins.
-    pub tier: Option<plexi_protocol::ModelTier>,
 }
 
 #[derive(Debug, Default)]
@@ -236,24 +232,18 @@ fn parse_skill_text(
     if name.is_empty() || description.is_empty() || instructions.trim().is_empty() {
         return Err("name, description, and instructions must be non-empty".to_string());
     }
-    let tier = match value("tier").as_deref() {
-        None => None,
-        Some("low") => Some(plexi_protocol::ModelTier::Low),
-        Some("medium") => Some(plexi_protocol::ModelTier::Medium),
-        Some("high") => Some(plexi_protocol::ModelTier::High),
-        Some(other) => {
-            return Err(format!(
-                "frontmatter tier must be low, medium, or high — got '{other}'"
-            ))
-        }
-    };
+    if value("tier").is_some() {
+        return Err(
+            "frontmatter tier was removed; a skill runs on the session's [agents.<name>] entry"
+                .to_string(),
+        );
+    }
     Ok(SkillDefinition {
         name,
         description,
         instructions: instructions.trim().to_string(),
         source,
         path: path.to_path_buf(),
-        tier,
     })
 }
 
@@ -298,42 +288,21 @@ mod tests {
     }
 
     #[test]
-    fn tier_frontmatter_parses_and_rejects_unknown_values() {
-        let skill = parse_skill_text(
+    fn retired_tier_frontmatter_is_refused_by_name() {
+        let err = parse_skill_text(
             "---\nname: deploy\ndescription: deploy a release\ntier: high\n---\nbody",
             SkillSource::User,
             Path::new("x"),
         )
-        .expect("valid tier");
-        assert_eq!(skill.tier, Some(plexi_protocol::ModelTier::High));
-
-        let no_tier = parse_skill_text(
-            "---\nname: deploy\ndescription: deploy a release\n---\nbody",
-            SkillSource::User,
-            Path::new("x"),
-        )
-        .expect("tier is optional");
-        assert_eq!(no_tier.tier, None);
-
-        let err = parse_skill_text(
-            "---\nname: deploy\ndescription: deploy a release\ntier: turbo\n---\nbody",
-            SkillSource::User,
-            Path::new("x"),
-        )
-        .expect_err("unknown tier must fail loudly");
-        assert!(err.contains("turbo"), "{err}");
+        .expect_err("tier is retired");
+        assert!(err.contains("frontmatter tier was removed"), "{err}");
     }
 
     #[test]
-    fn builtin_view_build_skill_declares_a_high_tier_floor() {
+    fn builtin_view_build_skill_reads_the_generated_sdk_reference() {
         let root = tempfile::tempdir().unwrap();
         let registry = SkillRegistry::load(root.path(), root.path());
         let skill = registry.get(APP_BUILD_SKILL_NAME).expect("builtin present");
-        assert_eq!(
-            skill.tier,
-            Some(plexi_protocol::ModelTier::High),
-            "plugin builds must escalate off a default-sourced weak tier"
-        );
         assert!(
             !skill
                 .instructions
@@ -495,12 +464,10 @@ mod tests {
             instructions: "do it".into(),
             source: SkillSource::User,
             path: PathBuf::new(),
-            tier: None,
         };
         let docs = SkillDefinition {
             name: "docs".into(), description: "Write and revise product documentation with clear examples and accurate command references.".into(),
             instructions: "write".into(), source: SkillSource::User, path: PathBuf::new(),
-            tier: None,
         };
         let registry = SkillRegistry {
             skills: vec![release, docs],
@@ -528,7 +495,6 @@ mod tests {
             instructions: "do it".into(),
             source: SkillSource::User,
             path: PathBuf::new(),
-            tier: None,
         };
         let registry = SkillRegistry {
             skills: vec![make("release-a"), make("release-b")],

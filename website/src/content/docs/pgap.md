@@ -392,7 +392,7 @@ Unified pane spawn primitive (#592). Supersedes SpawnView for new plugins. Requi
 
 | Field | Type | Required |
 |-------|------|----------|
-| `agent_cmd` | `string?` | no |
+| `agent` | `string?` | no |
 | `args` | `string[]` | no |
 | `boot_timeout_secs` | `number?` | no |
 | `context_name` | `string?` | no |
@@ -1208,7 +1208,6 @@ v3.3 brokered AI call. Requires `ai.query` capability.
 | Field | Type | Required |
 |-------|------|----------|
 | `messages` | `AiMessage[]` | yes |
-| `model_tier` | `ModelTier` | yes |
 | `request_id` | `string` | yes |
 | `system` | `string` | yes |
 | `tools` | `AiTool[]` | yes |

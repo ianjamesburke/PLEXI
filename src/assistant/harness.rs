@@ -23,9 +23,8 @@ use crate::plexi_ai::turn_loop::TurnDelta;
 pub enum OrchestrationEvent {
     Selection {
         agent: String,
-        tier: String,
-        provider: Option<String>,
-        model: Option<String>,
+        /// The `[agents.<name>]` entry the turn ran on.
+        entry: String,
     },
     SkillsOffered {
         names: Vec<String>,
@@ -146,9 +145,7 @@ pub struct ExpectedCall {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedSelection {
     pub agent: String,
-    pub tier: String,
-    pub provider: Option<String>,
-    pub model: Option<String>,
+    pub entry: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,19 +177,8 @@ pub enum ExpectedEvent {
 impl ExpectedEvent {
     fn matches(&self, actual: &OrchestrationEvent) -> bool {
         match (self, actual) {
-            (
-                Self::Selection(expected),
-                OrchestrationEvent::Selection {
-                    agent,
-                    tier,
-                    provider,
-                    model,
-                },
-            ) => {
-                expected.agent == *agent
-                    && expected.tier == *tier
-                    && expected.provider == *provider
-                    && expected.model == *model
+            (Self::Selection(expected), OrchestrationEvent::Selection { agent, entry }) => {
+                expected.agent == *agent && expected.entry == *entry
             }
             (Self::SkillActivated(expected), OrchestrationEvent::SkillActivated { name }) => {
                 expected == name
@@ -410,14 +396,14 @@ impl AiBroker for ScriptedBroker {
         let Some(mut state) = self.state.lock().unwrap().take() else {
             return AiBrokerResponse::err("script_exhausted: no turn was queued");
         };
-        let route = request.concrete_model.as_ref();
         let agent = self.agent_id.lock().unwrap().clone();
         let mut trace = self.trace.lock().unwrap();
         trace.push(OrchestrationEvent::Selection {
             agent,
-            tier: request.model_mode.as_str().to_string(),
-            provider: route.map(|route| route.provider.clone()),
-            model: route.map(|route| route.model.clone()),
+            entry: request
+                .agent
+                .clone()
+                .unwrap_or_else(|| crate::config::DEFAULT_AGENT_ENTRY.to_string()),
         });
         let skills = self.skills.lock().unwrap();
         trace.push(OrchestrationEvent::SkillsOffered {
@@ -505,29 +491,24 @@ impl AssistantHarness {
         Self::new_with_route(skills, None)
     }
 
-    pub fn with_agent_route(
-        skills: &[(&str, &str, &str)],
-        agent_id: &str,
-        provider: &str,
-        model: &str,
-    ) -> Self {
-        Self::new_with_route(skills, Some((agent_id, provider, model)))
+    pub fn with_agent_route(skills: &[(&str, &str, &str)], agent_id: &str, entry: &str) -> Self {
+        Self::new_with_route(skills, Some((agent_id, entry)))
     }
 
-    fn new_with_route(skills: &[(&str, &str, &str)], route: Option<(&str, &str, &str)>) -> Self {
+    fn new_with_route(skills: &[(&str, &str, &str)], route: Option<(&str, &str)>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().join("workspace");
         let profile = root.path().join("profile");
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::create_dir_all(&profile).unwrap();
-        if let Some((agent_id, provider, model)) = route {
+        if let Some((agent_id, entry)) = route {
             let agent_dir = profile.join("agents").join(agent_id);
             std::fs::create_dir_all(&agent_dir).unwrap();
             std::fs::write(agent_dir.join("AGENT.md"), "Test orchestration exactly.").unwrap();
             std::fs::write(
                 agent_dir.join("settings.toml"),
                 format!(
-                    "[agent]\nid = \"{agent_id}\"\ndisplay_name = \"Harness agent\"\ndefault_tier = \"low\"\n\n[permissions]\ndefault_posture = \"ask\"\n\n[models.low]\nprovider = \"{provider}\"\nmodel = \"{model}\"\n"
+                    "[agent]\nid = \"{agent_id}\"\ndisplay_name = \"Harness agent\"\nagent = \"{entry}\"\n\n[permissions]\ndefault_posture = \"ask\"\n"
                 ),
             )
             .unwrap();
@@ -554,7 +535,7 @@ impl AssistantHarness {
             agent_id: Mutex::new("default".to_string()),
         });
         let mut app = AssistantView::new(workspace.clone(), broker.clone(), &profile, 1);
-        if let Some((agent_id, _, _)) = route {
+        if let Some((agent_id, _)) = route {
             app.model.active_agent_id = agent_id.to_string();
         }
         Self {
@@ -686,8 +667,7 @@ mod tests {
                 "Use host pane tools and report their typed results.",
             )],
             "verifier",
-            "openrouter",
-            "test/cheap",
+            "cheap",
         );
         let args = serde_json::json!({"type_id": "file_browser", "layout": "split_h"});
         let trace = harness
@@ -708,9 +688,7 @@ mod tests {
         TraceAssertions {
             selection: Some(ExpectedSelection {
                 agent: "verifier".to_string(),
-                tier: "fast".to_string(),
-                provider: Some("openrouter".to_string()),
-                model: Some("test/cheap".to_string()),
+                entry: "cheap".to_string(),
             }),
             offered_skills: Some(vec![
                 "build-plexi-plugin".to_string(),

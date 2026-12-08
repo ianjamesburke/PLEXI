@@ -23,7 +23,7 @@ def update(event):
             asked = state.get("asked", 0) + 1
             request_id = f"coding-agent-query-{asked}"
             return [SetState({"asked": asked, "pending": request_id}),
-                    AiQuery(request_id, "fast", SYSTEM_PROMPT, [AiMessage("user", prompt)])]
+                    AiQuery(request_id, SYSTEM_PROMPT, [AiMessage("user", prompt)])]
     if isinstance(event, AiResponse) and event.request_id == state.get("pending"):
         return [SetState({"pending": None,
                           "answer": event.error or event.content or "No response."})]

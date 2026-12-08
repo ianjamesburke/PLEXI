@@ -846,12 +846,13 @@ fn pane_new_agent(h: &mut HostHarness, caller: u64) -> u64 {
         .iter()
         .flat_map(|w| w.panes.keys().copied())
         .collect();
+    HostHarness::write_agent_entry(&h.workspace_root(), "sleeper", "sleep 30");
     let path = crate::testing::reply::expect("spawn");
     h.inject_from_pane(
         caller,
         serde_json::from_value(json!({
             "type": "spawn_pane", "type_id": "terminal", "layout": "split_h",
-            "from_pane_id": caller, "agent_cmd": "sleep 30", "boot_timeout_secs": 60.0,
+            "from_pane_id": caller, "agent": "sleeper", "boot_timeout_secs": 60.0,
             "response_file": path,
         }))
         .unwrap(),

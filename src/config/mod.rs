@@ -138,7 +138,6 @@ const KNOWN_TOP_LEVEL: &[&str] = &[
     "log",
     "notifications",
     "ai",
-    "models",
     "confirm_quit",
     "confirm_close",
     "confirm_context_close",
@@ -159,9 +158,6 @@ const KNOWN_TOP_LEVEL: &[&str] = &[
     "osc_pane_title",
 ];
 const KNOWN_AGENTS: &[&str] = &[
-    "low",
-    "medium",
-    "high",
     "restore_mode",
     "standby_scrollback_lines",
     "stalled_after_secs",
@@ -222,8 +218,10 @@ const KNOWN_LOG: &[&str] = &["level", "retention_days"];
 const KNOWN_CLOUD: &[&str] = &["retain_local_history"];
 const KNOWN_NOTIFICATIONS: &[&str] = &["enabled", "focus_mode", "sound"];
 const KNOWN_AI: &[&str] = &["per_app_daily_usd", "global_daily_usd", "client"];
-const KNOWN_MODE_NAMES: &[&str] = &["fast", "slow"];
-const KNOWN_MODEL_MODE: &[&str] = &["provider", "model", "thinking"];
+/// `[agents]` keys removed by the named-entry cut. Never read; only named in errors.
+const RETIRED_AGENT_KEYS: &[&str] = &["low", "medium", "high"];
+const RETIRED_MODELS_ERROR: &str =
+    "was removed; use named [agents.<name>] entries (harness = \"pi\", provider, model, thinking)";
 const KNOWN_MARKETPLACE: &[&str] = &[
     "registry_url",
     "cdn_url",
@@ -334,43 +332,7 @@ fn validate_file(path: &Path) -> (PlexiConfig, Vec<ConfigDiagnostic>) {
         }
     };
 
-    let (parsed_cfg, mut diags) = parse_config_lenient(&data, path);
-
-    if let Some(models) = parsed_cfg.models.as_ref() {
-        for (name, mode) in [
-            ("fast", models.fast.as_ref()),
-            ("slow", models.slow.as_ref()),
-        ] {
-            if let Some(mode) = mode {
-                for (field, value) in [
-                    ("provider", mode.provider.as_deref()),
-                    ("model", mode.model.as_deref()),
-                ] {
-                    if value.is_some_and(|v| v.is_empty() || v.chars().any(char::is_whitespace)) {
-                        diags.push(ConfigDiagnostic::InvalidValue {
-                            path: path_str.clone(),
-                            key: format!("models.{name}.{field}"),
-                            error: "must be a non-empty string without whitespace".into(),
-                        });
-                    }
-                }
-                if let Some(thinking) = mode.thinking.as_deref() {
-                    if !THINKING_LEVELS.contains(&thinking) {
-                        diags.push(ConfigDiagnostic::InvalidValue {
-                            path: path_str.clone(),
-                            key: format!("models.{name}.thinking"),
-                            error: format!(
-                                "{thinking:?} is not one of {}",
-                                THINKING_LEVELS.join("|")
-                            ),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    (parsed_cfg, diags)
+    parse_config_lenient(&data, path)
 }
 
 /// Parse config text the way the host loads it: every valid setting is kept,
@@ -382,7 +344,32 @@ fn validate_file(path: &Path) -> (PlexiConfig, Vec<ConfigDiagnostic>) {
 fn parse_config_lenient(data: &str, path: &Path) -> (PlexiConfig, Vec<ConfigDiagnostic>) {
     let (mut cfg, mut diags) = deserialize_config_lenient(data, path);
     retain_valid_file_handlers(&mut cfg, &path.display().to_string(), &mut diags);
+    retain_valid_agent_entries(&mut cfg, &path.display().to_string(), &mut diags);
     (cfg, diags)
+}
+
+/// Drop each `[agents.<name>]` entry that [`AgentEntryConfig::validate`]
+/// rejects, naming the entry field, so a bad entry is never launched.
+fn retain_valid_agent_entries(
+    cfg: &mut PlexiConfig,
+    path_str: &str,
+    diags: &mut Vec<ConfigDiagnostic>,
+) {
+    let Some(agents) = cfg.agents.as_mut() else {
+        return;
+    };
+    agents.entries.retain(|name, entry| match entry.validate() {
+        Ok(_) => true,
+        Err((field, error)) => {
+            log::info!("config: agents.{name} rejected: {field} {error}");
+            diags.push(ConfigDiagnostic::InvalidValue {
+                path: path_str.to_string(),
+                key: format!("agents.{name}.{field}"),
+                error: format!("{error}; entry ignored"),
+            });
+            false
+        }
+    });
 }
 
 /// Drop each `[file_handlers]` entry whose spec
@@ -450,10 +437,11 @@ fn deserialize_config_lenient(data: &str, path: &Path) -> (PlexiConfig, Vec<Conf
         }
     }
 
-    let legacy = match table.get("ai") {
+    let mut legacy = match table.get("ai") {
         Some(toml::Value::Table(ai)) => legacy_ai_keys(ai),
         _ => Vec::new(),
     };
+    legacy.extend(agent_scalar_keys_to_drop(&table));
     for key in legacy {
         let segments: Vec<String> = key.split('.').map(str::to_string).collect();
         remove_key_path(&mut table, &segments);
@@ -568,7 +556,7 @@ fn key_diagnostics(table: &toml::Table, path: &Path, path_str: &str) -> Vec<Conf
                 source_file: "config.toml",
                 target_config_path: target_commands_path.clone(),
             });
-        } else if !KNOWN_TOP_LEVEL.contains(&key.as_str()) {
+        } else if !KNOWN_TOP_LEVEL.contains(&key.as_str()) && key != "models" {
             diags.push(ConfigDiagnostic::UnknownKey {
                 path: path_str.clone(),
                 table: String::new(),
@@ -633,29 +621,39 @@ fn key_diagnostics(table: &toml::Table, path: &Path, path_str: &str) -> Vec<Conf
             diags.push(ConfigDiagnostic::InvalidValue {
                 path: path_str.clone(),
                 key,
-                error: "is no longer supported; use [models.fast] / [models.slow] instead".into(),
+                error: LEGACY_AI_ERROR.into(),
             });
         }
     }
-    if let Some(toml::Value::Table(t)) = table.get("models") {
-        check_unknown_keys(t, "models", KNOWN_MODE_NAMES, &path_str, &mut diags);
-        for mode in KNOWN_MODE_NAMES {
-            if let Some(toml::Value::Table(mode_table)) = t.get(*mode) {
-                check_unknown_keys(
-                    mode_table,
-                    &format!("models.{mode}"),
-                    KNOWN_MODEL_MODE,
-                    &path_str,
-                    &mut diags,
-                );
-            }
-        }
+    if table.contains_key("models") {
+        diags.push(ConfigDiagnostic::InvalidValue {
+            path: path_str.clone(),
+            key: "models".into(),
+            error: RETIRED_MODELS_ERROR.into(),
+        });
     }
     if let Some(toml::Value::Table(t)) = table.get("keybindings") {
         check_unknown_keys(t, "keybindings", KNOWN_KEYBINDINGS, &path_str, &mut diags);
     }
     if let Some(toml::Value::Table(t)) = table.get("agents") {
-        check_unknown_keys(t, "agents", KNOWN_AGENTS, &path_str, &mut diags);
+        for (key, value) in t {
+            if value.is_table() || KNOWN_AGENTS.contains(&key.as_str()) {
+                continue;
+            }
+            if RETIRED_AGENT_KEYS.contains(&key.as_str()) {
+                diags.push(ConfigDiagnostic::InvalidValue {
+                    path: path_str.clone(),
+                    key: format!("agents.{key}"),
+                    error: "was removed; use a named [agents.<name>] entry".into(),
+                });
+            } else {
+                diags.push(ConfigDiagnostic::UnknownKey {
+                    path: path_str.clone(),
+                    table: "agents".into(),
+                    key: key.clone(),
+                });
+            }
+        }
     }
     if let Some(toml::Value::Table(t)) = table.get("cli") {
         check_unknown_keys(t, "cli", KNOWN_CLI, &path_str, &mut diags);
@@ -692,6 +690,20 @@ fn key_diagnostics(table: &toml::Table, path: &Path, path_str: &str) -> Vec<Conf
     diags
 }
 
+/// `[agents]` scalars that are neither settings nor entries (retired tier
+/// commands and typos). Already reported; dropped so they cannot be read as an
+/// entry.
+fn agent_scalar_keys_to_drop(table: &toml::Table) -> Vec<String> {
+    let Some(toml::Value::Table(agents)) = table.get("agents") else {
+        return Vec::new();
+    };
+    agents
+        .iter()
+        .filter(|(key, value)| !value.is_table() && !KNOWN_AGENTS.contains(&key.as_str()))
+        .map(|(key, _)| format!("agents.{key}"))
+        .collect()
+}
+
 fn legacy_ai_keys(ai: &toml::map::Map<String, toml::Value>) -> Vec<String> {
     let mut keys = Vec::new();
     if ai.contains_key("backend") {
@@ -725,10 +737,14 @@ fn legacy_ai_keys(ai: &toml::map::Map<String, toml::Value>) -> Vec<String> {
 fn legacy_ai_error(data: &str) -> Option<String> {
     let value: toml::Value = toml::from_str(data).ok()?;
     let ai = value.get("ai")?.as_table()?;
-    legacy_ai_keys(ai).into_iter().next().map(|key| {
-        format!("{key} is no longer supported; use [models.fast] / [models.slow] instead")
-    })
+    legacy_ai_keys(ai)
+        .into_iter()
+        .next()
+        .map(|key| format!("{key} {LEGACY_AI_ERROR}"))
 }
+
+const LEGACY_AI_ERROR: &str =
+    "is no longer supported; use named [agents.<name>] entries with harness = \"pi\" instead";
 
 const KNOWN_COMMANDS_TOP_LEVEL: &[&str] = &["commands", "secrets"];
 
@@ -894,9 +910,6 @@ pub struct PlexiConfig {
     pub log: Option<LogConfig>,
     pub notifications: Option<NotificationsConfig>,
     pub ai: Option<AiConfig>,
-    /// Pi FAST/SLOW targets (`[models.fast]` and `[models.slow]`). Every field
-    /// is optional and resolves to the built-in target when omitted.
-    pub models: Option<ModelModesConfig>,
     /// Set to false to quit immediately on Cmd+Q without triple-press confirmation (default: true).
     pub confirm_quit: Option<bool>,
     /// Set to false to close panes immediately on Cmd+W without a confirmation dialog (default: true).
@@ -932,96 +945,189 @@ pub struct PlexiConfig {
 
 pub const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh"];
 
-/// FAST/SLOW target overrides for pi-plexi.
-#[cfg_attr(test, derive(Serialize))]
-#[derive(Deserialize, Default, Clone)]
-pub struct ModelModesConfig {
-    /// FAST target override. Unset fields use the FAST defaults.
-    pub fast: Option<ModelModeConfig>,
-    /// SLOW target override. Unset fields use the SLOW defaults.
-    pub slow: Option<ModelModeConfig>,
-}
+/// The `[agents.<name>]` entry the Assistant, plugin AI and `pane new --agent`
+/// use when nothing names one.
+pub const DEFAULT_AGENT_ENTRY: &str = "default";
 
-/// One pi-plexi target. Provider, model, and thinking can each be overridden independently.
-#[cfg_attr(test, derive(Serialize))]
-#[derive(Deserialize, Default, Clone)]
-pub struct ModelModeConfig {
-    /// Model registry provider. Must be non-empty and contain no whitespace.
+/// One `[agents.<name>]` entry as written. A Pi entry (`harness = "pi"`) names
+/// the provider, model and thinking level Plexi routes through its proxy and
+/// secret store; any other entry is a launch command and carries no model id.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentEntryConfig {
+    /// `"pi"` for a Plexi-owned Pi entry. Omit for a launch-command entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// Pi entries: model registry provider, e.g. `openrouter`. Required.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    /// Provider model identifier. Must be non-empty and contain no whitespace.
+    /// Pi entries: provider model identifier. Required.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Pi thinking level: `off`, `minimal`, `low`, `medium`, `high`, or `xhigh`.
+    /// Pi entries: `off`, `minimal`, `low`, `medium`, `high`, or `xhigh`. Required.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    /// Command entries: the shell command that launches the agent CLI. Required.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
-/// Fully resolved pi-plexi target returned by `plexi config get --json models`.
+/// A Pi model target Plexi owns.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedModelMode {
+pub struct PiTarget {
     pub provider: String,
     pub model: String,
     pub thinking: String,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedModelModes {
-    pub fast: ResolvedModelMode,
-    pub slow: ResolvedModelMode,
-}
-
-impl ModelModeConfig {
-    fn overlay(&mut self, other: Self) {
-        if other.provider.is_some() {
-            self.provider = other.provider;
-        }
-        if other.model.is_some() {
-            self.model = other.model;
-        }
-        if other.thinking.is_some() {
-            self.thinking = other.thinking;
-        }
-    }
-
-    fn resolve(&self, default: ResolvedModelMode) -> ResolvedModelMode {
-        ResolvedModelMode {
-            provider: self.provider.clone().unwrap_or(default.provider),
-            model: self.model.clone().unwrap_or(default.model),
-            thinking: self.thinking.clone().unwrap_or(default.thinking),
-        }
+impl PiTarget {
+    /// Pi 1.7 launch flags for this target.
+    pub fn launch_args(&self) -> [String; 6] {
+        [
+            "--provider".into(),
+            self.provider.clone(),
+            "--model".into(),
+            self.model.clone(),
+            "--thinking".into(),
+            self.thinking.clone(),
+        ]
     }
 }
-impl ModelModesConfig {
-    fn overlay(&mut self, other: Self) {
-        match (self.fast.as_mut(), other.fast) {
-            (Some(a), Some(b)) => a.overlay(b),
-            (None, Some(b)) => self.fast = Some(b),
-            _ => {}
-        }
-        match (self.slow.as_mut(), other.slow) {
-            (Some(a), Some(b)) => a.overlay(b),
-            (None, Some(b)) => self.slow = Some(b),
-            _ => {}
+
+/// A validated `[agents.<name>]` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentEntry {
+    Pi(PiTarget),
+    Command(String),
+}
+
+impl AgentEntryConfig {
+    /// The validated entry, or the offending field and the reason.
+    pub fn validate(&self) -> Result<AgentEntry, (&'static str, String)> {
+        let token = |field: &'static str, value: &Option<String>| match value.as_deref() {
+            None => Err((
+                field,
+                "is required for a harness = \"pi\" entry".to_string(),
+            )),
+            Some(v) if v.is_empty() || v.chars().any(char::is_whitespace) => Err((
+                field,
+                "must be a non-empty string without whitespace".to_string(),
+            )),
+            Some(v) => Ok(v.to_string()),
+        };
+        match self.harness.as_deref() {
+            Some("pi") => {
+                if self.command.is_some() {
+                    return Err((
+                        "command",
+                        "is not allowed on a harness = \"pi\" entry; Plexi launches Pi itself"
+                            .into(),
+                    ));
+                }
+                let provider = token("provider", &self.provider)?;
+                let model = token("model", &self.model)?;
+                let thinking = token("thinking", &self.thinking)?;
+                if !THINKING_LEVELS.contains(&thinking.as_str()) {
+                    return Err((
+                        "thinking",
+                        format!("{thinking:?} is not one of {}", THINKING_LEVELS.join("|")),
+                    ));
+                }
+                Ok(AgentEntry::Pi(PiTarget {
+                    provider,
+                    model,
+                    thinking,
+                }))
+            }
+            Some(other) => Err((
+                "harness",
+                format!(
+                    "{other:?} is not a known harness; use \"pi\", or omit harness and set command"
+                ),
+            )),
+            None => {
+                for (field, value) in [
+                    ("provider", &self.provider),
+                    ("model", &self.model),
+                    ("thinking", &self.thinking),
+                ] {
+                    if value.is_some() {
+                        return Err((
+                            field,
+                            "is only allowed on a harness = \"pi\" entry; a command entry carries no model".into(),
+                        ));
+                    }
+                }
+                match self.command.as_deref().map(str::trim) {
+                    Some(command) if !command.is_empty() => {
+                        Ok(AgentEntry::Command(command.to_string()))
+                    }
+                    Some(_) => Err(("command", "must be non-empty".into())),
+                    None => Err((
+                        "command",
+                        "is required; set command, or harness = \"pi\" with provider, model and thinking".into(),
+                    )),
+                }
+            }
         }
     }
-    fn resolved(&self) -> ResolvedModelModes {
-        ResolvedModelModes {
-            fast: self
-                .fast
-                .as_ref()
-                .unwrap_or(&ModelModeConfig::default())
-                .resolve(ResolvedModelMode {
-                    provider: "openrouter".into(),
-                    model: "deepseek/deepseek-v4.1-flash".into(),
-                    thinking: "low".into(),
-                }),
-            slow: self
-                .slow
-                .as_ref()
-                .unwrap_or(&ModelModeConfig::default())
-                .resolve(ResolvedModelMode {
-                    provider: "openrouter".into(),
-                    model: "openai/gpt-6-astra".into(),
-                    thinking: "high".into(),
-                }),
+}
+
+/// The validated `[agents.<name>]` entries of a loaded config.
+#[derive(Serialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct AgentEntries(std::collections::BTreeMap<String, AgentEntryConfig>);
+
+impl AgentEntries {
+    #[cfg(test)]
+    pub fn from_toml(text: &str) -> Self {
+        toml::from_str::<PlexiConfig>(text)
+            .expect("test agent entries parse")
+            .agent_entries()
+    }
+
+    /// Entry names in order.
+    pub fn names(&self) -> Vec<String> {
+        self.0.keys().cloned().collect()
+    }
+
+    /// Names of the `harness = "pi"` entries, in order.
+    pub fn pi_names(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|(_, entry)| matches!(entry.validate(), Ok(AgentEntry::Pi(_))))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// The entry called `name`, or `default` when `None`.
+    pub fn resolve(&self, name: Option<&str>) -> Result<AgentEntry, String> {
+        let name = name.unwrap_or(DEFAULT_AGENT_ENTRY);
+        let entry = self.0.get(name).ok_or_else(|| {
+            let names = self.names();
+            let configured = if names.is_empty() {
+                "none are configured".to_string()
+            } else {
+                format!("configured entries: {}", names.join(", "))
+            };
+            format!(
+                "no [agents.{name}] entry in ~/{}/config.toml; {configured}",
+                workspace_channel_dir()
+            )
+        })?;
+        entry
+            .validate()
+            .map_err(|(field, error)| format!("agents.{name}.{field} {error}"))
+    }
+
+    /// The Pi target called `name`, or `default` when `None`.
+    pub fn pi(&self, name: Option<&str>) -> Result<PiTarget, String> {
+        let label = name.unwrap_or(DEFAULT_AGENT_ENTRY);
+        match self.resolve(name)? {
+            AgentEntry::Pi(target) => Ok(target),
+            AgentEntry::Command(_) => Err(format!(
+                "[agents.{label}] is a command entry; Plexi AI needs a harness = \"pi\" entry"
+            )),
         }
     }
 }
@@ -1177,8 +1283,7 @@ pub enum AgentRestoreMode {
     Off,
 }
 
-/// Coding agent command templates for dispatch. Each field is a shell command template
-/// where `{cmd}` is replaced with the prompt or slash command at dispatch time.
+/// `[agents]`: agent pane settings plus the named `[agents.<name>]` entries.
 #[cfg_attr(test, derive(Serialize))]
 #[derive(Deserialize, Default, Clone)]
 pub struct AgentsConfig {
@@ -1190,16 +1295,13 @@ pub struct AgentsConfig {
     pub stalled_after_secs: Option<u64>,
     /// Age threshold in hours after which failed runs collapse into the older fleet group (default 12).
     pub stale_failure_hours: Option<u64>,
-    /// Fast/cheap tasks. Default: claude haiku with --dangerously-skip-permissions.
-    pub low: Option<String>,
-    /// Standard work. Default: claude sonnet with --dangerously-skip-permissions.
-    pub medium: Option<String>,
-    /// Complex/autonomous tasks. Default: claude with --dangerously-skip-permissions.
-    pub high: Option<String>,
     /// Startup restoration mode for saved agent sessions: `"lazy"` (default), `"eager"`, or `"off"`.
     pub restore_mode: Option<AgentRestoreMode>,
     /// Number of scrollback lines saved for a lazy-restored Standby pane (default 20).
     pub standby_scrollback_lines: Option<usize>,
+    /// Named entries (`[agents.<name>]`). See [`AgentEntryConfig`].
+    #[serde(flatten)]
+    pub entries: std::collections::BTreeMap<String, AgentEntryConfig>,
 }
 
 impl AgentsConfig {
@@ -1213,15 +1315,8 @@ impl AgentsConfig {
         if other.stale_failure_hours.is_some() {
             self.stale_failure_hours = other.stale_failure_hours;
         }
-        if other.low.is_some() {
-            self.low = other.low;
-        }
-        if other.medium.is_some() {
-            self.medium = other.medium;
-        }
-        if other.high.is_some() {
-            self.high = other.high;
-        }
+        // A workspace entry replaces the global entry of the same name whole.
+        self.entries.extend(other.entries);
         if other.restore_mode.is_some() {
             self.restore_mode = other.restore_mode;
         }
@@ -2575,24 +2670,25 @@ pub(crate) fn workspace_config_shadows(root: &Path, saved_key: Option<&str>) -> 
         if let Some(table) = section.as_table_mut() { table.entry(key).or_insert(default); }
     }
     global.entry("pane_gap").or_insert(toml::Value::Float(4.0));
-    global.entry("pane_corner_radius").or_insert(toml::Value::Integer(crate::ui::style::RADIUS_PANE.nw as i64));
-    global.entry("pane_title_font_size").or_insert(toml::Value::Float(12.0));
-    let modes = PlexiConfig::default().resolved_model_modes();
-    for (mode, resolved) in [("fast", modes.fast), ("slow", modes.slow)] {
-        let models = global.entry("models").or_insert_with(|| toml::Value::Table(toml::Table::new()));
-        if let Some(models) = models.as_table_mut() {
-            let mode = models.entry(mode).or_insert_with(|| toml::Value::Table(toml::Table::new()));
-            if let Some(mode) = mode.as_table_mut() {
-                mode.entry("provider").or_insert(toml::Value::String(resolved.provider));
-                mode.entry("model").or_insert(toml::Value::String(resolved.model));
-                mode.entry("thinking").or_insert(toml::Value::String(resolved.thinking));
-            }
-        }
-    }
-    let legacy_preset = global.get("theme_preset").and_then(toml::Value::as_str)
-        .unwrap_or(crate::ui::theme::DEFAULT_PRESET).to_owned();
-    global.entry("theme_preset").or_insert(toml::Value::String(legacy_preset.clone()));
-    let theme = global.entry("theme").or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    global
+        .entry("pane_corner_radius")
+        .or_insert(toml::Value::Integer(
+            crate::ui::style::RADIUS_PANE.nw as i64,
+        ));
+    global
+        .entry("pane_title_font_size")
+        .or_insert(toml::Value::Float(12.0));
+    let legacy_preset = global
+        .get("theme_preset")
+        .and_then(toml::Value::as_str)
+        .unwrap_or(crate::ui::theme::DEFAULT_PRESET)
+        .to_owned();
+    global
+        .entry("theme_preset")
+        .or_insert(toml::Value::String(legacy_preset.clone()));
+    let theme = global
+        .entry("theme")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
     if let Some(theme) = theme.as_table_mut() {
         theme.entry("preset").or_insert(toml::Value::String(legacy_preset));
         match toml::Value::try_from(resolved_global_theme) {
@@ -2702,12 +2798,22 @@ pub fn open_file_with_fallback(path: &std::path::Path) -> bool {
 }
 
 impl PlexiConfig {
-    /// Resolve pi-plexi FAST/SLOW targets with defaults applied field-by-field.
-    pub fn resolved_model_modes(&self) -> ResolvedModelModes {
-        self.models
-            .as_ref()
-            .map(ModelModesConfig::resolved)
-            .unwrap_or_else(|| ModelModesConfig::default().resolved())
+    /// The valid `[agents.<name>]` entries. Invalid ones were reported and
+    /// dropped at load.
+    pub fn agent_entries(&self) -> AgentEntries {
+        AgentEntries(
+            self.agents
+                .as_ref()
+                .map(|agents| {
+                    agents
+                        .entries
+                        .iter()
+                        .filter(|(_, entry)| entry.validate().is_ok())
+                        .map(|(name, entry)| (name.clone(), entry.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        )
     }
     pub fn osc_pane_title_enabled(&self) -> bool {
         self.osc_pane_title.unwrap_or(true)
@@ -2799,9 +2905,12 @@ impl PlexiConfig {
         match std::fs::read_to_string(path) {
             Ok(data) => {
                 if let Some(error) = legacy_ai_error(&data) {
-                    Err(error)
-                } else {
-                    toml::from_str(&data).map(Some).map_err(|e| e.to_string())
+                    return Err(error);
+                }
+                let (cfg, diags) = parse_config_lenient(&data, path);
+                match diags.iter().find(|diag| diag.is_error()) {
+                    Some(diag) => Err(diag.to_string()),
+                    None => Ok(Some(cfg)),
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -2893,11 +3002,6 @@ impl PlexiConfig {
         match (self.ai.as_mut(), other.ai) {
             (Some(existing), Some(incoming)) => existing.overlay(incoming),
             (None, Some(incoming)) => self.ai = Some(incoming),
-            _ => {}
-        }
-        match (self.models.as_mut(), other.models) {
-            (Some(existing), Some(incoming)) => existing.overlay(incoming),
-            (None, Some(incoming)) => self.models = Some(incoming),
             _ => {}
         }
         match (self.keybindings.as_mut(), other.keybindings) {
@@ -3432,67 +3536,137 @@ mod tests {
         assert!(diags.is_empty(), "expected no diagnostics, got: {diags:?}");
     }
 
-    #[test]
-    fn model_modes_resolve_defaults_and_partial_overrides() {
-        let defaults = PlexiConfig::default().resolved_model_modes();
-        assert_eq!(defaults.fast.provider, "openrouter");
-        assert_eq!(defaults.fast.model, "deepseek/deepseek-v4.1-flash");
-        assert_eq!(defaults.fast.thinking, "low");
-        assert_eq!(defaults.slow.provider, "openrouter");
-        assert_eq!(defaults.slow.model, "openai/gpt-6-astra");
-        assert_eq!(defaults.slow.thinking, "high");
-        let cfg: PlexiConfig = toml::from_str("[models.fast]\nmodel = \"custom/flash\"\n").unwrap();
-        let modes = cfg.resolved_model_modes();
-        assert_eq!(modes.fast.provider, "openrouter");
-        assert_eq!(modes.fast.model, "custom/flash");
-        assert_eq!(modes.fast.thinking, "low");
-    }
+    const PI_DEFAULT: &str = "[agents.default]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"vendor/fast\"\nthinking = \"low\"\n";
 
-    #[test]
-    fn model_modes_workspace_overlay_merges_fields() {
-        let mut global: PlexiConfig =
-            toml::from_str("[models.fast]\nprovider = \"global\"\nmodel = \"global/model\"\n")
-                .unwrap();
-        global.overlay(toml::from_str("[models.fast]\nthinking = \"high\"\n").unwrap());
-        let fast = global.resolved_model_modes().fast;
-        assert_eq!(
-            (
-                fast.provider.as_str(),
-                fast.model.as_str(),
-                fast.thinking.as_str()
-            ),
-            ("global", "global/model", "high")
-        );
-    }
-
-    #[test]
-    fn resolved_model_modes_json_has_both_named_targets() {
-        let value = serde_json::to_value(PlexiConfig::default().resolved_model_modes()).unwrap();
-        assert_eq!(value["fast"]["provider"], "openrouter");
-        assert_eq!(value["fast"]["thinking"], "low");
-        assert_eq!(value["slow"]["model"], "openai/gpt-6-astra");
-    }
-
-    #[test]
-    fn model_modes_validation_names_bad_paths() {
+    fn rendered_diagnostics(
+        text: &str,
+    ) -> (Vec<ConfigDiagnostic>, String, PathBuf, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        fs::write(&path, "[models.fast]\nthinking = \"turbo\"\nprovider = \"bad provider\"\n[models.turbo]\nmodel = \"x\"\n").unwrap();
-        let rendered = validate_from_path(&path)
-            .into_iter()
-            .map(|d| d.to_string())
+        fs::write(&path, text).unwrap();
+        let diags = validate_from_path(&path);
+        let rendered = diags
+            .iter()
+            .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(
-            rendered.contains(
-                "models.fast.thinking \"turbo\" is not one of off|minimal|low|medium|high|xhigh"
-            ),
-            "{rendered}"
+        (diags, rendered, path, dir)
+    }
+
+    #[test]
+    fn agent_entries_resolve_pi_and_command_entries_and_default() {
+        let entries = AgentEntries::from_toml(&format!(
+            "{PI_DEFAULT}[agents.claude]\ncommand = \"claude\"\n[agents]\nrestore_mode = \"eager\"\n"
+        ));
+        let pi = PiTarget {
+            provider: "openrouter".into(),
+            model: "vendor/fast".into(),
+            thinking: "low".into(),
+        };
+        assert_eq!(entries.resolve(None), Ok(AgentEntry::Pi(pi.clone())));
+        assert_eq!(
+            entries.resolve(Some("default")),
+            Ok(AgentEntry::Pi(pi.clone()))
         );
-        assert!(rendered.contains("models.fast.provider"), "{rendered}");
+        assert_eq!(entries.pi(None), Ok(pi));
+        assert_eq!(
+            entries.resolve(Some("claude")),
+            Ok(AgentEntry::Command("claude".into()))
+        );
+        assert_eq!(
+            entries.names(),
+            vec!["claude".to_string(), "default".to_string()]
+        );
+        assert_eq!(entries.pi_names(), vec!["default".to_string()]);
+        let err = entries.pi(Some("claude")).unwrap_err();
+        assert!(err.contains("[agents.claude] is a command entry"), "{err}");
+    }
+
+    #[test]
+    fn unknown_or_missing_agent_entry_errors_name_the_key_file_and_entries() {
+        let entries = AgentEntries::from_toml(PI_DEFAULT);
+        let err = entries.resolve(Some("c-large")).unwrap_err();
+        assert!(err.contains("no [agents.c-large] entry in ~/"), "{err}");
         assert!(
-            rendered.contains("unknown key `turbo` in [models]"),
-            "{rendered}"
+            err.contains("config.toml; configured entries: default"),
+            "{err}"
+        );
+        let err = AgentEntries::default().resolve(None).unwrap_err();
+        assert!(err.contains("no [agents.default] entry"), "{err}");
+        assert!(err.contains("none are configured"), "{err}");
+    }
+
+    #[test]
+    fn agent_entry_validation_names_the_entry_field() {
+        for (text, key, reason) in [
+            ("[agents.default]\nharness = \"pi\"\nmodel = \"m\"\nthinking = \"low\"\n", "agents.default.provider", "is required"),
+            ("[agents.default]\nharness = \"pi\"\nprovider = \"p\"\nthinking = \"low\"\n", "agents.default.model", "is required"),
+            ("[agents.default]\nharness = \"pi\"\nprovider = \"p\"\nmodel = \"m\"\nthinking = \"turbo\"\n", "agents.default.thinking", "is not one of"),
+            ("[agents.default]\nharness = \"pi\"\nprovider = \"bad provider\"\nmodel = \"m\"\nthinking = \"low\"\n", "agents.default.provider", "without whitespace"),
+            ("[agents.x]\nharness = \"aider\"\ncommand = \"aider\"\n", "agents.x.harness", "is not a known harness"),
+            ("[agents.claude]\ncommand = \"claude\"\nmodel = \"claude-sonnet\"\n", "agents.claude.model", "a command entry carries no model"),
+            ("[agents.claude]\nthinking = \"low\"\n", "agents.claude.thinking", "is only allowed"),
+            ("[agents.empty]\ncommand = \" \"\n", "agents.empty.command", "must be non-empty"),
+        ] {
+            let (diags, rendered, path, _dir) = rendered_diagnostics(text);
+            assert!(diags.iter().any(ConfigDiagnostic::is_error), "{text}: {rendered}");
+            assert!(rendered.contains(&format!("{}: {key} ", path.display())), "{text}: {rendered}");
+            assert!(rendered.contains(reason), "{text}: {rendered}");
+            let cfg = PlexiConfig::load_from_path(&path).unwrap();
+            assert!(cfg.agent_entries().names().is_empty(), "{text}: an invalid entry must be dropped");
+        }
+    }
+
+    #[test]
+    fn retired_model_and_tier_keys_fail_with_the_key_and_file_named() {
+        for (text, key) in [
+            ("[models.fast]\nmodel = \"x\"\n", "models"),
+            ("[models.slow]\nthinking = \"high\"\n", "models"),
+            ("[agents]\nlow = \"claude\"\n", "agents.low"),
+            ("[agents]\nmedium = \"claude\"\n", "agents.medium"),
+            ("[agents]\nhigh = \"claude\"\n", "agents.high"),
+        ] {
+            let (diags, rendered, path, _dir) =
+                rendered_diagnostics(&format!("{PI_DEFAULT}{text}"));
+            assert!(
+                diags.iter().any(ConfigDiagnostic::is_error),
+                "{text}: {rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("{}: {key} was removed; use", path.display())),
+                "{text}: {rendered}"
+            );
+            assert!(rendered.contains("[agents.<name>]"), "{text}: {rendered}");
+            assert!(!rendered.contains("unknown key"), "{text}: {rendered}");
+            let err = PlexiConfig::load_from_path_for_cli(&path)
+                .err()
+                .expect("cli load refuses");
+            assert!(err.contains(&format!("{key} was removed")), "{err}");
+            // The rest of the file still loads.
+            let cfg = PlexiConfig::load_from_path(&path).unwrap();
+            assert_eq!(
+                cfg.agent_entries().names(),
+                vec!["default".to_string()],
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_entries_workspace_overlay_replaces_entries_by_name() {
+        let mut global: PlexiConfig = toml::from_str(&format!(
+            "{PI_DEFAULT}[agents.claude]\ncommand = \"claude\"\n"
+        ))
+        .unwrap();
+        global.overlay(
+            toml::from_str("[agents.default]\nharness = \"pi\"\nprovider = \"p\"\nmodel = \"ws/model\"\nthinking = \"high\"\n")
+                .unwrap(),
+        );
+        let entries = global.agent_entries();
+        assert_eq!(entries.pi(None).unwrap().model, "ws/model");
+        assert_eq!(
+            entries.resolve(Some("claude")),
+            Ok(AgentEntry::Command("claude".into()))
         );
     }
 
@@ -3748,22 +3922,6 @@ mod tests {
     }
 
     #[test]
-    fn workspace_shadow_detector_compares_model_defaults() {
-        let profile = tempfile::tempdir().unwrap();
-        let _guard = set_test_profile_dir(profile.path().to_path_buf());
-        std::fs::write(config_path(), "").unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let path = workspace_config_path(workspace.path());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let defaults = PlexiConfig::default().resolved_model_modes();
-        let text = format!("[models.fast]\nprovider = \"{}\"\nmodel = \"{}\"\nthinking = \"{}\"\n", defaults.fast.provider, defaults.fast.model, defaults.fast.thinking);
-        std::fs::write(&path, text).unwrap();
-        assert!(workspace_config_shadows(workspace.path(), None).is_empty());
-        std::fs::write(&path, "[models.fast]\nmodel = \"another-model\"\n").unwrap();
-        assert!(workspace_config_shadows(workspace.path(), None).iter().any(|(key, _)| key == "models.fast.model"));
-    }
-
-    #[test]
     fn workspace_legacy_theme_preset_does_not_override_global_theme_table() {
         let profile = tempfile::tempdir().unwrap();
         let _guard = set_test_profile_dir(profile.path().to_path_buf());
@@ -3842,23 +4000,19 @@ sound = "ding.wav"
 per_app_daily_usd = 2.0
 global_daily_usd = 5.0
 client = "team"
-[models.fast]
-provider = "vendor"
-model = "model"
-thinking = "high"
-[models.slow]
-provider = "vendor"
-model = "other"
-thinking = "low"
 [agents]
 os_notifications = true
 stalled_after_secs = 60
 stale_failure_hours = 5
-low = "one"
-medium = "two"
-high = "three"
 restore_mode = "eager"
 standby_scrollback_lines = 42
+[agents.default]
+harness = "pi"
+provider = "vendor"
+model = "model"
+thinking = "high"
+[agents.claude]
+command = "claude"
 [marketplace]
 registry_url = "https://example.com"
 cdn_url = "https://example.com/cdn"
@@ -3895,13 +4049,24 @@ soft_grant_days = 9
             ("[log]\nlevel = \"info\"", vec!["log", "level"]),
             ("[notifications]\nenabled = false", vec!["notifications", "enabled"]),
             ("[ai]\nclient = \"personal\"", vec!["ai", "client"]),
-            ("[models.fast]\nprovider = \"other\"", vec!["models", "fast", "provider"]),
             ("[keybindings]\nquit = \"cmd+q\"", vec!["keybindings", "quit"]),
             ("[keys]\n\"cmd+1\" = \"run:other\"", vec!["keys", "cmd+1"]),
-            ("[agents]\nlow = \"other\"", vec!["agents", "low"]),
-            ("[marketplace]\ncdn_url = \"https://other.example\"", vec!["marketplace", "cdn_url"]),
-            ("[cloud]\nretain_local_history = false", vec!["cloud", "retain_local_history"]),
-            ("[permissions]\nsoft_grant_days = 10", vec!["permissions", "soft_grant_days"]),
+            (
+                "[agents.claude]\ncommand = \"other\"",
+                vec!["agents", "claude"],
+            ),
+            (
+                "[marketplace]\ncdn_url = \"https://other.example\"",
+                vec!["marketplace", "cdn_url"],
+            ),
+            (
+                "[cloud]\nretain_local_history = false",
+                vec!["cloud", "retain_local_history"],
+            ),
+            (
+                "[permissions]\nsoft_grant_days = 10",
+                vec!["permissions", "soft_grant_days"],
+            ),
         ];
         for (text, path) in cases {
             let incoming: PlexiConfig = toml::from_str(text).unwrap();
@@ -4191,9 +4356,7 @@ mod legacy_ai_rejection_tests {
             for path in [&global, &workspace] {
                 std::fs::write(path, &text).unwrap();
                 let diagnostics = validate_from_path(path);
-                let expected = format!(
-                    "ai.{key} is no longer supported; use [models.fast] / [models.slow] instead"
-                );
+                let expected = format!("ai.{key} {LEGACY_AI_ERROR}");
                 assert!(
                     diagnostics
                         .iter()

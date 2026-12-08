@@ -842,6 +842,11 @@ fn installed_pi_rpc_completes_assistant_turn_through_openrouter_proxy() {
             &uuid::Uuid::new_v4().to_string(),
             monitor,
             None,
+            &crate::config::PiTarget {
+                provider: "openrouter".into(),
+                model: "openai/gpt-4o-mini".into(),
+                thinking: "off".into(),
+            },
         )
     })
     .unwrap();
@@ -873,6 +878,10 @@ fn installed_pi_rpc_completes_assistant_turn_through_openrouter_proxy() {
     let rows = std::fs::read_to_string(ledger::ledger_path()).unwrap();
     let row: Value = serde_json::from_str(rows.trim()).unwrap();
     assert_eq!(row["plugin_id"], ASSISTANT_AI_LEDGER_ID);
+    assert_eq!(
+        model, "openai/gpt-4o-mini",
+        "Pi runs on the entry it was started with"
+    );
     assert_eq!(row["model"], model);
     assert_eq!(row["input_tokens"], 7);
     assert_eq!(row["output_tokens"], 3);

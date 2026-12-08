@@ -154,30 +154,44 @@ plexi secret set openrouter-api-key --global
 | `global_daily_usd` | float | $10.00 | Global daily spend cap across all plugins in USD. Default $10.00. |
 | `client` | string | — | Default ledger client tag for Assistant and agent runs that do not set one. Free-form (`narrative`, `du`, `personal`). A blank or missing value leaves the row's client null. |
 
-### Model modes (`[models.fast]`, `[models.slow]`)
-
-pi-plexi and the host AI broker read resolved targets with `plexi config get --json models`. Each field is optional and falls back to the built-in default independently. OpenRouter keys use the existing `OPENROUTER_API_KEY` secret lookup.
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `provider` | string | — | Model registry provider. Must be non-empty and contain no whitespace. |
-| `model` | string | — | Provider model identifier. Must be non-empty and contain no whitespace. |
-| `thinking` | string | — | Pi thinking level: `off`, `minimal`, `low`, `medium`, `high`, or `xhigh`. |
-
 ### Agents (`[agents]`)
 
-Command templates for dispatching coding agents. `{cmd}` is replaced with the prompt or slash command at dispatch time.
+Agent pane settings:
 
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `os_notifications` | bool | — | Raise silent macOS attention notifications while Plexi is unfocused (default true). Uses provisional authorization without a permission dialog; enable banners in macOS notification settings if desired. Disabled in tests; other platforms log only. |
 | `stalled_after_secs` | integer | — | Idle ephemeral worker stall threshold in seconds (default 120). |
 | `stale_failure_hours` | integer | — | Age threshold in hours after which failed runs collapse into the older fleet group (default 12). |
-| `low` | string | claude haiku with --dangerously-skip-permissions | Fast/cheap tasks. Default: claude haiku with --dangerously-skip-permissions. |
-| `medium` | string | claude sonnet with --dangerously-skip-permissions | Standard work. Default: claude sonnet with --dangerously-skip-permissions. |
-| `high` | string | claude with --dangerously-skip-permissions | Complex/autonomous tasks. Default: claude with --dangerously-skip-permissions. |
 | `restore_mode` | AgentRestoreMode | — | Startup restoration mode for saved agent sessions: `"lazy"` (default), `"eager"`, or `"off"`. |
 | `standby_scrollback_lines` | integer | — | Number of scrollback lines saved for a lazy-restored Standby pane (default 20). |
+
+### Agent entries (`[agents.<name>]`)
+
+Each named entry is one way to run an agent. The entry named `default` is used by the Assistant, by plugin AI, and by `plexi pane new --agent` when no name is given. An agent definition picks another with `agent = "<name>"` under `[agent]`, and the Assistant switches with `/model <name>`.
+
+A Pi entry sets `harness = "pi"` with `provider`, `model` and `thinking`; Plexi launches Pi with them and routes its provider key through the host secret store and spend caps. Any other entry sets only `command`, the shell command `pane new --agent <name>` runs; Plexi stores no model for it.
+
+```toml
+[agents.default]
+harness = "pi"
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash"
+thinking = "low"
+
+[agents.claude]
+command = "claude"
+```
+
+`plexi config get --json agents` prints the merged entries. A missing `[agents.default]`, an unknown name, or an invalid entry is an error naming the key and file. `[models.fast]`, `[models.slow]` and `[agents] low` / `medium` / `high` were removed and are rejected.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `harness` | string | — | `"pi"` for a Plexi-owned Pi entry. Omit for a launch-command entry. |
+| `provider` | string | — | Pi entries: model registry provider, e.g. `openrouter`. Required. |
+| `model` | string | — | Pi entries: provider model identifier. Required. |
+| `thinking` | string | — | Pi entries: `off`, `minimal`, `low`, `medium`, `high`, or `xhigh`. Required. |
+| `command` | string | — | Command entries: the shell command that launches the agent CLI. Required. |
 
 ### Keybindings (`[keybindings]`)
 
@@ -409,18 +423,6 @@ open_in_plexi = true
 [ai]
 # client = "personal"          # default AI ledger tag; a run can override it
 
-# FAST/SLOW targets for pi-plexi and the host AI broker. Each field may be
-# overridden independently; omitted fields use these defaults. OpenRouter API
-# keys are resolved as OPENROUTER_API_KEY through Plexi secrets or the process.
-# [models.fast]
-# provider = "openrouter"
-# model = "deepseek/deepseek-v4.1-flash"
-# thinking = "low"             # off | minimal | low | medium | high | xhigh
-# [models.slow]
-# provider = "openrouter"
-# model = "openai/gpt-6-astra"
-# thinking = "high"
-
 # [log]
 # level = "info"               # error | warn | info | debug — applies live on save, no restart
 # retention_days = 30          # dated plexi-YYYY-MM-DD.log archives. The live plexi.log stays.
@@ -463,11 +465,25 @@ open_in_plexi = true
 os_notifications = true
 stalled_after_secs = 120
 stale_failure_hours = 12
-low    = "claude --model claude-haiku-4-5 --dangerously-skip-permissions '{cmd}'"
-medium = "claude --model claude-sonnet-4-6 --dangerously-skip-permissions '{cmd}'"
-high   = "claude --dangerously-skip-permissions '{cmd}'"
 # restore_mode = "lazy"        # "lazy" (active context resumes, background enters Standby), "eager", or "off"
 # standby_scrollback_lines = 20 # scrollback rows saved and shown in a Standby pane
+
+# Named agents. The Assistant, plugin AI and `plexi pane new --agent` use
+# `default` unless a name is given (`/model <name>`, `--agent <name>`).
+# A Pi entry runs through Plexi's OpenRouter proxy and secret store
+# (OPENROUTER_API_KEY). Any other entry is a launch command only:
+# [agents.<name>] command = "<shell command>".
+[agents.default]
+harness = "pi"
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash"
+thinking = "low"               # off | minimal | low | medium | high | xhigh
+
+# [agents.deep]
+# harness = "pi"
+# provider = "openrouter"
+# model = "openai/gpt-6-astra"
+# thinking = "high"
 
 [cli]
 tips = true
