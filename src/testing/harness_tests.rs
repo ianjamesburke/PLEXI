@@ -11971,6 +11971,28 @@ fn reentry_key_is_consumed_but_following_text_is_kept() {
     assert_eq!(editor_text(&mut h, pane_id), "abc");
 }
 
+/// Text typed into an overlay in the delivery that closes it belonged to the
+/// overlay; the editor behind, which takes focus at once, never receives it.
+#[test]
+fn text_in_the_frame_an_overlay_closes_does_not_reach_the_editor_behind() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut h = HostHarness::new();
+    let note = open_focused_note(&mut h, tmp.path(), "");
+    h.app.open_quick_note_modal();
+    h.run_frames(2);
+
+    frame_with_events(
+        &mut h,
+        vec![egui::Event::Text("q".into()), pressed_key(egui::Key::Escape)],
+    );
+    h.run_frames(1);
+    assert!(
+        !h.app.focus_stack.contains(&crate::app::FocusKind::QuickNote),
+        "Escape closes QuickNote"
+    );
+    assert_eq!(editor_text(&mut h, note), "");
+}
+
 /// A multiline dialog field (`TextArea`) that opens and receives keys in the
 /// same frame keeps them, replacing the old text it selects on open. The
 /// dialog has been shown once: egui's first-ever pass of a new `Area` is an

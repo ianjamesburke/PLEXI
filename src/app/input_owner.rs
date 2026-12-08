@@ -504,7 +504,7 @@ pub(crate) fn pointer_admitted(ctx: &egui::Context) -> bool {
 /// reconciler's grant rule: a claim always wins; a default wins unless the
 /// owner already focuses one of its own surfaces (this frame's or last
 /// frame's registrations). The reconciler still runs and has the last word.
-#[allow(clippy::disallowed_methods)]
+#[expect(clippy::disallowed_methods)]
 pub(crate) fn grant_on_register(ctx: &egui::Context, key: SurfaceKey, id: Id, claim: bool) {
     ctx.memory_mut(|memory| {
         let owner_key = match memory
