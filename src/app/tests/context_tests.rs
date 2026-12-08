@@ -3301,6 +3301,11 @@ fn make_backend_settings_stamps_the_context_it_is_given() {
         settings.env.get("PLEXI_PANE_ID"),
         Some(&pane_id.to_string())
     );
+    let package = crate::cli::agent::pi_package_dir(&crate::config::config_dir());
+    assert_eq!(
+        settings.env.get("PLEXI_PI_PACKAGE"),
+        Some(&package.display().to_string())
+    );
 }
 
 /// An unresolvable parent fails before any pane is spawned — no orphan context,

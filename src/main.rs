@@ -2151,6 +2151,10 @@ fn main() -> eframe::Result {
     rpc::sweep_stale(&config::config_dir());
 
     cli::agent::refresh_shared_claude_hooks();
+    // Any Pi in a pane loads this through the global loader, however it starts.
+    if let Err(error) = cli::agent::provision_pi_package(&config::config_dir()) {
+        log::error!("host_startup: could not provision the pi-plexi package: {error}");
+    }
     if let Err(error) = host::shell::ensure_open_shim() {
         log::error!("host_startup: could not write the pane open shim: {error}");
     }

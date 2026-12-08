@@ -1052,7 +1052,7 @@ Install PLEXI agent-state hook integrations
 |---|---|---|---|
 | `--claude-code` | flag | no | Install Claude Code hooks (PreToolUse, PostToolUse, SessionStart, UserPromptSubmit, PermissionRequest, Stop, StopFailure, SessionEnd) |
 | `--codex` | flag | no | Install Codex hooks (SessionStart, UserPromptSubmit, PreToolUse, PermissionRequest, PostToolUse, Stop) |
-| `--pi` | flag | no | Install Pi extension hooks (session, agent, and tool lifecycle events) |
+| `--pi` | flag | no | Install the Plexi Pi loader: Pi in a Plexi pane loads that channel's pi-plexi package |
 
 #### `plexi agent hook uninstall`
 
@@ -1062,7 +1062,7 @@ Remove PLEXI agent-state hook integrations
 |---|---|---|---|
 | `--claude-code` | flag | no | Remove Claude Code hooks |
 | `--codex` | flag | no | Remove Codex hooks |
-| `--pi` | flag | no | Remove Pi extension hooks |
+| `--pi` | flag | no | Remove the Plexi Pi loader |
 
 ## `plexi context`
 

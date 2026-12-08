@@ -9,6 +9,7 @@ struct DoctorReport {
     plugins: Vec<PluginReport>,
     llm_servers: Vec<LlmServerReport>,
     openrouter: OpenRouterReport,
+    pi_loader: &'static str,
 }
 
 #[derive(Serialize)]
@@ -236,6 +237,7 @@ pub fn doctor_cli(json: bool) -> i32 {
     // Probe for local LLM servers and OpenRouter before the plugin audit.
     let llm_servers = discover_llm_servers();
     let openrouter = check_openrouter();
+    let pi_loader = crate::cli::agent::pi_loader_status();
 
     let installed = registry.list();
     if installed.is_empty() {
@@ -246,6 +248,7 @@ pub fn doctor_cli(json: bool) -> i32 {
                 plugins: Vec::new(),
                 llm_servers,
                 openrouter,
+                pi_loader,
             };
             match serde_json::to_string_pretty(&report) {
                 Ok(s) => println!("{s}"),
@@ -259,6 +262,7 @@ pub fn doctor_cli(json: bool) -> i32 {
             print_shell_section(&installation["shell"]);
             print_llm_section(&llm_servers);
             print_openrouter_section(&openrouter);
+            print_pi_section(pi_loader);
         }
         return if installation_healthy { 0 } else { 1 };
     }
@@ -286,6 +290,7 @@ pub fn doctor_cli(json: bool) -> i32 {
             plugins: sick_apps,
             llm_servers,
             openrouter,
+            pi_loader,
         };
         match serde_json::to_string_pretty(&report) {
             Ok(s) => println!("{s}"),
@@ -328,9 +333,12 @@ pub fn doctor_cli(json: bool) -> i32 {
         print_shell_section(&installation["shell"]);
         print_llm_section(&llm_servers);
         print_openrouter_section(&openrouter);
+        print_pi_section(pi_loader);
     }
 
-    log::info!("cli:doctor: audit complete -- {total} plugin(s), {sick_count} unhealthy");
+    log::info!(
+        "cli:doctor: audit complete -- {total} plugin(s), {sick_count} unhealthy, pi loader {pi_loader}"
+    );
 
     if healthy {
         0
@@ -345,6 +353,14 @@ fn print_openrouter_section(report: &OpenRouterReport) {
     println!("  {}", report.status);
     if report.missing {
         println!("  --> run: plexi secret set OPENROUTER_API_KEY --global");
+    }
+}
+
+fn print_pi_section(loader: &str) {
+    println!("\nPi:");
+    println!("  Plexi loader: {loader}");
+    if loader != "installed" {
+        println!("  --> run: plexi agent hook install --pi");
     }
 }
 

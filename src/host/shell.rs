@@ -170,6 +170,13 @@ pub(crate) fn build_env_with_secrets(
         "PLEXI_CONFIG_DIR".into(),
         crate::config::config_dir().display().to_string(),
     );
+    // The global Pi loader (`agent hook install --pi`) loads this channel's package.
+    env.insert(
+        "PLEXI_PI_PACKAGE".into(),
+        crate::cli::agent::pi_package_dir(&crate::config::config_dir())
+            .display()
+            .to_string(),
+    );
 
     env.entry("LANG".into())
         .or_insert_with(|| "en_US.UTF-8".into());
