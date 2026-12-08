@@ -5125,6 +5125,11 @@ default = true
     #[test]
     fn on_load_after_pane_new_agent_acts_for_the_agent_pane_whatever_is_focused_during_its_boot() {
         let mut h = crate::testing::HostHarness::new();
+        crate::testing::HostHarness::write_agent_entry(
+            &h.workspace_root(),
+            "test-agent",
+            "sleep 30",
+        );
         let (invoker, before) =
             start_boot_run(&mut h, vec!["pane new --tab --agent test-agent".into()]);
         let agent = new_pane(&h, &before);
@@ -5142,6 +5147,11 @@ default = true
     #[test]
     fn a_person_focusing_a_no_focus_agent_pane_during_its_boot_makes_the_run_follow_it() {
         let mut h = crate::testing::HostHarness::new();
+        crate::testing::HostHarness::write_agent_entry(
+            &h.workspace_root(),
+            "test-agent",
+            "sleep 30",
+        );
         let (invoker, before) =
             start_boot_run(&mut h, vec!["pane new --tab --no-focus --agent test-agent".into()]);
         let agent = new_pane(&h, &before);
