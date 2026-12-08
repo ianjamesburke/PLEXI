@@ -57,7 +57,9 @@ There are three lifetimes, and only three:
 `default` is an agent id like any other, and it obeys the same shadowing rule as every id: workspace
 overrides global overrides built-in, resolved by `AgentRegistry::load_with_optional_workspace`, which
 keeps the losing definition in `shadowed`. `ensure_workspace_default_agent` seeds a user-owned
-`default` for a workspace on first use. So "the default agent for this directory" is not a different
+`default` for a workspace on first use. A `default` byte-identical to a retired seed
+(`RETIRED_DEFAULT_AGENT_SETTINGS`) is Plexi's file and is replaced with the current seed on load;
+any edited definition is the person's and is never touched. So "the default agent for this directory" is not a different
 kind of agent — it is simply the `default` definition the registry resolves there. To say which
 definition a bare name resolves to, name the tier; never invent a distinct noun for it.
 

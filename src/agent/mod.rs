@@ -64,6 +64,14 @@ use std::sync::{Arc, Mutex};
 pub const DEFAULT_AGENT_SETTINGS: &str = include_str!("default/settings.toml");
 pub const DEFAULT_AGENT_PERSONA: &str = include_str!("default/persona.md");
 
+/// The exact bytes of every `default` settings.toml a past Plexi seeded that
+/// no longer loads. `persona.md` has never changed. Add the old bytes here
+/// whenever a template change makes the previous seed fail to load.
+const RETIRED_DEFAULT_AGENT_SETTINGS: [&str; 1] = [
+    // Seeded from stint 1035 until #3549 removed `default_tier`.
+    include_str!("default/settings.pre-2124.toml"),
+];
+
 /// The built-in `plugin-builder` agent's template. Never seeded: it stays the
 /// compiled-in definition until a definition of the same id replaces it whole.
 const PLUGIN_BUILDER_AGENT_SETTINGS: &str = include_str!("plugin-builder/settings.toml");
@@ -705,6 +713,44 @@ pub fn ensure_workspace_default_agent(workspace_root: &Path) -> Result<PathBuf, 
     Ok(dir)
 }
 
+/// Replace a workspace `default` that is byte-identical to a seed a past Plexi
+/// wrote and can no longer load with the current seed. That file is Plexi's,
+/// not the person's; a definition with any byte changed, or with an `AGENT.md`,
+/// is theirs and is never touched.
+fn replace_retired_default_seed(workspace_root: &Path) {
+    let dir = workspace_agents_dir(workspace_root).join("default");
+    let settings = dir.join("settings.toml");
+    let bytes = match std::fs::read(&settings) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            log::error!("agent definitions: read {}: {error}", settings.display());
+            return;
+        }
+    };
+    if !RETIRED_DEFAULT_AGENT_SETTINGS
+        .iter()
+        .any(|seed| seed.as_bytes() == bytes)
+    {
+        return;
+    }
+    let persona = dir.join("persona.md");
+    let persona_is_seed = agent_persona_path(&dir).as_deref() == Some(persona.as_path())
+        && std::fs::read(&persona).is_ok_and(|p| p == DEFAULT_AGENT_PERSONA.as_bytes());
+    if !persona_is_seed {
+        return;
+    }
+    match crate::platform::fs::atomic_write(&settings, DEFAULT_AGENT_SETTINGS.as_bytes()) {
+        Ok(()) => log::info!(
+            "agent definitions: replaced Plexi's unmodified retired default seed at {} with the current seed",
+            settings.display()
+        ),
+        Err(error) => log::error!(
+            "agent definitions: could not replace the retired default seed: {error}"
+        ),
+    }
+}
+
 /// `<workspace>/.plexi/agents` — the only workspace agent-definition tier.
 /// Channel profiles stay out of this path; skills already use the same
 /// neutral `.plexi` root.
@@ -732,6 +778,7 @@ pub fn load_workspace_agent_definitions(
     workspace_root: &Path,
 ) -> (Vec<AgentDefinition>, Vec<UnrecognisedAgentDir>) {
     migrate_legacy_workspace_agents(workspace_root);
+    replace_retired_default_seed(workspace_root);
     load_agents_dir(
         &workspace_agents_dir(workspace_root),
         AgentSource::Workspace,
@@ -1877,6 +1924,101 @@ default = "ask"
             "my own persona\n",
             "seeding must never overwrite the user's definition"
         );
+    }
+
+    /// Write a `default` definition exactly as a pre-#3549 Plexi seeded it.
+    fn write_pre_2124_seed(ws: &Path) -> PathBuf {
+        let dir = workspace_agents_dir(ws).join("default");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.toml"), RETIRED_DEFAULT_AGENT_SETTINGS[0]).unwrap();
+        std::fs::write(dir.join("persona.md"), DEFAULT_AGENT_PERSONA).unwrap();
+        dir
+    }
+
+    /// Stint 2157: Plexi's own unmodified pre-#3549 seed is not user content;
+    /// it loads as the current seed instead of failing on `default_tier`.
+    #[test]
+    fn unmodified_retired_default_seed_loads_as_the_current_seed() {
+        let _channel = crate::config::set_test_channel("alpha");
+        let ws = tempfile::tempdir().unwrap();
+        let dir = write_pre_2124_seed(ws.path());
+
+        let (definitions, failed) = load_workspace_agent_definitions(ws.path());
+        assert!(
+            failed.is_empty(),
+            "a replaced seed is not reported: {failed:?}"
+        );
+        let default = definitions
+            .iter()
+            .find(|d| d.id == "default")
+            .expect("the retired seed is replaced and loads");
+        assert_eq!(default.source, AgentSource::Workspace);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings.toml")).unwrap(),
+            DEFAULT_AGENT_SETTINGS
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("persona.md")).unwrap(),
+            DEFAULT_AGENT_PERSONA
+        );
+    }
+
+    /// Stint 2157: a retired seed a person edited, in settings or by adding an
+    /// `AGENT.md`, is theirs: left byte-identical and still refused.
+    #[test]
+    fn edited_retired_default_seed_is_left_untouched_and_still_fails() {
+        let _channel = crate::config::set_test_channel("alpha");
+        let edited_settings = RETIRED_DEFAULT_AGENT_SETTINGS[0].replace("medium", "high");
+        type Edit = fn(&Path, &str);
+        let edits: [(&str, Edit); 3] = [
+            ("settings.toml", |dir, settings| {
+                std::fs::write(dir.join("settings.toml"), settings).unwrap()
+            }),
+            ("persona.md", |dir, _| {
+                std::fs::write(dir.join("persona.md"), "my own persona\n").unwrap()
+            }),
+            ("AGENT.md", |dir, _| {
+                std::fs::write(dir.join("AGENT.md"), "my own prompt\n").unwrap()
+            }),
+        ];
+        for (file, edit) in edits {
+            let ws = tempfile::tempdir().unwrap();
+            let dir = write_pre_2124_seed(ws.path());
+            edit(&dir, &edited_settings);
+            let settings_before = std::fs::read(dir.join("settings.toml")).unwrap();
+            let persona_before = std::fs::read(dir.join("persona.md")).unwrap();
+
+            let (definitions, failed) = load_workspace_agent_definitions(ws.path());
+            assert!(
+                definitions.iter().all(|d| d.id != "default"),
+                "edited {file}: the person's definition must still fail to load"
+            );
+            assert!(
+                failed
+                    .iter()
+                    .any(|f| f.path == dir
+                        && matches!(f.issue, AgentDirIssue::InvalidDefinition { .. })),
+                "edited {file}: the load failure is reported: {failed:?}"
+            );
+            assert_eq!(
+                std::fs::read(dir.join("settings.toml")).unwrap(),
+                settings_before
+            );
+            assert_eq!(
+                std::fs::read(dir.join("persona.md")).unwrap(),
+                persona_before
+            );
+        }
+    }
+
+    /// Every stored retired seed is one Plexi can no longer load, so replacing
+    /// it never discards a definition that works.
+    #[test]
+    fn every_retired_default_seed_fails_to_parse() {
+        for seed in RETIRED_DEFAULT_AGENT_SETTINGS {
+            assert_ne!(seed, DEFAULT_AGENT_SETTINGS);
+            assert!(AgentDefinition::parse(DEFAULT_AGENT_PERSONA, seed).is_err());
+        }
     }
 
     /// The seeded template's persona file name, which `load_dir` accepts
