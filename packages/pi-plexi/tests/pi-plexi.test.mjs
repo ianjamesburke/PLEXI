@@ -157,10 +157,17 @@ test("the global loader gives a pane's Pi the channel package and leaves Pi outs
   mkdirSync(join(agentDir, "extensions"), { recursive: true });
   writeFileSync(join(agentDir, "extensions", "plexi-agent-state.ts"), readFileSync(new URL("../loader.ts", import.meta.url)));
   const pkg = fileURLToPath(new URL("..", import.meta.url));
-  const commandsFor = async (paneEnv) => {
-    const child = spawn(process.execPath, [piTestCli, "--offline", "--mode", "rpc", "--agent-dir", agentDir, "--no-builtin-tools"], {
+  // Records each lifecycle report; a doubly loaded package would report twice.
+  const cli = join(root, "plexi-fixture"), reports = join(root, "reports");
+  writeFileSync(cli, `#!/bin/sh\nif [ "$2" = hook-event ]; then head -c 200 >> "${reports}"; echo >> "${reports}"; else echo '{}'; fi\n`, { mode: 0o700 });
+  const sessionStarts = () => existsSync(reports)
+    ? readFileSync(reports, "utf8").split("\n").filter((line) => line.includes('"session_start"')).length
+    : 0;
+  const commandsFor = async (paneEnv, extraArgs = []) => {
+    rmSync(reports, { force: true });
+    const child = spawn(process.execPath, [piTestCli, "--offline", "--mode", "rpc", "--agent-dir", agentDir, "--no-builtin-tools", ...extraArgs], {
       cwd: root, stdio: ["pipe", "pipe", "pipe"], timeout: 15_000,
-      env: { PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: agentDir, PLEXI_CLI_BIN: "/usr/bin/false", ...paneEnv },
+      env: { PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: agentDir, PLEXI_CLI_BIN: cli, ...paneEnv },
     });
     let stdout = "", stderr = "";
     child.stderr.on("data", (chunk) => { stderr += chunk; });
@@ -174,16 +181,27 @@ test("the global loader gives a pane's Pi the channel package and leaves Pi outs
       });
       child.stdin.write(`${JSON.stringify({ type: "get_commands" })}\n`);
     });
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
     child.kill();
     assert.equal(response.success, true, stderr);
+    assert.doesNotMatch(stderr, /conflict|already registered|duplicate/i);
     return response.data.commands.map(({ name }) => name);
   };
   try {
-    const inPane = await commandsFor({ PLEXI_SOCKET: join(root, "missing.sock"), PLEXI_PANE_ID: "7", PLEXI_PI_PACKAGE: pkg });
+    const paneEnv = { PLEXI_SOCKET: join(root, "missing.sock"), PLEXI_PANE_ID: "7", PLEXI_PI_PACKAGE: pkg };
+    const inPane = await commandsFor(paneEnv);
     for (const name of ["plexi-status", "fast", "skill:plexi", "plexi-orient"]) assert.ok(inPane.includes(name), `${name} in ${inPane}`);
+    assert.equal(sessionStarts(), 1);
+    // A launcher's `-e <package>` beside the loader registers everything once.
+    const both = await commandsFor(paneEnv, ["-e", pkg]);
+    for (const name of ["plexi-status", "fast", "skill:plexi", "plexi-orient"]) {
+      assert.equal(both.filter((command) => command === name).length, 1, `${name} in ${both}`);
+    }
+    assert.equal(sessionStarts(), 1);
     for (const outside of [{}, { PLEXI_PI_PACKAGE: pkg }, { PLEXI_SOCKET: join(root, "missing.sock"), PLEXI_PANE_ID: "7" }]) {
       const commands = await commandsFor(outside);
       assert.ok(!commands.some((name) => name.includes("plexi") || name === "fast"), `${JSON.stringify(outside)}: ${commands}`);
+      assert.equal(sessionStarts(), 0);
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
