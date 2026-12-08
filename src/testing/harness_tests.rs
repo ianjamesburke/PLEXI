@@ -13541,55 +13541,6 @@ fn experiment_on_allows_mcp_client_and_spawns_the_server_process() {
     }
 }
 
-/// Companion to `pane_ipc_serviced_while_window_hidden`: queued pane inputs
-/// must NOT be swallowed by hidden passes. A hidden pass has no widget pass to
-/// receive events, so `raw_input_hook` must leave `pending_pane_inputs` queued
-/// for the next visible frame instead of injecting them into a pass that
-/// discards them unseen.
-#[test]
-fn pending_pane_inputs_survive_hidden_passes() {
-    let mut h = HostHarness::new();
-    let pane = h.add_test_pane();
-    h.focus_pane(pane);
-    h.run_frames(1);
-
-    h.app
-        .pending_pane_inputs
-        .entry(pane)
-        .or_default()
-        .push(egui::RawInput {
-            events: vec![egui::Event::Key {
-                key: egui::Key::Enter,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-            ..Default::default()
-        });
-    h.run_hidden_frames(3);
-    assert!(
-        h.app
-            .pending_pane_inputs
-            .get(&pane)
-            .is_some_and(|batches| !batches.is_empty()),
-        "queued pane input must survive hidden passes for the next visible frame"
-    );
-
-    // The visible-frame reconciler drops focus from a bare test pane, so
-    // re-assert it the way a real un-occlusion refocus would before checking
-    // that the queued input is finally delivered.
-    h.focus_pane(pane);
-    h.run_frames(1);
-    assert!(
-        h.app
-            .pending_pane_inputs
-            .get(&pane)
-            .is_none_or(|batches| batches.is_empty()),
-        "queued pane input must be delivered on the next visible frame"
-    );
-}
-
 // -- Screenshot reply invariant (stints 0495, 0504) -----------------------
 
 /// `plexi host screenshot` must ask the viewport for a capture even while the

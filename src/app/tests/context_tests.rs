@@ -4514,7 +4514,8 @@ fn host_key_ipc_drives_numbered_context_switch_without_pane_input() {
         key: "cmd+2".to_string(),
         response_file: response_file.clone(),
     });
-    h.frame(egui::RawInput::default());
+    // The key is serviced in one pass and delivered by the next one's hook.
+    h.run_frames(2);
 
     assert_eq!(h.app.router.active().context_id, second);
     assert_eq!(h.app.active_focused_pane_id(), Some(_second_pane));

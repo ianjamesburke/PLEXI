@@ -16,6 +16,15 @@ Run from the workspace with `cargo test -p eframe --no-default-features
 The vendored copy also updates renamed lints and obsolete lint expectations for
 the repository toolchain; eframe reuses its existing viewport callback alias.
 
+# Hidden-window UI pass for injected input (stint 2141)
+
+`App::wants_hidden_ui_pass` (default false) lets the root app ask for `ui` on a
+hidden (occluded or minimized) pass; `wgpu_integration` then runs `ui` without
+painting or presenting. Upstream skips `ui` on every hidden pass with no
+override, so input an agent injects into a covered window never reached a
+widget. Plexi answers true only while injected input is queued. The glow
+backend is not patched; Plexi builds wgpu only.
+
 # Live-resize backport (stint 1224)
 
 `WgpuWinitRunning::on_window_event` carries upstream egui #8229 (shipped in

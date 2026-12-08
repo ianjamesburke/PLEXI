@@ -581,7 +581,8 @@ impl HostHarness {
 
     /// Run one egui pass the way eframe runs it for a *hidden* window
     /// (minimized, or fully occluded by other windows): `raw_input_hook` and
-    /// `App::logic` only — `App::ui` is never called. External servicing
+    /// `App::logic` only — `App::ui` runs only while injected input is queued
+    /// (stint 2141), and paints nothing. External servicing
     /// (pane IPC, spawn queue, PTY events, shutdown) must complete on these
     /// passes alone; anything only drained in `ui` wedges until the window is
     /// next uncovered.
@@ -603,10 +604,18 @@ impl HostHarness {
             ..Default::default()
         };
         input.viewports.entry(viewport_id).or_default().occluded = Some(true);
+        // As the patched eframe does: `ui` runs, unpainted, while the app
+        // holds injected input (`App::wants_hidden_ui_pass`).
+        let run_ui = app.wants_hidden_ui_pass();
         app.raw_input_hook(&self.ctx, &mut input);
         let full_output = self.ctx.run_ui(input, |ui| {
             app.logic(ui.ctx(), &mut eframe::Frame::_new_kittest());
+            if run_ui {
+                app.ui(ui, &mut eframe::Frame::_new_kittest());
+            }
         });
+        use egui_kittest::TestRenderer;
+        self.renderer.handle_delta(&full_output.textures_delta);
         self.last_repaint_delay = root_repaint_delay(&full_output);
         self.last_platform_output = full_output.platform_output;
         self
@@ -1149,6 +1158,8 @@ mod daw_gate;
 mod desktop_launch_tests;
 #[cfg(all(test, unix))]
 mod injected_input_tests;
+#[cfg(test)]
+mod occluded_input_tests;
 #[cfg(test)]
 mod flow_tests;
 #[cfg(test)]

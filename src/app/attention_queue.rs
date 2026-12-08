@@ -4119,14 +4119,15 @@ mod tests {
                     );
                 }
                 3 => {
-                    // host key IPC (enters after raw_input_hook, inside `logic`).
+                    // host key IPC: serviced in one pass's `logic`, delivered by
+                    // the next pass's `raw_input_hook`.
                     for key in [digit_str(option_idx), "enter".to_string()] {
                         let response = crate::testing::reply::expect(&format!("host-key-{key}"));
                         self.h.inject_ipc(plexi_protocol::HostRequest::HostKey {
                             key: key.clone(),
                             response_file: response.clone(),
                         });
-                        self.h.run_frames(1);
+                        self.h.run_frames(2);
                         let body = crate::testing::reply::read_to_string(&response)
                             .expect("host-key request was not handled");
                         assert!(
@@ -4158,6 +4159,8 @@ mod tests {
                         key: digit_str(option_idx),
                         response_file: crate::testing::reply::expect("mixed"),
                     });
+                    // Serviced here; the next pass's hook delivers it beside the press.
+                    self.h.run_frames(1);
                     self.h.frame(egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
