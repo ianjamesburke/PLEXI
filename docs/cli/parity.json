@@ -144,8 +144,7 @@
     "note": "Use context unpark to restore and focus; the shortcut toggles."
   },
   "OpenNotesPicker": {
-    "cli": "note open",
-    "note": "CLI opens its terminal picker instead of the desktop overlay."
+    "ui-only": "Opens the desktop notes picker overlay. A note is a file: the CLI lists paths with note list and opens one with open <path>."
   },
   "CloseContext": {
     "cli": "context close 42",

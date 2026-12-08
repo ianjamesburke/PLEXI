@@ -65,7 +65,7 @@ CLI examples use illustrative ids and names. Relative UI navigation maps to expl
 | `ContextZoomOut` | `plexi context zoom-out` |  |
 | `SetContextRootFromCwd` | `plexi context set-root .` |  |
 | `ParkContext` | `plexi context park 42` | Use context unpark to restore and focus; the shortcut toggles. |
-| `OpenNotesPicker` | `plexi note open` | CLI opens its terminal picker instead of the desktop overlay. |
+| `OpenNotesPicker` | ui-only: Opens the desktop notes picker overlay. A note is a file: the CLI lists paths with note list and opens one with open <path>. |  |
 | `CloseContext` | `plexi context close 42` | Closes an empty context; refuses one with panes (only the person confirms that, in Plexi). |
 | `OpenGlobalConfig` | ui-only: Opens the channel config in a host editor. CLI config commands operate on the file directly. |  |
 | `OpenWorkspaceConfig` | ui-only: Opens the active workspace config in a host editor. CLI config commands operate on the file directly. |  |

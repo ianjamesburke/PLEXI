@@ -75,10 +75,8 @@ Every CLI command and feature must work identically on alpha, beta, main, and PR
   `notes::notes_scopes_for_root` the GUI picker calls — so the two surfaces list
   the same notes by construction. The env var is stamped at pane spawn and a parent
   cannot mutate a live child's environment, so it goes permanently stale after
-  `plexi context set-root`; see `src/host/AGENTS.md`. `note open` builds its fzf
-  candidate list by shelling `plexi note list`, so ordering and tier resolution
-  have exactly one implementation, and it fails loudly — never printing a directory
-  instead — when fzf, a pane, or a host is missing.
+  `plexi context set-root`; see `src/host/AGENTS.md`. A note is a file: the CLI
+  opens one with `plexi open <path>`, never a note-specific picker.
 - **`plexi demo` is macOS-only until platform keymaps exist.** On Linux and
   Windows it refuses before teaching any shortcut; do not infer or document a
   replacement chord until the host keymap defines one.

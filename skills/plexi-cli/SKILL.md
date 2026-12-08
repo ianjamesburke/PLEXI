@@ -181,7 +181,7 @@ delete a note through its backing file path directly.
 plexi note "a thought"            # capture (shorthand for `plexi note add`)
 plexi note list                   # print every visible note path, newest first
 plexi note show <path>            # print one note's contents
-plexi note open                   # fzf picker in the focused pane, opens in $EDITOR
+plexi open <path>                 # open one in Plexi's editor (a note is a file)
 ```
 
 To handle a person's notes: run `plexi note list`, then `plexi note show` each
@@ -612,10 +612,9 @@ Outside a pane, context state uses the nearest `.plexi` ancestor of cwd.
 - `plexi config reset`: Overwrite the selected config.toml with the built-in default template
 - `plexi config list`: Print all known config keys with type, current value, and description
 - `plexi config set`: Set one or more keys in the selected config.toml
-- `plexi note`: Capture, list, read, open, and delete notes
-- `plexi note add`: Capture a note explicitly, even when the text is `list`, `open`, or `add`
+- `plexi note`: Capture, list, read, and delete notes
+- `plexi note add`: Capture a note explicitly, even when the text is `list`, `show`, or `add`
 - `plexi note list`: Print paths of every note in every visible tier, newest first
-- `plexi note open`: Open a note picker with fzf in the focused terminal pane
 - `plexi note show`: Print one note's contents by the path `plexi note list` printed
 - `plexi note rm`: Delete one note by the path `plexi note list` printed
 - `plexi doctor`: Audit all installed plugins for capability and config gaps

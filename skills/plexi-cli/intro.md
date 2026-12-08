@@ -170,7 +170,7 @@ delete a note through its backing file path directly.
 plexi note "a thought"            # capture (shorthand for `plexi note add`)
 plexi note list                   # print every visible note path, newest first
 plexi note show <path>            # print one note's contents
-plexi note open                   # fzf picker in the focused pane, opens in $EDITOR
+plexi open <path>                 # open one in Plexi's editor (a note is a file)
 ```
 
 To handle a person's notes: run `plexi note list`, then `plexi note show` each

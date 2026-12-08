@@ -1,15 +1,3 @@
-use super::install_hint::{install_hint_for, InstallPlatform, InstallTarget};
-use super::pane::pane_send_cli;
-
-const FZF_INSTALL: InstallTarget = InstallTarget {
-    brew: Some("fzf"),
-    apt: Some("fzf"),
-    winget: Some("junegunn.fzf"),
-    url: "https://github.com/junegunn/fzf#installation",
-};
-
-use super::binary_in_path;
-
 /// The notes tiers this invocation lists, primary first.
 ///
 /// Resolved from **cwd**, never from `PLEXI_CONTEXT_ROOT`: a parent process
@@ -78,7 +66,7 @@ fn capture_note_into(
     Ok(path)
 }
 
-/// `plexi note [add|list|open] | plexi note "<text>"` — the canonical entry point.
+/// `plexi note [add|list|show|rm] | plexi note "<text>"` — the canonical entry point.
 ///
 /// Bare `plexi note` prints the note help and exits without capturing anything
 /// or touching a pane.
@@ -98,7 +86,7 @@ pub fn note_cli(cmd: Option<super::args::NoteCmd>, text: Option<String>) -> i32 
     }
 }
 
-/// Hidden `plexi notes [list|open]` compatibility entry point; bare `notes` lists.
+/// Hidden `plexi notes [list]` compatibility entry point; bare `notes` lists.
 pub fn notes_compat_cli(cmd: Option<super::args::NoteCmd>) -> i32 {
     log::info!("notes_compat: legacy `notes` spelling used");
     run_note_cmd(cmd.unwrap_or(super::args::NoteCmd::List))
@@ -109,7 +97,6 @@ fn run_note_cmd(cmd: super::args::NoteCmd) -> i32 {
     match cmd {
         NoteCmd::Add { text } => note_capture_cli(&text),
         NoteCmd::List => notes_list_cli(),
-        NoteCmd::Open => notes_open_cli(),
         NoteCmd::Show { path } => notes_show_cli(&path),
         NoteCmd::Rm { path } => notes_rm_cli(&path),
     }
@@ -251,94 +238,9 @@ pub fn notes_list_cli() -> i32 {
     0
 }
 
-/// `plexi note open` — inject an fzf note picker into the focused terminal pane.
-///
-/// The picker's candidate list is `plexi note list`, so tier resolution and
-/// ordering have exactly one implementation.
-pub fn notes_open_cli() -> i32 {
-    if !binary_in_path("fzf") {
-        eprintln!("{}", missing_picker_error(InstallPlatform::current()));
-        return 1;
-    }
-
-    let pane_id = match std::env::var("PLEXI_PANE_ID").map(|v| v.parse::<u64>()) {
-        Ok(Ok(id)) => id,
-        Ok(Err(_)) => {
-            eprintln!("error: PLEXI_PANE_ID is not a valid number");
-            return 1;
-        }
-        Err(_) => {
-            eprintln!(
-                "error: PLEXI_PANE_ID is not set — `note open` drives a terminal pane, so it \
-                 must run inside one. Use `plexi note list` outside a pane."
-            );
-            return 1;
-        }
-    };
-
-    if !super::command_socket_available() {
-        eprintln!(
-            "error: no Plexi host reachable — `note open` types into a live pane. Start a host, \
-             or use `plexi note list` to print paths instead."
-        );
-        return 1;
-    }
-
-    let has_notes = cli_notes_scopes()
-        .iter()
-        .any(|scope| !crate::notes::scan_tier(&scope.dir).is_empty());
-    if !has_notes {
-        eprintln!("No notes yet. Create one with `plexi note \"...\"` or \u{2318}+Shift+Space.");
-        return 0;
-    }
-
-    let editor = if binary_in_path("micro") {
-        "micro"
-    } else if binary_in_path("nano") {
-        "nano"
-    } else {
-        "vim"
-    };
-    // Invoke this exact binary, not whatever `plexi` PATH resolves to, so a
-    // channel-suffixed build lists through itself rather than the ambient channel.
-    let self_exe = std::env::current_exe()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "plexi".to_string());
-    let cmd = notes_open_command(&self_exe, editor);
-    log::info!("notes_open: injecting fzf picker into pane {pane_id}");
-    pane_send_cli(pane_id, &cmd, false, false)
-}
-
-fn missing_picker_error(platform: InstallPlatform) -> String {
-    format!(
-        "error: fzf is not installed — {} to enable the picker",
-        install_hint_for(platform, FZF_INSTALL)
-    )
-}
-
-/// Build the shell expression injected into the calling terminal pane.
-///
-/// The binary path can contain spaces (notably an installed plugin bundle path on
-/// macOS), so it must be shell-quoted as one command argument rather than
-/// interpolated into the expression.
-fn notes_open_command(self_exe: &str, editor: &str) -> String {
-    let list_command = crate::host::shell::shell_join(&[
-        self_exe.to_owned(),
-        "note".to_owned(),
-        "list".to_owned(),
-    ]);
-    format!(
-        "selected=$({list_command} | fzf --header='Select note'); \
-         [ -n \"$selected\" ] && {editor} \"$selected\"\r"
-    )
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        capture_note_into, missing_picker_error, note_contents_in, notes_open_command,
-        remove_note_in, InstallPlatform,
-    };
+    use super::{capture_note_into, note_contents_in, remove_note_in};
 
     /// A tier-shaped temp dir plus one seeded note, so every show/rm test names a
     /// real path under a real `.plexi/notes`.
@@ -451,22 +353,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_picker_hint_uses_each_platforms_native_install_path() {
-        assert_eq!(
-            missing_picker_error(InstallPlatform::Macos),
-            "error: fzf is not installed — brew install fzf to enable the picker"
-        );
-        assert_eq!(
-            missing_picker_error(InstallPlatform::Linux),
-            "error: fzf is not installed — sudo apt install fzf (or https://github.com/junegunn/fzf#installation) to enable the picker"
-        );
-        assert_eq!(
-            missing_picker_error(InstallPlatform::Windows),
-            "error: fzf is not installed — winget install junegunn.fzf (or https://github.com/junegunn/fzf#installation) to enable the picker"
-        );
-    }
-
-    #[test]
     fn capture_writes_into_the_given_tier_and_is_scannable() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let tier = tmp.path().join(".plexi").join("notes");
@@ -488,21 +374,6 @@ mod tests {
         std::fs::write(&blocker, "x").expect("seed");
         let err = capture_note_into(&blocker.join("notes"), "x", "").unwrap_err();
         assert!(err.contains("failed to create notes dir"), "{err}");
-    }
-
-    #[test]
-    fn picker_command_uses_the_running_binary_and_opens_the_selected_note() {
-        let command = notes_open_command("/Applications/Plexi Beta/plexi", "nano");
-
-        assert!(
-            command.starts_with("selected=$('/Applications/Plexi Beta/plexi' note list | fzf"),
-            "{command}"
-        );
-        assert!(command.contains("--header='Select note'"), "{command}");
-        assert!(
-            command.ends_with("[ -n \"$selected\" ] && nano \"$selected\"\r"),
-            "{command}"
-        );
     }
 }
 
