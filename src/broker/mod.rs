@@ -1177,6 +1177,9 @@ pub struct GrantStore {
     retired_panes: std::collections::HashSet<String>,
     /// A narrowing is live that the last save did not write (stint 1716).
     unsaved: bool,
+    /// The placeholder loaded while the seal key was unreadable: it never
+    /// read `grants.toml`, so a reload may add what the file holds.
+    unloaded: bool,
     /// Set only by the sealed loader. A store without it is in-memory and
     /// never touches disk (stint 1291).
     custody: Option<custody::HostProcess>,
@@ -1189,6 +1192,7 @@ impl Default for GrantStore {
             untrusted: Vec::new(),
             retired_panes: Default::default(),
             unsaved: false,
+            unloaded: false,
             custody: None,
         }
     }
@@ -1248,6 +1252,7 @@ impl GrantStore {
                     untrusted: Vec::new(),
                     retired_panes: Default::default(),
                     unsaved: false,
+                    unloaded: true,
                     custody: Some(*host),
                 };
             }
@@ -1282,6 +1287,7 @@ impl GrantStore {
             untrusted,
             retired_panes: Default::default(),
             unsaved: false,
+            unloaded: false,
             custody: Some(*host),
         };
         store.import_and_retire_legacy(host, config_dir, rejected);
@@ -1380,8 +1386,35 @@ impl GrantStore {
         added
     }
 
-    /// Keep closed identities retired when the verified disk state is reloaded.
+    /// Take the verified disk state after a Keychain prompt or a reset. A
+    /// reload may take away, never give back: a durable Allow the live store
+    /// already dropped stays dropped, every live block (Deny or Ask, any
+    /// duration) stays, and closed identities stay retired (stint 1288).
     fn replace_loaded(&mut self, mut loaded: Self) {
+        if loaded.unloaded {
+            log::info!("grant_store: reload could not read the seal key; kept the live rows");
+            return;
+        }
+        let live = std::mem::take(self.records_mut());
+        let mut owed = self.unsaved;
+        if !self.unloaded {
+            let sealed = loaded.records().len();
+            loaded.records_mut().retain(|row| {
+                !(row.is_durable() && row.decision == Decision::Allow) || live.contains(row)
+            });
+            owed |= loaded.records().len() < sealed;
+        }
+        for block in live
+            .into_iter()
+            .filter(|row| row.decision != Decision::Allow)
+        {
+            owed |= block.is_durable() && !loaded.records().contains(&block);
+            insert_row(loaded.records_mut(), block);
+        }
+        if owed {
+            log::info!("grant_store: reload kept narrowings the disk does not hold yet");
+        }
+        loaded.unsaved = owed;
         loaded.retired_panes = std::mem::take(&mut self.retired_panes);
         *self = loaded;
     }
@@ -1802,19 +1835,6 @@ fn upsert_capability_row(
 
 /// Remove every grant for `(actor_type, actor_id, target_id)` regardless of
 /// workspace, source, or duration. Returns the number of records removed.
-fn revoke_rows(
-    rows: &mut Vec<GrantRecord>,
-    actor_type: ActorType,
-    actor_id: &str,
-    target_id: &str,
-) -> usize {
-    let before = rows.len();
-    rows.retain(|r| {
-        !(r.actor.kind() == actor_type && r.actor.id() == actor_id && r.target_id == target_id)
-    });
-    before - rows.len()
-}
-
 fn fill_capability_grant_ids(records: &mut [GrantRecord]) {
     for record in records {
         if record.target_type == TargetType::Capability
@@ -2635,34 +2655,6 @@ mod tests {
             "same identity+source must replace"
         );
         assert_eq!(store.evaluate(&agent_request(), None), Decision::Deny);
-    }
-
-    #[test]
-    fn revoke_removes_matching_records_only() {
-        let mut store = GrantStore::default();
-        store.record(agent_grant(Decision::Allow, GrantSource::User));
-        store.record(agent_grant(Decision::Allow, GrantSource::Session));
-        assert_eq!(
-            revoke_rows(
-                store.records_mut(),
-                ActorType::Agent,
-                "chess-opponent",
-                "chess.make_move"
-            ),
-            2
-        );
-        assert!(store.records().is_empty());
-        assert_eq!(store.evaluate(&agent_request(), None), Decision::Ask);
-        assert_eq!(
-            revoke_rows(
-                store.records_mut(),
-                ActorType::Agent,
-                "chess-opponent",
-                "chess.make_move"
-            ),
-            0,
-            "second revoke must be a no-op"
-        );
     }
 
     #[test]

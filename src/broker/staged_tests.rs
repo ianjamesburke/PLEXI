@@ -856,9 +856,12 @@ fn a_failed_revoke_drops_the_allow_beside_a_denial_that_stands() {
 #[test]
 fn a_failed_revoke_audits_what_happened() {
     for (id, decisions) in [
-        ("cap:probe:timer", &["revoked_not_saved"][..]),
-        ("cap:probe:shared", &["revoked_not_saved", "not_revoked"]),
-        ("block:hidden.tool", &["not_revoked"]),
+        ("cap:probe:timer", &["revoked", "revoked_not_saved"][..]),
+        (
+            "cap:probe:shared",
+            &["revoked", "revoked_not_saved", "not_revoked"],
+        ),
+        ("block:hidden.tool", &["revoked", "not_revoked"]),
         ("s:session.tool", &["revoked"]),
     ] {
         let bench = Bench::new();
@@ -903,17 +906,163 @@ fn a_withheld_change_is_not_logged_as_applied() {
         .any(|line| line.contains("grant_store: recorded") && line.contains("withheld.cap")));
 }
 
-/// A Keychain reload replaces the live rows with the sealed ones.
+/// A Keychain reload may take away, never give back: a revoke the disk
+/// missed stays revoked, and is still owed to the disk (stint 1288).
 #[test]
-fn a_keychain_reload_leaves_exactly_the_sealed_rows() {
+fn a_keychain_reload_keeps_a_revoke_the_disk_missed() {
     let bench = Bench::new();
     bench.fail_saves();
     bench.revoke_target("app::open").unwrap_err();
     bench.allow_saves();
     let loaded = GrantStore::load_or_default(bench.dir.path()).unwrap();
     bench.monitor.store().replace_loaded(loaded);
-    assert_eq!(bench.rows(), bench.on_disk());
-    assert!(!bench.monitor.store().unsaved);
+    assert_eq!(bench.admits(&bench.ws, "app::open"), Decision::Ask);
+    assert!(bench.rows().iter().all(|row| row.target_id != "app::open"));
+    assert!(bench.monitor.store().unsaved);
+}
+
+/// A real store reloaded against an emptied disk (key rotation, quarantine)
+/// loses its durable Allows and keeps every block (stint 1288).
+#[test]
+fn a_reload_against_an_emptied_disk_keeps_every_block() {
+    let bench = Bench::new();
+    let blocks: Vec<GrantRecord> = bench
+        .rows()
+        .into_iter()
+        .filter(|row| row.decision != Decision::Allow)
+        .collect();
+    assert!(blocks.iter().any(GrantRecord::is_durable));
+    bench.monitor.reset_grants_for_test().unwrap();
+    let rows = bench.rows();
+    assert!(
+        rows.iter().all(|row| row.decision != Decision::Allow),
+        "{rows:#?}"
+    );
+    for block in &blocks {
+        assert!(rows.contains(block), "{} was dropped", block.grant_id);
+    }
+    assert_eq!(bench.admits(&bench.ws, "app::blocked"), Decision::Deny);
+    assert!(bench.monitor.store().unsaved);
+}
+
+/// A revoke whose audit row cannot be written still takes the Allow away,
+/// live and on disk, and leaves the block beside it standing (stint 1288).
+#[test]
+fn a_revoke_with_a_failed_audit_drops_the_allow_and_keeps_the_block() {
+    let bench = Bench::new();
+    bench.monitor.fail_audit(true);
+    let error = bench
+        .monitor
+        .revoke_grant_id("cap:probe:shared")
+        .unwrap_err();
+    assert!(
+        error.contains("Revoked now") && error.contains("denial still stands"),
+        "{error}"
+    );
+    let shared: Vec<Decision> = bench
+        .rows()
+        .iter()
+        .filter(|row| row.grant_id == "cap:probe:shared")
+        .map(|row| row.decision)
+        .collect();
+    assert_eq!(shared, [Decision::Deny]);
+    assert_eq!(
+        bench
+            .on_disk()
+            .iter()
+            .filter(|row| row.grant_id == "cap:probe:shared")
+            .map(|row| row.decision)
+            .collect::<Vec<_>>(),
+        [Decision::Deny],
+        "the Allow is sealed away"
+    );
+}
+
+/// Clearing a stored denial needs its audit row first; without it the
+/// denial stands, live and on disk (stint 1288).
+#[test]
+fn a_reset_with_a_failed_audit_keeps_a_durable_denial() {
+    let bench = Bench::new();
+    let hidden = question(&bench, "hidden.tool");
+    bench.monitor.fail_audit(true);
+    let error = bench.mutate("block:hidden.tool", "reset").unwrap_err();
+    assert!(error.contains("denial still stands"), "{error}");
+    assert_eq!(
+        bench.monitor.store().evaluate_at(&hidden, None, NOW),
+        Decision::Deny
+    );
+    assert_eq!(std::fs::read(bench.grants()).unwrap(), bench.sealed);
+    bench.monitor.fail_audit(false);
+    bench.mutate("block:hidden.tool", "reset").unwrap();
+    assert_eq!(revoke_facts(&bench, "block:hidden.tool"), ["revoked"]);
+}
+
+/// The same for a denial that lives only in memory for one pane.
+#[test]
+fn a_reset_with_a_failed_audit_keeps_a_pane_session_denial() {
+    let bench = Bench::new();
+    let mut deny = bench
+        .rows()
+        .into_iter()
+        .find(|row| row.target_id == "pane.tool")
+        .expect("the pane session grant");
+    deny.decision = Decision::Deny;
+    deny.grant_id = "pane-deny".into();
+    bench
+        .monitor
+        .seed_grants_for_test([deny.clone()], TestGrantSeed::Live);
+    let asks = requests(&deny, bench.monitor.session_id());
+    // The strictest answer any request for the row gets.
+    let decides = || {
+        let store = bench.monitor.store();
+        asks.iter()
+            .map(|request| store.evaluate_at(request, None, NOW))
+            .min_by_key(|decision| decision.permissiveness())
+            .unwrap()
+    };
+    assert_eq!(decides(), Decision::Deny);
+    bench.monitor.fail_audit(true);
+    assert!(bench.mutate("pane-deny", "reset").is_err());
+    assert_eq!(decides(), Decision::Deny);
+    assert!(revoke_facts(&bench, "pane-deny").is_empty());
+    bench.monitor.fail_audit(false);
+    bench.mutate("pane-deny", "reset").unwrap();
+    assert_eq!(revoke_facts(&bench, "pane-deny"), ["revoked"]);
+    assert_ne!(decides(), Decision::Deny);
+}
+
+/// An Assistant revoke and a finished run write their `revoked` row too.
+#[test]
+fn assistant_and_run_revokes_are_audited() {
+    let bench = Bench::new();
+    assert!(bench.revoke_target("app::open").is_ok());
+    assert_eq!(bench.monitor.revoke_run_grants(RUN), 2);
+    let audited: Vec<(String, String)> = bench
+        .monitor
+        .host_records()
+        .audit()
+        .into_iter()
+        .filter(|fact| fact.kind == "revoke")
+        .map(|fact| (fact.resource_id, fact.decision))
+        .collect();
+    assert_eq!(
+        audited,
+        [
+            ("app::open".to_string(), "revoked".to_string()),
+            (RUN.to_string(), "revoked".to_string())
+        ]
+    );
+}
+
+fn revoke_facts(bench: &Bench, id: &str) -> Vec<String> {
+    bench
+        .monitor
+        .host_records()
+        .audit()
+        .into_iter()
+        .filter(|fact| fact.kind == "revoke" && fact.grant_id == id)
+        .map(|fact| fact.decision)
+        .collect()
 }
 
 /// A finished run's allows go at once. Its block, which hides a standing
