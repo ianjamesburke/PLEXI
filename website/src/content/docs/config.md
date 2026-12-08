@@ -312,6 +312,14 @@ What every Explorer shows. Changing one of these in an Explorer writes it to the
 | `sort` | string | `"modified desc"` | Sort column and direction (`asc` or `desc`). Columns: `name`, `kind`, `size`, `modified`, `created`, `extension`, `permissions`. Default: `"modified desc"`. |
 | `columns` | list | `["size", "modified"]` | Columns shown beside the name. Default: `["size", "modified"]`. |
 
+### Built-in views (`[views.<id>]`)
+
+Settings for one built-in view, keyed by its id, such as `text-editor`, `assistant` or `file_browser`; `plexi config check` reports an id that is not a built-in view. A placement applies when the caller names none. Notes and the scratchpad open in `text-editor`, so `[views.text-editor]` sets both.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `placement` | string | `overlay` | Where the view opens: `overlay`, `split_h`, `split_right`, `split_v`, `split_below`, `split_left`, `split_above`, `tab` or `new_window`. Default: `overlay`; the Assistant opens as a `tab`, and the scratchpad (Cmd+Shift+Space, a `text-editor`) as `split_right`. |
+
 ### Permissions (`[permissions]`)
 
 | Field | Type | Default | Description |
@@ -478,6 +486,10 @@ tips = true
 # folders_first = false
 # sort = "modified desc"       # a column, then asc or desc
 # columns = ["size", "modified"] # shown beside the name; also kind, created, extension, permissions
+
+# [views.text-editor]
+# Where a built-in view opens when nothing asks for a placement; keyed by view id.
+# placement = "overlay"          # the scratchpad (Cmd+Shift+Space) defaults to split_right
 
 # [permissions]
 # soft_grant_days = 30         # expiry window in days for `--grant tool=allow:soft` grants; after expiry they revert to `ask`

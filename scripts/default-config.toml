@@ -130,6 +130,10 @@ tips = true
 # sort = "modified desc"       # a column, then asc or desc
 # columns = ["size", "modified"] # shown beside the name; also kind, created, extension, permissions
 
+# [views.text-editor]
+# Where a built-in view opens when nothing asks for a placement; keyed by view id.
+# placement = "overlay"          # the scratchpad (Cmd+Shift+Space) defaults to split_right
+
 # [permissions]
 # soft_grant_days = 30         # expiry window in days for `--grant tool=allow:soft` grants; after expiry they revert to `ask`
 
