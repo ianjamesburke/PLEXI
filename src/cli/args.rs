@@ -2049,6 +2049,9 @@ pub enum HostCmd {
     ///
     /// This is a validation seam for host shortcuts: it does not send bytes
     /// to a focused pane. Example: `plexi host key cmd+1`.
+    /// It succeeds once a host UI pass takes the key, a covered window
+    /// included, and fails if none does within a few seconds; a failed key
+    /// is discarded and never runs later.
     Key {
         /// Single key, named key, or chord such as `cmd+1` or `cmd+shift+2`.
         key: String,

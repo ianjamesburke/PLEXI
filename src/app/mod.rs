@@ -47,6 +47,7 @@ pub mod packs;
 pub(crate) mod palette_agents;
 pub(crate) mod pane_status;
 pub(crate) mod pane_wait;
+pub(crate) mod pending_input;
 pub mod permissions;
 pub mod plexi_descriptor;
 mod plugin_call;
@@ -715,9 +716,9 @@ pub struct PlexiApp {
     /// positions.
     pub(crate) pending_pane_pointer_frames:
         HashMap<plexi_host_model::model::PaneId, std::collections::VecDeque<egui::RawInput>>,
-    /// Key batches from `HostRequest::HostKey`, delivered by `raw_input_hook`
-    /// like pane input, so a hidden window's forced UI pass receives them.
-    pub(crate) pending_host_keys: Vec<egui::RawInput>,
+    /// `HostRequest::HostKey` batches, one per `raw_input_hook` pass, so a
+    /// hidden window's forced UI pass receives them (`pending_input`).
+    pub(crate) pending_host_keys: std::collections::VecDeque<pending_input::PendingHostKey>,
     pub zoom: zoom::ZoomState,
     pub attention_queue: attention_queue::AttentionQueueState,
     claude_questions: claude_question::ClaudeQuestions,
@@ -2146,7 +2147,7 @@ impl PlexiApp {
                     pending_pane_inputs: HashMap::new(),
                     pending_pane_drags: HashMap::new(),
                     pending_pane_pointer_frames: HashMap::new(),
-                    pending_host_keys: Vec::new(),
+                    pending_host_keys: std::collections::VecDeque::new(),
                     zoom: zoom::ZoomState::default(),
                     attention_queue: attention_queue::AttentionQueueState::default(),
                     claude_questions: Default::default(),
@@ -2445,7 +2446,7 @@ impl PlexiApp {
             pending_pane_inputs: HashMap::new(),
             pending_pane_drags: HashMap::new(),
             pending_pane_pointer_frames: HashMap::new(),
-            pending_host_keys: Vec::new(),
+            pending_host_keys: std::collections::VecDeque::new(),
             zoom: zoom::ZoomState::default(),
             attention_queue: attention_queue::AttentionQueueState::default(),
             claude_questions: Default::default(),
@@ -3431,7 +3432,7 @@ impl PlexiApp {
             pending_pane_inputs: HashMap::new(),
             pending_pane_drags: HashMap::new(),
             pending_pane_pointer_frames: HashMap::new(),
-            pending_host_keys: Vec::new(),
+            pending_host_keys: std::collections::VecDeque::new(),
             zoom: zoom::ZoomState::default(),
             attention_queue: attention_queue::AttentionQueueState::default(),
             claude_questions: Default::default(),
@@ -3753,31 +3754,14 @@ impl eframe::App for PlexiApp {
         if raw_input.viewport().visible() == Some(false) && !self.wants_hidden_ui_pass() {
             return;
         }
-        if !self.pending_host_keys.is_empty() {
+        if self.deliver_next_host_key(raw_input) {
             // Host keys come from no pane, so their pass names none; queued
             // pane input waits for the next pass to keep its own authority.
-            log::info!(
-                "pane_ipc: host_key: delivering {} queued batch(es) visible={:?}",
-                self.pending_host_keys.len(),
-                raw_input.viewport().visible()
-            );
             self.synthetic_input_frame = true;
-            for batch in self.pending_host_keys.drain(..) {
-                raw_input.modifiers = batch.modifiers;
-                raw_input.events.extend(batch.events);
-            }
             ctx.request_repaint();
             return;
         }
-        let focused_pane = self.windows.get(self.active_window).and_then(|window| {
-            window
-                .focused_pane
-                .and_then(|tile_id| window.tree.tiles.get(tile_id))
-                .and_then(|tile| match tile {
-                    egui_tiles::Tile::Pane(pane_id) => Some(*pane_id),
-                    egui_tiles::Tile::Container(_) => None,
-                })
-        });
+        let focused_pane = self.pane_input_target();
         if let Some(pane_id) = focused_pane {
             let defer_text_until_focused =
                 self.pending_pane_inputs
@@ -4035,6 +4019,8 @@ impl eframe::App for PlexiApp {
         crate::platform::logging::time_drain("service_pending_screenshots", || {
             self.service_pending_screenshots(ctx, frame.wgpu_render_state())
         });
+        // Injected input: a host key no pass takes must still expire, on time.
+        self.service_pending_input(ctx);
 
         // Same reasoning for parked `pane slot wait` requests: an occluded
         // host must still expire them on schedule, so the caller sees the

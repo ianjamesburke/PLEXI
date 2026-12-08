@@ -2748,7 +2748,7 @@ Example: plexi host screenshot --pane 3 --output /tmp/pane3.png
 
 Inject a key or chord into the host-level keyboard path.
 
-This is a validation seam for host shortcuts: it does not send bytes to a focused pane. Example: `plexi host key cmd+1`.
+This is a validation seam for host shortcuts: it does not send bytes to a focused pane. Example: `plexi host key cmd+1`. It succeeds once a host UI pass takes the key, a covered window included, and fails if none does within a few seconds; a failed key is discarded and never runs later.
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
