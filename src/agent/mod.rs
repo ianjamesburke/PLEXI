@@ -1943,7 +1943,11 @@ default = "ask"
         let ws = tempfile::tempdir().unwrap();
         let dir = write_pre_2124_seed(ws.path());
 
-        let definitions = load_workspace_agent_definitions(ws.path());
+        let (definitions, failed) = load_workspace_agent_definitions(ws.path());
+        assert!(
+            failed.is_empty(),
+            "a replaced seed is not reported: {failed:?}"
+        );
         let default = definitions
             .iter()
             .find(|d| d.id == "default")
@@ -1984,10 +1988,17 @@ default = "ask"
             let settings_before = std::fs::read(dir.join("settings.toml")).unwrap();
             let persona_before = std::fs::read(dir.join("persona.md")).unwrap();
 
-            let definitions = load_workspace_agent_definitions(ws.path());
+            let (definitions, failed) = load_workspace_agent_definitions(ws.path());
             assert!(
                 definitions.iter().all(|d| d.id != "default"),
                 "edited {file}: the person's definition must still fail to load"
+            );
+            assert!(
+                failed
+                    .iter()
+                    .any(|f| f.path == dir
+                        && matches!(f.issue, AgentDirIssue::InvalidDefinition { .. })),
+                "edited {file}: the load failure is reported: {failed:?}"
             );
             assert_eq!(
                 std::fs::read(dir.join("settings.toml")).unwrap(),
