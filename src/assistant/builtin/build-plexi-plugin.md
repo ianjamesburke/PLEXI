@@ -1,7 +1,6 @@
 ---
 name: build-plexi-plugin
 description: Build a small Plexi plugin (game, timer, counter, tool) when the user asks to build, create, make, or write an app, plugin or game
-tier: high
 ---
 Build the plugin as a real Plexi plugin, never as a loose script run from a terminal. The whole flow runs on your embedded authoring tools — host.build.run for lifecycle commands and host.files.* for code. Never open a terminal pane for your own build work; terminals are only for commands the user asked to watch.
 

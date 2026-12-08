@@ -3,7 +3,6 @@
 [agent]
 id = "plugin-builder"
 display_name = "Plugin builder"
-default_tier = "medium"
 description = "Builds Plexi plugins: scaffolds, tests, checks and opens them, launched on the Pi harness"
 
 [harness]

@@ -31,7 +31,6 @@
     "@earendil-works/pi-tui": "^1.7.0"
   },
   "scripts": {
-    "test": "node --experimental-strip-types ./tests/run-isolated.mjs",
-    "migrate-model-modes": "node ./src/migrate-model-modes.mjs"
+    "test": "node --experimental-strip-types ./tests/run-isolated.mjs"
   }
 }

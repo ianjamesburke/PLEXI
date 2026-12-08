@@ -1548,7 +1548,7 @@ List, focus, send input to and capture panes
 
 Control panes — list, focus, send input, capture output, and more.
 
-Driving an agent in another pane (two commands, no sleeps, no capture polling): 1. Boot: `ID=$(plexi pane new --agent <tier-alias> -n "<name>" --no-focus)` Blocks until the agent TUI is idle; a printed id means ready-to-brief. 2. Brief: `plexi pane send "$ID" "<brief>" --submit` Settles the pane, presses Enter, and exits 0 only once the host confirms the prompt left the input line. 3. Wait: `plexi pane wait "$ID" --until idle --timeout 300` (or `plexi pane slot wait <slot> --pane-id "$ID" --until '<regex>'`)
+Driving an agent in another pane (two commands, no sleeps, no capture polling): 1. Boot: `ID=$(plexi pane new --agent [<entry>] -n "<name>" --no-focus)` Blocks until the agent TUI is idle; a printed id means ready-to-brief. 2. Brief: `plexi pane send "$ID" "<brief>" --submit` Settles the pane, presses Enter, and exits 0 only once the host confirms the prompt left the input line. 3. Wait: `plexi pane wait "$ID" --until idle --timeout 300` (or `plexi pane slot wait <slot> --pane-id "$ID" --until '<regex>'`)
 
 For an ordinary shell command in a terminal pane, use `plexi pane command <id> "<cmd>" --enter`.
 
@@ -1654,16 +1654,16 @@ Follow brokered pane lifecycle records as NDJSON until interrupted. Runs from in
 
 Open a terminal pane, the Agents pane (`agents`), or launch an agent with `--agent`.
 
-`--agent <tier-alias>` is the supported way to launch an agent into a fresh pane: the host runs the command in the new pane and prints the pane id only once the agent reports idle, so a printed id on stdout means ready-to-brief with `plexi pane send <id> "<brief>" --submit` (two commands, no sleeps, no capture polling).
+`--agent [<entry>]` is the supported way to launch an agent into a fresh pane: the host launches that `[agents.<name>]` config entry (`default` when no name is given) in the new pane and prints the pane id only once the agent reports idle, so a printed id on stdout means ready-to-brief with `plexi pane send <id> "<brief>" --submit` (two commands, no sleeps, no capture polling).
 
-Examples: plexi pane new --agent c-large -n "worker" --no-focus   # agent pane, id printed once ready-to-brief plexi pane new --worktree feature/0668-test             # terminal in isolated wtp worktree plexi pane new                                          # empty terminal, split right plexi pane new "npm run dev" -n "dev"                   # terminal with command, named plexi pane new -d                                       # split below
+Examples: plexi pane new --agent -n "worker" --no-focus           # [agents.default] pane, id printed once ready-to-brief plexi pane new --worktree feature/0668-test             # terminal in isolated wtp worktree plexi pane new                                          # empty terminal, split right plexi pane new "npm run dev" -n "dev"                   # terminal with command, named plexi pane new -d                                       # split below
 
 For plugins use `plexi view open`. For MCP servers use `plexi view open --mcp`.
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
 | `<cmd>` | string | no | Shell command to run, or `agents` to open the built-in Agents pane |
-| `--agent` | string | no | Launch an agent in the new pane and block until it reports ready-to-brief.  The value is a shell command — normally a size-tier alias such as `c-large` or `codex-small` — run in the new pane verbatim. The pane id is printed only once the agent has booted, so a successful id on stdout means the pane is ready to receive a brief via `plexi pane send <id> "<brief>" --submit`. On boot timeout the reason and the created pane id go to stderr, stdout stays empty, and the exit code is 2 so the caller can close the pane.  Requires a running Plexi host. |
+| `--agent` | string | no | Launch an agent in the new pane and block until it reports ready-to-brief.  The value names an `[agents.<name>]` config entry; with no value the `default` entry launches. A Pi entry launches `pi` on its provider, model and thinking level; any other entry runs its command. A name with no entry is an error listing the configured entries. The pane id is printed only once the agent has booted, so a successful id on stdout means the pane is ready to receive a brief via `plexi pane send <id> "<brief>" --submit`. On boot timeout the reason and the created pane id go to stderr, stdout stays empty, and the exit code is 2 so the caller can close the pane.  Requires a running Plexi host. |
 | `--boot-timeout` | string | no | How long to wait for the agent to report ready, in seconds. Defaults to 60 when omitted (the host owns the default) |
 | `--name` / `-n` | string | no | Name the pane |
 | `--down` / `-d` | flag | no | Split below instead of right |
@@ -2531,13 +2531,13 @@ Opens the workspace config inside a workspace, otherwise the global config.
 
 Print a config key from the selected config.toml to stdout.
 
-Supports dotted keys: agents.low, agents.medium, agents.high. Reads the workspace config inside a workspace, otherwise the global config.
+Supports dotted keys such as `agents.default.model`; `--json agents` prints the merged `[agents.<name>]` entries. Reads the workspace config inside a workspace, otherwise the global config.
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
 | `--global` / `-g` | flag | no | Use the global channel config.toml only (`~/.plexi-<channel>/config.toml`, or `~/.plexi/config.toml` on stable) |
 | `--workspace` / `-w` | flag | no | Use the active workspace's channel-scoped config.toml only (`<repo>/.plexi-<channel>/config.toml`, or `<repo>/.plexi/config.toml` on stable) |
-| `<key>` | string | yes | Dotted key to retrieve (e.g. agents.medium) |
+| `<key>` | string | yes | Dotted key to retrieve (e.g. agents.default.model) |
 
 ### `plexi config reset`
 

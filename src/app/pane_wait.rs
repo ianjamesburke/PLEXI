@@ -427,15 +427,16 @@ impl PlexiApp {
     /// Every `spawn_pane` reply goes through here so the `--agent` contract
     /// holds on all placement branches: a failed launch reports its error, a
     /// plain spawn reports the pane id immediately, and an agent spawn types
-    /// the alias into the new pane's PTY and owes its answer to
+    /// the resolved entry command into the new pane's PTY and owes its answer to
     /// [`PlexiApp::complete_agent_boots`] instead.
     ///
     /// Bytes written to the PTY before the shell has finished starting are held
-    /// by the kernel until the shell reads them, so launching the alias this way
+    /// by the kernel until the shell reads them, so launching the agent this way
     /// does not race shell startup.
     pub(crate) fn reply_spawn_pane(
         &mut self,
         spec: &crate::app::launch_spec::PaneLaunchSpec,
+        agent: Option<&crate::app::launch_spec::AgentBootSpec>,
         outcome: &Result<u64, String>,
     ) {
         let pane_id = match outcome {
@@ -448,7 +449,7 @@ impl PlexiApp {
                 return;
             }
         };
-        if let Some(agent) = &spec.agent {
+        if let Some(agent) = agent {
             let typed = self
                 .windows
                 .iter_mut()

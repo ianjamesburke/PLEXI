@@ -6,7 +6,7 @@ schema_version = 2
 id = "ai-summarize"
 name = "AI Summarize"
 version = "0.1.0"
-description = "Summarize text through the Plexi AI broker, fast or slow (ai.query example)."
+description = "Summarize text through the Plexi AI broker (ai.query example)."
 
 [plugin.capabilities]
 capabilities = ["ai.query"]

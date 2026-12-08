@@ -74,32 +74,6 @@ pub struct AiTool {
     pub read_only: bool,
 }
 
-/// Coarse model tier requested by the plugin. The host maps each tier to a
-/// concrete model identifier per backend (spec §ai.query):
-///   - `Low`    → Haiku
-///   - `Medium` → Sonnet
-///   - `High`   → Opus
-#[derive(
-    Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelTier {
-    Low,
-    Medium,
-    High,
-}
-
-impl ModelTier {
-    /// Canonical lowercase name, matching the serde representation.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ModelTier::Low => "low",
-            ModelTier::Medium => "medium",
-            ModelTier::High => "high",
-        }
-    }
-}
-
 /// A simple rectangle (logical coordinates).
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone)]
 pub struct Rect {

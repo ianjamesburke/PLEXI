@@ -1,7 +1,7 @@
 //! `ai.query` capability broker — issue #284, #383.
 //!
 //! The broker is the host-side bridge between a plugin's `DrawCommand::AiQuery`
-//! and the live Plexi AI backend. The capability gate, model-tier resolution,
+//! and the live Plexi AI backend. The capability gate, agent entry resolution,
 //! ledger append, and outbound `PlexiEvent::AiResponse` are all funnelled
 //! through this module so:
 //!
@@ -19,69 +19,18 @@
 use crate::broker::gate::TestGrantSeed;
 use std::sync::{Arc, OnceLock, RwLock};
 
-use crate::config::{AiConfig, ResolvedModelModes};
+use crate::config::{AgentEntries, AiConfig, PiTarget};
 use crate::host::event_log::{self, HostEvent};
 use crate::platform::text;
 use crate::plexi_ai::backend::openrouter::OpenRouterBackend;
 use crate::plexi_ai::backend::{AiBackend, AiBackendRequest, BillingModel};
-pub use crate::plexi_ai::backend::{ConcreteModelRoute, ReasoningEffort};
+pub use crate::plexi_ai::backend::ReasoningEffort;
 use crate::plexi_ai::ledger::{LedgerRow, RunKind, RunTags};
 use crate::plexi_ai::spend::{self, SpendReservation};
 use crate::plexi_ai::tool_dispatch::ToolDispatcher;
 use crate::plexi_ai::turn_loop::{self, TurnError};
 use crate::plexi_ai::CancelToken;
-use plexi_protocol::{AiMessage, AiTool, ModelTier};
-
-/// The two user-configurable broker targets. This deliberately has no
-/// medium tier: callers choose cheap/quick FAST or deliberate SLOW work.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModelMode {
-    Fast,
-    Slow,
-}
-
-/// How much of an unknown mode its refusal repeats.
-const MODE_ECHO_CHARS: usize = 64;
-
-impl ModelMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Fast => "fast",
-            Self::Slow => "slow",
-        }
-    }
-
-    /// Parse a plugin-supplied mode name. Anything but `fast` or `slow` is
-    /// refused with an error naming the accepted values.
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw {
-            "fast" => Ok(Self::Fast),
-            "slow" => Ok(Self::Slow),
-            other => Err(format!(
-                "ai.query: unknown mode {:?}; accepted values: fast, slow",
-                text::head_tail(other, MODE_ECHO_CHARS, text::Style::Head)
-            )),
-        }
-    }
-}
-
-fn backend_tier(mode: ModelMode) -> ModelTier {
-    match mode {
-        ModelMode::Fast => ModelTier::Low,
-        ModelMode::Slow => ModelTier::High,
-    }
-}
-
-impl ModelMode {
-    /// WASM SDK requests still use the legacy low/medium/high wire enum.
-    /// The medium tier was retired: low and medium select FAST; high selects SLOW.
-    pub fn from_wasm_tier(tier: ModelTier) -> Self {
-        match tier {
-            ModelTier::High => Self::Slow,
-            ModelTier::Low | ModelTier::Medium => Self::Fast,
-        }
-    }
-}
+use plexi_protocol::{AiMessage, AiTool};
 
 /// Lightweight context for a single open pane (injected into system prompt).
 #[derive(Debug, Clone)]
@@ -126,11 +75,9 @@ pub struct AiBrokerRequest {
     /// Who the call is charged to. Never inferred from the rest of the
     /// request.
     pub caller: spend::Caller,
-    pub model_mode: ModelMode,
-    /// Optional agent-selected provider/model route. Ordinary plugin callers
-    /// leave this unset and retain configured tier routing.
-    pub concrete_model: Option<ConcreteModelRoute>,
-    /// Optional agent-selected reasoning effort.
+    /// The `[agents.<name>]` Pi entry to run on. `None` uses `default`.
+    pub agent: Option<String>,
+    /// Optional agent-selected reasoning effort over the entry's thinking.
     pub reasoning_effort: Option<ReasoningEffort>,
     pub system: String,
     pub messages: Vec<AiMessage>,
@@ -222,52 +169,57 @@ pub struct LiveAiBroker {
     /// AI broker configuration loaded from `config.toml [ai]`.
     /// `None` when the section is absent; `dispatch` fails fast in that case.
     ai_config: Option<AiConfig>,
-    model_modes: ResolvedModelModes,
+    agents: AgentEntries,
     /// Test backend that replaces the configured provider after every gate
-    /// (config, budget, mode resolution) has run, so plugin tests exercise the
+    /// (config, budget, entry resolution) has run, so plugin tests exercise the
     /// real gates and ledger without a network call.
     #[cfg(test)]
     test_backend: Option<Arc<dyn AiBackend>>,
 }
 
 impl LiveAiBroker {
-    /// Test-only constructor with built-in model defaults.
+    /// Test-only constructor with one `default` Pi entry.
     #[cfg(test)]
     pub fn new(ai_config: Option<AiConfig>) -> Self {
-        Self::with_model_modes(
-            ai_config,
-            crate::config::PlexiConfig::default().resolved_model_modes(),
-        )
+        Self::with_agents(ai_config, test_agent_entries())
     }
 
-    pub fn with_model_modes(ai_config: Option<AiConfig>, model_modes: ResolvedModelModes) -> Self {
+    pub fn with_agents(ai_config: Option<AiConfig>, agents: AgentEntries) -> Self {
         Self {
             ai_config,
-            model_modes,
+            agents,
             #[cfg(test)]
             test_backend: None,
         }
     }
 
-    /// The broker plugin panes use: `[ai]` and `[models.*]` from the current
-    /// config.
+    /// The broker plugin panes use: `[ai]` and `[agents.<name>]` from the
+    /// current config.
     pub fn from_current_config() -> Self {
         let config = crate::config::PlexiConfig::load();
-        let modes = config.resolved_model_modes();
-        Self::with_model_modes(config.ai, modes)
+        let agents = config.agent_entries();
+        Self::with_agents(config.ai, agents)
     }
 
     #[cfg(test)]
     pub fn with_test_backend(
         ai_config: Option<AiConfig>,
-        model_modes: ResolvedModelModes,
+        agents: AgentEntries,
         backend: Arc<dyn AiBackend>,
     ) -> Self {
         Self {
             test_backend: Some(backend),
-            ..Self::with_model_modes(ai_config, model_modes)
+            ..Self::with_agents(ai_config, agents)
         }
     }
+}
+
+/// One `default` Pi entry for tests that do not care which model runs.
+#[cfg(test)]
+pub(crate) fn test_agent_entries() -> AgentEntries {
+    AgentEntries::from_toml(
+        "[agents.default]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"test/default\"\nthinking = \"low\"\n",
+    )
 }
 
 impl AiBroker for LiveAiBroker {
@@ -279,7 +231,7 @@ impl AiBroker for LiveAiBroker {
         let ai_config = match &self.ai_config {
             Some(c) => c,
             None => {
-                let msg = "ai_config_missing: add [ai] and [models.fast] / [models.slow] settings to config.toml";
+                let msg = "ai_config_missing: add [ai] and an [agents.default] entry with harness = \"pi\" to config.toml";
                 log::warn!(
                     "ai_broker[{}]: dispatch failed — {}",
                     request.plugin_id,
@@ -289,14 +241,29 @@ impl AiBroker for LiveAiBroker {
             }
         };
 
+        let configured = match self.agents.pi(request.agent.as_deref()) {
+            Ok(target) => target,
+            Err(error) => {
+                log::warn!(
+                    "ai_broker[{}]: dispatch failed: agent entry: {error}",
+                    request.plugin_id
+                );
+                return AiBrokerResponse::err(format!("agent_entry_invalid: {error}"));
+            }
+        };
+        log::info!(
+            "ai_broker[{}]: agent entry {} -> {}/{}",
+            request.plugin_id,
+            request
+                .agent
+                .as_deref()
+                .unwrap_or(crate::config::DEFAULT_AGENT_ENTRY),
+            configured.provider,
+            configured.model
+        );
         let reservation = match admit(&request, ai_config) {
             Ok(reservation) => reservation,
             Err(refusal) => return refusal,
-        };
-
-        let configured = match request.model_mode {
-            ModelMode::Fast => &self.model_modes.fast,
-            ModelMode::Slow => &self.model_modes.slow,
         };
         #[cfg(test)]
         if let Some(backend) = &self.test_backend {
@@ -312,15 +279,9 @@ impl AiBroker for LiveAiBroker {
                 on_delta,
             );
         }
-        let backend_name = request
-            .concrete_model
-            .as_ref()
-            .map(|route| route.provider.clone())
-            .unwrap_or_else(|| configured.provider.clone());
-
-        match backend_name.as_str() {
+        match configured.provider.as_str() {
             "openrouter" => {
-                dispatch_openrouter(request, ai_config, configured, reservation, on_delta)
+                dispatch_openrouter(request, ai_config, &configured, reservation, on_delta)
             }
             other => AiBrokerResponse::err(format!("unsupported_model_provider: {other}")),
         }
@@ -367,15 +328,11 @@ fn admit(
 fn dispatch_openrouter(
     mut request: AiBrokerRequest,
     ai_config: &AiConfig,
-    configured: &crate::config::ResolvedModelMode,
+    configured: &PiTarget,
     reservation: SpendReservation,
     on_delta: &mut dyn FnMut(turn_loop::TurnDelta<'_>),
 ) -> AiBrokerResponse {
-    let model_id = request
-        .concrete_model
-        .as_ref()
-        .map(|route| route.model.clone())
-        .unwrap_or_else(|| configured.model.clone());
+    let model_id = configured.model.clone();
     if request.reasoning_effort.is_none() {
         request.reasoning_effort = ReasoningEffort::parse(&configured.thinking).ok();
     }
@@ -773,7 +730,6 @@ fn run_turn_and_respond(
                 &system,
                 max_tool_iterations,
                 &request.plugin_id,
-                backend_tier(request.model_mode),
                 request.reasoning_effort,
                 &request.cancel,
                 &mut total_tokens_in,
@@ -788,7 +744,6 @@ fn run_turn_and_respond(
             messages: conv.clone(),
             system: Arc::clone(&system),
             tools: Arc::clone(&all_tools),
-            model_tier: Some(backend_tier(request.model_mode)),
             reasoning_effort: request.reasoning_effort,
             cancel: request.cancel.clone(),
         };
@@ -1179,7 +1134,6 @@ fn summarize_progress_on_pause(
     system: &Arc<str>,
     max_tool_iterations: usize,
     plugin_id: &str,
-    model_tier: ModelTier,
     reasoning_effort: Option<ReasoningEffort>,
     cancel: &CancelToken,
     total_tokens_in: &mut Option<u32>,
@@ -1208,7 +1162,6 @@ fn summarize_progress_on_pause(
         messages: pause_messages,
         system: Arc::clone(system),
         tools: Vec::<AiTool>::new().into(),
-        model_tier: Some(model_tier),
         reasoning_effort,
         cancel: cancel.clone(),
     };
@@ -1395,7 +1348,7 @@ fn fetch_generation_metrics(gen_id: &str, api_key: &str) -> Option<GenerationMet
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AiConfig, ResolvedModelMode, ResolvedModelModes};
+    use crate::config::AiConfig;
     use crate::plexi_ai::ledger;
     use std::sync::{Arc, Mutex};
 
@@ -1449,25 +1402,61 @@ mod tests {
         }
     }
 
+    fn request_for(agent: Option<&str>) -> AiBrokerRequest {
+        AiBrokerRequest {
+            plugin_id: "test".to_string(),
+            caller: spend::Caller::Plugin,
+            agent: agent.map(str::to_string),
+            reasoning_effort: None,
+            system: String::new(),
+            messages: Vec::new(),
+            tools: vec![],
+            workspace_root: None,
+            open_panes: Arc::new(Vec::new()),
+            tool_dispatcher: None,
+            cancel: CancelToken::new(),
+            max_tool_iterations: None,
+            client: None,
+            kind: None,
+        }
+    }
+
     #[test]
-    fn broker_resolves_fast_and_slow_from_config() {
-        let broker = LiveAiBroker::with_model_modes(
-            Some(AiConfig::default()),
-            ResolvedModelModes {
-                fast: ResolvedModelMode {
-                    provider: "openrouter".into(),
-                    model: "test/fast".into(),
-                    thinking: "low".into(),
-                },
-                slow: ResolvedModelMode {
-                    provider: "openrouter".into(),
-                    model: "test/slow".into(),
-                    thinking: "high".into(),
-                },
-            },
+    fn broker_refuses_unknown_command_and_missing_default_entries_before_spending() {
+        let entries = AgentEntries::from_toml(
+            "[agents.default]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"m\"\nthinking = \"low\"\n[agents.claude]\ncommand = \"claude\"\n",
         );
-        assert_eq!(broker.model_modes.fast.model, "test/fast");
-        assert_eq!(broker.model_modes.slow.model, "test/slow");
+        let broker = LiveAiBroker::with_agents(Some(AiConfig::default()), entries);
+        let error = |agent| {
+            broker
+                .dispatch(request_for(agent), &mut |_| {})
+                .error
+                .unwrap()
+        };
+        assert!(
+            error(Some("nope")).contains("no [agents.nope] entry"),
+            "{}",
+            error(Some("nope"))
+        );
+        assert!(error(Some("claude")).contains("[agents.claude] is a command entry"));
+        let empty = LiveAiBroker::with_agents(Some(AiConfig::default()), AgentEntries::default());
+        let missing = empty
+            .dispatch(request_for(None), &mut |_| {})
+            .error
+            .unwrap();
+        assert!(
+            missing.starts_with("agent_entry_invalid: no [agents.default] entry"),
+            "{missing}"
+        );
+        // The plugin's error carries the paste-ready entry and the file.
+        assert!(
+            missing.ends_with(&format!(
+                "{}; none are configured. Add this to it:\n{}",
+                crate::config::config_path().display(),
+                crate::config::default_agent_snippet()
+            )),
+            "{missing}"
+        );
     }
 
     #[test]
@@ -1504,8 +1493,7 @@ mod tests {
             AiBrokerRequest {
                 plugin_id: "test".to_string(),
                 caller: spend::Caller::Plugin,
-                model_mode: ModelMode::Fast,
-                concrete_model: None,
+                agent: None,
                 reasoning_effort: None,
                 system: "be helpful".to_string(),
                 messages: messages.clone(),
@@ -1917,8 +1905,7 @@ mod tests {
             AiBrokerRequest {
                 plugin_id: "test".to_string(),
                 caller: spend::Caller::Plugin,
-                model_mode: ModelMode::Fast,
-                concrete_model: None,
+                agent: None,
                 reasoning_effort: None,
                 system: String::new(),
                 messages: vec![AiMessage {
@@ -1961,8 +1948,7 @@ mod tests {
             AiBrokerRequest {
                 plugin_id: "test".to_string(),
                 caller: spend::Caller::Plugin,
-                model_mode: ModelMode::Fast,
-                concrete_model: None,
+                agent: None,
                 reasoning_effort: None,
                 system: String::new(),
                 messages: vec![AiMessage {
@@ -2083,8 +2069,7 @@ mod tests {
         let request = AiBrokerRequest {
             plugin_id: "test".to_string(),
             caller: spend::Caller::Plugin,
-            model_mode: ModelMode::Fast,
-            concrete_model: None,
+            agent: None,
             reasoning_effort: None,
             system: "sys".to_string(),
             messages: vec![plexi_protocol::AiMessage {
@@ -2244,8 +2229,7 @@ mod tests {
             AiBrokerRequest {
                 plugin_id: "model-outcome-audit".into(),
                 caller: spend::Caller::HostTurn,
-                model_mode: ModelMode::Fast,
-                concrete_model: None,
+                agent: None,
                 reasoning_effort: None,
                 system: "# no-host-context".into(),
                 messages: vec![],
@@ -2342,8 +2326,7 @@ mod tests {
         let request = AiBrokerRequest {
             plugin_id: "test".to_string(),
             caller: spend::Caller::Plugin,
-            model_mode: ModelMode::Fast,
-            concrete_model: None,
+            agent: None,
             reasoning_effort: None,
             system: "sys".to_string(),
             messages: vec![AiMessage {
@@ -2433,8 +2416,7 @@ mod tests {
         let request = AiBrokerRequest {
             plugin_id: "test".to_string(),
             caller: spend::Caller::Plugin,
-            model_mode: ModelMode::Fast,
-            concrete_model: None,
+            agent: None,
             reasoning_effort: None,
             system: "sys".to_string(),
             messages: vec![AiMessage {
@@ -2520,8 +2502,7 @@ mod tests {
         let request = AiBrokerRequest {
             plugin_id: "test".to_string(),
             caller: spend::Caller::Plugin,
-            model_mode: ModelMode::Fast,
-            concrete_model: None,
+            agent: None,
             reasoning_effort: None,
             system: "sys".to_string(),
             messages: vec![AiMessage {
@@ -2662,8 +2643,7 @@ mod tests {
         let request = AiBrokerRequest {
             plugin_id: "assistant".to_string(),
             caller: spend::Caller::HostTurn,
-            model_mode: ModelMode::Fast,
-            concrete_model: None,
+            agent: None,
             reasoning_effort: None,
             system: String::new(),
             messages: vec![AiMessage {
@@ -2814,8 +2794,7 @@ mod tests {
         AiBrokerRequest {
             plugin_id: plugin_id.to_string(),
             caller: spend::Caller::Plugin,
-            model_mode: ModelMode::Fast,
-            concrete_model: None,
+            agent: None,
             reasoning_effort: None,
             system: String::new(),
             messages: vec![AiMessage {

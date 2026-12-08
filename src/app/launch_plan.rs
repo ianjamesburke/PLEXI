@@ -154,6 +154,9 @@ pub(crate) struct TerminalLaunchPlan {
     pub(crate) ephemeral: bool,
     pub(crate) name: Option<String>,
     pub(crate) result_schema: Option<Value>,
+    /// The `--agent` entry resolved against the destination workspace's
+    /// config at admission.
+    pub(crate) agent: Option<crate::app::launch_spec::AgentBootSpec>,
 }
 
 /// The caller of an `agent call`, kept so commit can authenticate it again.
@@ -674,6 +677,18 @@ impl PlexiApp {
         // The credential scope is the destination context's, bound now.
         let context = self.pane_context_env_for_context(destination.context_id());
         let scope = crate::pane_ops::grant::credential_scope(&context, cwd.as_deref());
+        // The entry comes from the destination workspace, the same config the
+        // Assistant in that context reads.
+        let agent = spec
+            .agent
+            .as_ref()
+            .map(|request| {
+                request.resolve(
+                    &crate::config::PlexiConfig::load_with_workspace(context.root.as_deref())
+                        .agent_entries(),
+                )
+            })
+            .transpose()?;
         let pane_id = self.host.alloc_pane_id();
         let parent = match &source {
             crate::broker::pane_authority::GrantSource::VerifiedPane(caller) => {
@@ -711,6 +726,7 @@ impl PlexiApp {
             ephemeral: spec.ephemeral,
             name: spec.name.clone().filter(|name| !name.is_empty()),
             result_schema: spec.result_schema.clone(),
+            agent,
         })
     }
 
@@ -722,13 +738,14 @@ impl PlexiApp {
             Ok(plan) => plan,
             Err(error) => {
                 log::warn!("pane_ipc: spawn_pane rejected: {error}");
-                self.reply_spawn_pane(spec, &Err(error));
+                self.reply_spawn_pane(spec, None, &Err(error));
                 return;
             }
         };
+        let agent = plan.agent.clone();
         self.apply_launch(
             LaunchPlan::Terminal(Box::new(plan)),
-            LaunchReply::Terminal(Box::new(spec.clone())),
+            LaunchReply::Terminal(Box::new(spec.clone()), agent),
         );
     }
 
@@ -737,10 +754,11 @@ impl PlexiApp {
     pub(super) fn answer_terminal_launch(
         &mut self,
         spec: &PaneLaunchSpec,
+        agent: Option<&crate::app::launch_spec::AgentBootSpec>,
         launched: Result<PaneId, LaunchRefused>,
     ) {
         match launched {
-            Ok(pane_id) => self.reply_spawn_pane(spec, &Ok(pane_id)),
+            Ok(pane_id) => self.reply_spawn_pane(spec, agent, &Ok(pane_id)),
             Err(refused) => {
                 log::warn!("pane_ipc: spawn_pane refused: {refused}");
                 if let Some(rf) = &spec.response_file {
@@ -1528,26 +1546,29 @@ mod tests {
         from: Option<PaneId>,
         ctx: Option<&str>,
     ) -> PaneLaunchSpec {
-        PaneLaunchSpec::from_spawn_pane(&HostRequest::SpawnPane {
-            type_id: "terminal".to_string(),
-            layout: Some(layout.to_string()),
-            args: Vec::new(),
-            from_pane_id: from,
-            request_id: None,
-            response_file: None,
-            ephemeral: false,
-            cwd: Some(h.workspace_root().to_string_lossy().into_owned()),
-            no_focus: false,
-            path: None,
-            workspace_root: None,
-            target_context: None,
-            context_name: ctx.map(str::to_string),
-            name: None,
-            agent_cmd: None,
-            boot_timeout_secs: None,
-            worktree: None,
-            result_schema: None,
-        }, crate::broker::caller::RequestOrigin::HostUi)
+        PaneLaunchSpec::from_spawn_pane(
+            &HostRequest::SpawnPane {
+                type_id: "terminal".to_string(),
+                layout: Some(layout.to_string()),
+                args: Vec::new(),
+                from_pane_id: from,
+                request_id: None,
+                response_file: None,
+                ephemeral: false,
+                cwd: Some(h.workspace_root().to_string_lossy().into_owned()),
+                no_focus: false,
+                path: None,
+                workspace_root: None,
+                target_context: None,
+                context_name: ctx.map(str::to_string),
+                name: None,
+                agent: None,
+                boot_timeout_secs: None,
+                worktree: None,
+                result_schema: None,
+            },
+            crate::broker::caller::RequestOrigin::HostUi,
+        )
         .expect("valid terminal spec")
     }
 
@@ -2993,8 +3014,9 @@ mod tests {
             );
             assert!(!desktop.env.contains_key(other_secret));
             let legacy = launch_observed(&mut h, &launch);
-            launch.agent = Some(crate::app::launch_spec::AgentBootSpec {
-                command: "true".into(),
+            HostHarness::write_agent_entry(owner.path(), "quick", "true");
+            launch.agent = Some(crate::app::launch_spec::AgentRequest {
+                entry: "quick".into(),
                 timeout: std::time::Duration::from_secs(1),
             });
             let agent = launch_observed(&mut h, &launch);
@@ -3252,10 +3274,11 @@ mod tests {
         terminal_secret_workspace(&original, secret);
         copy_folder(&original, &copy);
         for root in [original, copy] {
+            HostHarness::write_agent_entry(&root, "quick", "true");
             h.app.set_context_root(root, None);
             let mut launch = spec(&h, "split_h", None, None);
-            launch.agent = Some(crate::app::launch_spec::AgentBootSpec {
-                command: "true".into(),
+            launch.agent = Some(crate::app::launch_spec::AgentRequest {
+                entry: "quick".into(),
                 timeout: std::time::Duration::from_secs(1),
             });
             let agent = launch_observed(&mut h, &launch);
@@ -4275,7 +4298,7 @@ mod tests {
             target_context: None,
             context_name: None,
             name: None,
-            agent_cmd: None,
+            agent: None,
             boot_timeout_secs: None,
             worktree: Some(branch.to_string()),
             result_schema: None,

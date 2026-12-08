@@ -11,15 +11,6 @@ pub mod openrouter;
 
 use std::sync::{mpsc, Arc};
 
-use plexi_protocol::ModelTier;
-
-/// Provider-neutral concrete model route selected by an Assistant agent.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConcreteModelRoute {
-    pub provider: String,
-    pub model: String,
-}
-
 /// Provider-neutral reasoning effort selected by an Assistant agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -148,9 +139,6 @@ pub struct AiBackendRequest {
     /// Tools to inject into the request when non-empty. Shared via `Arc<[_]>`
     /// so tool-loop iterations clone only the pointer.
     pub tools: Arc<[plexi_protocol::AiTool]>,
-    /// Model tier from the broker request. Used by backends to apply
-    /// tier-specific request parameters (e.g. disabling reasoning for Low).
-    pub model_tier: Option<ModelTier>,
     /// Provider-neutral reasoning effort requested by an Assistant agent.
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Cooperative cancellation handle. The streaming read loop checks this

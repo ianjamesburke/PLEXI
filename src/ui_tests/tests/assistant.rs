@@ -202,6 +202,46 @@ fn screenshot_assistant_conversation_bubbles() {
     h.save_screenshot(&evidence_png!()).expect("render failed");
 }
 
+/// Stint 2124: `/model` lists the `[agents.<name>]` Pi entries by name, with
+/// the current entry marked, above the agent personas.
+#[test]
+fn screenshot_assistant_model_picker_lists_agent_entries() {
+    use crate::assistant::model::AgentChoice;
+
+    let ws = tempfile::tempdir().unwrap();
+    let broker: std::sync::Arc<dyn crate::plexi_ai::broker::AiBroker> =
+        std::sync::Arc::new(crate::plexi_ai::broker::LiveAiBroker::new(None));
+    let mut assistant =
+        crate::assistant::AssistantView::new(ws.path().to_path_buf(), broker, ws.path(), 1);
+    assistant.model.open_model_picker(
+        "default".to_string(),
+        vec![
+            "deep".to_string(),
+            "default".to_string(),
+            "quick".to_string(),
+        ],
+        vec![AgentChoice {
+            id: "default".to_string(),
+            display_name: "Plexi Assistant".to_string(),
+        }],
+    );
+
+    let mut h = PlexiUiHarness::new_sized(1000.0, 720.0);
+    h.step();
+    h.open_assistant_built(assistant, ws.path().to_path_buf());
+    h.run_steps(3);
+    let texts = painted_texts(&mut h);
+    let heading = painted_rect(&texts, "Model");
+    let deep = painted_rect(&texts, "deep");
+    let quick = painted_rect(&texts, "quick");
+    painted_rect(&texts, "current");
+    assert!(
+        heading.max.y <= deep.min.y && deep.max.y < quick.min.y,
+        "entries list under the Model heading in name order: {heading:?} {deep:?} {quick:?}"
+    );
+    h.save_screenshot(&evidence_png!()).expect("render failed");
+}
+
 /// Stint 0467, never-frozen rule: while a turn is in flight the
 /// transcript always shows an animated element. Two screenshots: (1) the
 /// model streamed a sentence and is now generating a tool call — the

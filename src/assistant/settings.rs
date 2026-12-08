@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 
-use plexi_protocol::ModelTier;
 use crate::broker::Decision;
 
 /// One Assistant settings layer, in increasing precedence order.
@@ -60,7 +59,8 @@ pub struct Sourced<T> {
 /// Model settings after all active scopes have been applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelSettings {
-    pub tier: Sourced<ModelTier>,
+    /// The `[agents.<name>]` config entry turns run on. `None` is `default`.
+    pub agent: Sourced<Option<String>>,
 }
 
 /// Tool ids enabled by the active settings scope.
@@ -208,8 +208,8 @@ impl Default for AssistantSettings {
     fn default() -> Self {
         Self {
             model: ModelSettings {
-                tier: Sourced {
-                    value: ModelTier::Medium,
+                agent: Sourced {
+                    value: None,
                     source: SettingSource::defaults(),
                 },
             },
@@ -262,7 +262,8 @@ impl PermissionRuleOverrides {
 /// Temporary settings owned by one Assistant pane session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionOverrides {
-    pub model_tier: Option<ModelTier>,
+    /// `/model <entry>` for this pane session.
+    pub agent: Option<String>,
     pub permissions: PermissionRuleOverrides,
 }
 
@@ -308,7 +309,7 @@ struct SettingsFile {
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModelFile {
-    tier: Option<ModelTier>,
+    agent: Option<String>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -373,18 +374,15 @@ impl SettingsLoader {
             SettingsScope::Local,
             &self.local_path,
         );
-        if let Some(tier) = session.model_tier {
-            settings.model.tier = Sourced {
-                value: tier,
+        if let Some(agent) = &session.agent {
+            settings.model.agent = Sourced {
+                value: Some(agent.clone()),
                 source: SettingSource {
                     scope: SettingsScope::Session,
                     path: None,
                 },
             };
-            log::info!(
-                "assistant settings: applied session model tier {}",
-                tier.as_str()
-            );
+            log::info!("assistant settings: applied session agent entry {agent}");
         }
         if !session.permissions.is_empty() {
             settings.permissions.merge(
@@ -453,9 +451,9 @@ impl SettingsLoader {
     }
 
     fn apply_file(settings: &mut AssistantSettings, file: SettingsFile, source: SettingSource) {
-        if let Some(tier) = file.model.tier {
-            settings.model.tier = Sourced {
-                value: tier,
+        if let Some(agent) = file.model.agent {
+            settings.model.agent = Sourced {
+                value: Some(agent),
                 source: source.clone(),
             };
         }
@@ -491,14 +489,11 @@ mod tests {
     }
 
     #[test]
-    fn defaults_use_medium_model_tier_with_default_source() {
+    fn defaults_use_the_default_agent_entry_with_default_source() {
         let settings = AssistantSettings::default();
 
-        assert_eq!(
-            settings.model.tier.value,
-            plexi_protocol::ModelTier::Medium
-        );
-        assert_eq!(settings.model.tier.source.scope, SettingsScope::Default);
+        assert_eq!(settings.model.agent.value, None);
+        assert_eq!(settings.model.agent.source.scope, SettingsScope::Default);
         assert_eq!(settings.tools.enabled.value, Vec::<String>::new());
         assert_eq!(settings.tools.enabled.source.scope, SettingsScope::Default);
         assert!(!settings.memory.enabled.value);
@@ -553,17 +548,17 @@ mod tests {
     }
 
     #[test]
-    fn user_model_tier_overrides_default_and_records_its_path() {
+    fn user_model_agent_overrides_default_and_records_its_path() {
         let profile = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let loader = SettingsLoader::new(profile.path(), workspace.path());
-        write_settings(&loader.user_path, "[model]\ntier = \"low\"\n");
+        write_settings(&loader.user_path, "[model]\nagent = \"quick\"\n");
 
         let report = loader.load(&SessionOverrides::default());
 
-        assert_eq!(report.settings.model.tier.value, ModelTier::Low);
+        assert_eq!(report.settings.model.agent.value.as_deref(), Some("quick"));
         assert_eq!(
-            report.settings.model.tier.source,
+            report.settings.model.agent.source,
             SettingSource {
                 scope: SettingsScope::User,
                 path: Some(loader.user_path.clone()),
@@ -572,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_model_tier_overrides_user_scope() {
+    fn workspace_model_agent_overrides_user_scope() {
         let profile = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let loader = SettingsLoader::new(profile.path(), workspace.path());
@@ -580,15 +575,15 @@ mod tests {
             .path()
             .join(crate::config::workspace_channel_dir())
             .join("agents/settings.toml");
-        write_settings(&loader.user_path, "[model]\ntier = \"low\"\n");
-        write_settings(&workspace_path, "[model]\ntier = \"high\"\n");
+        write_settings(&loader.user_path, "[model]\nagent = \"quick\"\n");
+        write_settings(&workspace_path, "[model]\nagent = \"deep\"\n");
 
         let report = loader.load(&SessionOverrides::default());
 
         assert_eq!(
-            report.settings.model.tier,
+            report.settings.model.agent,
             Sourced {
-                value: ModelTier::High,
+                value: Some("deep".to_string()),
                 source: SettingSource {
                     scope: SettingsScope::Workspace,
                     path: Some(workspace_path),
@@ -598,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn local_model_tier_overrides_workspace_scope() {
+    fn local_model_agent_overrides_workspace_scope() {
         let profile = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let loader = SettingsLoader::new(profile.path(), workspace.path());
@@ -608,15 +603,15 @@ mod tests {
             .join("agents");
         let workspace_path = agents_dir.join("settings.toml");
         let local_path = agents_dir.join("settings.local.toml");
-        write_settings(&workspace_path, "[model]\ntier = \"low\"\n");
-        write_settings(&local_path, "[model]\ntier = \"high\"\n");
+        write_settings(&workspace_path, "[model]\nagent = \"quick\"\n");
+        write_settings(&local_path, "[model]\nagent = \"deep\"\n");
 
         let report = loader.load(&SessionOverrides::default());
 
         assert_eq!(
-            report.settings.model.tier,
+            report.settings.model.agent,
             Sourced {
-                value: ModelTier::High,
+                value: Some("deep".to_string()),
                 source: SettingSource {
                     scope: SettingsScope::Local,
                     path: Some(local_path),
@@ -710,22 +705,22 @@ mod tests {
     }
 
     #[test]
-    fn session_model_tier_overrides_local_scope() {
+    fn session_model_agent_overrides_local_scope() {
         let profile = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let loader = SettingsLoader::new(profile.path(), workspace.path());
-        write_settings(&loader.local_path, "[model]\ntier = \"low\"\n");
+        write_settings(&loader.local_path, "[model]\nagent = \"quick\"\n");
         let session = SessionOverrides {
-            model_tier: Some(ModelTier::High),
+            agent: Some("deep".to_string()),
             ..SessionOverrides::default()
         };
 
         let report = loader.load(&session);
 
         assert_eq!(
-            report.settings.model.tier,
+            report.settings.model.agent,
             Sourced {
-                value: ModelTier::High,
+                value: Some("deep".to_string()),
                 source: SettingSource {
                     scope: SettingsScope::Session,
                     path: None,
@@ -735,16 +730,34 @@ mod tests {
     }
 
     #[test]
+    fn retired_model_tier_is_refused_naming_the_agent_field() {
+        let profile = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let loader = SettingsLoader::new(profile.path(), workspace.path());
+        write_settings(&loader.user_path, "[model]\ntier = \"high\"\n");
+
+        let report = loader.load(&SessionOverrides::default());
+
+        assert_eq!(report.settings.model.agent.value, None);
+        let [error] = report.errors.as_slice() else {
+            panic!("one error: {:?}", report.errors)
+        };
+        let text = error.to_string();
+        assert!(text.contains("unknown field `tier`") && text.contains("`agent`"), "{text}");
+        assert!(text.contains(&loader.user_path.display().to_string()), "{text}");
+    }
+
+    #[test]
     fn invalid_toml_reports_its_scope_and_path_without_blocking_valid_layers() {
         let profile = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let loader = SettingsLoader::new(profile.path(), workspace.path());
-        write_settings(&loader.user_path, "[model\ntier = nope");
-        write_settings(&loader.workspace_path, "[model]\ntier = \"high\"\n");
+        write_settings(&loader.user_path, "[model\nagent = nope");
+        write_settings(&loader.workspace_path, "[model]\nagent = \"deep\"\n");
 
         let report = loader.load(&SessionOverrides::default());
 
-        assert_eq!(report.settings.model.tier.value, ModelTier::High);
+        assert_eq!(report.settings.model.agent.value.as_deref(), Some("deep"));
         assert!(matches!(
             report.errors.as_slice(),
             [SettingsLoadError::Parse {
@@ -864,7 +877,7 @@ mod tests {
             "[permissions]\nallow = [\"host.secrets.read\", \"app.csv.write\"]\n",
         );
         let session = SessionOverrides {
-            model_tier: None,
+            agent: None,
             permissions: PermissionRuleOverrides {
                 allow: vec!["host.secrets.read".to_string(), "app.csv.write".to_string()],
                 ..PermissionRuleOverrides::default()

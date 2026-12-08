@@ -1559,7 +1559,7 @@ mod tests {
         ).err().expect("the immediately preceding package must be refused");
         let message = error.to_string();
         assert!(message.contains("plexi:platform@0.8.0"), "{message}");
-        assert!(message.contains("plexi:platform@0.9.0"), "{message}");
+        assert!(message.contains("plexi:platform@0.10.0"), "{message}");
         assert!(message.contains("test.old-sdk"), "{message}");
         assert!(message.contains("rebuild against the current SDK"), "{message}");
     }

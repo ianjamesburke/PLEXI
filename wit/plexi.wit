@@ -16,7 +16,7 @@
 // u32 ID, breaking recursive type constraints while enabling O(n) structural
 // diffing in the host.
 
-package plexi:platform@0.9.0;
+package plexi:platform@0.10.0;
 
 
 // ─── Shared Types ─────────────────────────────────────────────────────────────
@@ -250,7 +250,6 @@ interface types {
 
     record ai-query-effect {
         request-id: string,
-        model-tier: string,
         system: string,
         messages: list<ai-message>,
     }

@@ -58,7 +58,7 @@ Experiments are read from the global config only. A workspace `.plexi` config th
 plexi config list                  Print all known keys with type, value, and description.
 plexi config list --json           Same, as a JSON array.
 plexi config get KEY               Print a value from the selected config file.
-plexi config get --json models     Print resolved pi-plexi FAST/SLOW targets as JSON.
+plexi config get --json agents     Print the merged [agents.<name>] entries as JSON.
 plexi config set KEY=VALUE ...     Write one or more keys in-place (e.g. theme.preset=dracula).
 plexi config edit                  Open config.toml in $EDITOR.
 plexi config check                 Validate known keys and TOML syntax.
@@ -89,22 +89,8 @@ The `[attention]` table controls NeedsYou emphasis and Dock delivery. Changes ap
 
 ## AI
 
-## Pi FAST/SLOW model modes
-
-`pi-plexi` reads the resolved targets with `plexi config get --json models`.
-Configure either mode globally or in workspace config; omitted fields inherit
-the built-in value. See the generated configuration reference for field details
-and allowed thinking levels.
-
-```toml
-[models.fast]
-model = "deepseek/deepseek-v4.1-flash"
-thinking = "low"
-
-[models.slow]
-model = "openai/gpt-6-astra"
-thinking = "high"
-```
+Plexi's own AI (the Assistant and plugin AI) runs on a Pi entry in the
+`[agents]` table; see [Agents](#agents).
 
 OpenRouter is the default cloud backend. Store the key in the global Plexi secret store:
 
@@ -118,21 +104,7 @@ The broker also reads `OPENROUTER_API_KEY` from the host process environment:
 export OPENROUTER_API_KEY=...
 ```
 
-Do not paste API keys into config.toml.
-
-```toml
-[models.fast]
-provider = "openrouter"
-model = "deepseek/deepseek-v4.1-flash"
-thinking = "low"
-
-[models.slow]
-provider = "openrouter"
-model = "openai/gpt-6-astra"
-thinking = "high"
-```
-
-`[models.fast]` and `[models.slow]` replace the retired `ai.backend` and every `ai.openrouter`, `ai.ollama`, and `ai.local` model key. OpenRouter uses the existing `OPENROUTER_API_KEY` secret lookup; no API-key config knob is supported.
+Do not paste API keys into config.toml; no API-key config knob is supported.
 
 Optional AI spend caps, and the default ledger client tag. A run can override `client`; when both are unset the ledger row stores null. `kind` is not a config key — it defaults to `output` per run.
 
@@ -235,11 +207,19 @@ Host-raised config errors are the one deliberate exception: they are workspace-w
 ```toml
 [agents]
 os_notifications = true
-low    = "claude --model claude-haiku-4-5 --dangerously-skip-permissions '{cmd}'"
-medium = "claude --model claude-sonnet-4-6 --dangerously-skip-permissions '{cmd}'"
-high   = "claude --dangerously-skip-permissions '{cmd}'"
 restore_mode = "lazy"
+
+[agents.default]
+harness = "pi"
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash"
+thinking = "low"
+
+[agents.claude]
+command = "claude"
 ```
+
+Each `[agents.<name>]` table is a named agent. A Pi entry (`harness = "pi"`) names the provider, model and thinking level Plexi routes through its proxy and secret store. Any other entry is a launch command only; Plexi keeps no model id for it. The Assistant, plugin AI and `plexi pane new --agent` use `default` unless a name is given (`/model <name>` in the Assistant, `--agent <name>`). Field rules are in the [generated configuration reference](../website/src/content/docs/config.md).
 
 `restore_mode` controls how persisted agent sessions (`SavedAgentSession` in `workspace.toml`) are restored on host startup:
 
@@ -348,15 +328,6 @@ open_in_plexi = true
 [ai]
 # client = "personal"          # default AI ledger tag; a run can override it
 
-# [models.fast]
-# provider = "openrouter"
-# model = "deepseek/deepseek-v4.1-flash"
-# thinking = "low"
-# [models.slow]
-# provider = "openrouter"
-# model = "openai/gpt-6-astra"
-# thinking = "high"
-
 # [log]
 # level = "info"               # error | warn | info | debug — applies live on save, no restart
 # retention_days = 30          # dated plexi-YYYY-MM-DD.log archives. The live plexi.log stays.
@@ -374,10 +345,13 @@ open_in_plexi = true
 
 [agents]
 os_notifications = true
-low    = "claude --model claude-haiku-4-5 --dangerously-skip-permissions '{cmd}'"
-medium = "claude --model claude-sonnet-4-6 --dangerously-skip-permissions '{cmd}'"
-high   = "claude --dangerously-skip-permissions '{cmd}'"
 # restore_mode = "lazy"        # "lazy" (active context resumes, background enters Standby), "eager", or "off"
+
+[agents.default]
+harness = "pi"
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash"
+thinking = "low"               # off | minimal | low | medium | high | xhigh
 
 [cli]
 tips = true

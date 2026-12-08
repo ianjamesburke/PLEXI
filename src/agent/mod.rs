@@ -45,9 +45,9 @@ use crate::broker::{
     PermissionRequest, TargetType,
 };
 use crate::host::plugin_timeline::{EventDelivery, PluginTimeline};
-use crate::plexi_ai::broker::{AiBroker, AiBrokerRequest, ConcreteModelRoute, ReasoningEffort};
+use crate::plexi_ai::broker::{AiBroker, AiBrokerRequest, ReasoningEffort};
 use crate::plexi_ai::tool_dispatch::ToolDispatcher;
-use plexi_protocol::{parse_enum, AiMessage, ModelTier, PayloadMode, TriggerMode};
+use plexi_protocol::{parse_enum, AiMessage, PayloadMode, TriggerMode};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
@@ -112,23 +112,6 @@ impl AgentSource {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AgentModelRoutes {
-    pub low: Option<ConcreteModelRoute>,
-    pub medium: Option<ConcreteModelRoute>,
-    pub high: Option<ConcreteModelRoute>,
-}
-
-impl AgentModelRoutes {
-    pub fn for_tier(&self, tier: ModelTier) -> Option<&ConcreteModelRoute> {
-        match tier {
-            ModelTier::Low => self.low.as_ref(),
-            ModelTier::Medium => self.medium.as_ref(),
-            ModelTier::High => self.high.as_ref(),
-        }
-    }
-}
-
 /// One requested event subscription from `[[subscriptions]]` in
 /// `settings.toml`. A request, not a grant — `AgentHost::attach` only
 /// subscribes streams the broker allows.
@@ -159,7 +142,9 @@ pub struct AgentHarnessConfig {
 pub struct AgentDefinition {
     pub id: String,
     pub display_name: String,
-    pub default_tier: ModelTier,
+    /// The `[agents.<name>]` config entry this agent runs on (`[agent] agent`).
+    /// `None` runs on `default`. Resolved against config at each turn.
+    pub agent: Option<String>,
     /// `AGENT.md` contents — the system prompt.
     pub prompt: String,
     /// `[permissions]` posture — actor-tier allow/ask/deny lists.
@@ -168,7 +153,6 @@ pub struct AgentDefinition {
     pub source: AgentSource,
     pub path: Option<PathBuf>,
     pub description: String,
-    pub model_routes: AgentModelRoutes,
     pub effort: Option<ReasoningEffort>,
     pub tools: Vec<String>,
     pub skills: Vec<String>,
@@ -196,8 +180,9 @@ struct SettingsToml {
     permissions: Option<toml::Value>,
     #[serde(default)]
     subscriptions: Vec<SubscriptionTable>,
+    /// Retired tier routes; only read to refuse them by name.
     #[serde(default)]
-    models: BTreeMap<String, ModelRouteTable>,
+    models: Option<toml::Value>,
     #[serde(default)]
     tools: NameList,
     #[serde(default)]
@@ -235,17 +220,14 @@ struct NameList {
 }
 
 #[derive(Debug, serde::Deserialize)]
-struct ModelRouteTable {
-    provider: String,
-    model: String,
-}
-
-#[derive(Debug, serde::Deserialize)]
 struct AgentTable {
     id: String,
     display_name: String,
     #[serde(default)]
-    default_tier: Option<String>,
+    agent: Option<String>,
+    /// Retired; only read to refuse it by name.
+    #[serde(default)]
+    default_tier: Option<toml::Value>,
     #[serde(default)]
     description: String,
     #[serde(default)]
@@ -329,15 +311,25 @@ impl AgentDefinition {
             return Err("settings.toml: [agent] display_name must be non-empty".to_string());
         }
         let has_harness = settings.harness.is_some();
-        let default_tier = match settings.agent.default_tier.as_deref() {
-            Some(raw) => parse_enum::<ModelTier>("default_tier", raw)
-                .map_err(|e| format!("settings.toml: [agent] {e}"))?,
-            None if has_harness => ModelTier::Medium,
-            None => {
+        if settings.agent.default_tier.is_some() {
+            return Err(
+                "settings.toml: [agent] default_tier was removed; set `agent = \"<name>\"` to an [agents.<name>] config entry, or omit it for `default`"
+                    .to_string(),
+            );
+        }
+        if settings.models.is_some() {
+            return Err(
+                "settings.toml: [models] was removed; set [agent] `agent = \"<name>\"` to an [agents.<name>] config entry"
+                    .to_string(),
+            );
+        }
+        let agent_entry = match settings.agent.agent.as_deref().map(str::trim) {
+            Some("") => {
                 return Err(
-                    "settings.toml: [agent] missing required field `default_tier`".to_string(),
+                    "settings.toml: [agent] agent must be a non-empty entry name".to_string(),
                 )
             }
+            other => other.map(str::to_string),
         };
         let posture = if settings.permissions.is_some() || !has_harness {
             PermissionPosture::from_toml_str(settings_toml)
@@ -470,25 +462,6 @@ impl AgentDefinition {
             .map(crate::plexi_ai::ledger::RunKind::parse)
             .transpose()
             .map_err(|e| format!("settings.toml: [agent] {e}"))?;
-        let mut model_routes = AgentModelRoutes::default();
-        for (tier, route) in settings.models {
-            let parsed = ConcreteModelRoute {
-                provider: route.provider,
-                model: route.model,
-            };
-            if parsed.provider.trim().is_empty() || parsed.model.trim().is_empty() {
-                return Err(
-                    "settings.toml: [models] provider and model must be non-empty".to_string(),
-                );
-            }
-            let tier = parse_enum::<ModelTier>("tier", &tier)
-                .map_err(|e| format!("settings.toml: [models] {e}"))?;
-            match tier {
-                ModelTier::Low => model_routes.low = Some(parsed),
-                ModelTier::Medium => model_routes.medium = Some(parsed),
-                ModelTier::High => model_routes.high = Some(parsed),
-            }
-        }
         let mut subscriptions = Vec::with_capacity(settings.subscriptions.len());
         for (i, sub) in settings.subscriptions.iter().enumerate() {
             let ctx = |e: String| format!("settings.toml: [[subscriptions]] #{}: {e}", i + 1);
@@ -509,14 +482,13 @@ impl AgentDefinition {
         Ok(Self {
             id: settings.agent.id,
             display_name: settings.agent.display_name,
-            default_tier,
+            agent: agent_entry,
             prompt: prompt.to_string(),
             posture,
             subscriptions,
             source,
             path,
             description: settings.agent.description,
-            model_routes,
             effort,
             tools: settings.tools.enabled,
             skills: settings.skills.enabled,
@@ -1567,15 +1539,7 @@ impl AgentHost {
         let request = AiBrokerRequest {
             plugin_id: format!("agent:{}", agent.def.id),
             caller: crate::plexi_ai::spend::Caller::HostTurn,
-            model_mode: match agent.def.default_tier {
-                ModelTier::High => crate::plexi_ai::broker::ModelMode::Slow,
-                ModelTier::Low | ModelTier::Medium => crate::plexi_ai::broker::ModelMode::Fast,
-            },
-            concrete_model: agent
-                .def
-                .model_routes
-                .for_tier(agent.def.default_tier)
-                .cloned(),
+            agent: agent.def.agent.clone(),
             reasoning_effort: agent.def.effort,
             system: agent.def.prompt.clone(),
             messages,
@@ -1633,7 +1597,7 @@ impl AgentHost {
     /// `reload_workspace` call is the single owner of agent loading.
     pub fn production(
         ai_config: Option<crate::config::AiConfig>,
-        model_modes: crate::config::ResolvedModelModes,
+        agents: crate::config::AgentEntries,
     ) -> Self {
         let config_dir = crate::config::config_dir();
         // Host only (stint 1291). Outside the host this agent host starts with
@@ -1642,9 +1606,8 @@ impl AgentHost {
         // replaced by the first `reload_workspace` with an active workspace.
         let mut host = Self::new(
             crate::host::plugin_timeline::global(),
-            Arc::new(crate::plexi_ai::broker::LiveAiBroker::with_model_modes(
-                ai_config,
-                model_modes,
+            Arc::new(crate::plexi_ai::broker::LiveAiBroker::with_agents(
+                ai_config, agents,
             )),
             config_dir.clone(),
         );
@@ -1704,7 +1667,7 @@ mod tests {
 [agent]
 id = "chess-opponent"
 display_name = "Chess Opponent"
-default_tier = "medium"
+agent = "deep"
 
 [permissions]
 default_posture = "review"
@@ -2005,7 +1968,11 @@ default = "ask"
             let profile = std::path::PathBuf::from(profile);
             let _guard = crate::config::set_test_profile_dir(profile.clone());
             crate::platform::logging::init(log::LevelFilter::Trace, 30, false);
-            let def = AgentDefinition::parse("prompt", "[agent]\nid='audit'\ndisplay_name='Audit'\ndefault_tier='medium'\n[permissions]\ndefault_posture='ask'\n").unwrap();
+            let def = AgentDefinition::parse(
+                "prompt",
+                "[agent]\nid='audit'\ndisplay_name='Audit'\n[permissions]\ndefault_posture='ask'\n",
+            )
+            .unwrap();
             let mut runtime = AgentRuntime {
                 def,
                 subscription_ids: vec![],
@@ -2239,7 +2206,7 @@ default = "ask"
             .expect("spec settings.toml must parse");
         assert_eq!(def.id, "chess-opponent");
         assert_eq!(def.display_name, "Chess Opponent");
-        assert_eq!(def.default_tier, ModelTier::Medium);
+        assert_eq!(def.agent.as_deref(), Some("deep"));
         assert_eq!(def.posture.default_posture, Decision::Ask);
         assert_eq!(def.posture.allow.len(), 2);
         assert_eq!(def.posture.ask.len(), 2);
@@ -2257,17 +2224,14 @@ default = "ask"
     #[test]
     fn run_tags_default_when_absent_and_parse_when_set() {
         let tagged = SETTINGS.replace(
-            "default_tier = \"medium\"\n",
-            "default_tier = \"medium\"\nclient = \"narrative\"\nkind = \"system\"\n",
+            "agent = \"deep\"\n",
+            "agent = \"deep\"\nclient = \"narrative\"\nkind = \"system\"\n",
         );
         let def = AgentDefinition::parse("You are a helper.", &tagged).expect("tagged settings");
         assert_eq!(def.client.as_deref(), Some("narrative"));
         assert_eq!(def.kind, Some(crate::plexi_ai::ledger::RunKind::System));
 
-        let bad = SETTINGS.replace(
-            "default_tier = \"medium\"\n",
-            "default_tier = \"medium\"\nkind = \"nope\"\n",
-        );
+        let bad = SETTINGS.replace("agent = \"deep\"\n", "agent = \"deep\"\nkind = \"nope\"\n");
         let err = AgentDefinition::parse("p", &bad).unwrap_err();
         assert!(err.contains("kind"), "{err}");
     }
@@ -2283,17 +2247,26 @@ default = "ask"
             AgentDefinition::parse("p", "[permissions]\ndefault_posture = \"ask\"\n").unwrap_err();
         assert!(err.contains("settings.toml"), "{err}");
 
-        // Bad tier.
-        let bad_tier = SETTINGS.replace("default_tier = \"medium\"", "default_tier = \"huge\"");
-        let err = AgentDefinition::parse("p", &bad_tier).unwrap_err();
-        assert!(err.contains("huge"), "error must name the bad value: {err}");
+        // Retired tier keys are refused by name.
+        let tiered = SETTINGS.replace("agent = \"deep\"", "default_tier = \"medium\"");
+        let err = AgentDefinition::parse("p", &tiered).unwrap_err();
+        assert!(err.contains("[agent] default_tier was removed"), "{err}");
+        assert!(err.contains("agent = \"<name>\""), "{err}");
+        let routed = format!("{SETTINGS}\n[models.high]\nprovider = \"p\"\nmodel = \"m\"\n");
+        let err = AgentDefinition::parse("p", &routed).unwrap_err();
+        assert!(err.contains("[models] was removed"), "{err}");
+        let empty = SETTINGS.replace("agent = \"deep\"", "agent = \" \"");
+        let err = AgentDefinition::parse("p", &empty).unwrap_err();
+        assert!(
+            err.contains("[agent] agent must be a non-empty entry name"),
+            "{err}"
+        );
 
         // Missing [permissions] table — no silent default posture.
         let no_perms = r#"
 [agent]
 id = "a"
 display_name = "A"
-default_tier = "low"
 "#;
         assert!(AgentDefinition::parse("p", no_perms).is_err());
 
@@ -2750,7 +2723,7 @@ default_tier = "low"
             std::fs::write(
                 dir.join("settings.toml"),
                 format!(
-                    "[agent]\nid = \"default\"\ndisplay_name = \"{name}\"\ndefault_tier = \"medium\"\n\n[permissions]\ndefault_posture = \"ask\"\n"
+                    "[agent]\nid = \"default\"\ndisplay_name = \"{name}\"\n\n[permissions]\ndefault_posture = \"ask\"\n"
                 ),
             )
             .unwrap();
@@ -2797,13 +2770,10 @@ default_tier = "low"
 id = "writer"
 display_name = "Writer"
 description = "Writes clearly"
-default_tier = "high"
+agent = "deep"
 effort = "medium"
 [permissions]
 default_posture = "ask"
-[models.high]
-provider = "openrouter"
-model = "anthropic/claude-sonnet-4"
 [tools]
 enabled = ["docs.read"]
 [skills]
@@ -2817,10 +2787,7 @@ enabled = ["before-turn"]
         assert_eq!(definition.tools, vec!["docs.read"]);
         assert_eq!(definition.skills, vec!["human-writing"]);
         assert_eq!(definition.hooks, vec!["before-turn"]);
-        assert_eq!(
-            definition.model_routes.high.unwrap().model,
-            "anthropic/claude-sonnet-4"
-        );
+        assert_eq!(definition.agent.as_deref(), Some("deep"));
     }
 
     fn write_definition(dir: &Path, id: &str, prompt: &str) {
@@ -2829,7 +2796,7 @@ enabled = ["before-turn"]
         std::fs::write(
             dir.join("settings.toml"),
             format!(
-                "[agent]\nid = \"{id}\"\ndisplay_name = \"{id}\"\ndefault_tier = \"medium\"\n\n[permissions]\ndefault_posture = \"ask\"\nallow = [\"chess.play\"]\n"
+                "[agent]\nid = \"{id}\"\ndisplay_name = \"{id}\"\n\n[permissions]\ndefault_posture = \"ask\"\nallow = [\"chess.play\"]\n"
             ),
         )
         .unwrap();
@@ -2998,9 +2965,9 @@ ephemeral = true
 result_schema = '{"type":"object","required":["answer"],"properties":{"answer":{"type":"string"}}}'
 "#;
         let def = AgentDefinition::parse("You are a researcher.", settings)
-            .expect("valid [harness] settings must parse without default_tier or [permissions]");
+            .expect("valid [harness] settings must parse without an entry name or [permissions]");
         assert_eq!(def.id, "researcher");
-        assert_eq!(def.default_tier, ModelTier::Medium);
+        assert_eq!(def.agent, None, "no entry name runs on default");
         let h = def.harness.expect("harness must be present");
         assert_eq!(h.cli, "pi");
         assert_eq!(
@@ -3086,8 +3053,8 @@ cli = "cursor"
         let err = AgentDefinition::parse("Persona.", bad_cli).unwrap_err();
         assert!(err.contains("cli") && err.contains("cursor"), "{err}");
 
-        // Without [harness], default_tier is still required.
-        let no_harness_no_tier = r#"
+        // Without [harness] or an entry name, the agent runs on `default`.
+        let no_harness_no_entry = r#"
 [agent]
 id = "assistant-only"
 display_name = "Assistant Only"
@@ -3095,11 +3062,8 @@ display_name = "Assistant Only"
 [permissions]
 default_posture = "ask"
 "#;
-        let err = AgentDefinition::parse("Persona.", no_harness_no_tier).unwrap_err();
-        assert!(
-            err.contains("default_tier"),
-            "missing default_tier without [harness] must fail: {err}"
-        );
+        let def = AgentDefinition::parse("Persona.", no_harness_no_entry).unwrap();
+        assert_eq!(def.agent, None);
     }
 
     #[test]

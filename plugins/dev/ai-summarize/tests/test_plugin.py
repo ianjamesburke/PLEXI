@@ -42,18 +42,11 @@ def _ask(h: PluginHarness, text: str) -> dict:
     return queries[0]
 
 
-def test_summarize_sends_one_fast_query_with_the_text():
+def test_summarize_sends_one_query_with_the_text_and_no_model_choice():
     with PluginHarness(str(PLUGIN)) as h:
         query = _ask(h, "a long article")
-        assert query["mode"] == "fast"
+        assert "mode" not in query
         assert query["messages"] == [{"role": "user", "content": "a long article"}]
-
-
-def test_slow_toggle_sends_a_slow_query():
-    with PluginHarness(str(PLUGIN)) as h:
-        h.run(1)
-        h.ui_action("mode:1")
-        assert _ask(h, "notes")["mode"] == "slow"
 
 
 def test_reply_is_shown():

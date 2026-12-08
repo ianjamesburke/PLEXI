@@ -518,7 +518,7 @@ pub enum Commands {
     /// Control panes — list, focus, send input, capture output, and more.
     ///
     /// Driving an agent in another pane (two commands, no sleeps, no capture polling):
-    ///   1. Boot: `ID=$(plexi pane new --agent <tier-alias> -n "<name>" --no-focus)`
+    ///   1. Boot: `ID=$(plexi pane new --agent [<entry>] -n "<name>" --no-focus)`
     ///      Blocks until the agent TUI is idle; a printed id means ready-to-brief.
     ///   2. Brief: `plexi pane send "$ID" "<brief>" --submit`
     ///      Settles the pane, presses Enter, and exits 0 only once the host
@@ -2148,14 +2148,15 @@ pub enum PaneCmd {
     },
     /// Open a terminal pane, the Agents pane (`agents`), or launch an agent with `--agent`.
     ///
-    /// `--agent <tier-alias>` is the supported way to launch an agent into a fresh
-    /// pane: the host runs the command in the new pane and prints the pane id only
+    /// `--agent [<entry>]` is the supported way to launch an agent into a fresh
+    /// pane: the host launches that `[agents.<name>]` config entry (`default`
+    /// when no name is given) in the new pane and prints the pane id only
     /// once the agent reports idle, so a printed id on stdout means ready-to-brief
     /// with `plexi pane send <id> "<brief>" --submit` (two commands, no sleeps, no
     /// capture polling).
     ///
     /// Examples:
-    ///   plexi pane new --agent c-large -n "worker" --no-focus   # agent pane, id printed once ready-to-brief
+    ///   plexi pane new --agent -n "worker" --no-focus           # [agents.default] pane, id printed once ready-to-brief
     ///   plexi pane new --worktree feature/0668-test             # terminal in isolated wtp worktree
     ///   plexi pane new                                          # empty terminal, split right
     ///   plexi pane new "npm run dev" -n "dev"                   # terminal with command, named
@@ -2168,8 +2169,10 @@ pub enum PaneCmd {
         cmd: Option<String>,
         /// Launch an agent in the new pane and block until it reports ready-to-brief.
         ///
-        /// The value is a shell command — normally a size-tier alias such as
-        /// `c-large` or `codex-small` — run in the new pane verbatim. The pane
+        /// The value names an `[agents.<name>]` config entry; with no value the
+        /// `default` entry launches. A Pi entry launches `pi` on its provider,
+        /// model and thinking level; any other entry runs its command. A name
+        /// with no entry is an error listing the configured entries. The pane
         /// id is printed only once the agent has booted, so a successful id on
         /// stdout means the pane is ready to receive a brief via
         /// `plexi pane send <id> "<brief>" --submit`. On boot timeout the reason
@@ -2177,7 +2180,8 @@ pub enum PaneCmd {
         /// exit code is 2 so the caller can close the pane.
         ///
         /// Requires a running Plexi host.
-        #[arg(long, value_name = "TIER_ALIAS")]
+        // "default" is config::DEFAULT_AGENT_ENTRY; this file also builds in the doc-gen lib, which has no config module.
+        #[arg(long, value_name = "ENTRY", num_args = 0..=1, default_missing_value = "default")]
         agent: Option<String>,
         /// How long to wait for the agent to report ready, in seconds.
         /// Defaults to 60 when omitted (the host owns the default).
@@ -2998,12 +3002,13 @@ pub enum ConfigCmd {
     },
     /// Print a config key from the selected config.toml to stdout.
     ///
-    /// Supports dotted keys: agents.low, agents.medium, agents.high.
+    /// Supports dotted keys such as `agents.default.model`; `--json agents`
+    /// prints the merged `[agents.<name>]` entries.
     /// Reads the workspace config inside a workspace, otherwise the global config.
     Get {
         #[command(flatten)]
         scope: ConfigScopeArgs,
-        /// Dotted key to retrieve (e.g. agents.medium).
+        /// Dotted key to retrieve (e.g. agents.default.model).
         key: String,
     },
     /// Overwrite the selected config.toml with the built-in default template.
@@ -4408,7 +4413,7 @@ mod tests {
             "plexi pane new --help must promote --agent up front and state that a printed id means ready-to-brief:\n{pane_new_help}"
         );
         let agent_opt_pos = pane_new_help
-            .find("--agent <TIER_ALIAS>")
+            .find("--agent [<ENTRY>]")
             .expect("--agent option must appear in pane new --help");
         let down_opt_pos = pane_new_help
             .find("--down")
@@ -4546,13 +4551,31 @@ mod tests {
         assert!(parse(&["plexi", "pane", "result", "42", "--write", "{}"]).is_err());
         assert!(parse(&["plexi", "pane", "result", "--schema", "{}"]).is_err());
 
-        // `plexi pane new --agent c-large --result-schema schema.json`
+        // A bare `--agent` names the `default` entry.
+        for (argv, want) in [
+            (
+                &["plexi", "pane", "new", "--agent", "-n", "w"][..],
+                "default",
+            ),
+            (&["plexi", "pane", "new", "--agent", "deep"][..], "deep"),
+        ] {
+            let cli = parse(argv).expect("pane new --agent");
+            assert!(
+                matches!(
+                    cli.command,
+                    Some(Commands::Pane { cmd: PaneCmd::New { agent: Some(ref a), .. } }) if a == want
+                ),
+                "{argv:?}"
+            );
+        }
+
+        // `plexi pane new --agent deep --result-schema schema.json`
         let cli = parse(&[
             "plexi",
             "pane",
             "new",
             "--agent",
-            "c-large",
+            "deep",
             "--result-schema",
             "schema.json",
         ])

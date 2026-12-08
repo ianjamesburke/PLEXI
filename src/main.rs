@@ -1790,8 +1790,8 @@ fn main() -> eframe::Result {
                             boot_timeout,
                         } => {
                             let from = resolve_opt_pane(from.as_ref());
-                            let agent = agent.map(|command| cli::AgentBootRequest {
-                                command,
+                            let agent = agent.map(|entry| cli::AgentBootRequest {
+                                entry,
                                 timeout_secs: boot_timeout,
                             });
                             let layout = if down {

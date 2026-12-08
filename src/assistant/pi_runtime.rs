@@ -27,6 +27,9 @@ pub(super) enum SessionRequest<'a> {
     Compact(&'a str),
 }
 
+/// The request id of a `/model` switch; its refusal surfaces as an error.
+pub(super) const MODEL_REQUEST_ID: &str = "plexi-model";
+
 fn sessions_dir(profile: &Path, context_id: u64) -> PathBuf {
     profile
         .join("assistant-pi")
@@ -50,6 +53,7 @@ impl PiProcess {
         session: &str,
         monitor: Arc<PermissionMonitor>,
         wake: Option<Arc<dyn UiWake>>,
+        target: &crate::config::PiTarget,
     ) -> Result<Self, String> {
         let agent_dir = profile.join("assistant-pi");
         let sessions_dir = sessions_dir(profile, scope.context_id);
@@ -107,6 +111,7 @@ impl PiProcess {
             .arg(package)
             // Pi's own read-only tools; pi-plexi waives their prompt inside the workspace.
             .args(["--tools", "+ls,+grep,+find"])
+            .args(target.launch_args())
             .arg("--session-dir")
             .arg(sessions_dir)
             .args(["--session-id", session])
@@ -208,6 +213,19 @@ impl PiProcess {
 
     pub(super) fn answer(&self, id: &str, answer: DialogAnswer) -> Result<(), String> {
         self.send("extension_ui_response", dialog_response(id, answer))
+    }
+
+    /// Switch the running Pi to `target` (Pi RPC `set_model` and
+    /// `set_thinking_level`).
+    pub(super) fn set_model(&self, target: &crate::config::PiTarget) -> Result<(), String> {
+        self.send(
+            "set_model",
+            json!({"type":"set_model","id":MODEL_REQUEST_ID,"provider":target.provider,"modelId":target.model}),
+        )?;
+        self.send(
+            "set_thinking_level",
+            json!({"type":"set_thinking_level","id":MODEL_REQUEST_ID,"level":target.thinking}),
+        )
     }
 
     pub(super) fn session_command(&self, request: SessionRequest<'_>) -> Result<(), String> {

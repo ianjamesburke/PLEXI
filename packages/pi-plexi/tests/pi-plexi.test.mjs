@@ -89,21 +89,21 @@ test("unmarked pane Pi registers no providers with or without a proxy port", () 
 });
 
 const piTestCli = process.env.PLEXI_PI_TEST_CLI;
-test("Pi 1.7 streams an Anthropic FAST model through chat completions with a clean child environment and agent dir", {
+test("Pi 1.7 streams an Anthropic model through chat completions with a clean child environment and agent dir", {
   skip: !piTestCli,
 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "pi-plexi-proxy-"));
   const home = join(root, "home"), agentDir = join(root, "agent");
   const fakeProviderKey = "fixture-provider-key-2107";
   const paneCredential = "fake-pane-credential";
-  const fastModel = "anthropic/claude-sonnet-4.6";
+  const model = "anthropic/claude-sonnet-4.6";
   let observed;
   const proxy = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     observed = { url: request.url, headers: request.headers, body: Buffer.concat(chunks).toString() };
     const event = {
-      id: "fake", object: "chat.completion.chunk", created: 1, model: fastModel,
+      id: "fake", object: "chat.completion.chunk", created: 1, model: model,
       choices: [{ index: 0, delta: { role: "assistant", content: "fake proxy response" }, finish_reason: "stop" }],
     };
     response.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -113,12 +113,8 @@ test("Pi 1.7 streams an Anthropic FAST model through chat completions with a cle
     await new Promise((resolve, reject) => proxy.once("error", reject).listen(0, "127.0.0.1", resolve));
     mkdirSync(home);
     mkdirSync(agentDir);
-    const cliFixture = join(root, "plexi-config-fixture");
-    const modes = {
-      fast: { provider: "openrouter", model: fastModel, thinking: "off" },
-      slow: { provider: "openrouter", model: "openai/gpt-4.1-mini", thinking: "off" },
-    };
-    writeFileSync(cliFixture, `#!/bin/sh\nif [ "$1" = config ]; then printf '%s\\n' '${JSON.stringify(modes)}'; else printf '%s\\n' '[]'; fi\n`, { mode: 0o700 });
+    const cliFixture = join(root, "plexi-cli-fixture");
+    writeFileSync(cliFixture, `#!/bin/sh\nprintf '%s\\n' '[]'\n`, { mode: 0o700 });
     const env = {
       PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: agentDir, PLEXI_CLI_BIN: cliFixture,
       PLEXI_PI_ASSISTANT: "1", PLEXI_PANE_ID: "42",
@@ -126,7 +122,7 @@ test("Pi 1.7 streams an Anthropic FAST model through chat completions with a cle
     };
     assert.ok(!Object.values(env).includes(fakeProviderKey));
     const extension = fileURLToPath(new URL("../extensions/index.ts", import.meta.url));
-    const child = spawn(process.execPath, [piTestCli, "--offline", "--agent-dir", agentDir, "--no-extensions", "--no-mcp", "-e", extension, "--model", "plexi/fast", "-p", "hello"], {
+    const child = spawn(process.execPath, [piTestCli, "--offline", "--agent-dir", agentDir, "--no-extensions", "--no-mcp", "-e", extension, "--provider", "openrouter", "--model", model, "--thinking", "off", "-p", "hello"], {
       cwd: root, env, stdio: ["ignore", "pipe", "pipe"], timeout: 15_000,
     });
     let output = "";
@@ -137,7 +133,7 @@ test("Pi 1.7 streams an Anthropic FAST model through chat completions with a cle
     assert.match(output, /fake proxy response/);
     assert.equal(observed.url, "/v1/chat/completions");
     assert.equal(observed.headers["x-plexi-pane-credential"], paneCredential);
-    assert.equal(JSON.parse(observed.body).model, fastModel);
+    assert.equal(JSON.parse(observed.body).model, model);
     assert.ok(!JSON.stringify(observed).includes(fakeProviderKey));
     const files = readdirSync(agentDir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile());
     assert.ok(files.length > 0);
@@ -190,52 +186,22 @@ test("the global loader gives a pane's Pi the channel package and leaves Pi outs
   try {
     const paneEnv = { PLEXI_SOCKET: join(root, "missing.sock"), PLEXI_PANE_ID: "7", PLEXI_PI_PACKAGE: pkg };
     const inPane = await commandsFor(paneEnv);
-    for (const name of ["plexi-status", "fast", "skill:plexi", "plexi-orient"]) assert.ok(inPane.includes(name), `${name} in ${inPane}`);
+    for (const name of ["plexi-status", "plexi-reconcile", "skill:plexi", "plexi-orient"]) assert.ok(inPane.includes(name), `${name} in ${inPane}`);
     assert.equal(sessionStarts(), 1);
     // A launcher's `-e <package>` beside the loader registers everything once.
     const both = await commandsFor(paneEnv, ["-e", pkg]);
-    for (const name of ["plexi-status", "fast", "skill:plexi", "plexi-orient"]) {
+    for (const name of ["plexi-status", "plexi-reconcile", "skill:plexi", "plexi-orient"]) {
       assert.equal(both.filter((command) => command === name).length, 1, `${name} in ${both}`);
     }
     assert.equal(sessionStarts(), 1);
     for (const outside of [{}, { PLEXI_PI_PACKAGE: pkg }, { PLEXI_SOCKET: join(root, "missing.sock"), PLEXI_PANE_ID: "7" }]) {
       const commands = await commandsFor(outside);
-      assert.ok(!commands.some((name) => name.includes("plexi") || name === "fast"), `${JSON.stringify(outside)}: ${commands}`);
+      assert.ok(!commands.some((name) => name.includes("plexi")), `${JSON.stringify(outside)}: ${commands}`);
       assert.equal(sessionStarts(), 0);
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test("model modes load resolved config through the channel-aware Plexi CLI", async () => {
-  const { pi, commands, virtualModels } = makeFakePiHarness();
-  const calls = [];
-  const runner = async (_bin, args) => {
-    calls.push(args);
-    if (args.join(" ") === "config get --json models") return { exitCode: 0, stdout: JSON.stringify({ fast: { provider: "openrouter", model: "custom/flash", thinking: "minimal" }, slow: { provider: "openrouter", model: "custom/slow", thinking: "xhigh" } }), stderr: "" };
-    return { exitCode: 0, stdout: "[]", stderr: "" };
-  };
-  createPiPlexiExtension({ env: {}, runner, })(pi);
-  await pi.emit("session_start", {}, {});
-  const fast = virtualModels.find((model) => model.id === "fast");
-  const target = { reasoning: true };
-  assert.deepEqual(fast.route({}, { modelRegistry: { find(provider, id) { assert.deepEqual([provider, id], ["openrouter", "custom/flash"]); return target; } } }), { model: target, thinkingLevel: "minimal" });
-  assert.deepEqual(fast.thinkingLevels, ["minimal"]);
-  const options = await commands.get("models").handler("", { ui: { async select(_title, values) { assert.ok(values[0].includes("custom/flash")); return undefined; } } });
-  assert.equal(options, undefined);
-  assert.ok(calls.some((args) => args.join(" ") === "config get --json models"));
-});
-
-test("invalid model mode config falls back to built-in FAST defaults", async () => {
-  const { pi, virtualModels } = makeFakePiHarness();
-  const runner = async (_bin, args) => args[0] === "config"
-    ? { exitCode: 0, stdout: JSON.stringify({ fast: { provider: "openrouter", model: "bad", thinking: "turbo" }, slow: { provider: "openrouter", model: "ok", thinking: "high" } }), stderr: "" }
-    : { exitCode: 0, stdout: "[]", stderr: "" };
-  createPiPlexiExtension({ env: {}, runner, })(pi);
-  await pi.emit("session_start", {}, {});
-  const fast = virtualModels.find((model) => model.id === "fast"), target = { reasoning: true };
-  assert.deepEqual(fast.route({}, { modelRegistry: { find(provider, id) { assert.deepEqual([provider, id], ["openrouter", "deepseek/deepseek-v4.1-flash"]); return target; } } }), { model: target, thinkingLevel: "low" });
 });
 
 test("loading leaves the legacy hook untouched and a second package stays dormant", async () => {
@@ -259,7 +225,7 @@ test("loading leaves the legacy hook untouched and a second package stays dorman
   }
   assert.equal(readFileSync(extFile, "utf8"), legacyContent);
   assert.equal(existsSync(`${extFile}.plexi-hook.bak`), false);
-  assert.deepEqual(virtualModels.map(({ id }) => id), ["fast", "slow"]);
+  assert.deepEqual(virtualModels, []);
 
   const expectedTools = [
     "plexi_workspace_overview",

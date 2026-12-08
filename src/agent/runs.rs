@@ -429,7 +429,6 @@ fn create_definition(workspace: &Path, card: &AgentAuthorityRecord) -> Result<()
         "[agent]\n\
          id = \"{}\"\n\
          display_name = \"{}\"\n\
-         default_tier = \"low\"\n\
          description = \"{description}\"\n\
          \n\
          [permissions]\n\
@@ -2220,7 +2219,7 @@ mod tests {
         let profile_agent = fix._profile.path().join("agents/worker");
         fs::create_dir_all(&profile_agent).unwrap();
         fs::write(profile_agent.join("AGENT.md"), "User persona").unwrap();
-        fs::write(profile_agent.join("settings.toml"), "[agent]\nid = \"worker\"\ndisplay_name = \"User\"\ndefault_tier = \"low\"\n[permissions]\ndefault_posture = \"deny\"\n").unwrap();
+        fs::write(profile_agent.join("settings.toml"), "[agent]\nid = \"worker\"\ndisplay_name = \"User\"\n[permissions]\ndefault_posture = \"deny\"\n").unwrap();
         assert_eq!(find_agent(fix.ws(), "worker").unwrap().display_name, "User");
         create(&fix, "worker", &["agents.ping=allow"]);
         let workspace_agent = find_agent(fix.ws(), "worker").unwrap();
@@ -2861,7 +2860,7 @@ mod tests {
         assert_eq!(created["ok"], true, "{created}");
         let dir = agents_root(fix.ws()).join("worker");
         let persona = "# Worker\n\nYou are a terse reviewer. Quote \"exact\" lines.\n";
-        let settings = "# my comment, keep me\n[agent]\nid = \"worker\"\ndisplay_name = \"Worker \\\"W\\\"\"\ndefault_tier = \"high\"\ndescription = \"says \\\"hi\\\"\"\n\n[permissions]\ndefault_posture = \"ask\"\n\n[notes]\nowner = \"me\"\n";
+        let settings = "# my comment, keep me\n[agent]\nid = \"worker\"\ndisplay_name = \"Worker \\\"W\\\"\"\ndescription = \"says \\\"hi\\\"\"\n\n[permissions]\ndefault_posture = \"ask\"\n\n[notes]\nowner = \"me\"\n";
         fs::write(dir.join("AGENT.md"), persona).unwrap();
         fs::write(dir.join("settings.toml"), settings).unwrap();
 

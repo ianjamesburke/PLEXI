@@ -50,6 +50,7 @@ fn play_host(out: &Path) {
     drop(shell);
 
     let (agent, _shell) = recording_shell(out, "agent");
+    HostHarness::write_agent_entry(&h.workspace_root(), "sleeper", "sleep 30");
     h.inject_ipc(HostRequest::SpawnPane {
         type_id: "terminal".into(),
         layout: Some("split_h".into()),
@@ -65,7 +66,7 @@ fn play_host(out: &Path) {
         target_context: None,
         context_name: None,
         name: Some("agent".into()),
-        agent_cmd: Some("sleep 30".into()),
+        agent: Some("sleeper".into()),
         boot_timeout_secs: None,
         worktree: None,
         result_schema: None,

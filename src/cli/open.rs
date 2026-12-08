@@ -29,11 +29,12 @@ fn wait_for_response_with_id(response_file: &str) -> (i32, Option<u64>) {
     (0, None)
 }
 
-/// A `plexi pane new --agent` request: launch this shell command in the new
-/// pane and hold the reply until the agent there reports itself ready.
+/// A `plexi pane new --agent` request: launch this `[agents.<name>]` entry in
+/// the new pane and hold the reply until the agent there reports itself ready.
 pub struct AgentBootRequest {
-    /// Size-tier alias, or any shell command. Passed through verbatim.
-    pub command: String,
+    /// The entry name; the host resolves it against the destination
+    /// workspace's config.
+    pub entry: String,
     /// `--boot-timeout`, absent when the caller did not set it so the host
     /// applies its own default.
     pub timeout_secs: Option<f64>,
@@ -272,7 +273,7 @@ pub fn pane_new_cli(args: PaneNewCliArgs<'_>) -> i32 {
             payload["context_name"] = serde_json::Value::String(ctx.to_string());
         }
         if let Some(agent) = agent {
-            payload["agent_cmd"] = serde_json::Value::String(agent.command.clone());
+            payload["agent"] = serde_json::Value::String(agent.entry.clone());
             // Absent stays absent so the host resolves its own default.
             if let Some(secs) = agent.timeout_secs {
                 payload["boot_timeout_secs"] = serde_json::json!(secs);
@@ -285,8 +286,8 @@ pub fn pane_new_cli(args: PaneNewCliArgs<'_>) -> i32 {
             payload["result_schema"] = schema.clone();
         }
         log::info!(
-            "pane_new:cli: sending via socket type_id={type_id} name={name:?} ephemeral={ephemeral} no_focus={no_focus} from_pane_id={from_pane_id:?} cwd={cwd:?} context_name={context_name:?} agent_cmd_chars={:?} worktree={worktree:?} has_result_schema={}",
-            agent.map(|a| a.command.chars().count()),
+            "pane_new:cli: sending via socket type_id={type_id} name={name:?} ephemeral={ephemeral} no_focus={no_focus} from_pane_id={from_pane_id:?} cwd={cwd:?} context_name={context_name:?} agent={:?} worktree={worktree:?} has_result_schema={}",
+            agent.map(|a| a.entry.as_str()),
             parsed_result_schema.is_some()
         );
         let response_file = match super::send_request(payload, "spawn-pane-response", "pane") {
@@ -935,7 +936,7 @@ mod agent_boot_tests {
         env.unset();
 
         let agent = AgentBootRequest {
-            command: "c-large".to_string(),
+            entry: "deep".to_string(),
             timeout_secs: None,
         };
         let code = pane_new_cli(PaneNewCliArgs {
@@ -958,7 +959,7 @@ mod agent_boot_tests {
             let _channel = crate::config::set_test_channel("pr-1745");
             crate::config::set_profile(crate::config::ProfileSelection::parse("review").unwrap());
             let agent = AgentBootRequest {
-                command: "c-large".to_string(),
+                entry: "deep".to_string(),
                 timeout_secs: Some(5.0),
             };
             std::process::exit(pane_new_cli(PaneNewCliArgs {
@@ -1014,7 +1015,7 @@ mod agent_boot_tests {
             BufReader::new(&stream).read_line(&mut line).unwrap();
             let request: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert_eq!(request["type"], "spawn_pane");
-            assert_eq!(request["agent_cmd"], "c-large");
+            assert_eq!(request["agent"], "deep");
             std::io::Write::write_all(&mut stream, body.as_bytes()).unwrap();
             drop(stream);
             let output = child.wait_with_output().unwrap();
@@ -1031,7 +1032,7 @@ mod agent_boot_tests {
     }
 
     /// End to end over a real socket: the flags reach the host as
-    /// `agent_cmd`/`boot_timeout_secs`, and the pane id the host answers with
+    /// `agent`/`boot_timeout_secs`, and the pane id the host answers with
     /// is what the command exits on.
     #[test]
     fn agent_flags_reach_the_host_and_the_reply_sets_the_exit_code() {
@@ -1063,7 +1064,7 @@ mod agent_boot_tests {
         });
 
         let agent = AgentBootRequest {
-            command: "c-large".to_string(),
+            entry: "deep".to_string(),
             timeout_secs: Some(5.0),
         };
         let code = pane_new_cli(PaneNewCliArgs {
@@ -1079,7 +1080,7 @@ mod agent_boot_tests {
 
         assert_eq!(payload["type"], "spawn_pane");
         assert_eq!(payload["type_id"], "terminal");
-        assert_eq!(payload["agent_cmd"], "c-large");
+        assert_eq!(payload["agent"], "deep");
         assert_eq!(payload["boot_timeout_secs"], 5.0);
         assert_eq!(payload["worktree"], "feature/0668-test");
         assert_eq!(code, 0);
@@ -1114,7 +1115,7 @@ mod agent_boot_tests {
         });
 
         let agent = AgentBootRequest {
-            command: "codex-small".to_string(),
+            entry: "default".to_string(),
             timeout_secs: None,
         };
         let code = pane_new_cli(PaneNewCliArgs {
@@ -1125,7 +1126,7 @@ mod agent_boot_tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("spawn listener did not receive a connection within 5s");
 
-        assert_eq!(payload["agent_cmd"], "codex-small");
+        assert_eq!(payload["agent"], "default");
         assert!(
             payload.get("boot_timeout_secs").is_none(),
             "an omitted --boot-timeout must not be sent: {payload}"

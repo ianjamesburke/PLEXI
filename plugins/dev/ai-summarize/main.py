@@ -1,8 +1,8 @@
 """AI Summarize: the `ai.query` example (stint 1450).
 
-Type or paste text, pick Fast or Slow, and press Summarize. The plugin sends
-one `AiQuery`; the host routes the mode to the user's `[models.fast]` or
-`[models.slow]` model and answers with an `AiResponse`. A refusal (the
+Type or paste text and press Summarize. The plugin sends one `AiQuery`; the
+host runs it on the user's `[agents.default]` entry and answers with an
+`AiResponse`. A refusal (the
 `plugin_ai` experiment is off, no grant, no `[ai]` config, budget spent)
 arrives as `AiResponse.error` and is shown.
 
@@ -18,7 +18,6 @@ from plexi_sdk.ui import (
     Column,
     Component,
     FooterKeys,
-    Radio,
     Scrollable,
     SurfaceHeader,
     Text,
@@ -26,9 +25,7 @@ from plexi_sdk.ui import (
 )
 
 TEXT_INPUT = "text"
-MODE = "mode"
 SUMMARIZE = "summarize"
-MODES = ["fast", "slow"]
 SYSTEM = "Summarize the user's text in one or two plain sentences."
 
 
@@ -37,7 +34,6 @@ def init(size, args) -> list:
         SetTitle("AI Summarize"),
         SetState({
             "text": state.get("text", ""),
-            "mode": state.get("mode", "fast"),
             "pending": None,
             "summary": state.get("summary", ""),
             "error": state.get("error", ""),
@@ -49,9 +45,6 @@ def init(size, args) -> list:
 def update(event) -> list:
     if isinstance(event, UiValueChange) and event.handler_id == TEXT_INPUT:
         return [SetState({"text": event.value})]
-    if isinstance(event, UiAction) and event.handler_id.startswith(f"{MODE}:"):
-        index = int(event.handler_id.split(":", 1)[1])
-        return [SetState({"mode": MODES[index]})]
     if isinstance(event, UiAction) and event.handler_id in (SUMMARIZE, TEXT_INPUT):
         return _summarize()
     if isinstance(event, AiResponse) and event.request_id == state.get("pending"):
@@ -70,11 +63,10 @@ def _summarize() -> list:
         return []
     asked = state.get("asked", 0) + 1
     request_id = f"summarize-{asked}"
-    mode = state.get("mode", "fast")
-    log.info(f"AI Summarize: {request_id} mode={mode}")
+    log.info(f"AI Summarize: {request_id}")
     return [
         SetState({"asked": asked, "pending": request_id, "summary": "", "error": ""}),
-        AiQuery(request_id, mode, SYSTEM, [AiMessage("user", text)]),
+        AiQuery(request_id, SYSTEM, [AiMessage("user", text)]),
     ]
 
 
@@ -87,11 +79,10 @@ def view() -> Component:
             on_submit=SUMMARIZE,
             autofocus=True,
         ),
-        Radio(MODE, options=["Fast", "Slow"], selected=MODES.index(state.get("mode", "fast"))),
         Button("Summarize", on_click=SUMMARIZE, style="primary", disabled=bool(state.get("pending"))),
     ]
     if state.get("pending"):
-        body.append(Text(f"Asking the {state.get('mode', 'fast')} model...", color="muted"))
+        body.append(Text("Asking...", color="muted"))
     if state.get("summary"):
         body.append(Text(state.get("summary", "")))
     if state.get("error"):

@@ -30,7 +30,7 @@ use crate::media::audio::{start_output_stream, OutputSession};
 use crate::plexi_ai::broker::{AiBroker, LiveAiBroker};
 use plexi_protocol::{
     parse_enum, AiMessage as ProtocolAiMessage, EventStreamDecl as ProtocolEventStreamDecl,
-    ModelTier, PluginEventActor, TriggerMode,
+    PluginEventActor, TriggerMode,
 };
 use crate::ui::theme::Colors;
 
@@ -1630,17 +1630,9 @@ impl WasmPane {
     }
 
     fn dispatch_ai_query(&mut self, req: AiQueryEffect) {
-        let model_tier = match parse_enum::<ModelTier>("model tier", &req.model_tier) {
-            Ok(tier) => tier,
-            Err(e) => {
-                self.queue_ai_denied(req.request_id, &e);
-                return;
-            }
-        };
         let request_id = req.request_id;
         let query = super::plugin_ai_query::PluginAiQuery {
             plugin_id: self.app.plugin_id().to_string(),
-            mode: crate::plexi_ai::broker::ModelMode::from_wasm_tier(model_tier),
             system: req.system,
             messages: req
                 .messages
@@ -4049,7 +4041,7 @@ mod tests {
             on_delta: &mut dyn FnMut(crate::plexi_ai::turn_loop::TurnDelta<'_>),
         ) -> crate::plexi_ai::broker::AiBrokerResponse {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(request.model_mode, crate::plexi_ai::broker::ModelMode::Fast);
+            assert_eq!(request.agent, None, "plugin AI runs on the default entry");
             assert_eq!(request.messages.len(), 1);
             on_delta(crate::plexi_ai::turn_loop::TurnDelta::Text("stream "));
             crate::plexi_ai::broker::AiBrokerResponse::ok("stream final".to_string(), 3, 4)
@@ -4059,7 +4051,6 @@ mod tests {
     fn ai_query(request_id: &str) -> Effect {
         Effect::AiQuery(AiQueryEffect {
             request_id: request_id.to_string(),
-            model_tier: "medium".to_string(),
             system: "You are concise.".to_string(),
             messages: vec![WitAiMessage {
                 role: "user".to_string(),

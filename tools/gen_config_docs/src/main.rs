@@ -318,7 +318,6 @@ A key with a wrong value type, a retired key, or an unknown key never discards t
         "log",
         "notifications",
         "ai",
-        "models",
         "keybindings",
         "keys",
         "agents",
@@ -416,21 +415,41 @@ plexi secret set openrouter-api-key --global
         emit_table_refs(&scalar);
     }
 
-    println!("### Model modes (`[models.fast]`, `[models.slow]`)\n");
-    println!("pi-plexi and the host AI broker read resolved targets with `plexi config get --json models`. Each field is optional and falls back to the built-in default independently. OpenRouter keys use the existing `OPENROUTER_API_KEY` secret lookup.\n");
-    if let Some(s) = structs.get("ModelModeConfig") {
-        emit_table(&s.fields);
-    }
-
     // ── Agents ───────────────────────────────────────────────────────────────
     print!(
         r#"### Agents (`[agents]`)
 
-Command templates for dispatching coding agents. `{{cmd}}` is replaced with the prompt or slash command at dispatch time.
+Agent pane settings:
 
 "#
     );
     if let Some(s) = structs.get("AgentsConfig") {
+        let settings: Vec<&FieldInfo> = s.fields.iter().filter(|f| f.name != "entries").collect();
+        emit_table_refs(&settings);
+    }
+    print!(
+        r#"### Agent entries (`[agents.<name>]`)
+
+Each named entry is one way to run an agent. The entry named `default` is used by the Assistant, by plugin AI, and by `plexi pane new --agent` when no name is given. An agent definition picks another with `agent = "<name>"` under `[agent]`, and the Assistant switches with `/model <name>`.
+
+A Pi entry sets `harness = "pi"` with `provider`, `model` and `thinking`; Plexi launches Pi with them and routes its provider key through the host secret store and spend caps. Any other entry sets only `command`, the shell command `pane new --agent <name>` runs; Plexi stores no model for it.
+
+```toml
+[agents.default]
+harness = "pi"
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash"
+thinking = "low"
+
+[agents.claude]
+command = "claude"
+```
+
+`plexi config get --json agents` prints the merged entries. A missing `[agents.default]`, an unknown name, or an invalid entry is an error naming the key and file. `[models.fast]`, `[models.slow]` and `[agents] low` / `medium` / `high` were removed and are rejected.
+
+"#
+    );
+    if let Some(s) = structs.get("AgentEntryConfig") {
         emit_table(&s.fields);
     }
 

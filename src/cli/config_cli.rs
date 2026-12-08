@@ -185,14 +185,6 @@ pub const CONFIG_KEYS: &[(&str, &str, &str)] = &[
         "bool",
         "Suppress all notification auto-open when true (default false)",
     ),
-    // agents.*
-    ("agents.low", "string", "Command for low-tier agent tasks"),
-    (
-        "agents.medium",
-        "string",
-        "Command for medium-tier agent tasks",
-    ),
-    ("agents.high", "string", "Command for high-tier agent tasks"),
     // ai.*
     (
         "ai.per_app_daily_usd",
@@ -522,8 +514,8 @@ fn config_get_from_paths(key: &str, paths: &[PathBuf]) -> i32 {
 }
 
 fn config_get_from_paths_with_json(key: &str, paths: &[PathBuf], json: bool) -> i32 {
-    if json && (key == "models" || key == "models.fast" || key == "models.slow") {
-        match resolved_models_json(key, paths) {
+    if json && key == "agents" {
+        match resolved_agents_json(paths) {
             Ok(value) => {
                 println!("{value}");
                 return 0;
@@ -570,7 +562,8 @@ fn config_get_from_paths_with_json(key: &str, paths: &[PathBuf], json: bool) -> 
     0
 }
 
-fn resolved_models_json(key: &str, paths: &[PathBuf]) -> Result<String, String> {
+/// The valid `[agents.<name>]` entries after the global + workspace merge.
+fn resolved_agents_json(paths: &[PathBuf]) -> Result<String, String> {
     let mut config = crate::config::PlexiConfig::default();
     for path in paths {
         match crate::config::PlexiConfig::load_from_path_for_cli(path) {
@@ -579,15 +572,8 @@ fn resolved_models_json(key: &str, paths: &[PathBuf]) -> Result<String, String> 
             Err(error) => return Err(format!("could not parse {}: {error}", path.display())),
         }
     }
-    let modes = config.resolved_model_modes();
-    let value = match key {
-        "models.fast" => serde_json::to_value(modes.fast),
-        "models.slow" => serde_json::to_value(modes.slow),
-        _ => serde_json::to_value(modes),
-    }
-    .map_err(|error| format!("could not serialize resolved {key}: {error}"))?;
-    serde_json::to_string(&value)
-        .map_err(|error| format!("could not serialize resolved {key}: {error}"))
+    serde_json::to_string(&config.agent_entries())
+        .map_err(|error| format!("could not serialize resolved agents: {error}"))
 }
 
 /// Recursively merge `src` on top of `dst` — table keys in `src` override `dst`;
@@ -656,7 +642,7 @@ fn config_paths_for_scope(
         ConfigScope::Global => Ok(vec![crate::config::config_path()]),
         ConfigScope::Workspace => Ok(vec![config_path_for_scope(scope, workspace.as_deref())?]),
         // Machine-readable reads match the host's field-level global + workspace
-        // merge, so `config get --json models` is safe for pi-plexi in a workspace.
+        // merge, so `config get --json agents` is safe for pi-plexi in a workspace.
         ConfigScope::Effective => Ok(match workspace {
             Some(root) => vec![
                 crate::config::config_path(),
@@ -1052,29 +1038,33 @@ mod tests {
     }
 
     #[test]
-    fn config_get_json_models_returns_resolved_global_and_workspace_values() {
+    fn config_get_json_agents_returns_merged_entries_and_refuses_retired_keys() {
         let dir = tempfile::tempdir().unwrap();
         let global = dir.path().join("config.toml");
         let workspace = dir.path().join("workspace/.plexi/config.toml");
         std::fs::create_dir_all(workspace.parent().unwrap()).unwrap();
-        std::fs::write(&global, "[models.fast]\nprovider = \"global\"\nmodel = \"global/fast\"\n[models.slow]\nthinking = \"minimal\"\n").unwrap();
+        std::fs::write(&global, "[agents]\nrestore_mode = \"lazy\"\n[agents.default]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"global/fast\"\nthinking = \"low\"\n[agents.claude]\ncommand = \"claude\"\n").unwrap();
         std::fs::write(
             &workspace,
-            "[models.fast]\nthinking = \"high\"\n[models.slow]\nmodel = \"workspace/slow\"\n",
+            "[agents.default]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"workspace/deep\"\nthinking = \"high\"\n",
         )
         .unwrap();
 
-        let value: serde_json::Value =
-            serde_json::from_str(&resolved_models_json("models", &[global, workspace]).unwrap())
-                .unwrap();
+        let value: serde_json::Value = serde_json::from_str(
+            &resolved_agents_json(&[global.clone(), workspace.clone()]).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
-            value["fast"],
-            serde_json::json!({"provider": "global", "model": "global/fast", "thinking": "high"})
+            value,
+            serde_json::json!({
+                "claude": {"command": "claude"},
+                "default": {"harness": "pi", "provider": "openrouter", "model": "workspace/deep", "thinking": "high"},
+            })
         );
-        assert_eq!(
-            value["slow"],
-            serde_json::json!({"provider": "openrouter", "model": "workspace/slow", "thinking": "minimal"})
-        );
+
+        std::fs::write(&workspace, "[models.fast]\nmodel = \"x\"\n").unwrap();
+        let err = resolved_agents_json(&[global, workspace]).unwrap_err();
+        assert!(err.contains("models was removed"), "{err}");
     }
 
     #[test]

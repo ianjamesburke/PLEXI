@@ -9,14 +9,47 @@ use plexi_protocol::HostRequest;
 /// TUI can spend tens of seconds loading before it runs its `SessionStart` hook.
 pub(crate) const DEFAULT_AGENT_BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// A `pane new --agent` request folded into the launch spec.
-///
-/// The command is a shell expression Plexi does not parse or validate — the
-/// caller names a tier alias (`c-large`, `codex-small`) and Plexi types it.
+/// A `pane new --agent` request folded into the launch spec: the
+/// `[agents.<name>]` entry to launch and how long to wait for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentRequest {
+    pub(crate) entry: String,
+    pub(crate) timeout: Duration,
+}
+
+/// An [`AgentRequest`] resolved against the destination workspace's config:
+/// the command Plexi types into the new pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentBootSpec {
     pub(crate) command: String,
     pub(crate) timeout: Duration,
+}
+
+impl AgentRequest {
+    /// A Pi entry launches `pi` on its provider, model and thinking level; a
+    /// command entry launches its command as written.
+    pub(crate) fn resolve(
+        &self,
+        entries: &crate::config::AgentEntries,
+    ) -> Result<AgentBootSpec, String> {
+        let command = match entries.resolve(Some(&self.entry))? {
+            crate::config::AgentEntry::Pi(target) => std::iter::once("pi".to_string())
+                .chain(target.launch_args())
+                .map(|arg| crate::host::shell::shell_quote(&arg))
+                .collect::<Vec<_>>()
+                .join(" "),
+            crate::config::AgentEntry::Command(command) => command,
+        };
+        log::info!(
+            "launch_spec: agent entry {} resolved to a {}-char command",
+            self.entry,
+            command.chars().count()
+        );
+        Ok(AgentBootSpec {
+            command,
+            timeout: self.timeout,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,7 +73,7 @@ pub(crate) struct PaneLaunchSpec {
     pub(crate) target_context: Option<u64>,
     pub(crate) context_name: Option<String>,
     pub(crate) name: Option<String>,
-    pub(crate) agent: Option<AgentBootSpec>,
+    pub(crate) agent: Option<AgentRequest>,
     pub(crate) worktree: Option<String>,
     pub(crate) result_schema: Option<serde_json::Value>,
     /// Where the launch entered the host (stint 1285). Host-only: it is
@@ -92,7 +125,7 @@ impl PaneLaunchSpec {
             target_context,
             context_name,
             name,
-            agent_cmd,
+            agent,
             boot_timeout_secs,
             worktree,
             result_schema,
@@ -134,10 +167,11 @@ impl PaneLaunchSpec {
             None => None,
         };
 
-        let agent = match agent_cmd.as_deref().filter(|cmd| !cmd.is_empty()) {
-            Some(command) => {
+        let agent = match agent.as_deref().map(str::trim) {
+            Some("") => return Err("agent entry name cannot be empty".to_string()),
+            Some(entry) => {
                 if type_id != "terminal" {
-                    return Err("agent_cmd is only supported for terminal spawns".to_string());
+                    return Err("agent is only supported for terminal spawns".to_string());
                 }
                 let timeout = match boot_timeout_secs {
                     // Bounded above MAX_WAIT_TIMEOUT_SECS: Duration::from_secs_f64
@@ -155,14 +189,14 @@ impl PaneLaunchSpec {
                     Some(secs) => Duration::from_secs_f64(*secs),
                     None => DEFAULT_AGENT_BOOT_TIMEOUT,
                 };
-                Some(AgentBootSpec {
-                    command: command.to_string(),
+                Some(AgentRequest {
+                    entry: entry.to_string(),
                     timeout,
                 })
             }
             None => {
                 if boot_timeout_secs.is_some() {
-                    return Err("boot_timeout_secs requires agent_cmd".to_string());
+                    return Err("boot_timeout_secs requires agent".to_string());
                 }
                 None
             }
@@ -246,7 +280,7 @@ impl PaneLaunchSpec {
             target_context: self.target_context,
             context_name: self.context_name.clone(),
             name: self.name.clone(),
-            agent_cmd: self.agent.as_ref().map(|agent| agent.command.clone()),
+            agent: self.agent.as_ref().map(|agent| agent.entry.clone()),
             boot_timeout_secs: self.agent.as_ref().map(|agent| agent.timeout.as_secs_f64()),
             worktree: self.worktree.clone(),
             result_schema: self.result_schema.clone(),
@@ -284,22 +318,22 @@ mod tests {
             target_context: None,
             context_name: None,
             name: None,
-            agent_cmd: None,
+            agent: None,
             boot_timeout_secs: None,
             worktree: None,
             result_schema: None,
         }
     }
 
-    fn agent_spawn(type_id: &str, agent_cmd: Option<&str>, timeout: Option<f64>) -> HostRequest {
+    fn agent_spawn(type_id: &str, agent: Option<&str>, timeout: Option<f64>) -> HostRequest {
         let mut request = spawn_pane(type_id, None, &[]);
         if let HostRequest::SpawnPane {
-            agent_cmd: slot,
+            agent: slot,
             boot_timeout_secs,
             ..
         } = &mut request
         {
-            *slot = agent_cmd.map(str::to_string);
+            *slot = agent.map(str::to_string);
             *boot_timeout_secs = timeout;
         }
         request
@@ -307,20 +341,26 @@ mod tests {
 
     #[test]
     fn from_spawn_pane_defaults_agent_boot_timeout() {
-        let spec = PaneLaunchSpec::from_spawn_pane(&agent_spawn("terminal", Some("c-large"), None), RequestOrigin::HostUi)
-            .expect("valid launch spec");
+        let spec = PaneLaunchSpec::from_spawn_pane(
+            &agent_spawn("terminal", Some("deep"), None),
+            RequestOrigin::HostUi,
+        )
+        .expect("valid launch spec");
 
         let agent = spec.agent.expect("agent boot spec");
-        assert_eq!(agent.command, "c-large");
+        assert_eq!(agent.entry, "deep");
         assert_eq!(agent.timeout, DEFAULT_AGENT_BOOT_TIMEOUT);
     }
 
     #[test]
     fn from_spawn_pane_rejects_agent_on_view_target() {
-        let err = PaneLaunchSpec::from_spawn_pane(&agent_spawn("snake", Some("c-large"), None), RequestOrigin::HostUi)
-            .unwrap_err();
+        let err = PaneLaunchSpec::from_spawn_pane(
+            &agent_spawn("snake", Some("deep"), None),
+            RequestOrigin::HostUi,
+        )
+        .unwrap_err();
 
-        assert_eq!(err, "agent_cmd is only supported for terminal spawns");
+        assert_eq!(err, "agent is only supported for terminal spawns");
     }
 
     #[test]
@@ -328,14 +368,16 @@ mod tests {
         let err = PaneLaunchSpec::from_spawn_pane(&agent_spawn("terminal", None, Some(30.0)), RequestOrigin::HostUi)
             .unwrap_err();
 
-        assert_eq!(err, "boot_timeout_secs requires agent_cmd");
+        assert_eq!(err, "boot_timeout_secs requires agent");
     }
 
     #[test]
     fn from_spawn_pane_rejects_non_positive_boot_timeout() {
-        let err =
-            PaneLaunchSpec::from_spawn_pane(&agent_spawn("terminal", Some("c-large"), Some(0.0)), RequestOrigin::HostUi)
-                .unwrap_err();
+        let err = PaneLaunchSpec::from_spawn_pane(
+            &agent_spawn("terminal", Some("deep"), Some(0.0)),
+            RequestOrigin::HostUi,
+        )
+        .unwrap_err();
 
         assert!(
             err.contains("must be a positive number of seconds"),
@@ -347,9 +389,11 @@ mod tests {
     fn from_spawn_pane_rejects_oversized_boot_timeout() {
         // Finite values beyond Duration's range would panic in
         // Duration::from_secs_f64 — must be a validation error instead.
-        let err =
-            PaneLaunchSpec::from_spawn_pane(&agent_spawn("terminal", Some("c-large"), Some(1e308)), RequestOrigin::HostUi)
-                .unwrap_err();
+        let err = PaneLaunchSpec::from_spawn_pane(
+            &agent_spawn("terminal", Some("deep"), Some(1e308)),
+            RequestOrigin::HostUi,
+        )
+        .unwrap_err();
 
         assert!(err.contains("at most"), "unexpected error: {err}");
     }

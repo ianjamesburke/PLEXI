@@ -4924,7 +4924,7 @@ mod agent_tests {
                 "src/container-context.ts",
                 "src/events.ts",
                 "src/lifecycle.ts",
-                "src/model-modes.ts",
+                "src/openrouter-proxy.ts",
                 "src/tools.ts",
                 "src/ui.ts",
                 "skills/plexi/SKILL.md",
@@ -6180,7 +6180,7 @@ exit 0
         // 5. Refuses Assistant personas without [harness].
         let assistant_only = crate::agent::AgentDefinition::parse(
             "You are an assistant.",
-            "[agent]\nid = \"helper\"\ndisplay_name = \"Helper\"\ndefault_tier = \"low\"\n\n[permissions]\ndefault_posture = \"ask\"\n",
+            "[agent]\nid = \"helper\"\ndisplay_name = \"Helper\"\n\n[permissions]\ndefault_posture = \"ask\"\n",
         )
         .unwrap();
         let err =

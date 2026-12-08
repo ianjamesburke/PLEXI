@@ -55,9 +55,17 @@ impl AssistantView {
         if !super::safe_conversation_id(&self.model.conversation_id) {
             return Err("Invalid Assistant conversation ID".into());
         }
-        let pi = self.pi.as_mut().expect("Pi Assistant");
+        let pi = self.pi.as_ref().expect("Pi Assistant");
         let pane = pi.pane.ok_or("The Assistant has no pane identity")?;
         if pi.process.is_none() {
+            let target = self.session_pi_target()?;
+            log::info!(
+                "assistant_pi: starting on {}/{} thinking={}",
+                target.provider,
+                target.model,
+                target.thinking
+            );
+            let pi = self.pi.as_mut().expect("Pi Assistant");
             pi.process = Some(PiProcess::start(
                 &self.profile_dir,
                 pi.scope.clone(),
@@ -65,9 +73,14 @@ impl AssistantView {
                 &self.model.conversation_id,
                 self.monitor.clone(),
                 pi.wake.clone(),
+                &target,
             )?);
         }
-        Ok(pi.process.as_ref().expect("Pi started"))
+        Ok(self
+            .pi
+            .as_ref()
+            .and_then(|pi| pi.process.as_ref())
+            .expect("Pi started"))
     }
 
     pub(super) fn pi_session_command_pending(&self) -> bool {

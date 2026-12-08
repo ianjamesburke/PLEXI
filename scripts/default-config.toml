@@ -60,18 +60,6 @@ open_in_plexi = true
 [ai]
 # client = "personal"          # default AI ledger tag; a run can override it
 
-# FAST/SLOW targets for pi-plexi and the host AI broker. Each field may be
-# overridden independently; omitted fields use these defaults. OpenRouter API
-# keys are resolved as OPENROUTER_API_KEY through Plexi secrets or the process.
-# [models.fast]
-# provider = "openrouter"
-# model = "deepseek/deepseek-v4.1-flash"
-# thinking = "low"             # off | minimal | low | medium | high | xhigh
-# [models.slow]
-# provider = "openrouter"
-# model = "openai/gpt-6-astra"
-# thinking = "high"
-
 # [log]
 # level = "info"               # error | warn | info | debug — applies live on save, no restart
 # retention_days = 30          # dated plexi-YYYY-MM-DD.log archives. The live plexi.log stays.
@@ -114,11 +102,25 @@ open_in_plexi = true
 os_notifications = true
 stalled_after_secs = 120
 stale_failure_hours = 12
-low    = "claude --model claude-haiku-4-5 --dangerously-skip-permissions '{cmd}'"
-medium = "claude --model claude-sonnet-4-6 --dangerously-skip-permissions '{cmd}'"
-high   = "claude --dangerously-skip-permissions '{cmd}'"
 # restore_mode = "lazy"        # "lazy" (active context resumes, background enters Standby), "eager", or "off"
 # standby_scrollback_lines = 20 # scrollback rows saved and shown in a Standby pane
+
+# Named agents. The Assistant, plugin AI and `plexi pane new --agent` use
+# `default` unless a name is given (`/model <name>`, `--agent <name>`).
+# A Pi entry runs through Plexi's OpenRouter proxy and secret store
+# (OPENROUTER_API_KEY). Any other entry is a launch command only:
+# [agents.<name>] command = "<shell command>".
+[agents.default]
+harness = "pi"
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash"
+thinking = "low"               # off | minimal | low | medium | high | xhigh
+
+# [agents.deep]
+# harness = "pi"
+# provider = "openrouter"
+# model = "openai/gpt-6-astra"
+# thinking = "high"
 
 [cli]
 tips = true

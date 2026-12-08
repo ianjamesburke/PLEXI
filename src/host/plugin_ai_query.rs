@@ -16,7 +16,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::plexi_ai::broker::{AiBroker, AiBrokerRequest, AiBrokerResponse, ModelMode};
+use crate::plexi_ai::broker::{AiBroker, AiBrokerRequest, AiBrokerResponse};
 use crate::plexi_ai::spend::Caller;
 use crate::plexi_ai::turn_loop::TurnDelta;
 use plexi_protocol::AiMessage;
@@ -72,7 +72,6 @@ impl Refusal {
 /// One admitted plugin query, already parsed from the runtime's wire shape.
 pub(crate) struct PluginAiQuery {
     pub plugin_id: String,
-    pub mode: ModelMode,
     pub system: String,
     pub messages: Vec<AiMessage>,
 }
@@ -99,7 +98,6 @@ pub(crate) fn spawn(
 ) -> std::io::Result<()> {
     let PluginAiQuery {
         plugin_id,
-        mode,
         system,
         messages,
     } = query;
@@ -115,15 +113,14 @@ pub(crate) fn spawn(
             let reply = Reply {
                 plugin_id: plugin_id.clone(),
                 call,
-                mode,
                 deliver: Some(deliver),
             };
             let response = broker.dispatch(
                 AiBrokerRequest {
                     plugin_id,
                     caller: Caller::Plugin,
-                    model_mode: mode,
-                    concrete_model: None,
+                    // Plugin AI always runs on the user's default entry.
+                    agent: None,
                     reasoning_effort: None,
                     system,
                     messages,
@@ -148,7 +145,6 @@ pub(crate) fn spawn(
 struct Reply {
     plugin_id: String,
     call: CallId,
-    mode: ModelMode,
     deliver: Option<Deliver>,
 }
 
@@ -159,7 +155,7 @@ impl Reply {
 
     fn answer(&mut self, response: AiBrokerResponse) {
         if let Some(deliver) = self.deliver.take() {
-            trace_outcome(&self.plugin_id, self.call, Some(self.mode), &response);
+            trace_outcome(&self.plugin_id, self.call, &response);
             deliver(response);
         }
     }
@@ -173,40 +169,26 @@ impl Drop for Reply {
     }
 }
 
-/// The one `info` line for a brokered call. `mode` is `None` when the
-/// plugin's value did not parse.
-pub(crate) fn trace_outcome(
-    plugin_id: &str,
-    call: CallId,
-    mode: Option<ModelMode>,
-    response: &AiBrokerResponse,
-) {
-    let mode = mode.map_or("invalid", ModelMode::as_str);
+/// The one `info` line for a brokered call.
+pub(crate) fn trace_outcome(plugin_id: &str, call: CallId, response: &AiBrokerResponse) {
     match &response.error {
         None => log::info!(
-            "ai.query: plugin={plugin_id} call={call} mode={mode} outcome=ok tokens_in={} tokens_out={}",
+            "ai.query: plugin={plugin_id} call={call} outcome=ok tokens_in={} tokens_out={}",
             response.tokens_in,
             response.tokens_out
         ),
         Some(error) => log::info!(
-            "ai.query: plugin={plugin_id} call={call} mode={mode} outcome=error category={}",
+            "ai.query: plugin={plugin_id} call={call} outcome=error category={}",
             broker_error_category(error)
         ),
     }
 }
 
 /// The one line for a call the host answered itself, at `level`.
-pub(crate) fn trace_refusal(
-    level: log::Level,
-    plugin_id: &str,
-    call: CallId,
-    mode: Option<ModelMode>,
-    refusal: Refusal,
-) {
-    let mode = mode.map_or("invalid", ModelMode::as_str);
+pub(crate) fn trace_refusal(level: log::Level, plugin_id: &str, call: CallId, refusal: Refusal) {
     log::log!(
         level,
-        "ai.query: plugin={plugin_id} call={call} mode={mode} outcome=refused category={}",
+        "ai.query: plugin={plugin_id} call={call} outcome=refused category={}",
         refusal.category()
     );
 }
@@ -217,6 +199,7 @@ pub(crate) fn trace_refusal(
 fn broker_error_category(error: &str) -> &'static str {
     const CODES: &[(&str, &str)] = &[
         ("ai_config_missing", "ai_config_missing"),
+        ("agent_entry_invalid", "agent_entry_invalid"),
         ("budget_exceeded", "budget_exceeded"),
         ("ai_busy", "ai_busy"),
         ("ai_call_failed", "ai_call_failed"),
@@ -248,21 +231,19 @@ mod tests {
         trace_outcome(
             "probe",
             call,
-            Some(ModelMode::Slow),
             &AiBrokerResponse::err("backend error: 400 {\"echo\":\"SECRET-PROMPT\"}"),
         );
         trace_outcome(
             "probe",
             call,
-            None,
             &AiBrokerResponse::err("something new: SECRET-DETAIL"),
         );
         let lines = logs.lines();
         assert_eq!(
             lines,
             vec![
-                format!("ai.query: plugin=probe call={call} mode=slow outcome=error category=backend_error"),
-                format!("ai.query: plugin=probe call={call} mode=invalid outcome=error category=other"),
+                format!("ai.query: plugin=probe call={call} outcome=error category=backend_error"),
+                format!("ai.query: plugin=probe call={call} outcome=error category=other"),
             ]
         );
     }

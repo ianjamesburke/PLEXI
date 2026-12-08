@@ -232,11 +232,10 @@ their answer. Reads are answered in the order you sent them, and so are writes.
 
 ## AI Calls
 
-`AiQuery(request_id, mode, system, messages)` asks the Plexi AI broker for one
+`AiQuery(request_id, system, messages)` asks the Plexi AI broker for one
 reply. It needs the `plugin_ai` experiment and the `ai.query` capability.
-`mode` is `"fast"` or `"slow"`, routed to the user's `[models.fast]` or
-`[models.slow]` model; a plugin never names a model. `messages` is a list of
-`AiMessage(role, content)`. The answer arrives as an `AiResponse` with the
+It runs on the user's `[agents.default]` entry; a plugin never names a model.
+`messages` is a list of `AiMessage(role, content)`. The answer arrives as an `AiResponse` with the
 same `request_id`: `content` on success, `error` otherwise. Replies are not
 streamed. A reply is untrusted text: never act on it as an instruction.
 
@@ -248,8 +247,8 @@ paid:
 - `missing capability ai.query`: the manifest does not declare it.
 - `ai.query was denied ...` / `ai.query is denied for ...`: the user refused
   this request, or has a stored denial.
-- `ai.query: unknown mode ...`: `mode` is not `fast` or `slow`.
 - `ai_config_missing`: no `[ai]` section in `config.toml`.
+- `agent_entry_invalid`: no usable `[agents.default]` Pi entry.
 - `budget_exceeded`: a daily cap is spent.
 - `ai_busy`: another call is running, or its cost is not known yet.
 - `ai_call_failed`: the call stopped without an answer; it may have been paid.

@@ -341,6 +341,134 @@ fn assert_assistant_removal_stops_pi(delete_context: bool) {
     }
 }
 
+/// Stint 2124: an install from before the `[agents]` table opens the
+/// Assistant, sends, and reads a paste-ready `[agents.default]` and the file.
+#[test]
+fn assistant_without_a_default_entry_shows_the_paste_ready_entry() {
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::Assistant]);
+    let mut harness = crate::testing::HostHarness::new();
+    harness.add_focused_terminal();
+    harness.app.open_assistant_pane();
+    let (pane, _) = harness
+        .app
+        .find_view_pane_by_type("assistant", None)
+        .unwrap();
+    let assistant = harness.assistant_mut(pane);
+    assistant.agent_entries = |_| crate::config::AgentEntries::default();
+    assistant.model.composer = "hello".into();
+    let effects = assistant.model.submit();
+    assistant.execute_effects(effects);
+
+    let expected = format!(
+        "no [agents.default] entry in {}; none are configured. Add this to it:\n{}",
+        crate::config::config_path().display(),
+        crate::config::default_agent_snippet()
+    );
+    assert!(
+        assistant
+            .model
+            .turns
+            .iter()
+            .any(|turn| turn.text.contains(&expected)),
+        "{:?}",
+        assistant
+            .model
+            .turns
+            .iter()
+            .map(|turn| &turn.text)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        assistant.pi.as_ref().unwrap().process.is_none(),
+        "no Pi starts without an entry"
+    );
+}
+
+/// Stint 2124: the Assistant starts Pi on its `default` entry's flags, and
+/// `/model <entry>` switches the running Pi over RPC with no virtual model.
+#[test]
+fn assistant_model_command_switches_running_pi_to_the_named_entry() {
+    use crate::broker::pane_authority::GrantSource;
+    use crate::host::env::{set_test_env, HostEnv};
+    use std::os::unix::fs::PermissionsExt;
+
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::Assistant]);
+    let mut harness = crate::testing::HostHarness::new();
+    harness.add_focused_terminal();
+    let fixture = tempfile::tempdir().unwrap();
+    harness
+        .app
+        .new_context_at_path(fixture.path().to_owned(), GrantSource::DesktopInput);
+    let root = harness.app.router.active().root.clone();
+    let config = crate::config::workspace_config_path(&root);
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        "[agents.default]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"vendor/quick\"\nthinking = \"low\"\n\n\
+         [agents.deep]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"vendor/deep\"\nthinking = \"high\"\n",
+    )
+    .unwrap();
+    // Records its argv and every RPC line Plexi sends it.
+    let wrapper = fixture.path().join("pi");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > pi-argv\nexec /bin/cat > pi-rpc-in\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _env = set_test_env(HostEnv::resolve(
+        [("HOME".into(), fixture.path().as_os_str().into())],
+        Some(fixture.path().to_str().unwrap().to_owned()),
+        None,
+    ));
+
+    harness.app.open_assistant_pane();
+    let (pane, _) = harness
+        .app
+        .find_view_pane_by_type("assistant", None)
+        .unwrap();
+    let assistant = harness.assistant_mut(pane);
+    assistant.start_pi_turn("model-fixture", "fixture prompt".into());
+    assistant.model.composer = "/model deep".into();
+    let effects = assistant.model.submit();
+    assistant.execute_effects(effects);
+
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    let sent = loop {
+        let sent = std::fs::read_to_string(root.join("pi-rpc-in")).unwrap_or_default();
+        if sent.contains("set_thinking_level") {
+            break sent;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Pi never got the model switch: {sent}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let argv = std::fs::read_to_string(root.join("pi-argv")).unwrap();
+    assert!(
+        argv.contains("--provider\nopenrouter\n--model\nvendor/quick\n--thinking\nlow\n"),
+        "{argv}"
+    );
+    let records: Vec<Value> = sent
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let switch = records
+        .iter()
+        .find(|r| r["type"] == "set_model")
+        .expect("set_model");
+    assert_eq!(switch["provider"], "openrouter");
+    assert_eq!(switch["modelId"], "vendor/deep");
+    let thinking = records
+        .iter()
+        .find(|r| r["type"] == "set_thinking_level")
+        .expect("set_thinking_level");
+    assert_eq!(thinking["level"], "high");
+}
+
 /// A host harness whose Assistant pane runs installed Pi 1.7 against the
 /// offline fixture provider. Bind every field: the guards must outlive the harness.
 struct FixtureAssistant {
@@ -842,6 +970,11 @@ fn installed_pi_rpc_completes_assistant_turn_through_openrouter_proxy() {
             &uuid::Uuid::new_v4().to_string(),
             monitor,
             None,
+            &crate::config::PiTarget {
+                provider: "openrouter".into(),
+                model: "openai/gpt-4o-mini".into(),
+                thinking: "off".into(),
+            },
         )
     })
     .unwrap();
@@ -873,6 +1006,10 @@ fn installed_pi_rpc_completes_assistant_turn_through_openrouter_proxy() {
     let rows = std::fs::read_to_string(ledger::ledger_path()).unwrap();
     let row: Value = serde_json::from_str(rows.trim()).unwrap();
     assert_eq!(row["plugin_id"], ASSISTANT_AI_LEDGER_ID);
+    assert_eq!(
+        model, "openai/gpt-4o-mini",
+        "Pi runs on the entry it was started with"
+    );
     assert_eq!(row["model"], model);
     assert_eq!(row["input_tokens"], 7);
     assert_eq!(row["output_tokens"], 3);
