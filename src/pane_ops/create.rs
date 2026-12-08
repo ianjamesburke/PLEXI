@@ -3717,15 +3717,29 @@ impl PlexiApp {
         self.require_plugin(ID)?;
         let target_win = self.active_window;
         let context_id = self.windows[target_win].context_id;
-        let layout = self
-            .registries
-            .view_for_context(context_id, &self.router)
-            .placement_for(ID);
+        let layout = Some(self.builtin_view_placement(ID, "overlay"));
         let cwd = self.launch_cwd(context_id, None);
         log::info!("open_text_editor_at_path: typed note launch context_id={context_id}");
         let app = text_editor_view(path, &cwd);
         self.open_built_text_editor(target_win, layout, app, cwd)?;
         Ok(())
+    }
+
+    /// Where built-in view `id` opens when its caller names no placement: its
+    /// `[views.<id>] placement` setting, else `default`.
+    fn builtin_view_placement(&self, id: &str, default: &str) -> String {
+        let configured = self
+            .config
+            .views
+            .as_ref()
+            .and_then(|views| views.get(id))
+            .and_then(|view| view.placement.clone());
+        let (placement, source) = match configured {
+            Some(placement) => (placement, "config"),
+            None => (default.to_string(), "default"),
+        };
+        log::info!("builtin placement: '{id}' opens {placement} (source={source})");
+        placement
     }
 
     pub(crate) fn launch_view_by_id_with_layout_at(
@@ -3815,11 +3829,9 @@ impl PlexiApp {
                     crate::release::ReleaseFeature::Assistant,
                 ));
             }
+            let layout = layout.unwrap_or_else(|| self.builtin_view_placement(id, "tab"));
             let pane_id = self
-                .open_assistant_pane_with_hint_at(
-                    target_win,
-                    layout.as_deref().unwrap_or("tab"),
-                )
+                .open_assistant_pane_with_hint_at(target_win, &layout)
                 .ok_or_else(|| "assistant pane could not be opened".to_string())?;
             log::info!(
                 "open_view_by_id_with_layout: 'assistant' resolved as builtin pane_id={pane_id}"
@@ -3855,16 +3867,17 @@ impl PlexiApp {
             } else {
                 builtin_default_group(app.type_id())
             };
+            let layout = layout.unwrap_or_else(|| self.builtin_view_placement(id, "overlay"));
             // A placement failure is the caller's error, never a silent
             // `Ok(None)` the caller reads as "opened" (stint 1673).
-            self.open_launched_builtin(target_win, layout, app, cwd, group)?;
+            self.open_launched_builtin(target_win, Some(layout), app, cwd, group)?;
             return Ok(None);
         }
 
         // When the caller does not specify a placement, fall back to the plugin's
         // manifest-declared `[launch] placement` before the host default
         // (`overlay`). One resolution point so every downstream hint inherits
-        // it (#2283). Builtins are not in the registry → None → `overlay`.
+        // it (#2283). Builtins returned above with `builtin_view_placement`.
         let layout = layout.or_else(|| {
             self.launch_registry(context_id, registry_root)
                 .placement_for(id)
@@ -4499,12 +4512,6 @@ impl PlexiApp {
         }
         log::info!("scratchpad: opening new scratch note");
         let active = self.active_window;
-        let target_pane_id = self.windows[active].focused_pane.and_then(|tile_id| {
-            match self.windows[active].tree.tiles.get(tile_id) {
-                Some(Tile::Pane(pane_id)) => Some(*pane_id),
-                _ => None,
-            }
-        });
 
         // Capture provenance the same way a quick note does.
         let cwd = self.windows[active]
@@ -4524,20 +4531,21 @@ impl PlexiApp {
 
         let path_str = path.display().to_string();
         log::info!("scratchpad: opening text-editor pane for {:?}", path);
+        // Ian, 2026-12-08: a scratch note opens beside the work, not over it.
+        let layout = self.builtin_view_placement("text-editor", "split_right");
         match self.launch_view_by_id_with_layout(
             "text-editor",
-            None,
+            Some(layout),
             std::slice::from_ref(&path_str),
             None,
         ) {
             Ok(_) => {
-                let pane_id = target_pane_id.or_else(|| {
-                    self.windows[active].focused_pane.and_then(|tile_id| {
-                        match self.windows[active].tree.tiles.get(tile_id) {
-                            Some(Tile::Pane(pane_id)) => Some(*pane_id),
-                            _ => None,
-                        }
-                    })
+                // The editor holds focus whether it split off or overlaid.
+                let pane_id = self.windows[active].focused_pane.and_then(|tile_id| {
+                    match self.windows[active].tree.tiles.get(tile_id) {
+                        Some(Tile::Pane(pane_id)) => Some(*pane_id),
+                        _ => None,
+                    }
                 });
                 if let Some(pane_id) = pane_id {
                     let context_root = self

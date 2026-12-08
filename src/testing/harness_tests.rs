@@ -11955,6 +11955,127 @@ fn scratchpad_keeps_text_typed_in_the_frame_it_opens() {
     );
 }
 
+// -- stint 2093: the scratchpad opens beside the work, not over it -----------
+
+/// Press Cmd+Shift+Space and type `text` in the same frame; returns the pane
+/// the press added, or `None` when it added none (an overlay reuses its id).
+fn press_scratchpad_and_type(h: &mut HostHarness, text: &str) -> Option<PaneId> {
+    let before: std::collections::HashSet<PaneId> =
+        h.app.windows[0].panes.keys().copied().collect();
+    frame_with_events(
+        h,
+        vec![
+            egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            },
+            egui::Event::Text(text.into()),
+        ],
+    );
+    h.run_frames(2);
+    h.app.windows[0]
+        .panes
+        .keys()
+        .copied()
+        .find(|id| !before.contains(id))
+}
+
+fn painted_pane_rect(h: &HostHarness, pane_id: PaneId) -> egui::Rect {
+    let tree = &h.app.windows[0].tree;
+    let tile = tree.tiles.find_pane(&pane_id).expect("pane tile");
+    tree.tiles.rect(tile).expect("painted pane rect")
+}
+
+fn set_view_placement(h: &mut HostHarness, view: &str, placement: &str) {
+    h.app.config.views = Some(std::collections::HashMap::from([(
+        view.to_string(),
+        crate::config::ViewConfig {
+            placement: Some(placement.to_string()),
+        },
+    )]));
+}
+
+/// Cmd+Shift+Space opens the scratchpad as a split right of the focused
+/// pane, keeps keys typed in the same frame, and closing it hands focus back
+/// to the pane it came from.
+#[test]
+fn scratchpad_splits_right_of_focused_pane_and_closes_back_to_it() {
+    let mut h = HostHarness::new();
+    let origin = h.add_test_pane();
+    h.focus_pane(origin);
+    h.run_frames(2);
+
+    let scratch = press_scratchpad_and_type(&mut h, "abc")
+        .expect("the scratchpad opens as a new pane, not over the focused one");
+    let origin_rect = painted_pane_rect(&h, origin);
+    let scratch_rect = painted_pane_rect(&h, scratch);
+    assert!(
+        scratch_rect.left() >= origin_rect.right(),
+        "scratchpad {scratch_rect:?} must sit right of its origin {origin_rect:?}"
+    );
+    assert!(
+        editor_text(&mut h, scratch).ends_with("abc"),
+        "text typed with the chord lands in the split: {:?}",
+        editor_text(&mut h, scratch)
+    );
+    assert_eq!(h.app.active_focused_pane_id(), Some(scratch));
+
+    h.app.close_focused();
+    h.run_frames(2);
+    assert!(!h.app.windows[0].panes.contains_key(&scratch));
+    assert_eq!(
+        h.app.active_focused_pane_id(),
+        Some(origin),
+        "closing the scratchpad returns focus to its origin pane"
+    );
+}
+
+/// `[views.text-editor] placement` overrides the scratchpad default.
+#[test]
+fn scratchpad_placement_setting_overrides_split_back_to_overlay() {
+    let mut h = HostHarness::new();
+    let origin = h.add_test_pane();
+    h.focus_pane(origin);
+    h.run_frames(2);
+    set_view_placement(&mut h, "text-editor", "overlay");
+
+    assert_eq!(press_scratchpad_and_type(&mut h, "abc"), None);
+    assert_eq!(h.app.windows[0].panes.len(), 1, "the scratchpad overlays");
+    assert!(
+        editor_text(&mut h, origin).ends_with("abc"),
+        "the overlay editor took the pane id and the typed keys"
+    );
+}
+
+/// Note open keeps its overlay default and reads the same setting.
+#[test]
+fn note_open_overlays_by_default_and_splits_under_the_setting() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let note = tmp.path().join("note.md");
+    std::fs::write(&note, "hello").expect("seed note");
+    for (setting, panes) in [(None, 1), (Some("split_h"), 2)] {
+        let mut h = HostHarness::new();
+        let origin = h.add_test_pane();
+        h.focus_pane(origin);
+        h.run_frames(2);
+        if let Some(placement) = setting {
+            set_view_placement(&mut h, "text-editor", placement);
+        }
+        h.app
+            .open_text_editor_at_path(note.clone())
+            .expect("note opens");
+        h.run_frames(2);
+        assert_eq!(
+            h.app.windows[0].panes.len(),
+            panes,
+            "placement setting {setting:?}"
+        );
+    }
+}
+
 /// Host focus moves to an editor pane and keys arrive in that same frame.
 #[test]
 fn editor_keeps_text_typed_in_the_frame_it_gains_pane_focus() {

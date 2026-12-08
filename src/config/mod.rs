@@ -151,6 +151,7 @@ const KNOWN_TOP_LEVEL: &[&str] = &[
     "cloud",
     "permissions",
     "file_handlers",
+    "views",
     "experiments",
     "pane_gap",
     "pane_corner_radius",
@@ -165,6 +166,7 @@ const KNOWN_AGENTS: &[&str] = &[
     "os_notifications",
 ];
 const KNOWN_CLI: &[&str] = &["tips"];
+const KNOWN_VIEW: &[&str] = &["placement"];
 const KNOWN_EXPLORER: &[&str] = &["show_hidden", "folders_first", "sort", "columns"];
 const KNOWN_PERMISSIONS: &[&str] = &["soft_grant_days", "default_posture", "allow", "ask", "deny"];
 const KNOWN_THEME: &[&str] = &[
@@ -682,6 +684,20 @@ fn key_diagnostics(table: &toml::Table, path: &Path, path_str: &str) -> Vec<Conf
     if let Some(toml::Value::Table(t)) = table.get("explorer") {
         check_unknown_keys(t, "explorer", KNOWN_EXPLORER, &path_str, &mut diags);
     }
+    if let Some(toml::Value::Table(t)) = table.get("views") {
+        for (view, value) in t {
+            if !crate::pane_ops::create::is_builtin_view_id(view) {
+                diags.push(ConfigDiagnostic::UnknownKey {
+                    path: path_str.clone(),
+                    table: "views".to_string(),
+                    key: view.clone(),
+                });
+            } else if let toml::Value::Table(view_table) = value {
+                let section = format!("views.{view}");
+                check_unknown_keys(view_table, &section, KNOWN_VIEW, &path_str, &mut diags);
+            }
+        }
+    }
     if let Some(toml::Value::Table(t)) = table.get("marketplace") {
         check_unknown_keys(t, "marketplace", KNOWN_MARKETPLACE, &path_str, &mut diags);
     }
@@ -962,6 +978,8 @@ pub struct PlexiConfig {
     /// Unmapped extensions fall through to manifest associations, then builtin
     /// media players, then the OS default.
     pub file_handlers: Option<std::collections::HashMap<String, String>>,
+    /// Built-in view settings (`[views.<id>]`), keyed by built-in view id.
+    pub views: Option<std::collections::HashMap<String, ViewConfig>>,
 }
 
 pub const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh"];
@@ -1159,6 +1177,29 @@ impl AgentEntries {
                 "[agents.{label}] is a command entry; Plexi AI needs a harness = \"pi\" entry"
             )),
         }
+    }
+}
+
+/// Settings for one built-in view (`[views.<id>]`, e.g. `[views.text-editor]`).
+#[cfg_attr(test, derive(Serialize))]
+#[derive(Deserialize, Default, Clone)]
+pub struct ViewConfig {
+    /// Where the view opens: `overlay`, `split_h`, `split_right`, `split_v`, `split_below`, `split_left`, `split_above`, `tab` or `new_window`. Default: `overlay`; the Assistant opens as a `tab`, and the scratchpad (Cmd+Shift+Space, a `text-editor`) as `split_right`.
+    #[serde(default, deserialize_with = "deserialize_placement")]
+    pub placement: Option<String>,
+}
+
+fn deserialize_placement<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let placement = String::deserialize(deserializer)?;
+    if crate::app::registry::VALID_PLACEMENTS.contains(&placement.as_str()) {
+        Ok(Some(placement))
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "{placement:?} is not one of {}",
+            crate::app::registry::VALID_PLACEMENTS.join("|")
+        )))
     }
 }
 
@@ -3064,6 +3105,17 @@ impl PlexiConfig {
             (None, Some(incoming)) => self.permissions = Some(incoming),
             _ => {}
         }
+        match (self.views.as_mut(), other.views) {
+            (Some(existing), Some(incoming)) => {
+                for (view, incoming) in incoming {
+                    if incoming.placement.is_some() {
+                        existing.insert(view, incoming);
+                    }
+                }
+            }
+            (None, Some(incoming)) => self.views = Some(incoming),
+            _ => {}
+        }
     }
 
     pub(crate) fn explorer_prefs(&self) -> crate::file_browser::ExplorerPrefs {
@@ -3815,6 +3867,59 @@ mod tests {
 
         let top_level_disabled: PlexiConfig = toml::from_str("osc_pane_title = false\n").unwrap();
         assert!(!top_level_disabled.osc_pane_title_enabled());
+    }
+
+    /// Stint 2093: a built-in view placement parses, a bad value or an
+    /// unknown view id is reported by its key, and the workspace overrides.
+    #[test]
+    fn views_placement_is_validated_and_workspace_overrides_it() {
+        let (config, diags) = parse_config_lenient(
+            "[views.text-editor]\nplacement = \"split_h\"\n",
+            Path::new("config.toml"),
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+        let placement = |config: &PlexiConfig| {
+            config.views.as_ref().unwrap()["text-editor"]
+                .placement
+                .clone()
+        };
+        assert_eq!(placement(&config).as_deref(), Some("split_h"));
+
+        let (bad, diags) = parse_config_lenient(
+            "[views.text-editor]\nplacement = \"sideways\"\n[views.nope]\nplacement = \"tab\"\n[views.agents]\nsize = 3\n",
+            Path::new("config.toml"),
+        );
+        let messages: Vec<String> = diags.iter().map(ToString::to_string).collect();
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("views.text-editor.placement") && m.contains("sideways")),
+            "{messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("`nope`") && m.contains("[views]")),
+            "{messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("`size`") && m.contains("[views.agents]")),
+            "{messages:?}"
+        );
+        assert_eq!(placement(&bad), None, "a bad value never applies");
+
+        let mut merged = config;
+        merged.overlay(
+            parse_config_lenient(
+                "[views.text-editor]\nplacement = \"overlay\"\n",
+                Path::new("config.toml"),
+            )
+            .0,
+        );
+        assert_eq!(placement(&merged).as_deref(), Some("overlay"));
     }
 
     #[test]

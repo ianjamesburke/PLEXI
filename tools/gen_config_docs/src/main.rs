@@ -326,6 +326,7 @@ A key with a wrong value type, a retired key, or an unknown key never discards t
         "permissions",
         "marketplace",
         "file_handlers",
+        "views",
     ];
     if let Some(s) = structs.get("PlexiConfig") {
         let scalar: Vec<&FieldInfo> = s
@@ -495,6 +496,18 @@ What every Explorer shows. Changing one of these in an Explorer writes it to the
 "#
     );
     if let Some(s) = structs.get("ExplorerConfig") {
+        emit_table(&s.fields);
+    }
+
+    // ── Views ────────────────────────────────────────────────────────────────
+    print!(
+        r#"### Built-in views (`[views.<id>]`)
+
+Settings for one built-in view, keyed by its id, such as `text-editor`, `assistant` or `file_browser`; `plexi config check` reports an id that is not a built-in view. A placement applies when the caller names none. Notes and the scratchpad open in `text-editor`, so `[views.text-editor]` sets both.
+
+"#
+    );
+    if let Some(s) = structs.get("ViewConfig") {
         emit_table(&s.fields);
     }
 

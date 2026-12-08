@@ -784,3 +784,39 @@ fn screenshot_notes_delete_toast_themes() {
         }
     }
 }
+
+/// Stint 2093: Cmd+Shift+Space opens the scratchpad as a split right of the
+/// focused pane, so the work it was opened from stays visible.
+#[test]
+fn scratchpad_opens_as_a_split_right_of_the_focused_pane() {
+    let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
+    h.step();
+    let origin = add_focused_pane(&mut h);
+    h.run_steps(2);
+    h.harness().key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Space,
+    );
+    h.run_steps(3);
+    let rects = h.with_app(|app| {
+        let window = &app.windows[app.active_window];
+        let rect = |pane_id| {
+            let tile = window.tree.tiles.find_pane(&pane_id).expect("pane tile");
+            window.tree.tiles.rect(tile).expect("painted pane rect")
+        };
+        let scratch = window
+            .panes
+            .keys()
+            .copied()
+            .find(|id| *id != origin)
+            .expect("the scratchpad opens as its own pane");
+        (rect(origin), rect(scratch))
+    });
+    h.save_screenshot(&evidence_png!())
+        .expect("save screenshot");
+    let (origin_rect, scratch_rect) = rects;
+    assert!(
+        scratch_rect.left() >= origin_rect.right(),
+        "scratchpad {scratch_rect:?} must sit right of its origin {origin_rect:?}"
+    );
+}
