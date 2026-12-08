@@ -1,0 +1,212 @@
+//! Stint 2126: the `agent_children` experiment places an agent spawned from a
+//! pane in that pane's conjoined child context instead of a split beside it.
+use crate::release::{set_test_experiments, ReleaseFeature, TestExperimentsGuard};
+use crate::testing::HostHarness;
+use plexi_protocol::HostRequest;
+use serde_json::Value;
+
+fn experiments(children: bool) -> TestExperimentsGuard {
+    if children {
+        set_test_experiments(&[ReleaseFeature::AgentMesh, ReleaseFeature::AgentChildren])
+    } else {
+        set_test_experiments(&[ReleaseFeature::AgentMesh])
+    }
+}
+
+fn spawn_request(subcontext: Option<&str>, path: &str) -> HostRequest {
+    HostRequest::AgentSpawn {
+        anchor_pane: None,
+        role: "implementer".into(),
+        harness: "pi".into(),
+        command: "sleep 30".into(),
+        task: Some("build it".into()),
+        subcontext: subcontext.map(str::to_string),
+        ephemeral: Some(false),
+        name: None,
+        cwd: None,
+        worktree: None,
+        result_schema: None,
+        initial_slots: vec![],
+        focus: false,
+        response_file: path.to_string(),
+    }
+}
+
+/// `plexi agent spawn` from `parent`; returns `(pane_id, context_id)`.
+fn spawn_from(h: &mut HostHarness, parent: u64, subcontext: Option<&str>) -> (u64, u64) {
+    let path = crate::testing::reply::expect("agent-spawn");
+    h.inject_from_pane(parent, spawn_request(subcontext, &path));
+    h.hidden_frame();
+    let reply: Value = serde_json::from_str(&crate::testing::reply::text(&path)).unwrap();
+    let pane = reply["pane_id"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{reply}"));
+    (pane, reply["context_id"].as_u64().unwrap())
+}
+
+fn portal_count(h: &HostHarness) -> usize {
+    h.app
+        .windows
+        .iter()
+        .flat_map(|w| w.panes.values())
+        .filter(|p| matches!(p, crate::host::pane::Pane::Portal(_)))
+        .count()
+}
+
+fn window_of(h: &HostHarness, pane: u64) -> usize {
+    h.app.find_pane_in_any_window(pane).expect("pane is live").0
+}
+
+#[test]
+fn flag_on_two_spawns_from_one_parent_share_one_conjoined_child_context() {
+    let _x = experiments(true);
+    let mut h = HostHarness::new();
+    let parent = h.add_focused_terminal();
+    let parent_ctx = h.app.router.active().context_id;
+    let parent_win = window_of(&h, parent);
+    let parent_panes = h.app.windows[parent_win].panes.len();
+
+    let (a, ctx_a) = spawn_from(&mut h, parent, None);
+    let (b, ctx_b) = spawn_from(&mut h, parent, None);
+
+    assert_ne!(ctx_a, parent_ctx, "the child lands in its own context");
+    assert_eq!(ctx_a, ctx_b, "the second child joins the first's context");
+    assert_eq!(h.app.conjoined_contexts.get(&ctx_a), Some(&parent));
+    assert_eq!(
+        h.app
+            .router
+            .iter()
+            .find(|c| c.context_id == ctx_a)
+            .and_then(|c| c.parent_id),
+        Some(parent_ctx)
+    );
+    let child_win = window_of(&h, a);
+    assert_eq!(child_win, window_of(&h, b));
+    assert_eq!(h.app.windows[child_win].panes.len(), 2);
+    assert_eq!(
+        h.app.windows[parent_win].panes.len(),
+        parent_panes,
+        "the parent window gains no split"
+    );
+    assert_eq!(portal_count(&h), 0, "the parent window gains no portal");
+    assert_eq!(
+        h.app.active_focused_pane_id(),
+        Some(parent),
+        "the parent keeps focus"
+    );
+}
+
+#[test]
+fn flag_off_two_spawns_split_beside_the_parent_as_today() {
+    let _x = experiments(false);
+    let mut h = HostHarness::new();
+    let parent = h.add_focused_terminal();
+    let parent_ctx = h.app.router.active().context_id;
+    let parent_win = window_of(&h, parent);
+    let parent_panes = h.app.windows[parent_win].panes.len();
+
+    let (a, ctx_a) = spawn_from(&mut h, parent, None);
+    let (b, ctx_b) = spawn_from(&mut h, parent, None);
+
+    assert_eq!((ctx_a, ctx_b), (parent_ctx, parent_ctx));
+    assert_eq!(
+        (window_of(&h, a), window_of(&h, b)),
+        (parent_win, parent_win)
+    );
+    assert_eq!(h.app.windows[parent_win].panes.len(), parent_panes + 2);
+    assert!(h.app.conjoined_contexts.is_empty());
+    assert_eq!(h.app.router.len(), 1);
+}
+
+#[test]
+fn flag_on_spawn_with_subcontext_keeps_its_portal() {
+    let _x = experiments(true);
+    let mut h = HostHarness::new();
+    let parent = h.add_focused_terminal();
+    let (_, ctx) = spawn_from(&mut h, parent, Some("named"));
+    assert_eq!(h.app.context_name_for(ctx), "named");
+    assert_eq!(portal_count(&h), 1, "--subcontext still links a portal");
+    assert!(h.app.conjoined_contexts.is_empty());
+}
+
+#[test]
+fn flag_on_parentless_spawn_lands_in_the_active_window() {
+    let _x = experiments(true);
+    let mut h = HostHarness::new();
+    let focused = h.add_focused_terminal();
+    let ctx = h.app.router.active().context_id;
+    let path = crate::testing::reply::expect("agent-spawn");
+    let reply = h.app.agent_spawn_reply(
+        &crate::broker::caller::RequestOrigin::outside_for_test(),
+        &spawn_request(None, &path),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["context_id"].as_u64(), Some(ctx));
+    assert_eq!(reply["parent_pane_id"], Value::Null);
+    let pane = reply["pane_id"].as_u64().unwrap();
+    assert_eq!(window_of(&h, pane), window_of(&h, focused));
+    assert!(h.app.conjoined_contexts.is_empty());
+}
+
+#[test]
+fn flag_on_closing_the_last_child_collapses_the_child_context() {
+    let _x = experiments(true);
+    let mut h = HostHarness::new();
+    let parent = h.add_focused_terminal();
+    let parent_ctx = h.app.router.active().context_id;
+    let (a, ctx) = spawn_from(&mut h, parent, None);
+    let (b, _) = spawn_from(&mut h, parent, None);
+    assert!(h.app.dive_into_agent_children(parent));
+    assert_eq!(h.app.router.active().context_id, ctx);
+    h.hidden_frame();
+
+    h.app.close_pane_by_id(a);
+    h.hidden_frame();
+    assert_eq!(h.app.router.active().context_id, ctx, "one child left");
+    assert_eq!(h.app.conjoined_contexts.get(&ctx), Some(&parent));
+
+    h.app.close_pane_by_id(b);
+    h.hidden_frame();
+    assert!(
+        h.app.router.iter().all(|c| c.context_id != ctx),
+        "child context removed"
+    );
+    assert!(h.app.conjoined_contexts.is_empty());
+    assert_eq!(h.app.router.active().context_id, parent_ctx);
+    assert_eq!(window_of(&h, parent), h.app.active_window);
+    assert_eq!(h.app.active_focused_pane_id(), Some(parent));
+}
+
+/// Links are core layout state: a host restores them whatever the flag says,
+/// and with the flag off only new spawns go back to splitting.
+#[test]
+fn a_workspace_saved_with_children_restores_with_the_flag_on_or_off() {
+    for children_on_restore in [true, false] {
+        let saved = experiments(true);
+        // Kept alive: dropping the harness removes its profile directory.
+        let mut h = HostHarness::new();
+        let parent = h.add_focused_terminal();
+        let (_, ctx) = spawn_from(&mut h, parent, None);
+        spawn_from(&mut h, parent, None);
+        assert!(h.app.save_workspace_now());
+        drop(saved);
+        let _x = experiments(children_on_restore);
+        let mut restored = HostHarness::from_profile_dir(h.profile_dir().to_path_buf());
+        restored.hidden_frame();
+        let label = format!("flag on at restore: {children_on_restore}");
+        assert_eq!(
+            restored.app.conjoined_contexts.get(&ctx),
+            Some(&parent),
+            "{label}"
+        );
+        let child_win = restored
+            .app
+            .windows
+            .iter()
+            .position(|w| w.context_id == ctx)
+            .expect("child context window restored");
+        assert_eq!(restored.app.windows[child_win].panes.len(), 2, "{label}");
+        assert_eq!(portal_count(&restored), 0, "{label}");
+        assert!(restored.app.dive_into_agent_children(parent), "{label}");
+    }
+}
