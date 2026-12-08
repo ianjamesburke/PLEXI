@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use super::consent::{CoveredDecision, DecisionEvidence};
 use super::staged::{Persist, Unsaved};
 use super::{
-    insert_row, revoke_rows, upsert_capability_row, ActorScope, ActorType, Decision, ExactBinding,
+    insert_row, upsert_capability_row, ActorScope, ActorType, Decision, ExactBinding,
     GrantDuration, GrantRecord, GrantSource, GrantStore, InspectionReason, PermissionInspection,
     PermissionRequest, ResourceScope, TargetType,
 };
@@ -66,6 +66,41 @@ pub(crate) struct AssistantRevoke {
     pub(crate) owed: bool,
     /// Part of the revoke is not saved: the text for the person.
     pub(crate) error: Option<String>,
+}
+
+/// What one audited revoke did (stint 1288).
+pub(super) struct Revoked {
+    /// Owner of the first row it named; `None` when it only retried a save.
+    actor: Option<RecordOwner>,
+    /// Rows taken out of the staged change.
+    removed: usize,
+    /// Blocks left standing because their `revoked` row was not written.
+    unrecorded: usize,
+    audited: Result<(), String>,
+    saved: Result<(), Unsaved>,
+}
+
+impl Revoked {
+    /// What the person is told about revoking `name`, when anything failed.
+    fn problem(&self, name: &str) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Err(error) = &self.audited {
+            if self.removed > 0 {
+                parts.push(format!(
+                    "Revoked now. The audit log could not record it: {error}."
+                ));
+            }
+            if self.unrecorded > 0 {
+                parts.push(format!(
+                    "The denial still stands because the change could not be recorded: {error}."
+                ));
+            }
+        }
+        if let Err(unsaved) = &self.saved {
+            parts.push(unsaved.revoke_message(name));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
 }
 
 /// An Assistant decision that is not saved.
@@ -1394,7 +1429,16 @@ impl PermissionMonitor {
             {
                 // A permit's commit must not straddle the reset.
                 let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
-                self.store().replace_loaded(loaded);
+                let mut store = self.store();
+                store.replace_loaded(loaded);
+                // The key was just read: the first chance to seal what is owed.
+                if store.unsaved {
+                    if let Err(error) = store.try_save() {
+                        log::error!(
+                            "permission_seal: a narrowing kept across the reload is still not saved: {error}"
+                        );
+                    }
+                }
             }
             for fault in &faults {
                 self.raise_integrity(fault);
@@ -5211,20 +5255,19 @@ impl PermissionMonitor {
         if !self.store().records().iter().any(ours) {
             return 0;
         }
-        let (matched, saved) =
-            self.commit_grants("revoke_run_grants", Persist::WhenWidening, |rows| {
-                let before = rows.len();
-                rows.retain(|row| !ours(row));
-                before - rows.len()
-            });
-        let removed = match saved {
-            Ok(()) => matched,
-            Err(unsaved) => {
-                log::error!(
-                    "permission_monitor: run {run_id} finished, and a block bound to it still stands: {unsaved:?}"
-                );
-                unsaved.removed
-            }
+        let revoke = self.revoke_audited(
+            "revoke_run_grants",
+            Persist::WhenWidening,
+            ("", run_id),
+            ours,
+            |_| None,
+        );
+        if let Some(problem) = revoke.problem(run_id) {
+            log::error!("permission_monitor: run {run_id} finished: {problem}");
+        }
+        let removed = match &revoke.saved {
+            Ok(()) => revoke.removed,
+            Err(unsaved) => unsaved.removed,
         };
         if removed > 0 {
             log::info!(
@@ -5589,31 +5632,45 @@ impl PermissionMonitor {
         target_id: &str,
         unsubscribe: impl FnOnce() -> usize,
     ) -> AssistantRevoke {
-        let mut matched = 0;
-        let mut saved = Ok(());
-        if self.holds_or_owes(|row| {
+        let names = |row: &GrantRecord| {
             row.actor.kind() == ActorType::Agent
                 && row.actor.id() == actor_id
                 && row.target_id == target_id
-        }) {
-            (matched, saved) =
-                self.commit_grants("revoke_assistant_grants", Persist::Always, |rows| {
-                    revoke_rows(rows, ActorType::Agent, actor_id, target_id)
-                });
-        }
+        };
+        let revoke = {
+            let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+            self.holds_or_owes(names).then(|| {
+                self.revoke_audited(
+                    "revoke_assistant_grants",
+                    Persist::Always,
+                    ("", target_id),
+                    names,
+                    |_| None,
+                )
+            })
+        };
         let unsubscribed = unsubscribe();
-        let (removed, owed, error) = match saved {
-            Ok(()) => (matched, false, None),
-            Err(unsaved) => {
-                let error = unsaved.revoke_message(target_id);
-                log::error!("permission_monitor: {error}");
-                (unsaved.removed, unsaved.owed, Some(error))
-            }
+        let Some(revoke) = revoke else {
+            return AssistantRevoke {
+                removed: 0,
+                unsubscribed,
+                kept: 0,
+                owed: false,
+                error: None,
+            };
+        };
+        let error = revoke.problem(target_id);
+        if let Some(error) = &error {
+            log::error!("permission_monitor: {error}");
+        }
+        let (removed, owed) = match &revoke.saved {
+            Ok(()) => (revoke.removed, false),
+            Err(unsaved) => (unsaved.removed, unsaved.owed),
         };
         AssistantRevoke {
             removed,
             unsubscribed,
-            kept: matched - removed,
+            kept: revoke.removed - removed + revoke.unrecorded,
             owed,
             error,
         }
@@ -5671,56 +5728,117 @@ impl PermissionMonitor {
         self.revoke_locked(grant_id)
     }
 
-    /// `Ok(true)` when the grant was removed and nothing about the removal is
-    /// left to save. A removed allow stays removed when the save fails, and
-    /// the error says it may come back; a block whose removal cannot be saved
-    /// stands. An id shared by both gets both (stint 1716).
+    /// `Ok(true)` when the grant was removed, recorded, and nothing about the
+    /// removal is left to save. A removed allow stays removed when the audit
+    /// append or the save fails, and the error says so; a block whose removal
+    /// cannot be recorded or saved stands. An id shared by both gets both
+    /// (stints 1716, 1288).
     fn revoke_locked(&self, grant_id: &str) -> Result<bool, String> {
-        if !self.holds_or_owes(|row| row.grant_id == grant_id) {
+        let names = |row: &GrantRecord| row.grant_id == grant_id;
+        if !self.holds_or_owes(names) {
             return Ok(false);
         }
-        let (actor, saved) = self.commit_grants("revoke_grant_id", Persist::Always, |rows| {
-            let removed: Vec<_> = rows.extract_if(.., |row| row.grant_id == grant_id).collect();
-            for block in removed.iter().filter_map(super::secret_folder::removed_block) {
-                insert_row(rows, block);
-            }
-            removed.first().map(GrantRecord::owner)
-        });
-        let found = actor.is_some();
-        // One fact for what went and one for what still stands.
-        let (went, stands) = match &saved {
-            Ok(()) => (Some("revoked"), None),
-            Err(unsaved) => (
-                (unsaved.removed > 0).then_some(if unsaved.owed {
-                    "revoked_not_saved"
-                } else {
-                    "revoked"
-                }),
-                unsaved.withheld.then_some("not_revoked"),
-            ),
-        };
-        if let Some(actor) = actor {
-            for decision in [went, stands].into_iter().flatten() {
-                let _ = self.audit_locked(&AuditFact {
-                    kind: "revoke".to_string(),
-                    actor: actor.clone(),
-                    call_id: String::new(),
-                    grant_id: grant_id.to_string(),
-                    resource_id: String::new(),
-                    args_fingerprint: String::new(),
-                    operation_id: String::new(),
-                    decision: decision.to_string(),
-                    revision_before: String::new(),
-                    revision_after: String::new(),
-                });
-                log::info!("permission_monitor: {decision} {grant_id}");
+        let revoke = self.revoke_audited(
+            "revoke_grant_id",
+            Persist::Always,
+            (grant_id, ""),
+            names,
+            super::secret_folder::removed_block,
+        );
+        match revoke.problem(grant_id) {
+            None => Ok(revoke.actor.is_some()),
+            Some(message) => {
+                log::error!("permission_monitor: {message}");
+                Err(message)
             }
         }
-        saved.map(|()| found).map_err(|unsaved| {
-            let message = unsaved.revoke_message(grant_id);
-            log::error!("permission_monitor: {message}");
-            message
-        })
+    }
+
+    /// Revoke the rows `names` picks, under the admission lock. The `revoked`
+    /// row is appended first: an Allow goes whatever the append did, a block
+    /// (Deny or Ask) goes only once its row is written, and the commit is
+    /// sealed either way. `replace` adds a row in place of one that went.
+    /// The audit log is evidence; it never keeps an Allow live (stint 1288).
+    fn revoke_audited(
+        &self,
+        mutation: &'static str,
+        persist: Persist,
+        (grant_id, resource_id): (&str, &str),
+        names: impl Fn(&GrantRecord) -> bool,
+        replace: fn(&GrantRecord) -> Option<GrantRecord>,
+    ) -> Revoked {
+        let actor = self
+            .store()
+            .records()
+            .iter()
+            .find(|row| names(row))
+            .map(GrantRecord::owner);
+        let fact = |actor: &RecordOwner, decision: &str| AuditFact {
+            kind: "revoke".to_string(),
+            actor: actor.clone(),
+            call_id: String::new(),
+            grant_id: grant_id.to_string(),
+            resource_id: resource_id.to_string(),
+            args_fingerprint: String::new(),
+            operation_id: String::new(),
+            decision: decision.to_string(),
+            revision_before: String::new(),
+            revision_after: String::new(),
+        };
+        let audited = actor
+            .as_ref()
+            .map_or(Ok(()), |actor| self.audit_locked(&fact(actor, "revoked")));
+        let recorded = audited.is_ok();
+        if recorded && actor.is_some() {
+            log::info!("permission_monitor: revoked {grant_id}{resource_id}");
+        }
+        let (removed, saved) = self.commit_grants(mutation, persist, |rows| {
+            let gone: Vec<_> = rows
+                .extract_if(.., |row| {
+                    names(row) && (recorded || row.decision == Decision::Allow)
+                })
+                .collect();
+            for row in gone.iter().filter_map(replace) {
+                insert_row(rows, row);
+            }
+            gone.len()
+        });
+        let unrecorded = if recorded {
+            0
+        } else {
+            self.store()
+                .records()
+                .iter()
+                .filter(|row| names(row))
+                .count()
+        };
+        let revoke = Revoked {
+            actor,
+            removed,
+            unrecorded,
+            audited,
+            saved,
+        };
+        // One fact for what went before it could be saved, one for what stands.
+        let went = revoke
+            .saved
+            .as_ref()
+            .is_err_and(|unsaved| unsaved.removed > 0 && unsaved.owed)
+            .then_some("revoked_not_saved");
+        let stands = (revoke.unrecorded > 0
+            || revoke.saved.as_ref().is_err_and(|unsaved| unsaved.withheld))
+        .then_some("not_revoked");
+        if let Some(actor) = &revoke.actor {
+            for decision in [went, stands].into_iter().flatten() {
+                if let Err(error) = self.audit_locked(&fact(actor, decision)) {
+                    log::error!(
+                        "permission_monitor: could not record {decision} for {mutation} {grant_id}{resource_id}: {error}"
+                    );
+                }
+                log::info!("permission_monitor: {decision} {grant_id}{resource_id}");
+            }
+        }
+        revoke
     }
 
     /// Live inventory: durable grants and denies, session and one-shot grants
@@ -11540,6 +11658,53 @@ mod tests {
         );
         assert!(dir.path().join("grants.toml").is_file());
         assert_no_untrusted(dir.path());
+    }
+
+    /// Blocked scenario two (stint 1288): the Keychain item stays open
+    /// because its close could not be audited; a revoke the disk missed is
+    /// not given back when the item is resolved again, and is sealed then.
+    #[test]
+    fn a_second_keychain_reload_does_not_give_back_a_revoked_allow() {
+        let _exclusive = crate::broker::host_key::ExclusiveHostKey::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        seal_profile_grant(dir.path(), ws.path());
+        let _denied = crate::broker::host_key::UnreadableMacKey::acquire().delete_needs_prompt();
+        let monitor = PermissionMonitor::open_profile(dir.path()).unwrap();
+        let id = monitor.open_needs_you()[0].id.clone();
+        monitor.fail_audit(true);
+        assert!(monitor.resolve_needs_you_for_test(&id, true).is_err());
+        assert!(monitor.open_needs_you().iter().any(|row| row.id == id));
+        let req = PermissionRequest::plugin_capability(
+            "my-app",
+            ws.path(),
+            crate::app::permissions::Capability::NetHttp,
+        );
+        assert_eq!(monitor.store().evaluate(&req, None), Decision::Allow);
+        let grant = monitor
+            .store()
+            .records()
+            .iter()
+            .find(|row| row.decision == Decision::Allow)
+            .expect("the sealed allow loaded")
+            .grant_id
+            .clone();
+        let grants = dir.path().join("grants.toml");
+        let sealed = std::fs::read(&grants).unwrap();
+        std::fs::remove_file(&grants).unwrap();
+        std::fs::create_dir(&grants).unwrap();
+        assert!(monitor.revoke_grant_id(&grant).is_err());
+        std::fs::remove_dir(&grants).unwrap();
+        std::fs::write(&grants, sealed).unwrap();
+
+        monitor.fail_audit(false);
+        monitor.resolve_needs_you_for_test(&id, true).unwrap();
+        assert_eq!(monitor.store().evaluate(&req, None), Decision::Ask);
+        assert!(GrantStore::load_or_default(dir.path())
+            .unwrap()
+            .records()
+            .iter()
+            .all(|row| row.grant_id != grant));
     }
 
     #[test]

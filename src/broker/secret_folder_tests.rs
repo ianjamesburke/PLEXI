@@ -191,3 +191,53 @@ fn a_revoke_in_permissions_removes_the_folder_for_good() {
     assert_eq!(monitor.revoke_grant_id(&id), Ok(true));
     assert!(monitor.approve_first_save(&a, "ws").is_err());
 }
+
+/// A folder revoke whose audit row cannot be written still withholds the
+/// folder's secrets, now and after a restart (stint 1288).
+#[test]
+fn a_folder_revoke_with_a_failed_audit_withholds_secrets_from_new_terminals() {
+    use crate::workspace::secrets::{
+        resolve_terminal_env, InMemoryKeychain, SecretStore, TerminalEnv,
+    };
+
+    let profile = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let config = root.join(crate::config::workspace_channel_dir());
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("workspace.toml"), "id = \"ws\"\n").unwrap();
+    std::fs::write(
+        config.join("secrets.toml"),
+        "fallback = true\n[terminal.env]\ninject = [\"TEST_SECRET\"]\n",
+    )
+    .unwrap();
+    let secrets = InMemoryKeychain::new();
+    secrets.set("plexi:ws:TEST_SECRET", "fixture").unwrap();
+    let monitor = PermissionMonitor::open_profile(profile.path()).unwrap();
+    monitor.allow_secret_folder_for_test(&root, "ws");
+
+    let resolve =
+        |monitor: &PermissionMonitor| resolve_terminal_env(monitor, &root, &secrets).unwrap();
+    assert!(
+        matches!(resolve(&monitor), TerminalEnv::Resolved(env) if env.contains_key("TEST_SECRET"))
+    );
+
+    monitor.fail_audit(true);
+    let warning = monitor.remove_secret_folder(&root, "ws").unwrap_err();
+    assert!(
+        warning.contains("Revoked now") && warning.contains("audit write failed"),
+        "{warning}"
+    );
+    assert!(
+        matches!(resolve(&monitor), TerminalEnv::Held(_)),
+        "revoked folder still receives secrets"
+    );
+    assert!(monitor.approved_secret_folders().is_empty());
+    assert!(!monitor.first_save_approves(&root, "ws"));
+
+    monitor.fail_audit(false);
+    crate::broker::integrity::mark_clean_shutdown(profile.path());
+    let restarted = PermissionMonitor::reload_for_test(profile.path());
+    assert!(restarted.approved_secret_folders().is_empty());
+    assert!(matches!(resolve(&restarted), TerminalEnv::Held(_)));
+}
