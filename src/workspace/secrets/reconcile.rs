@@ -9,8 +9,8 @@
 
 use std::collections::BTreeSet;
 
+use super::keychain_service;
 use super::store::{NonDestructiveStore, SecretError};
-use super::KEYCHAIN_SERVICE;
 
 #[cfg(all(target_os = "macos", not(test)))]
 use super::index::{index_read, index_write};
@@ -118,7 +118,7 @@ impl ReconcileReport {
 
 /// Reconcile `index` against a real keychain scan.
 ///
-/// `scanned` is every account under [`KEYCHAIN_SERVICE`]. Alias migration is
+/// `scanned` is every account under this channel's [`keychain_service`]. Alias migration is
 /// the only step that touches secret values, and it goes through `store` so
 /// tests can drive it without the real keychain. The returned `index` is what
 /// the caller persists — this function never writes the index file itself.
@@ -139,8 +139,9 @@ pub(super) fn reconcile(
     }
     if !report.ignored.is_empty() {
         log::info!(
-            "workspace_secrets::reconcile: ignoring {} non-namespaced keychain account(s) under service '{KEYCHAIN_SERVICE}'",
-            report.ignored.len()
+            "workspace_secrets::reconcile: ignoring {} non-namespaced keychain account(s) under service '{}'",
+            report.ignored.len(),
+            keychain_service()
         );
     }
 
@@ -164,12 +165,21 @@ pub(super) fn reconcile(
             report.conflicts.push(rename);
             continue;
         }
-        let Some(value) = store.get(&account) else {
-            log::warn!(
-                "workspace_secrets::reconcile: could not read '{account}' to migrate it to '{canonical}' \
-                 (keychain access denied or item removed mid-scan) — leaving it under the legacy name"
-            );
-            continue;
+        let value = match store.get(&account) {
+            Ok(Some(value)) => value,
+            Ok(None) => {
+                log::warn!(
+                    "workspace_secrets::reconcile: '{account}' was removed mid-scan — nothing to migrate to '{canonical}'"
+                );
+                continue;
+            }
+            Err(error) => {
+                log::warn!(
+                    "workspace_secrets::reconcile: could not read '{account}' to migrate it to '{canonical}' \
+                     ({error}) — leaving it under the legacy name"
+                );
+                continue;
+            }
         };
         // Create-only. The `live` check above is a snapshot; this is the guard
         // that actually holds, because the Keychain itself refuses a duplicate.
@@ -197,7 +207,7 @@ pub(super) fn reconcile(
         // the only copy of the secret until the canonical one provably holds
         // the same value.
         match store.get(&canonical) {
-            Some(written) if written.as_str() == value.as_str() => {}
+            Ok(Some(written)) if written.as_str() == value.as_str() => {}
             _ => {
                 log::warn!(
                     "workspace_secrets::reconcile: '{canonical}' did not read back the value written \
@@ -455,10 +465,14 @@ mod tests {
         assert_eq!(
             store
                 .get("plexi:user:OPENROUTER_API_KEY")
+                .unwrap()
                 .map(|v| v.to_string()),
             Some("sk-legacy".to_string())
         );
-        assert!(store.get("plexi:user:openrouter-api-key").is_none());
+        assert!(store
+            .get("plexi:user:openrouter-api-key")
+            .unwrap()
+            .is_none());
         // A rename is neither an adoption nor a stale entry.
         assert!(report.adopted.is_empty(), "{:?}", report.adopted);
         assert!(report.stale.is_empty(), "{:?}", report.stale);
@@ -492,12 +506,14 @@ mod tests {
         assert_eq!(
             store
                 .get("plexi:user:OPENROUTER_API_KEY")
+                .unwrap()
                 .map(|v| v.to_string()),
             Some("sk-canonical".to_string())
         );
         assert_eq!(
             store
                 .get("plexi:user:openrouter-api-key")
+                .unwrap()
                 .map(|v| v.to_string()),
             Some("sk-legacy".to_string())
         );
@@ -530,6 +546,7 @@ mod tests {
         assert_eq!(
             store
                 .get("plexi:user:OPENROUTER_API_KEY")
+                .unwrap()
                 .map(|v| v.to_string()),
             Some("NEW-VALUE".to_string()),
             "an existing canonical value must never be overwritten"
@@ -537,6 +554,7 @@ mod tests {
         assert_eq!(
             store
                 .get("plexi:user:openrouter-api-key")
+                .unwrap()
                 .map(|v| v.to_string()),
             Some("sk-legacy".to_string()),
             "the legacy secret must survive a migration that could not complete"
@@ -567,6 +585,7 @@ mod tests {
         assert_eq!(
             store
                 .get("plexi:user:openrouter-api-key")
+                .unwrap()
                 .map(|v| v.to_string()),
             Some("sk-legacy".to_string()),
             "legacy must be retained until the canonical copy is verified"
@@ -598,6 +617,7 @@ mod tests {
         assert_eq!(
             store
                 .get("plexi:user:openrouter-api-key")
+                .unwrap()
                 .map(|v| v.to_string()),
             Some("sk-updated-concurrently".to_string()),
             "a legacy value written mid-pass must never be deleted"
@@ -605,6 +625,7 @@ mod tests {
         assert_eq!(
             store
                 .get("plexi:user:OPENROUTER_API_KEY")
+                .unwrap()
                 .map(|v| v.to_string()),
             Some("sk-as-read".to_string()),
             "the copied value stays under the canonical account"

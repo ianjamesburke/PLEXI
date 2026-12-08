@@ -1,7 +1,7 @@
 //! macOS file-Keychain operations on one selected item.
 //!
 //! Reads, removals and updates share one selector: the first generic-password
-//! item for service `plexi` and the full account, searched in the
+//! item for this channel's service ([`super::keychain_service`]) and the full account, searched in the
 //! operation's ordered domain. The domain is the user's keychain search list,
 //! captured once per operation, or only the `PLEXI_KEYCHAIN_PATH` test file. Selection asks `SecKeychainFindGenericPassword` for the item
 //! reference only (both password outputs null), so it never evaluates the
@@ -19,15 +19,18 @@
 use zeroize::Zeroizing;
 
 use super::store::{keychain_status_is_authentication, DeleteOutcome, KeychainStage, SecretError};
-use super::KEYCHAIN_SERVICE;
 
 /// `errSecItemNotFound`.
 const ITEM_NOT_FOUND: i32 = -25300;
 /// `errSecDuplicateItem`.
 const DUPLICATE_ITEM: i32 = -25299;
 
-/// The keychains one operation searches, captured once.
+/// The keychains one operation searches, and the service it searches them
+/// for, captured once.
 pub(super) struct Domain<K> {
+    /// This channel's generic-password service. Every select, scan and add
+    /// uses it, so a channel never touches another channel's items.
+    pub service: String,
     /// Ordered keychains a selection searches; the first match wins.
     pub search: Vec<K>,
     /// Where a new item goes: the captured file itself, or the member of
@@ -144,10 +147,10 @@ impl<N: Native> Drop for AllowUi<'_, N> {
 /// The one selector for an existing item.
 fn select<N: Native>(
     native: &N,
-    search: &[N::Keychain],
+    domain: &Domain<N::Keychain>,
     account: &str,
 ) -> Result<Option<N::Item>, SecretError> {
-    match native.find_item(search, KEYCHAIN_SERVICE, account) {
+    match native.find_item(&domain.search, &domain.service, account) {
         (0, Some(item)) => Ok(Some(item)),
         (0, None) => Err(fail(KeychainStage::Select, 0)),
         (ITEM_NOT_FOUND, _) => Ok(None),
@@ -168,7 +171,7 @@ fn delete_selected<N: Native>(
     }
     Ok(Removal {
         outcome: DeleteOutcome::Deleted,
-        survivor: Some(select(native, &domain.search, account).map(|item| item.is_some())),
+        survivor: Some(select(native, domain, account).map(|item| item.is_some())),
     })
 }
 
@@ -178,7 +181,7 @@ fn delete_selected<N: Native>(
 pub(super) fn remove<N: Native>(native: &N, account: &str) -> Result<Removal, SecretError> {
     suppress_ui(native)?;
     let domain = native.open_domain()?;
-    let Some(item) = select(native, &domain.search, account)? else {
+    let Some(item) = select(native, &domain, account)? else {
         log::info!("workspace_secrets: keychain remove account={account} no match reported");
         return Ok(Removal {
             outcome: DeleteOutcome::NoMatchReported,
@@ -198,7 +201,7 @@ pub(super) fn remove_if_value<N: Native>(
 ) -> Result<Removal, SecretError> {
     suppress_ui(native)?;
     let domain = native.open_domain()?;
-    let Some(item) = select(native, &domain.search, account)? else {
+    let Some(item) = select(native, &domain, account)? else {
         return Ok(Removal {
             outcome: DeleteOutcome::NoMatchReported,
             survivor: None,
@@ -250,7 +253,7 @@ pub(super) fn read<N: Native>(
     } else {
         None
     };
-    match select(native, &domain.search, account)? {
+    match select(native, &domain, account)? {
         Some(item) => item_text(native, &item, account).map(Some),
         None => Ok(None),
     }
@@ -267,7 +270,7 @@ pub(super) fn scan<N: Native>(native: &N) -> Result<Vec<String>, SecretError> {
         return Ok(Vec::new());
     }
     native
-        .list_accounts(&domain.search, KEYCHAIN_SERVICE)
+        .list_accounts(&domain.search, &domain.service)
         .map_err(|status| fail(KeychainStage::Select, status))
 }
 
@@ -326,7 +329,7 @@ pub(super) fn write<N: Native>(
         Some(AllowUi::enter(native)?)
     };
     if !create_only {
-        if let Some(item) = select(native, &domain.search, account)? {
+        if let Some(item) = select(native, &domain, account)? {
             return match native.modify_data(&item, value.as_bytes()) {
                 0 => Ok(()),
                 status => Err(fail(KeychainStage::Update, status)),
@@ -336,7 +339,7 @@ pub(super) fn write<N: Native>(
     let destination = create_destination(native, &domain)?;
     match native.add_item(
         destination,
-        KEYCHAIN_SERVICE,
+        &domain.service,
         account,
         label,
         value.as_bytes(),
@@ -539,6 +542,7 @@ mod production {
                 }
                 let list: CFArray<SecKeychain> = unsafe { CFArray::wrap_under_create_rule(list) };
                 return Ok(Domain {
+                    service: crate::workspace::secrets::keychain_service(),
                     search: list.iter().map(|keychain| (*keychain).clone()).collect(),
                     destination: Destination::OsDefault,
                 });
@@ -551,6 +555,7 @@ mod production {
                 );
             });
             Ok(Domain {
+                service: crate::workspace::secrets::keychain_service(),
                 search: vec![open_test_keychain(&path)?],
                 destination: Destination::OnlyFile,
             })
@@ -844,6 +849,7 @@ mod tests {
         fn open_domain(&self) -> Result<Domain<u8>, SecretError> {
             self.calls.borrow_mut().push(Call::Open);
             Ok(Domain {
+                service: FAKE_SERVICE.to_string(),
                 search: self.search.clone(),
                 destination: self.destination,
             })
@@ -858,7 +864,7 @@ mod tests {
         }
 
         fn list_accounts(&self, search: &[u8], service: &str) -> Result<Vec<String>, i32> {
-            assert_eq!(service, KEYCHAIN_SERVICE);
+            assert_eq!(service, FAKE_SERVICE);
             assert!(
                 !search.is_empty(),
                 "an empty domain is handled before the native call"
@@ -879,7 +885,7 @@ mod tests {
             service: &str,
             account: &str,
         ) -> (i32, Option<(u8, String)>) {
-            assert_eq!(service, KEYCHAIN_SERVICE);
+            assert_eq!(service, FAKE_SERVICE);
             self.calls.borrow_mut().push(Call::Find);
             if let Some((status, with_item)) = self.find_override {
                 return (status, with_item.then(|| (search[0], account.to_string())));
@@ -933,7 +939,15 @@ mod tests {
             ITEM_NOT_FOUND
         }
 
-        fn add_item(&self, keychain: &u8, _: &str, account: &str, _: &str, value: &[u8]) -> i32 {
+        fn add_item(
+            &self,
+            keychain: &u8,
+            service: &str,
+            account: &str,
+            _: &str,
+            value: &[u8],
+        ) -> i32 {
+            assert_eq!(service, FAKE_SERVICE);
             self.calls.borrow_mut().push(Call::Add(*keychain));
             if self.in_keychain(*keychain, account).is_some() {
                 return DUPLICATE_ITEM;
@@ -962,6 +976,8 @@ mod tests {
     }
 
     const ACCOUNT: &str = "plexi:user:TOKEN";
+    /// A channel's service as `open_domain` captures it.
+    const FAKE_SERVICE: &str = "plexi-fake-channel";
 
     fn stage_status(error: &SecretError) -> (KeychainStage, i32) {
         match error {
@@ -1332,7 +1348,7 @@ mod tests {
     #[test]
     fn a_refused_read_names_the_item_and_its_keychain_and_never_reads_as_absent() {
         for (status, cause) in [
-            (-25293, "trusts only the Plexi channel or build"),
+            (-25293, "trusts only the build that created it"),
             (-25308, "the keychain is locked"),
             (-128, "access was cancelled"),
         ] {

@@ -362,7 +362,7 @@ impl SecretsView {
             crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
                 .map_err(|error| error.to_string())
                 .and_then(|monitor| entry.target.account(&monitor, store, &entry.name))
-                .map(|account| store.get(&account));
+                .and_then(|account| store.get(&account).map_err(|error| error.to_string()));
         match result {
             Ok(Some(value)) => {
                 context.copy_text((*value).clone());
@@ -954,9 +954,16 @@ mod tests {
         assert!(!h.host_has_label("Approved folders"));
         assert!(!h.host_has_label("LISTED_1887"), "this folder's names are held back again");
         assert!(h.host_has_label(HELD_UNASKED));
-        assert!(monitor.host_records().pending().is_empty(), "removing files no ask");
-        h.save_screenshot(&crate::ui_tests::evidence_png!("_removed")).unwrap();
-        assert!(store.get(&account).is_some(), "no saved value is touched");
+        assert!(
+            monitor.host_records().pending().is_empty(),
+            "removing files no ask"
+        );
+        h.save_screenshot(&crate::ui_tests::evidence_png!("_removed"))
+            .unwrap();
+        assert!(
+            store.get(&account).unwrap().is_some(),
+            "no saved value is touched"
+        );
         press(&mut h, "r");
         assert_eq!(monitor.host_records().pending().len(), 1, "the next use asks");
         assert_eq!(
@@ -1164,12 +1171,13 @@ mod tests {
             crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
                 .get(&account)
                 .unwrap()
+                .unwrap()
                 .as_str(),
             "canary-app-second"
         );
         app.delete_selected();
-        assert!(store.get(&account).is_none());
-        assert!(store.get(&decoy).is_some());
+        assert!(store.get(&account).unwrap().is_none());
+        assert!(store.get(&decoy).unwrap().is_some());
         store.delete(&decoy).unwrap();
         let fixture = cwd.path().join("fixture.env");
         let bytes = b"IMPORTED_APP_TOKEN=canary-app-import\n";
@@ -1228,6 +1236,7 @@ mod tests {
         assert_eq!(
             crate::workspace::secrets::system_store(crate::broker::custody::TEST_HOST)
                 .get(&account)
+                .unwrap()
                 .unwrap()
                 .as_str(),
             "picker-secret-canary"

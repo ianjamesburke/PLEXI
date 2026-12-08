@@ -1764,13 +1764,23 @@ fn external_secret_set_and_delete_ask_then_apply_once() {
             ask.input_summary,
             format!("Allow a terminal outside Plexi to use secret.{op} once on {name}@global")
         );
-        assert_eq!(system_store(crate::broker::custody::TEST_HOST).get(&account).is_some(), op == "delete");
+        assert_eq!(
+            system_store(crate::broker::custody::TEST_HOST)
+                .get(&account)
+                .unwrap()
+                .is_some(),
+            op == "delete"
+        );
         monitor
             .approve_pending(&ask.pending_request_id, ApprovalChoice::Once)
             .unwrap();
         assert_eq!(read_client(client, op)["status"], "ok");
         assert_eq!(
-            system_store(crate::broker::custody::TEST_HOST).get(&account).as_deref().map(String::as_str),
+            system_store(crate::broker::custody::TEST_HOST)
+                .get(&account)
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
             (op == "set").then_some("mutation-canary-before-click")
         );
         assert!(monitor
@@ -1829,7 +1839,9 @@ fn pane_secret_mutations_ask_as_the_pane_within_its_root() {
             .unwrap();
         let reply = read_client(client, op);
         assert_eq!(reply["target"]["Workspace"]["id"], cfg.id, "{reply}");
-        let stored = system_store(crate::broker::custody::TEST_HOST).get(&account);
+        let stored = system_store(crate::broker::custody::TEST_HOST)
+            .get(&account)
+            .unwrap();
         assert_eq!(stored.as_deref().map(String::as_str), value);
         let router = WorkspaceSecrets::load(&root).unwrap().unwrap();
         let canonical = if value == Some("first") {
@@ -2009,7 +2021,11 @@ fn a_rewritten_workspace_id_reads_and_writes_nothing_before_allow() {
         assert!(reply["error"].as_str().unwrap().contains("held back"), "{reply}");
         assert!(!reply.to_string().contains("canary"), "{reply}");
         assert_eq!(
-            store.get("plexi:ws-1878-victim:KEY_1878").unwrap().as_str(),
+            store
+                .get("plexi:ws-1878-victim:KEY_1878")
+                .unwrap()
+                .unwrap()
+                .as_str(),
             "victim-canary",
             "{op}"
         );

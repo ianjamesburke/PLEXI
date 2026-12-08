@@ -204,17 +204,15 @@ impl EncryptedFileStore {
 }
 
 impl NonDestructiveStore for EncryptedFileStore {
-    fn get(&self, account: &str) -> Option<Zeroizing<String>> {
+    fn get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
         let _guard = Self::lock();
-        let blob = self.load().ok()?;
-        let encoded = blob.entries.get(account)?;
-        match self.decrypt(account, encoded) {
-            Ok(value) => Some(value),
-            Err(err) => {
-                log::warn!("user_secrets: decrypt failed for account={account}: {err}");
-                None
-            }
-        }
+        let blob = self.load()?;
+        let Some(encoded) = blob.entries.get(account) else {
+            return Ok(None);
+        };
+        self.decrypt(account, encoded).map(Some).inspect_err(|err| {
+            log::warn!("user_secrets: decrypt failed for account={account}: {err}");
+        })
     }
 
     fn add_new(&self, account: &str, value: &str) -> Result<(), SecretError> {
@@ -609,12 +607,9 @@ struct LinuxUserStore;
 
 #[cfg(all(target_os = "linux", not(test)))]
 impl NonDestructiveStore for LinuxUserStore {
-    fn get(&self, account: &str) -> Option<Zeroizing<String>> {
+    fn get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
         match linux_kind() {
-            LinuxBackend::SecretService => service_lookup(account).unwrap_or_else(|err| {
-                log::warn!("user_secrets: background lookup failed account={account}: {err}");
-                None
-            }),
+            LinuxBackend::SecretService => service_lookup(account),
             LinuxBackend::EncryptedFile => EncryptedFileStore::profile().get(account),
         }
     }
@@ -755,10 +750,13 @@ mod tests {
         assert!(!key
             .windows(value.len())
             .any(|window| window == value.as_bytes()));
-        let got = store.get("plexi:user:USER_STORE_TOKEN").expect("get");
+        let got = store
+            .get("plexi:user:USER_STORE_TOKEN")
+            .unwrap()
+            .expect("get");
         assert_eq!(got.as_str(), value);
         store.delete("plexi:user:USER_STORE_TOKEN").expect("delete");
-        assert!(store.get("plexi:user:USER_STORE_TOKEN").is_none());
+        assert!(store.get("plexi:user:USER_STORE_TOKEN").unwrap().is_none());
     }
 
     /// Stint 1626 (Codex round 2): one size limit for writes and reads. A

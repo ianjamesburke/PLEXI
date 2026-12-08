@@ -165,6 +165,7 @@ fn workspace_secret_set_preserves_alias_and_terminal_injection() {
     assert_eq!(
         store
             .get("plexi:ws-0788-set:friendly-0788")
+            .unwrap()
             .as_deref()
             .map(String::as_str),
         Some("set-canary-0788")

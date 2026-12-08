@@ -565,18 +565,25 @@ mod tests {
             store
                 .get("plexi:test-workspace:SERVICE_TOKEN")
                 .unwrap()
+                .unwrap()
                 .as_str(),
             "canary-edited-value"
         );
         mutate_secret(&store, &monitor, &target, "SERVICE_TOKEN", Mutation::Delete).unwrap();
-        assert!(store.get("plexi:test-workspace:SERVICE_TOKEN").is_none());
+        assert!(store
+            .get("plexi:test-workspace:SERVICE_TOKEN")
+            .unwrap()
+            .is_none());
         let fixture = workspace.path().join("fixture.env");
         let bytes =
             b"# fixture\nexport IMPORT_TOKEN='canary-import-value'\nSECOND=\"with spaces\"\n";
         std::fs::write(&fixture, bytes).unwrap();
         assert_eq!(import_env(&store, &monitor, &target, &fixture).unwrap(), 2);
         assert_eq!(std::fs::read(&fixture).unwrap(), bytes);
-        assert!(store.get("plexi:test-workspace:IMPORT_TOKEN").is_some());
+        assert!(store
+            .get("plexi:test-workspace:IMPORT_TOKEN")
+            .unwrap()
+            .is_some());
         let audit = std::fs::read_to_string(profile.path().join("permission-audit.jsonl")).unwrap();
         assert!(audit.contains("SERVICE_TOKEN"));
         assert!(audit.contains("IMPORT_TOKEN"));
@@ -625,7 +632,7 @@ mod tests {
         mutate_secret(&store, &monitor, &owner, "OWNED", Mutation::Set("original-canary")).unwrap();
 
         let account = crate::workspace::secrets::workspace_account_for_test(&cfg.id, "OWNED");
-        let held = || store.get(&account).map(|value| value.to_string());
+        let held = || store.get(&account).unwrap().map(|value| value.to_string());
         let mut changed = Vec::new();
         for (op, mutation) in [
             ("set", Mutation::Set("copy-canary")),
@@ -667,7 +674,7 @@ mod tests {
         let account = |name: &str| {
             crate::workspace::secrets::workspace_account_for_test(&cfg.id, name)
         };
-        assert!(store.get(&account("SECOND")).is_some());
+        assert!(store.get(&account("SECOND")).unwrap().is_some());
 
         // Saved values and no approved folder: an upgrade, or a lost list.
         let known = tempfile::tempdir().unwrap();
@@ -678,7 +685,7 @@ mod tests {
         let error = set(&target, "SAVED").unwrap_err();
         assert!(error.contains("held back"), "{error}");
         assert!(mutate_secret(&store, &monitor, &target, "SAVED", Mutation::Delete).is_err());
-        assert_eq!(store.get(&saved).unwrap().as_str(), "saved-canary");
+        assert_eq!(store.get(&saved).unwrap().unwrap().as_str(), "saved-canary");
 
         // A list of wanted names is something to use, so it asks too.
         let wants = tempfile::tempdir().unwrap();
@@ -730,7 +737,10 @@ mod tests {
         mutate_secret(&store, &monitor, &target, "KEY", Mutation::Set("copy-canary")).unwrap();
         let held = |id: &str| {
             store
-                .get(&crate::workspace::secrets::workspace_account_for_test(id, "KEY"))
+                .get(&crate::workspace::secrets::workspace_account_for_test(
+                    id, "KEY",
+                ))
+                .unwrap()
                 .unwrap()
                 .to_string()
         };
