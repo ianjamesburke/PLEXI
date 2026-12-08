@@ -4656,10 +4656,9 @@ impl PlexiApp {
                     Some(raw) => {
                         // Queued for `raw_input_hook`, which marks its pass
                         // synthetic with no pane authority, and which a hidden
-                        // window also reaches (stints 2141, 1573).
-                        self.pending_host_keys.push(raw);
-                        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
-                        write_json_response(response_file, serde_json::json!({"ok": true}));
+                        // window also reaches. It replies once a pass takes
+                        // the key, or with an error at its deadline (stint 1573).
+                        self.queue_host_key(key, raw, response_file);
                     }
                     None => {
                         let error = format!("key {key:?} does not map to a host key event");

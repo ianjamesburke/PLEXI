@@ -2328,15 +2328,32 @@ pub fn host_key_cli(key: &str, mode: OutputMode) -> i32 {
         "host_key:cli: key={key:?} key_chars={}",
         key.chars().count()
     );
-    let content = match super::request(
+    // The host replies once a UI pass takes the key, or with its own error at
+    // `HOST_KEY_DEADLINE`; it drops the key then, so a timeout here is final.
+    let reply = match super::request_reply(
         serde_json::json!({
             "type": "host_key",
             "key": key,
         }),
         "host-key-response",
         "host key",
-        mode,
+        crate::rpc::DEFAULT_TIMEOUT,
     ) {
+        Ok(reply) => reply,
+        Err(code) => return code,
+    };
+    if matches!(
+        reply,
+        super::reply::HostReply::Transport(crate::rpc::PollError::TimedOut)
+    ) {
+        log::warn!("host_key:cli: key={key:?} timed out: the host ran no pass to take or expire it");
+        eprintln!(
+            "error: host key {key:?} not delivered: the host ran no pass within {}s; it discards the key and will not run it later",
+            crate::rpc::DEFAULT_TIMEOUT.as_secs()
+        );
+        return 1;
+    }
+    let content = match reply.payload_or_report("host key", mode) {
         Ok(content) => content,
         Err(code) => return code,
     };

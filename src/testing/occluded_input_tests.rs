@@ -111,3 +111,124 @@ fn an_occluded_host_runs_host_key_scratchpad() {
         "host key cmd+shift+space on an occluded host opened no scratchpad"
     );
 }
+
+fn host_key(h: &mut HostHarness, key: &str) -> String {
+    let token = crate::testing::reply::expect(&format!("host-key-{key}"));
+    h.app.handle_pane_ipc_request(
+        RequestOrigin::HostSystem,
+        HostRequest::HostKey {
+            key: key.to_string(),
+            response_file: token.clone(),
+        },
+    );
+    token
+}
+
+/// Two test panes side by side, the second focused.
+fn split_pair(h: &mut HostHarness) -> (PaneId, PaneId) {
+    let first = h.add_test_pane();
+    let second = h.add_test_pane();
+    let win = &mut h.app.windows[0];
+    let tiles = [first, second].map(|pane| win.tree.tiles.find_pane(&pane).expect("tile"));
+    win.tree.root = Some(win.tree.tiles.insert_horizontal_tile(tiles.to_vec()));
+    h.focus_pane(second);
+    h.run_hidden_frames(2);
+    (first, second)
+}
+
+fn two_panes_asking_to_close() -> HostHarness {
+    let mut h = HostHarness::new();
+    h.app.config.confirm_close = Some(true);
+    split_pair(&mut h);
+    h
+}
+
+#[test]
+fn an_occluded_host_opens_and_cancels_close_confirm_by_host_key_in_order() {
+    let mut h = two_panes_asking_to_close();
+    let panes = h.app.windows[h.app.active_window].panes.len();
+
+    // Two requests queued before any pass: each takes its own pass, in order,
+    // so Esc reaches the dialog cmd+w opened rather than the pass before it.
+    let close = host_key(&mut h, "cmd+w");
+    let cancel = host_key(&mut h, "escape");
+    assert!(
+        !crate::testing::reply::answered(&close),
+        "host key replied before any UI pass took it"
+    );
+    h.hidden_frame();
+    assert!(h.app.pane_close_dialog.is_some(), "cmd+w asked nothing");
+    assert_eq!(
+        crate::testing::reply::json(&close),
+        serde_json::json!({"ok": true})
+    );
+    assert!(
+        !crate::testing::reply::answered(&cancel),
+        "Esc shared cmd+w's pass"
+    );
+    assert!(hidden_frames_until(&mut h, |h| h
+        .app
+        .pane_close_dialog
+        .is_none()));
+    assert_eq!(
+        crate::testing::reply::json(&cancel),
+        serde_json::json!({"ok": true})
+    );
+    assert_eq!(h.app.windows[h.app.active_window].panes.len(), panes);
+}
+
+#[test]
+fn an_expired_host_key_replies_an_error_and_never_runs_on_a_later_pass() {
+    let mut h = two_panes_asking_to_close();
+    let panes = h.app.windows[h.app.active_window].panes.len();
+    let stale = host_key(&mut h, "cmd+shift+space");
+    let fresh = host_key(&mut h, "cmd+w");
+    // No pass ran before the first request's deadline.
+    h.app.pending_host_keys[0].expires_at = std::time::Instant::now();
+
+    h.run_hidden_frames(3);
+    let error = crate::testing::reply::json(&stale)["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(error.contains("not delivered"), "stale reply: {error:?}");
+    assert_eq!(
+        h.app.windows[h.app.active_window].panes.len(),
+        panes,
+        "the expired cmd+shift+space ran late and opened a scratchpad"
+    );
+    assert!(
+        h.app.pane_close_dialog.is_some(),
+        "the live key after it did not run"
+    );
+    assert_eq!(
+        crate::testing::reply::json(&fresh),
+        serde_json::json!({"ok": true})
+    );
+}
+
+#[test]
+fn queued_input_for_a_closed_pane_stops_forcing_hidden_ui_passes() {
+    let mut h = HostHarness::new();
+    let (keep, gone) = split_pair(&mut h);
+    h.app
+        .pending_pane_inputs
+        .entry(gone)
+        .or_default()
+        .push(Default::default());
+    h.app.pending_pane_clicks.insert(
+        gone,
+        crate::host::pane::PendingPaneClick {
+            pos: egui::Pos2::ZERO,
+            button: "left",
+            phase: crate::host::pane::PointerPhase::Click,
+        },
+    );
+    h.app.close_pane_by_id(gone);
+    assert!(h.app.find_pane_in_any_window(keep).is_some());
+    h.run_hidden_frames(2);
+    assert!(
+        !eframe::App::wants_hidden_ui_pass(&h.app),
+        "input queued for a closed pane keeps a hidden host running UI passes"
+    );
+}

@@ -608,3 +608,69 @@ fn keychain_recovery_enter_continues_only_once_armed() {
         Some(crate::broker::gate::NeedsYouResolution::Approved)
     );
 }
+
+/// Stint 1573: on an occluded host, `host key` and `pane key` reach the modal
+/// through a hidden UI pass, still marked synthetic. Esc (a refusal, admitted
+/// at once from real input) and Enter after the arm delay both decide nothing.
+#[test]
+fn an_occluded_host_refuses_consent_by_injected_host_key_and_pane_key() {
+    use crate::broker::caller::RequestOrigin;
+    use plexi_protocol::HostRequest;
+    let mut h = HostHarness::new();
+    let term = h.add_focused_terminal();
+    let view = h.add_test_pane();
+    h.focus_pane(view);
+    h.run_frames(1);
+    let connection = open_event_consent(&mut h, term);
+    h.run_frames(2);
+
+    for key in ["escape", "enter"] {
+        let token = crate::testing::reply::expect(&format!("host-key-{key}"));
+        h.app.handle_pane_ipc_request(
+            RequestOrigin::HostSystem,
+            HostRequest::HostKey {
+                key: key.to_string(),
+                response_file: token.clone(),
+            },
+        );
+        h.app.event_consent_guard.backdate(ARM_DELAY);
+        h.run_hidden_frames(2);
+        assert_eq!(
+            crate::testing::reply::json(&token),
+            serde_json::json!({"ok": true}),
+            "host key {key} was not delivered"
+        );
+        assert_eq!(
+            h.app.pending_event_consents.len(),
+            1,
+            "an injected host key {key} decided consent on an occluded host"
+        );
+
+        h.app.handle_pane_ipc_request(
+            RequestOrigin::HostSystem,
+            HostRequest::KeyPane {
+                pane_id: view,
+                key: key.to_string(),
+                response_file: None,
+            },
+        );
+        h.app.event_consent_guard.backdate(ARM_DELAY);
+        h.run_hidden_frames(2);
+        assert!(
+            !eframe::App::wants_hidden_ui_pass(&h.app),
+            "pane key {key} still queued"
+        );
+        assert_eq!(
+            h.app.pending_event_consents.len(),
+            1,
+            "an injected pane key {key} decided consent on an occluded host"
+        );
+    }
+    tap(&mut h, Key::Escape);
+    assert!(
+        h.app.pending_event_consents.is_empty(),
+        "a real Esc still refuses"
+    );
+    assert_eq!(subscriptions(term), 0);
+    drop(connection);
+}
