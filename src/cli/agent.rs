@@ -1700,6 +1700,7 @@ fn workspace_definition_path(role: &str, cwd: &Path) -> Result<Option<PathBuf>, 
             .find(|dir| dir.symlink_metadata().is_ok());
         let found = named.or_else(|| {
             crate::agent::load_workspace_agent_definitions(&root)
+                .0
                 .into_iter()
                 .find(|definition| definition.id == role)
                 .and_then(|definition| definition.path)
@@ -2222,6 +2223,13 @@ pub fn agent_list_in(
         unrecognised.extend(crate::agent::scan_agent_dirs(
             &crate::agent::workspace_agents_dir(root),
         ));
+    }
+    // Definitions that have their files but fail to load, each with the
+    // reason and fix; a directory the scan already named is listed once.
+    for failure in registry.load_failures() {
+        if !unrecognised.iter().any(|item| item.path == failure.path) {
+            unrecognised.push(failure.clone());
+        }
     }
     // The built-in `default` is listed too: it is a launchable Pi agent, and
     // `spawn`/`start default` resolve exactly this row until the workspace has
@@ -7003,6 +7011,48 @@ exit 0
             legacy.join("agent.json").is_file(),
             "the list migrates the legacy authority record rather than only reporting it"
         );
+    }
+
+    /// Stint 2153: a definition that fails to load is listed with its path
+    /// and the reason, once, beside the agents that did load.
+    #[test]
+    fn agent_list_reports_definitions_that_fail_to_load() {
+        let _channel = crate::config::set_test_channel("alpha");
+        let profile = tempfile::tempdir().unwrap();
+        let tiered = profile.path().join("agents").join("chess-opponent");
+        fs::create_dir_all(&tiered).unwrap();
+        fs::write(tiered.join("AGENT.md"), "prompt\n").unwrap();
+        fs::write(
+            tiered.join("settings.toml"),
+            "[agent]\nid = \"chess-opponent\"\ndisplay_name = \"Chess\"\ndefault_tier = \"medium\"\n",
+        )
+        .unwrap();
+        let no_persona = profile.path().join("agents").join("no-persona");
+        fs::create_dir_all(&no_persona).unwrap();
+        fs::write(no_persona.join("settings.toml"), "[agent]\n").unwrap();
+
+        let out = super::agent_list_in(profile.path(), None, false).unwrap();
+        assert!(out.contains(&tiered.display().to_string()), "{out}");
+        assert!(out.contains("default_tier was removed"), "{out}");
+        assert!(out.contains("agent = \"default\""), "{out}");
+        assert_eq!(
+            out.matches(&no_persona.display().to_string()).count(),
+            1,
+            "{out}"
+        );
+
+        let json: serde_json::Value =
+            serde_json::from_str(&super::agent_list_in(profile.path(), None, true).unwrap())
+                .unwrap();
+        let reported = json["unrecognised_agent_directories"].as_array().unwrap();
+        assert_eq!(reported.len(), 2, "{json}");
+        assert!(reported
+            .iter()
+            .any(|item| item["path"] == tiered.display().to_string()
+                && item["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("default_tier was removed")));
     }
 
     /// One workspace agent and one user-tier agent, both recognised
