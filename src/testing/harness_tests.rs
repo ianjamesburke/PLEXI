@@ -11971,6 +11971,47 @@ fn reentry_key_is_consumed_but_following_text_is_kept() {
     assert_eq!(editor_text(&mut h, pane_id), "abc");
 }
 
+/// A multiline dialog field (`TextArea`) that opens and receives keys in the
+/// same frame keeps them, replacing the old text it selects on open. The
+/// dialog has been shown once: egui's first-ever pass of a new `Area` is an
+/// invisible sizing pass that takes no input, whoever holds focus.
+#[test]
+fn multiline_dialog_field_keeps_text_typed_in_the_frame_it_opens() {
+    let mut h = HostHarness::new();
+    h.app.open_description_edit(0);
+    h.run_frames(2);
+    h.press_key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.run_frames(2);
+    assert!(h.app.editing_description.is_none(), "Escape closes the dialog");
+    h.app.router.get_mut(0).description = Some("old".into());
+    h.app.open_description_edit(0);
+    frame_with_events(&mut h, vec![egui::Event::Text("abc".into())]);
+    h.run_frames(1);
+    assert_eq!(h.app.description_buffer, "abc");
+}
+
+/// A plugin `TextInput` with autofocus keeps keys typed in the frame host
+/// focus moves to its pane.
+#[test]
+fn plugin_text_input_keeps_text_typed_in_the_frame_its_pane_gains_focus() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = HostHarness::new();
+    let probe = h.launch_dev_view("search-nav-probe");
+    h.focus_pane(probe);
+    h.run_frames(2);
+    wait_for_text_label(&mut h, probe, "query:", "query:");
+    let note = open_focused_note(&mut h, dir.path(), "");
+    assert_eq!(note_semantics(&h, note)["focused"], true);
+
+    h.focus_pane(probe);
+    frame_with_events(
+        &mut h,
+        vec![pressed_key(egui::Key::X), egui::Event::Text("x".into())],
+    );
+    wait_for_text_label(&mut h, probe, "query:", "query:x");
+    assert_eq!(editor_text(&mut h, note), "", "the old owner receives nothing");
+}
+
 /// Pressing Enter on a text file in the File Explorer opens it in the builtin
 /// text-editor as a split to the right of the explorer — never the OS opener
 /// (stint 0506 item 5).

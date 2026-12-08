@@ -1966,18 +1966,21 @@ fn text_input_escape(
     key: crate::ui::focus::SurfaceKey,
     node: u32,
     ti: &TextInputNode,
-    resp: &egui::Response,
+    widget: egui::Id,
     in_row_measure: bool,
     out: &mut RenderResult,
 ) -> bool {
     let ctx = ui.ctx();
     let pass = ctx.cumulative_pass_nr();
-    let latch_id = resp.id.with("plexi_escape_latch");
-    let handled_id = resp.id.with("plexi_escape_handled");
+    let latch_id = widget.with("plexi_escape_latch");
+    let handled_id = widget.with("plexi_escape_handled");
+    // egui drops focus on Escape in `begin_pass`, so this reads the same
+    // before the field draws as `Response::lost_focus` does after.
+    let lost_focus = ctx.memory(|m| m.had_focus_last_frame(widget) && !m.has_focus(widget));
     let escaped = !(in_row_measure || ui.is_sizing_pass())
         && matches!(key, crate::ui::focus::SurfaceKey::Pane(pane)
             if crate::app::input_owner::text_input_escaped_this_pass(ctx, pane))
-        && resp.lost_focus()
+        && lost_focus
         && ctx.data(|d| d.get_temp::<u64>(handled_id)) != Some(pass);
     if escaped {
         ctx.data_mut(|d| d.insert_temp(handled_id, pass));
@@ -2129,19 +2132,10 @@ fn render_node_inner(
                     );
                 }
             }
-            let mut buf = std::mem::take(&mut state.buf);
-            let (resp, submitted) = if ti.multiline {
-                show_multiline_text_input(ui, widget_id, &ti.placeholder, &mut buf, colors)
-            } else {
-                let resp = crate::ui::text_field::TextField::singleline(widget_id, &ti.placeholder)
-                    .password(ti.password)
-                    .log_name("l1_text_input")
-                    .show(ui, &mut buf, colors);
-                let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                (resp, submitted)
-            };
+            // Register (and so take focus) before drawing: the TextEdit reads
+            // this frame's keys only if it is focused when it draws (stint 2084).
             if let Some(key) = surface_key {
-                let dismissed = text_input_escape(ui, key, id, ti, &resp, in_row_measure, out);
+                let dismissed = text_input_escape(ui, key, id, ti, widget_id, in_row_measure, out);
                 // `autofocus` declares this field the pane's default text
                 // surface: the reconciler focuses it when the pane owns input
                 // and holds no focused surface, so a plugin that reveals an
@@ -2154,7 +2148,7 @@ fn render_node_inner(
                     // Edge-triggered: one line the first time this widget id
                     // claims the pane default, so a duplicate registration for
                     // one node in one frame is visible in the log.
-                    let logged_id = resp.id.with("plexi_autofocus_logged");
+                    let logged_id = widget_id.with("plexi_autofocus_logged");
                     let already: bool = ui.ctx().memory_mut(|m| {
                         let seen = m.data.get_temp::<bool>(logged_id).unwrap_or(false);
                         m.data.insert_temp(logged_id, true);
@@ -2163,12 +2157,12 @@ fn render_node_inner(
                     if !already {
                         log::info!(
                             "l1_text_input: autofocus claiming pane default surface pane={key:?} id={:?}",
-                            resp.id
+                            widget_id
                         );
                     }
-                    crate::ui::focus::register_default_text_surface(ui.ctx(), key, resp.id);
+                    crate::ui::focus::register_default_text_surface(ui.ctx(), key, widget_id);
                 } else {
-                    crate::ui::focus::register_text_surface(ui.ctx(), key, resp.id);
+                    crate::ui::focus::register_text_surface(ui.ctx(), key, widget_id);
                 }
                 // A node activation focuses the field; once focused, the
                 // dispatch gate (`focused_pane_text_surface`, stint 0456)
@@ -2176,9 +2170,20 @@ fn render_node_inner(
                 // The claim routes through the reconciler (stint 0429), which
                 // grants it while this pane owns input.
                 if focus_node == Some(id) {
-                    crate::ui::focus::claim_text_surface(ui.ctx(), key, resp.id);
+                    crate::ui::focus::claim_text_surface(ui.ctx(), key, widget_id);
                 }
             }
+            let mut buf = std::mem::take(&mut state.buf);
+            let (resp, submitted) = if ti.multiline {
+                show_multiline_text_input(ui, widget_id, &ti.placeholder, &mut buf, colors)
+            } else {
+                let resp = crate::ui::text_field::TextField::singleline(widget_id, &ti.placeholder)
+                    .password(ti.password)
+                    .log_name("l1_text_input")
+                    .show(ui, &mut buf, colors);
+                let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                (resp, submitted)
+            };
             if resp.changed() {
                 out.value_changes.push((ti.on_change.clone(), buf.clone()));
                 // Remember what we sent so the guest's echo — however many

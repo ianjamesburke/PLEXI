@@ -4268,6 +4268,12 @@ impl eframe::App for PlexiApp {
                 // the kind dispatched above.
                 if let Some(kind) = self.focus_stack.top() {
                     if let Some(owner) = kind.owner() {
+                        // The modal's text surface takes focus as it registers,
+                        // against this owner, not last frame's (stint 2084).
+                        crate::app::input_owner::publish_frame_input_owner(
+                            ctx,
+                            self.host_input_owner(),
+                        );
                         early_modal_cmds = owner.draw(self, ctx);
                         if !ctx.will_discard() {
                             self.focus_stack.note_drawn(kind, ctx.cumulative_pass_nr());
