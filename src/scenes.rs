@@ -559,7 +559,7 @@ pub enum Step {
     ChessApproval {
         chess_approval: ChessApprovalSpec,
     },
-    /// Seed or complete a deterministic conjoined agent family.
+    /// Seed, spawn (through `agent spawn`) or complete a conjoined agent family.
     AgentChildren {
         agent_children: String,
     },
@@ -3740,7 +3740,9 @@ impl HeadlessBackend {
         // Completion reply slots, held until the host has processed them.
         let mut replies = Vec::new();
         match phase {
-            "seed" => {
+            // `spawn` places the children through the production `agent
+            // spawn` route from the lead's own shell (stint 2126).
+            "seed" | "spawn" => {
                 let result = self
                     .h
                     .with_app_mut(|app| -> Result<Vec<(&str, u64)>, String> {
@@ -3764,6 +3766,38 @@ impl HeadlessBackend {
                         app.windows[app.active_window].focused_pane = Some(tile);
                         let mut members = vec![("lead", parent)];
                         for role in ["implementer", "tester"] {
+                            if phase == "spawn" {
+                                let pid = app
+                                    .terminal_incarnation(parent)
+                                    .ok_or("missing parent")?
+                                    .backend
+                                    .child_pid();
+                                let origin = app.socket_origin_for_pids(&[pid]);
+                                let reply = app.agent_spawn_reply(
+                                    &origin,
+                                    &plexi_protocol::HostRequest::AgentSpawn {
+                                        role: role.into(),
+                                        harness: "pi".into(),
+                                        command: "sleep 120".into(),
+                                        task: Some("Verify".into()),
+                                        subcontext: None,
+                                        ephemeral: Some(true),
+                                        name: None,
+                                        anchor_pane: None,
+                                        cwd: None,
+                                        worktree: None,
+                                        result_schema: None,
+                                        initial_slots: vec![],
+                                        focus: false,
+                                        response_file: String::new(),
+                                    },
+                                );
+                                let child = reply["pane_id"]
+                                    .as_u64()
+                                    .ok_or_else(|| format!("agent spawn refused: {reply}"))?;
+                                members.push((role, child));
+                                continue;
+                            }
                             let (child, _) = app.spawn_agent_worker_pane(
                                 role,
                                 "pi",
@@ -3807,7 +3841,7 @@ impl HeadlessBackend {
             _ => {
                 return Err(SceneError::new(
                     "agent_fixture",
-                    "expected seed or complete",
+                    "expected seed, spawn or complete",
                 ))
             }
         }

@@ -1,0 +1,35 @@
+# Stint 2126: with agent_children on, two `agent spawn`s from one pane land in
+# that pane's conjoined child context: the parent shows its child strip, and
+# the zoom key dives in with the parent pinned left.
+size = [1280.0, 800.0]
+experiments = ["agent_mesh", "agent_children"]
+
+[[steps]]
+agent_children = "spawn"
+
+[[steps]]
+assert = { pane_count = 1, context_count = 2, portal_count = 0 }
+
+[[steps]]
+shot = "agent-children-strip.png"
+
+[[steps]]
+key = { target = "host", value = "cmd+down" }
+
+[[steps]]
+assert = { pane_count = 2, context_count = 2, portal_count = 0 }
+
+[[steps]]
+shot = "agent-children-dive.png"
+
+[[steps]]
+close = "implementer"
+
+[[steps]]
+assert = { pane_count = 1, context_count = 2 }
+
+[[steps]]
+close = "tester"
+
+[[steps]]
+assert = { pane_count = 1, context_count = 1 }
