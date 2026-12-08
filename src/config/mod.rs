@@ -223,8 +223,8 @@ const KNOWN_AI: &[&str] = &["per_app_daily_usd", "global_daily_usd", "client"];
 /// `[agents]` keys removed by the named-entry cut. Never read; only named in errors.
 const RETIRED_AGENT_KEYS: &[&str] = &["low", "medium", "high"];
 
-/// The `[agents.default]` table the shipped template writes, paste-ready.
-pub fn default_agent_snippet() -> String {
+/// The shipped template's `[agents.default]` entry as an `[agents.<name>]` table, paste-ready.
+pub fn agent_snippet(name: &str) -> String {
     let template: toml::Table = CONFIG_TEMPLATE
         .parse()
         .expect("scripts/default-config.toml parses");
@@ -232,17 +232,18 @@ pub fn default_agent_snippet() -> String {
         .get("agents")
         .and_then(|agents| agents.get(DEFAULT_AGENT_ENTRY))
         .expect("scripts/default-config.toml ships [agents.default]");
-    format!(
-        "[agents.{DEFAULT_AGENT_ENTRY}]\n{}",
-        toml::to_string(entry).expect("serialize [agents.default]")
-    )
+    let snippet = toml::Table::from_iter([(
+        "agents".to_string(),
+        toml::Value::Table(toml::Table::from_iter([(name.to_string(), entry.clone())])),
+    )]);
+    toml::to_string(&snippet).expect("serialize the agents snippet")
 }
 
 /// Why a removed key no longer works, with the entry that replaces it.
 fn retired_key_error(path: &str) -> String {
     format!(
         "was removed; use named [agents.<name>] entries. Add this to {path}:\n{}",
-        default_agent_snippet()
+        agent_snippet(DEFAULT_AGENT_ENTRY)
     )
 }
 const KNOWN_MARKETPLACE: &[&str] = &[
@@ -1149,19 +1150,11 @@ impl AgentEntries {
             } else {
                 format!("configured entries: {}", names.join(", "))
             };
-            let path = config_path();
-            if name == DEFAULT_AGENT_ENTRY {
-                format!(
-                    "no [agents.{name}] entry in {}; {configured}. Add this to it:\n{}",
-                    path.display(),
-                    default_agent_snippet()
-                )
-            } else {
-                format!(
-                    "no [agents.{name}] entry in {}; {configured}",
-                    path.display()
-                )
-            }
+            format!(
+                "no [agents.{name}] entry in {}; {configured}. Add this to it:\n{}",
+                config_path().display(),
+                agent_snippet(name)
+            )
         })?;
         entry
             .validate()
@@ -3674,12 +3667,24 @@ mod tests {
             "{err}"
         );
         assert!(
-            !err.contains("Add this"),
-            "only a missing default gets the snippet: {err}"
-        );
-        assert!(
-            err.contains("config.toml; configured entries: default"),
+            err.contains("config.toml; configured entries: default. Add this to it:\n"),
             "{err}"
+        );
+        // The unknown name gets the shipped entry under its own name, paste-ready.
+        let snippet = err.split_once("Add this to it:\n").unwrap().1;
+        assert_eq!(snippet, agent_snippet("c-large"));
+        assert!(snippet.starts_with("[agents.c-large]\n"), "{snippet}");
+        assert_eq!(
+            AgentEntries::from_toml(snippet).pi(Some("c-large")).unwrap(),
+            AgentEntries::from_toml(CONFIG_TEMPLATE).pi(None).unwrap()
+        );
+        // A name that needs quoting stays paste-ready.
+        let err = entries.resolve(Some("my agent")).unwrap_err();
+        let snippet = err.split_once("Add this to it:\n").unwrap().1;
+        assert!(snippet.starts_with("[agents.\"my agent\"]\n"), "{snippet}");
+        assert!(
+            AgentEntries::from_toml(snippet).pi(Some("my agent")).is_ok(),
+            "{snippet}"
         );
         // An install from before the [agents] table: the error is paste-ready.
         let err = AgentEntries::default().resolve(None).unwrap_err();
@@ -3690,7 +3695,7 @@ mod tests {
             "{err}"
         );
         let snippet = err.split_once("Add this to it:\n").unwrap().1;
-        assert_eq!(snippet, default_agent_snippet());
+        assert_eq!(snippet, agent_snippet(DEFAULT_AGENT_ENTRY));
         let pasted = AgentEntries::from_toml(snippet);
         assert!(
             matches!(pasted.resolve(None), Ok(AgentEntry::Pi(_))),
@@ -3747,7 +3752,7 @@ mod tests {
                 rendered.contains(&format!(
                     "Add this to {}:\n{}",
                     path.display(),
-                    default_agent_snippet()
+                    agent_snippet(DEFAULT_AGENT_ENTRY)
                 )),
                 "{text}: {rendered}"
             );

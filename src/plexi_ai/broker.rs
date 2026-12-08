@@ -1502,7 +1502,7 @@ mod tests {
             missing.ends_with(&format!(
                 "{}; none are configured. Add this to it:\n{}",
                 crate::config::config_path().display(),
-                crate::config::default_agent_snippet()
+                crate::config::agent_snippet(crate::config::DEFAULT_AGENT_ENTRY)
             )),
             "{missing}"
         );

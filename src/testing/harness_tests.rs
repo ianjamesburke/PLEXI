@@ -15145,7 +15145,9 @@ mod agent_boot {
             .to_string();
         assert!(error.contains("no [agents.c-large] entry"), "{error}");
         assert!(
-            error.contains("configured entries: deep, default, sleeper"),
+            error.contains(
+                "configured entries: deep, default, sleeper. Add this to it:\n[agents.c-large]\n"
+            ),
             "{error}"
         );
         assert_eq!(typed(&h).len(), 3, "a refused entry launches nothing");
