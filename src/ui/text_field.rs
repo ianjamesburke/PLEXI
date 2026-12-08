@@ -231,15 +231,15 @@ fn first_focus_in_session(ctx: &egui::Context, id: egui::Id, session: OpenSessio
 
 fn select_all(ctx: &egui::Context, id: egui::Id, buf: &str, log_name: &str) {
     log::info!("{log_name}: select-all on first focus");
-    if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
-        state
-            .cursor
-            .set_char_range(Some(egui::text::CCursorRange::two(
-                egui::text::CCursor::new(0),
-                egui::text::CCursor::new(buf.chars().count()),
-            )));
-        state.store(ctx, id);
-    }
+    // Runs before the field's first draw, when egui has no state for it yet.
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(buf.chars().count()),
+        )));
+    state.store(ctx, id);
 }
 
 fn rendered_text_key(id: egui::Id) -> egui::Id {
@@ -310,8 +310,8 @@ impl<'a> TextField<'a> {
     }
 
     /// Register this field as its owner's default text surface (stint 0429):
-    /// the post-frame reconciler grants it egui focus while `key` is the
-    /// input owner and surrenders it when ownership moves elsewhere. Fields
+    /// it is granted egui focus while `key` is the input owner (as it
+    /// registers, before it draws) and surrenders it when ownership moves. Fields
     /// without a surface key are transient (egui click-to-focus only).
     pub(crate) fn surface(mut self, key: crate::ui::focus::SurfaceKey) -> Self {
         self.surface = Some(key);
@@ -349,6 +349,17 @@ impl<'a> TextField<'a> {
         colors: &Colors,
     ) -> egui::Response {
         let rendered = place_caret_after_owner_write(ui.ctx(), self.id, buf, self.log_name);
+        // Register (and so take focus) before drawing: the TextEdit reads this
+        // frame's keys only if it is focused when it draws (stint 2084).
+        if let Some(key) = self.surface {
+            crate::ui::focus::register_default_text_surface(ui.ctx(), key, self.id);
+        }
+        if self
+            .select_all_on_open
+            .is_some_and(|session| first_focus_in_session(ui.ctx(), self.id, session))
+        {
+            select_all(ui.ctx(), self.id, buf, self.log_name);
+        }
         let response = styled_text_input_inner(
             ui,
             buf,
@@ -364,15 +375,6 @@ impl<'a> TextField<'a> {
         if rendered.as_deref() != Some(buf.as_str()) {
             let key = rendered_text_key(self.id);
             ui.ctx().data_mut(|d| d.insert_temp(key, buf.clone()));
-        }
-        if let Some(key) = self.surface {
-            crate::ui::focus::register_default_text_surface(ui.ctx(), key, self.id);
-        }
-        if self
-            .select_all_on_open
-            .is_some_and(|session| first_focus_in_session(ui.ctx(), self.id, session))
-        {
-            select_all(ui.ctx(), self.id, buf, self.log_name);
         }
         response
     }
@@ -548,10 +550,17 @@ impl<'a> TextArea<'a> {
         colors: &Colors,
     ) -> egui::Response {
         let id = self.id;
-        let surface = self.surface;
-        let select_all_on_open = self.select_all_on_open;
-        let log_name = self.log_name;
-        let response = if let Some(max_height) = self.max_height {
+        // Register before drawing, as `TextField::show` does (stint 2084).
+        if let Some(key) = self.surface {
+            crate::ui::focus::register_default_text_surface(ui.ctx(), key, id);
+        }
+        if self
+            .select_all_on_open
+            .is_some_and(|session| first_focus_in_session(ui.ctx(), id, session))
+        {
+            select_all(ui.ctx(), id, buf, self.log_name);
+        }
+        if let Some(max_height) = self.max_height {
             egui::ScrollArea::vertical()
                 .id_salt(id.with("scroll"))
                 .max_height(max_height)
@@ -559,15 +568,7 @@ impl<'a> TextArea<'a> {
                 .inner
         } else {
             self.show_editor(ui, buf, colors)
-        };
-
-        if let Some(key) = surface {
-            crate::ui::focus::register_default_text_surface(ui.ctx(), key, id);
         }
-        if select_all_on_open.is_some_and(|session| first_focus_in_session(ui.ctx(), id, session)) {
-            select_all(ui.ctx(), id, buf, log_name);
-        }
-        response
     }
 
     fn show_editor(self, ui: &mut egui::Ui, buf: &mut String, colors: &Colors) -> egui::Response {

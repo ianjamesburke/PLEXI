@@ -66,10 +66,7 @@ impl PlexiApp {
                 false
             }
         });
-        // Give the editor focus before it reads the event queue. Paste must
-        // reach TextEdit in the same order as selection, typing and deletion.
         let editor_id = egui::Id::new("quick_note_text");
-        self.focus_overlay_text_for_input(ctx, crate::app::FocusKind::QuickNote, editor_id);
 
         let screen_rect = ctx.content_rect();
 

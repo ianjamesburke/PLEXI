@@ -11873,6 +11873,167 @@ fn escape_releases_note_editor_to_pane_navigation() {
     );
 }
 
+// -- stint 2084: keys typed in the frame an editor gains focus ---------------
+
+fn editor_text(h: &mut HostHarness, pane_id: PaneId) -> String {
+    h.text_editor_mut(pane_id).open_buffer().text
+}
+
+/// Cmd+Shift+Space and the first typed characters arrive in one delivery:
+/// the new scratchpad keeps every character.
+#[test]
+fn scratchpad_keeps_text_typed_in_the_frame_it_opens() {
+    let mut h = HostHarness::new();
+    h.run_frames(2);
+    let before: std::collections::HashSet<PaneId> =
+        h.app.windows[0].panes.keys().copied().collect();
+    let chord = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    frame_with_events(
+        &mut h,
+        vec![
+            egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: chord,
+            },
+            egui::Event::Text("abc".into()),
+        ],
+    );
+    let pane_id = *h.app.windows[0]
+        .panes
+        .keys()
+        .find(|id| !before.contains(id))
+        .expect("Cmd+Shift+Space opens a scratchpad pane");
+    h.run_frames(2);
+    h.render_png(crate::ui_tests::evidence_png!())
+        .expect("render the scratchpad");
+    assert!(
+        editor_text(&mut h, pane_id).ends_with("abc"),
+        "text typed in the opening frame must land in the scratchpad: {:?}",
+        editor_text(&mut h, pane_id)
+    );
+}
+
+/// Host focus moves to an editor pane and keys arrive in that same frame.
+#[test]
+fn editor_keeps_text_typed_in_the_frame_it_gains_pane_focus() {
+    let first_dir = tempfile::tempdir().expect("tempdir");
+    let second_dir = tempfile::tempdir().expect("tempdir");
+    let mut h = HostHarness::new();
+    let target = open_focused_note(&mut h, first_dir.path(), "");
+    let other = open_focused_note(&mut h, second_dir.path(), "");
+    assert_eq!(note_semantics(&h, other)["focused"], true);
+
+    h.focus_pane(target);
+    frame_with_events(&mut h, vec![egui::Event::Text("abc".into())]);
+    h.run_frames(1);
+    assert_eq!(
+        editor_text(&mut h, target),
+        "abc",
+        "the newly focused editor keeps the keys"
+    );
+    assert_eq!(
+        editor_text(&mut h, other),
+        "",
+        "the old owner receives nothing"
+    );
+}
+
+/// After Escape, `i` re-enters edit mode; text typed after it in the same
+/// frame is kept and only the `i` is consumed.
+#[test]
+fn reentry_key_is_consumed_but_following_text_is_kept() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut h = HostHarness::new();
+    let pane_id = open_focused_note(&mut h, tmp.path(), "");
+    h.press_key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.run_frames(2);
+    assert_eq!(note_semantics(&h, pane_id)["input_released"], true);
+
+    frame_with_events(
+        &mut h,
+        vec![
+            egui::Event::Key {
+                key: egui::Key::I,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Text("i".into()),
+            egui::Event::Text("abc".into()),
+        ],
+    );
+    h.run_frames(1);
+    assert_eq!(note_semantics(&h, pane_id)["input_released"], false);
+    assert_eq!(editor_text(&mut h, pane_id), "abc");
+}
+
+/// Text typed into an overlay in the delivery that closes it belonged to the
+/// overlay; the editor behind, which takes focus at once, never receives it.
+#[test]
+fn text_in_the_frame_an_overlay_closes_does_not_reach_the_editor_behind() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut h = HostHarness::new();
+    let note = open_focused_note(&mut h, tmp.path(), "");
+    h.app.open_quick_note_modal();
+    h.run_frames(2);
+
+    frame_with_events(
+        &mut h,
+        vec![egui::Event::Text("q".into()), pressed_key(egui::Key::Escape)],
+    );
+    h.run_frames(1);
+    assert!(
+        !h.app.focus_stack.contains(&crate::app::FocusKind::QuickNote),
+        "Escape closes QuickNote"
+    );
+    assert_eq!(editor_text(&mut h, note), "");
+}
+
+/// A multiline dialog field (`TextArea`) that opens and receives keys in the
+/// same frame keeps them, replacing the old text it selects on open. The
+/// dialog has been shown once: egui's first-ever pass of a new `Area` is an
+/// invisible sizing pass that takes no input, whoever holds focus.
+#[test]
+fn multiline_dialog_field_keeps_text_typed_in_the_frame_it_opens() {
+    let mut h = HostHarness::new();
+    h.app.open_description_edit(0);
+    h.run_frames(2);
+    h.press_key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.run_frames(2);
+    assert!(h.app.editing_description.is_none(), "Escape closes the dialog");
+    h.app.router.get_mut(0).description = Some("old".into());
+    h.app.open_description_edit(0);
+    frame_with_events(&mut h, vec![egui::Event::Text("abc".into())]);
+    h.run_frames(1);
+    assert_eq!(h.app.description_buffer, "abc");
+}
+
+/// A plugin `TextInput` with autofocus keeps keys typed in the frame host
+/// focus moves to its pane.
+#[test]
+fn plugin_text_input_keeps_text_typed_in_the_frame_its_pane_gains_focus() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = HostHarness::new();
+    let probe = h.launch_dev_view("search-nav-probe");
+    h.focus_pane(probe);
+    h.run_frames(2);
+    wait_for_text_label(&mut h, probe, "query:", "query:");
+    let note = open_focused_note(&mut h, dir.path(), "");
+    assert_eq!(note_semantics(&h, note)["focused"], true);
+
+    h.focus_pane(probe);
+    frame_with_events(
+        &mut h,
+        vec![pressed_key(egui::Key::X), egui::Event::Text("x".into())],
+    );
+    wait_for_text_label(&mut h, probe, "query:", "query:x");
+    assert_eq!(editor_text(&mut h, note), "", "the old owner receives nothing");
+}
+
 /// Pressing Enter on a text file in the File Explorer opens it in the builtin
 /// text-editor as a split to the right of the explorer — never the OS opener
 /// (stint 0506 item 5).

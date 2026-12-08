@@ -4261,7 +4261,8 @@ impl eframe::App for PlexiApp {
                 // Step 1: run the top overlay's handle_key through the
                 // `FocusOwner` trait (consumes its owned key events from this
                 // frame's ownership-transfer buffer, before any render).
-                let disposition = match self.focus_stack.top().and_then(FocusKind::owner) {
+                let handler = self.focus_stack.top();
+                let disposition = match handler.and_then(FocusKind::owner) {
                     Some(owner) => owner.handle_key(self, ctx, &mut router_input),
                     None => crate::app::view_trait::KeyDisposition::Passthrough,
                 };
@@ -4277,6 +4278,12 @@ impl eframe::App for PlexiApp {
                 // the kind dispatched above.
                 if let Some(kind) = self.focus_stack.top() {
                     if let Some(owner) = kind.owner() {
+                        // The modal's text surface takes focus as it registers,
+                        // against this owner, not last frame's (stint 2084).
+                        crate::app::input_owner::publish_frame_input_owner(
+                            ctx,
+                            self.host_input_owner(),
+                        );
                         early_modal_cmds = owner.draw(self, ctx);
                         if !ctx.will_discard() {
                             self.focus_stack.note_drawn(kind, ctx.cumulative_pass_nr());
@@ -4298,6 +4305,24 @@ impl eframe::App for PlexiApp {
                 self.sync_event_consent_focus();
                 self.sync_raw_wasm_review_focus();
                 self.sync_unsaved_changes_focus();
+                // Text in the delivery that closed an overlay (in its key
+                // handler or its draw) was typed into it; egui leaves it in the
+                // input, and the surface behind takes focus at once, so it must
+                // not read it again (stint 2084).
+                if let Some(kind) = handler.filter(|kind| !self.focus_stack.contains(kind)) {
+                    let dropped = ctx.input_mut(|i| {
+                        let before = i.events.len();
+                        i.events.retain(|e| {
+                            !matches!(e, egui::Event::Text(_) | egui::Event::Paste(_))
+                        });
+                        before - i.events.len()
+                    });
+                    if dropped > 0 {
+                        log::info!(
+                            "focus: dropped {dropped} text events delivered to {kind:?} as it closed"
+                        );
+                    }
+                }
                 disposition
             } // end else (non-preempted path)
         } else {

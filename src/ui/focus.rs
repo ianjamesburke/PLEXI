@@ -13,7 +13,7 @@ use crate::app::input_owner::OverlaySurface;
 use plexi_host_model::model::PaneId;
 use egui::Id;
 
-const TEXT_SURFACE_REGISTRY_ID: &str = "plexi_text_surface_registry";
+pub(crate) const TEXT_SURFACE_REGISTRY_ID: &str = "plexi_text_surface_registry";
 
 /// Which host entity a text surface belongs to. Mirrors the two
 /// focus-bearing variants of [`crate::app::input_owner::InputOwner`].
@@ -103,8 +103,9 @@ pub(crate) fn register_text_surface(ctx: &egui::Context, key: SurfaceKey, id: Id
 }
 
 /// Register a text surface as its owner's default: when the owner holds no
-/// focused surface at frame end, the reconciler grants focus here. The first
-/// default registered for a key wins.
+/// focused surface, focus is granted here at once (so a widget registered
+/// before it draws reads this frame's keys) and again by the reconciler at
+/// frame end. The first default registered for a key wins.
 pub(crate) fn register_default_text_surface(ctx: &egui::Context, key: SurfaceKey, id: Id) {
     register(ctx, key, id, true);
 }
@@ -146,11 +147,14 @@ fn register(ctx: &egui::Context, key: SurfaceKey, id: Id, is_default: bool) {
             None => registry.surfaces.push((key, id, is_default)),
         }
     });
+    if is_default {
+        crate::app::input_owner::grant_on_register(ctx, key, id, false);
+    }
 }
 
-/// Claim focus for a surface this frame. Also registers it. Honored by the
-/// reconciler only when `key` is the frame's input owner; a claim from a
-/// non-owner is dropped.
+/// Claim focus for a surface this frame. Also registers it. Granted at once
+/// and by the reconciler only when `key` is the frame's input owner; a claim
+/// from a non-owner is dropped.
 pub(crate) fn claim_text_surface(ctx: &egui::Context, key: SurfaceKey, id: Id) {
     with_registry(ctx, |registry| {
         if !registry
@@ -162,6 +166,7 @@ pub(crate) fn claim_text_surface(ctx: &egui::Context, key: SurfaceKey, id: Id) {
         }
         registry.claims.push((key, id));
     });
+    crate::app::input_owner::grant_on_register(ctx, key, id, true);
 }
 
 /// Trap keyboard focus inside a modal's controls this frame (stint 1493):
