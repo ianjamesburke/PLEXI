@@ -535,6 +535,13 @@ impl NonDestructiveStore for LiveStore<'_> {
         self.inner.get(account)
     }
 
+    fn try_get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
+        if !self.check_client() {
+            return Ok(None);
+        }
+        self.inner.try_get(account)
+    }
+
     fn get_interactive(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
         self.inner.get_interactive_while(account, &|| self.check_client())
     }

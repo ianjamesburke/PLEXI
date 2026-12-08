@@ -151,7 +151,9 @@ fn resolve(
     store: &dyn NonDestructiveStore,
 ) -> ResolveOutcome {
     let workspace = BoundWorkspace::for_test(workspace_id, Path::new("/"));
-    resolve_with_source(Some(&workspace), plugin_id, canonical_name, router, store).into()
+    resolve_with_source(Some(&workspace), plugin_id, canonical_name, router, store)
+        .expect("test store read")
+        .into()
 }
 
 #[derive(Debug)]
@@ -174,18 +176,18 @@ impl From<ResolveWithSourceOutcome> for ResolveOutcome {
 /// Canonical-name resolver used by PGAP, `plexi run`, PTY env injection, and
 /// host integrations. An explicit route remains an alias override; without a
 /// route, the canonical env var name is the workspace Keychain suffix. With no
-/// workspace, no workspace account exists to read.
+/// workspace, no workspace account exists to read. A store error, such as a
+/// keychain refusal, ends the lookup: it is never read as a missing secret.
 pub fn resolve_with_source(
     workspace: Option<&BoundWorkspace>,
     plugin_id: &str,
     canonical_name: &str,
     router: &WorkspaceSecrets,
     store: &dyn NonDestructiveStore,
-) -> ResolveWithSourceOutcome {
-    let Ok(outcome) = resolve_using(workspace, plugin_id, canonical_name, router, |account| {
-        Ok::<_, std::convert::Infallible>(store.get(account))
-    });
-    outcome
+) -> Result<ResolveWithSourceOutcome, SecretError> {
+    resolve_using(workspace, plugin_id, canonical_name, router, |account| {
+        store.try_get(account)
+    })
 }
 
 /// A failed account read ends an admitted lookup, including alias and global fallback.
@@ -327,19 +329,22 @@ fn terminal_env(
     let mut env = HashMap::new();
     for canonical_name in &router.terminal.env.inject {
         match resolve_with_source(Some(workspace), "terminal", canonical_name, router, store) {
-            ResolveWithSourceOutcome::Found(found) => {
+            Err(error) => {
+                log::warn!("workspace_secrets: terminal env skipped {canonical_name}: {error}");
+            }
+            Ok(ResolveWithSourceOutcome::Found(found)) => {
                 log::info!(
                     "workspace_secrets: terminal env injecting {canonical_name} source={:?}",
                     found.source
                 );
                 env.insert(canonical_name.clone(), found.value);
             }
-            ResolveWithSourceOutcome::PromptUser => {
+            Ok(ResolveWithSourceOutcome::PromptUser) => {
                 log::info!(
                     "workspace_secrets: terminal env skipped missing allowlisted secret {canonical_name}"
                 );
             }
-            ResolveWithSourceOutcome::HardMissing { reason } => {
+            Ok(ResolveWithSourceOutcome::HardMissing { reason }) => {
                 log::warn!("workspace_secrets: terminal env skipped {canonical_name}: {reason}");
             }
         }
@@ -376,6 +381,7 @@ mod tests {
     ) -> ResolveWithSourceOutcome {
         let workspace = BoundWorkspace::for_test(workspace_id, Path::new("/"));
         super::resolve_with_source(Some(&workspace), plugin_id, canonical_name, router, store)
+            .expect("test store read")
     }
 
     fn router(toml_src: &str) -> WorkspaceSecrets {
