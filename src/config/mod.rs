@@ -3229,7 +3229,11 @@ impl PlexiConfig {
         }
         match (self.permissions.as_mut(), other.permissions) {
             (Some(existing), Some(incoming)) => existing.overlay(incoming),
-            (None, Some(incoming)) => self.permissions = Some(incoming),
+            (None, Some(mut incoming)) => {
+                // assistant_mode is global-only; see PermissionsConfig::overlay.
+                incoming.assistant_mode = None;
+                self.permissions = Some(incoming);
+            }
             _ => {}
         }
         match (self.views.as_mut(), other.views) {
@@ -3522,10 +3526,12 @@ mod tests {
         );
         let named = diagnostics.iter().map(ToString::to_string).collect::<Vec<_>>();
         assert!(named.iter().any(|line| line.contains("assistant_mode")), "{named:?}");
-        let mut global = parse_text("[permissions]\nassistant_mode = \"ask\"\n");
-        global.overlay(parse_text("[permissions]\nassistant_mode = \"full_auto\"\n"));
-        assert_eq!(global.assistant_tool_mode(), Ask);
-        assert_ne!(global.assistant_tool_mode(), FullAuto);
+        for global in ["[permissions]\nassistant_mode = \"ask\"\n", ""] {
+            let mut merged = parse_text(global);
+            merged.overlay(parse_text("[permissions]\nassistant_mode = \"full_auto\"\n"));
+            assert_eq!(merged.assistant_tool_mode(), Ask, "global {global:?}");
+            assert_ne!(merged.assistant_tool_mode(), FullAuto);
+        }
     }
 
     #[test]

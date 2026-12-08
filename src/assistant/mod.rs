@@ -5261,6 +5261,9 @@ impl View for AssistantView {
         if let (Some(pi), Some(root)) = (&mut self.pi, root) {
             if pi.scope.workspace_root != root {
                 pi.scope.workspace_root = root.to_path_buf();
+                // A choice made for the old folder does not carry over.
+                pi.requested_mode = None;
+                pi.context_mode = None;
             }
         }
     }

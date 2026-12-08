@@ -1872,3 +1872,75 @@ fn full_auto_leaves_host_consents_asking() {
         );
     });
 }
+
+/// Stint 2120 review: Trust was given to a folder. Re-rooting the context
+/// clears it, offers trust again, and the running Pi stops being waived.
+#[test]
+fn re_rooting_a_context_drops_its_trust() {
+    use crate::config::AssistantToolMode::{Ask, TrustContext};
+
+    with_assistant_pi_fixture(|harness, pane, root, _| {
+        let context = harness.app.router.active().context_id;
+        harness.assistant_mut(pane).choose_tool_mode(TrustContext);
+        harness.run_frames(2);
+        assert!(!bash_prompt_waits(harness, pane, "before"), "trusted");
+
+        let moved = root.parent().unwrap().join("moved-2120");
+        std::fs::create_dir(&moved).unwrap();
+        harness.app.set_context_root(moved, Some(context));
+        assert_eq!(harness.app.assistant_tool_modes.get(&context), None);
+        harness.run_frames(2);
+        let pi = harness.assistant_mut(pane).pi.as_ref().unwrap();
+        assert_eq!(pi.tool_mode(), Ask);
+        assert!(
+            pi.trust_offer_due(),
+            "the new folder is offered trust again"
+        );
+        assert!(
+            bash_prompt_waits(harness, pane, "after"),
+            "re-rooted Pi asks"
+        );
+
+        // Trusting the new folder still does not waive the Pi that runs in the old one.
+        harness.assistant_mut(pane).choose_tool_mode(TrustContext);
+        harness.run_frames(2);
+        assert_eq!(
+            harness.app.assistant_tool_modes.get(&context),
+            Some(&TrustContext)
+        );
+        assert!(bash_prompt_waits(harness, pane, "stale-cwd"));
+    });
+}
+
+/// Stint 2120 review: only an Assistant records a mode, and a choice the
+/// host has not kept never waives a prompt.
+#[test]
+fn only_a_kept_assistant_choice_waives_prompts() {
+    use crate::config::AssistantToolMode::FullAuto;
+
+    with_assistant_pi_fixture(|harness, pane, _, _| {
+        let terminal = harness.add_test_pane();
+        assert!(harness
+            .app
+            .windows
+            .iter()
+            .any(|w| w.panes.contains_key(&terminal)));
+        harness
+            .app
+            .set_assistant_tool_mode(Some(terminal), FullAuto);
+        assert!(
+            harness.app.assistant_tool_modes.is_empty(),
+            "a terminal records no mode"
+        );
+
+        // Chosen in the pane but not yet kept by the host: still asks.
+        harness.assistant_mut(pane).choose_tool_mode(FullAuto);
+        assert_eq!(
+            harness.assistant_mut(pane).pi.as_ref().unwrap().tool_mode(),
+            FullAuto
+        );
+        assert!(bash_prompt_waits(harness, pane, "unkept"));
+        harness.run_frames(2);
+        assert!(!bash_prompt_waits(harness, pane, "kept"));
+    });
+}

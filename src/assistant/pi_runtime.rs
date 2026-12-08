@@ -20,6 +20,14 @@ use crate::plexi_ai::pi_proxy;
 use super::pi_events::{dialog_response, DialogAnswer, Event, Translator};
 use crate::config::AssistantToolMode;
 
+fn rank(mode: AssistantToolMode) -> u8 {
+    match mode {
+        AssistantToolMode::Ask => 0,
+        AssistantToolMode::TrustContext => 1,
+        AssistantToolMode::FullAuto => 2,
+    }
+}
+
 /// Whether the `path` a Pi tool call names (its prompt message is the call's
 /// JSON input) resolves inside `root`. A call with no path, such as bash,
 /// passes: Trust this context is a relevance boundary, not a sandbox.
@@ -78,6 +86,8 @@ pub(super) struct PiProcess {
     route: pi_proxy::RouteBinding,
     input: mpsc::Sender<(&'static str, Value)>,
     pub(super) events: mpsc::Receiver<Event>,
+    /// The folder Pi started in; a re-rooted context leaves it behind.
+    root: PathBuf,
 }
 
 impl PiProcess {
@@ -234,6 +244,7 @@ impl PiProcess {
             route,
             input,
             events,
+            root,
         })
     }
 
@@ -384,8 +395,22 @@ impl PiSession {
     }
 
     /// Whether the current mode answers this Pi tool prompt without asking.
+    /// Only the host-kept mode waives; a choice the host has not taken yet
+    /// can only tighten it.
     pub(super) fn waives(&self, message: &str) -> bool {
-        match self.tool_mode() {
+        if self
+            .process
+            .as_ref()
+            .is_some_and(|process| process.root != self.scope.workspace_root)
+        {
+            return false;
+        }
+        let kept = self.context_mode.flatten().unwrap_or(self.default_mode);
+        let mode = match self.requested_mode {
+            Some(requested) if rank(requested) < rank(kept) => requested,
+            _ => kept,
+        };
+        match mode {
             AssistantToolMode::Ask => false,
             AssistantToolMode::TrustContext => {
                 stays_in_context(&self.scope.workspace_root, message)

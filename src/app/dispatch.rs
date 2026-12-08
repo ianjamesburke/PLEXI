@@ -2350,13 +2350,17 @@ impl PlexiApp {
         mode: crate::config::AssistantToolMode,
     ) {
         let Some(context_id) = pane_id.and_then(|pane| {
-            self.windows
-                .iter()
-                .find(|window| window.panes.contains_key(&pane))
-                .map(|window| window.context_id)
+            self.windows.iter().find_map(|window| {
+                window
+                    .panes
+                    .get(&pane)
+                    .and_then(|pane| pane.as_view())
+                    .is_some_and(|view| view.runtime.type_id() == "assistant")
+                    .then_some(window.context_id)
+            })
         }) else {
             log::warn!(
-                "assistant_mode: no context for pane {pane_id:?}; mode {mode:?} not recorded"
+                "assistant_mode: pane {pane_id:?} is not an Assistant in a context; mode {mode:?} not recorded"
             );
             return;
         };
