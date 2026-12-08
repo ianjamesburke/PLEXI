@@ -3620,7 +3620,7 @@ pub enum HookAction {
         /// Install Codex hooks (SessionStart, UserPromptSubmit, PreToolUse, PermissionRequest, PostToolUse, Stop)
         #[arg(long)]
         codex: bool,
-        /// Install Pi extension hooks (session, agent, and tool lifecycle events)
+        /// Install the Plexi Pi loader: Pi in a Plexi pane loads that channel's pi-plexi package
         #[arg(long)]
         pi: bool,
     },
@@ -3632,7 +3632,7 @@ pub enum HookAction {
         /// Remove Codex hooks
         #[arg(long)]
         codex: bool,
-        /// Remove Pi extension hooks
+        /// Remove the Plexi Pi loader
         #[arg(long)]
         pi: bool,
     },

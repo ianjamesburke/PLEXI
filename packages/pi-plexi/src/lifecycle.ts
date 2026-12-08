@@ -1,13 +1,5 @@
-// Plexi-managed agent state extension.
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-
-// Older hook installs check this marker when they receive an event.
-const PACKAGE_ACTIVE = "__PLEXI_PI_PACKAGE_ACTIVE__";
-
-export function markPiPlexiPackageActive(): void {
-  (globalThis as Record<string, unknown>)[PACKAGE_ACTIVE] = true;
-}
 
 function contextSessionId(ctx: any): string {
   try {
@@ -136,14 +128,4 @@ export function registerPiLifecycle(
       await report(payload);
     });
   }
-}
-
-// Explicit `hook install --pi` installs this same module as a standalone extension.
-export default function installPiLifecycle(pi: any): void {
-  const env = process.env;
-  registerPiLifecycle(
-    pi,
-    () => !(globalThis as Record<string, unknown>)[PACKAGE_ACTIVE],
-    (payload) => sendPiHook(payload, env.PLEXI_CLI_BIN || "plexi", env),
-  );
 }

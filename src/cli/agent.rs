@@ -3977,7 +3977,12 @@ pub(crate) fn bind_saved_claude_memory(
     })
 }
 
-const PI_LIFECYCLE_EXTENSION: &str = include_str!("../../packages/pi-plexi/src/lifecycle.ts");
+const PI_LOADER_EXTENSION: &str = include_str!("../../packages/pi-plexi/loader.ts");
+
+/// Where a profile's pi-plexi package lives; panes find it through `PLEXI_PI_PACKAGE`.
+pub(crate) fn pi_package_dir(profile: &Path) -> PathBuf {
+    profile.join("pi-plexi")
+}
 
 pub(crate) fn provision_pi_package(profile: &Path) -> Result<PathBuf, String> {
     use include_dir::{Dir, include_dir};
@@ -4011,7 +4016,7 @@ pub(crate) fn provision_pi_package(profile: &Path) -> Result<PathBuf, String> {
         Ok(())
     }
 
-    let package = profile.join("pi-plexi");
+    let package = pi_package_dir(profile);
     for (name, tree) in &TREES {
         write_tree(&package.join(name), tree)?;
     }
@@ -4249,7 +4254,7 @@ fn install_pi_extension() -> i32 {
 }
 
 pub(crate) fn install_pi_extension_at(extension_path: &Path) -> i32 {
-    let content = PI_LIFECYCLE_EXTENSION;
+    let content = PI_LOADER_EXTENSION;
     if extension_path.exists() {
         let existing = match std::fs::read_to_string(extension_path) {
             Ok(existing) => existing,
@@ -4284,10 +4289,13 @@ pub(crate) fn install_pi_extension_at(extension_path: &Path) -> i32 {
         return 1;
     }
     log::info!(
-        "agent_hook_install: wrote Pi extension to {}",
+        "agent_hook_install: wrote the Pi loader to {}",
         extension_path.display()
     );
-    println!("Registered Pi extension at {}.", extension_path.display());
+    println!(
+        "Registered the Plexi Pi loader at {}.",
+        extension_path.display()
+    );
     0
 }
 
@@ -4394,7 +4402,8 @@ pub(crate) fn uninstall_pi_extension_at(extension_path: &Path) -> i32 {
 }
 
 fn is_plexi_pi_extension(content: &str) -> bool {
-    content.contains("Plexi-managed agent state extension.")
+    content.contains("Plexi-managed Pi loader.")
+        || content.contains("Plexi-managed agent state extension.")
         || (content.contains("const hookCommand =") && content.contains("PLEXI_AGENT_NAME: \"pi\""))
         || (content.contains("const plexiBin =") && content.contains("PLEXI_AGENT_NAME: \"pi\""))
 }
@@ -4483,12 +4492,31 @@ fn codex_hooks_path() -> PathBuf {
 }
 
 fn pi_extension_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".pi")
-        .join("agent")
+    // Pi relocates its whole config, extensions included, to `PI_CODING_AGENT_DIR`.
+    crate::host::env::var("PI_CODING_AGENT_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".pi")
+                .join("agent")
+        })
         .join("extensions")
         .join(PLEXI_PI_EXTENSION)
+}
+
+/// `installed`, `outdated` (an older Plexi file) or `missing`, for `plexi doctor`.
+pub(crate) fn pi_loader_status() -> &'static str {
+    pi_loader_status_at(&pi_extension_path())
+}
+
+fn pi_loader_status_at(path: &Path) -> &'static str {
+    match std::fs::read_to_string(path) {
+        Ok(content) if content == PI_LOADER_EXTENSION => "installed",
+        Ok(content) if is_plexi_pi_extension(&content) => "outdated",
+        _ => "missing",
+    }
 }
 
 fn read_json_settings(path: &Path) -> Result<serde_json::Value, String> {
@@ -5431,6 +5459,8 @@ exit 0
             ])
             .env("PLEXI_TEST_HOOK_INSTALL_HOME", home)
             .env("HOME", home)
+            // An inherited relocation would send the install out of the temp home.
+            .env_remove("PI_CODING_AGENT_DIR")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -5833,10 +5863,11 @@ exit 0
     }
 
     #[test]
-    fn pi_hook_install_and_uninstall_use_the_bundled_lifecycle() {
+    fn pi_hook_install_writes_the_pane_gated_loader_over_an_old_lifecycle() {
         let dir = tempfile::tempdir().unwrap();
         let ext_path = dir.path().join("plexi-agent-state.ts");
         let bak_path = dir.path().join("plexi-agent-state.ts.plexi-hook.bak");
+        assert_eq!(super::pi_loader_status_at(&ext_path), "missing");
 
         // 1. Unknown user extension is preserved and never overwritten or removed.
         let custom_content = "// User-authored custom extension\nexport default function() {}\n";
@@ -5846,17 +5877,59 @@ exit 0
         assert_eq!(fs::read_to_string(&ext_path).unwrap(), custom_content);
         assert!(!bak_path.exists());
 
-        // 2. An explicitly installed hook is the package's standalone lifecycle module.
-        fs::remove_file(&ext_path).unwrap();
+        // 2. An older standalone lifecycle install is replaced by the loader.
+        let legacy = "// Plexi-managed agent state extension.\nexport default function installPiLifecycle() {}\n";
+        fs::write(&ext_path, legacy).unwrap();
+        assert_eq!(super::pi_loader_status_at(&ext_path), "outdated");
         assert_eq!(super::install_pi_extension_at(&ext_path), 0);
-        let generated = fs::read_to_string(&ext_path).unwrap();
-        assert_eq!(generated, super::PI_LIFECYCLE_EXTENSION);
+        assert_eq!(
+            fs::read_to_string(&ext_path).unwrap(),
+            super::PI_LOADER_EXTENSION
+        );
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), legacy);
+        assert_eq!(super::pi_loader_status_at(&ext_path), "installed");
         assert_eq!(super::install_pi_extension_at(&ext_path), 0);
-        assert!(!bak_path.exists());
         assert_eq!(super::uninstall_pi_extension_at(&ext_path), 0);
         assert!(!ext_path.exists());
-        assert!(bak_path.is_file());
-        assert_eq!(fs::read_to_string(&bak_path).unwrap(), generated);
+    }
+
+    #[test]
+    fn hook_install_pi_honours_pi_coding_agent_dir() {
+        if let Some(home) =
+            std::env::var_os("PLEXI_TEST_HOOK_INSTALL_HOME").map(std::path::PathBuf::from)
+        {
+            let _guard = crate::config::set_test_shared_dir(home.join("shared"));
+            assert_eq!(super::agent_hook_install_cli(false, false, true), 0);
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let agent_dir = home.path().join("relocated agent");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::agent::agent_tests::hook_install_pi_honours_pi_coding_agent_dir",
+                "--nocapture",
+            ])
+            .env("PLEXI_TEST_HOOK_INSTALL_HOME", home.path())
+            .env("HOME", home.path())
+            .env("PI_CODING_AGENT_DIR", &agent_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = crate::app::registry::wait_for_home_lookup_test(child);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let installed = agent_dir.join("extensions").join(super::PLEXI_PI_EXTENSION);
+        assert_eq!(
+            fs::read_to_string(installed).unwrap(),
+            super::PI_LOADER_EXTENSION
+        );
+        assert!(!home.path().join(".pi").exists());
     }
 
     #[test]

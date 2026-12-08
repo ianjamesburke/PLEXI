@@ -623,6 +623,9 @@ pub fn scrub_pane_env(env: &mut HashMap<String, String>, agent_pane: bool) {
         }
     };
     let profile_text = profile.display().to_string();
+    let pi_package = crate::cli::agent::pi_package_dir(&profile)
+        .display()
+        .to_string();
     let canonical = canonical_profile_dir(&profile);
     let canonical_text = canonical.display().to_string();
     let mut removed = Vec::new();
@@ -636,9 +639,11 @@ pub fn scrub_pane_env(env: &mut HashMap<String, String>, agent_pane: bool) {
         // `PLEXI_SOCKET` is the host's command endpoint, which lives inside the
         // profile. An agent needs it for `plexi agent done/report/spawn`; the
         // host authenticates callers by kernel peer identity, not by knowing
-        // the path, so it is the one profile-bearing value agents keep.
+        // the path. `PLEXI_PI_PACKAGE`, only as this host's own package path,
+        // reveals nothing more and is what the global Pi loader needs.
         let profile_hit = agent_pane
             && name != "PLEXI_SOCKET"
+            && !(name == "PLEXI_PI_PACKAGE" && *value == pi_package)
             && (name == "PLEXI_PROFILE"
                 || name == "PLEXI_CONFIG_DIR"
                 || value_has_profile(value, &profile_text)
@@ -1485,7 +1490,25 @@ mod tests {
         env.insert("PLEXI_PROFILE".into(), dir.path().display().to_string());
         env.insert("PLEXI_CHANNEL".into(), "pr-test".into());
         env.insert("OK".into(), "fine".into());
+        let package = crate::cli::agent::pi_package_dir(dir.path())
+            .display()
+            .to_string();
+        env.insert("PLEXI_PI_PACKAGE".into(), package.clone());
         scrub_pane_env(&mut env, true);
+        assert_eq!(
+            env.get("PLEXI_PI_PACKAGE"),
+            Some(&package),
+            "Pi in an agent pane loads its channel's pi-plexi through the global loader"
+        );
+        for tampered in [
+            format!("{package}/../grants.toml"),
+            format!("{package}x"),
+            dir.path().display().to_string(),
+        ] {
+            let mut env = HashMap::from([("PLEXI_PI_PACKAGE".to_string(), tampered)]);
+            scrub_pane_env(&mut env, true);
+            assert!(env.is_empty(), "{env:?}");
+        }
         assert_eq!(
             env.get("PLEXI_SOCKET").map(String::as_str),
             Some(format!("{}/notify.sock", dir.path().display()).as_str()),
