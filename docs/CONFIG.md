@@ -229,6 +229,15 @@ Each `[agents.<name>]` table is a named agent. A Pi entry (`harness = "pi"`) nam
 
 In all modes, mid-turn `Working` panes restore as `Interrupted` with their `tail_preview`, and ephemeral `Completed` squad worker panes are skipped on startup. Set `[agents].standby_scrollback_lines` (default `20`) to control how many scrollback lines a Standby view saves and shows.
 
+## Assistant tool mode
+
+```toml
+[permissions]
+assistant_mode = "ask"
+```
+
+How the Assistant answers Pi's own tool prompts in a context where nobody has chosen a mode in the Assistant pane: `ask` (default), `trust_context` or `full_auto`. The pane's Tool calls control picks a mode per context and wins over this key; the first open in a context offers Trust this context when the default is `ask`. Global config only: a workspace config's value is reported by `config check` and ignored. Secrets, cross-context access and sensitive plugin permissions ask in every mode. The authority rules are in [`assistant-authority-model.md`](assistant-authority-model.md).
+
 ## CLI
 
 ```toml

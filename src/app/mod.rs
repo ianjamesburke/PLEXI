@@ -597,6 +597,8 @@ pub struct PlexiApp {
     pub(crate) last_page_x_per_row: HashMap<u32, u32>,
     /// context_id → last active window_id for that context.
     pub(crate) context_active_window: HashMap<u64, u64>,
+    /// context_id → the Assistant tool mode chosen in that context's pane.
+    pub(crate) assistant_tool_modes: HashMap<u64, crate::config::AssistantToolMode>,
     /// Monotonically increasing counter. Assigned to each new `Window` as its
     /// stable `window_id`. Never reused — only increments.
     pub(crate) next_window_id: u64,
@@ -2112,6 +2114,7 @@ impl PlexiApp {
                     workspace_load_failure: None,
                     last_page_x_per_row: HashMap::new(),
                     context_active_window: restored.context_active_window,
+                    assistant_tool_modes: restored.assistant_tool_modes,
                     next_window_id: restored.next_window_id,
                     pane_snapshot_len: 0,
                     pane_anims: Vec::new(),
@@ -2411,6 +2414,7 @@ impl PlexiApp {
             workspace_load_failure,
             last_page_x_per_row: HashMap::new(),
             context_active_window: HashMap::new(),
+            assistant_tool_modes: HashMap::new(),
             next_window_id: 2,
             pane_snapshot_len: 0,
             pane_anims: Vec::new(),
@@ -2492,6 +2496,7 @@ impl PlexiApp {
         self.sidebar_visible = restored.sidebar_visible;
         self.pane_heartbeats = restored.pane_heartbeats;
         self.context_active_window = restored.context_active_window;
+        self.assistant_tool_modes = restored.assistant_tool_modes;
         self.next_window_id = restored.next_window_id;
         self.host.seed_next_pane_id(restored.next_pane_id);
         self.host.replace_strips(restored.strips);
@@ -3397,6 +3402,7 @@ impl PlexiApp {
             workspace_load_failure: None,
             last_page_x_per_row: HashMap::new(),
             context_active_window: HashMap::new(),
+            assistant_tool_modes: HashMap::new(),
             next_window_id: 2,
             pane_snapshot_len: 0,
             pane_anims: Vec::new(),
@@ -6200,6 +6206,7 @@ pub(crate) struct RestoredWorkspace {
     pub sidebar_visible: bool,
     pub pane_heartbeats: HashMap<plexi_host_model::model::PaneId, PaneHeartbeat>,
     pub context_active_window: HashMap<u64, u64>,
+    pub assistant_tool_modes: HashMap<u64, crate::config::AssistantToolMode>,
     pub next_pane_id: u64,
     pub next_window_id: u64,
 }
@@ -6973,6 +6980,7 @@ pub(crate) fn restore_workspace(
         sidebar_visible: ws.sidebar_visible,
         pane_heartbeats: restored_heartbeats,
         context_active_window: ws.context_active_window,
+        assistant_tool_modes: ws.assistant_tool_modes,
         next_pane_id: ws.next_pane_id,
         next_window_id: next_id,
     })

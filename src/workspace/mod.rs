@@ -30,6 +30,10 @@ pub struct WorkspaceFile {
     /// context_id → last active window_id for that context.
     #[serde(default, serialize_with = "sorted_map")]
     pub context_active_window: HashMap<u64, u64>,
+    /// context_id → the Assistant tool mode chosen in that context's pane.
+    /// Profile-owned, so a cloned repository cannot set it.
+    #[serde(default, serialize_with = "sorted_map")]
+    pub assistant_tool_modes: HashMap<u64, crate::config::AssistantToolMode>,
 }
 
 /// Writes a map in key order. A `HashMap`'s own order changes between

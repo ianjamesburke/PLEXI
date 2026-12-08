@@ -1825,6 +1825,7 @@ fn restore_workspace_reconstructs_windows_contexts_heartbeats_and_focus() {
     context_active_window.insert(20, 200);
 
     let ws = crate::workspace::WorkspaceFile {
+        assistant_tool_modes: Default::default(),
         version: 3,
         strips: Default::default(),
         conjoined_contexts: Default::default(),
@@ -19253,6 +19254,7 @@ mod agent_state_restoration_tests {
         let (ephemeral_tree, ephemeral_root) = single_pane_tree(30);
 
         let ws = WorkspaceFile {
+            assistant_tool_modes: Default::default(),
             version: 3,
             strips: Default::default(),
             conjoined_contexts: Default::default(),
@@ -19957,6 +19959,7 @@ mod agent_state_restoration_tests {
         let bg_tree = egui_tiles::Tree::new("bg_pi_tree", bg_root, bg_tiles);
 
         let ws = WorkspaceFile {
+            assistant_tool_modes: Default::default(),
             version: 3,
             strips: Default::default(),
             conjoined_contexts: Default::default(),
@@ -22717,6 +22720,7 @@ ask = ["pane.send"]
     let tree = egui_tiles::Tree::new("restore_gate_tree", root_tile, tiles);
 
     let ws = crate::workspace::WorkspaceFile {
+        assistant_tool_modes: Default::default(),
         version: 3,
         strips: Default::default(),
         conjoined_contexts: Default::default(),
@@ -23537,6 +23541,7 @@ mod restore_followups_0983b {
         let t30 = tiles.insert_pane(30);
         let tree = egui_tiles::Tree::new("script_tree", t30, tiles);
         let ws = WorkspaceFile {
+            assistant_tool_modes: Default::default(),
             version: 3,
             strips: Default::default(),
             conjoined_contexts: Default::default(),

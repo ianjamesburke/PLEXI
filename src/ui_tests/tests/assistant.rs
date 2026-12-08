@@ -30,6 +30,11 @@ fn with_pi_approval_fixture(check: impl FnOnce(&mut PlexiUiHarness)) {
     let workspace = tempfile::tempdir().unwrap();
     let mut h = PlexiUiHarness::new_sized(1000.0, 720.0);
     let context_id = h.with_app(|app| app.windows[app.active_window].context_id);
+    // A context that already chose Ask: no first-open trust offer.
+    h.with_app_mut(|app| {
+        app.assistant_tool_modes
+            .insert(context_id, crate::config::AssistantToolMode::Ask);
+    });
     let mut assistant = crate::assistant::AssistantView::new_pi(
         workspace.path().into(),
         profile.path(),
@@ -678,5 +683,60 @@ fn screenshot_assistant_short_replies_keep_natural_width() {
             "short reply wrapped narrower than its text at {width}x{height} \
              (one line is {line:.1}px tall): {wrapped:?}"
         );
+    }
+}
+
+/// Stint 2120: the first open in a context offers Trust this context, and the
+/// mode control under the composer shows the context's mode. Both themes.
+#[test]
+fn screenshot_pi_assistant_trust_offer_and_mode_control() {
+    for theme in ["catppuccin-latte", "plexi-night"] {
+        for trusted in [false, true] {
+            let profile = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let mut h = PlexiUiHarness::new_sized(1000.0, 720.0);
+            h.with_app_mut(|app| {
+                let cfg = crate::ui::theme::preset_colors(theme).unwrap();
+                app.colors = crate::ui::theme::Colors::from_config(&cfg);
+                crate::ui::theme::setup_style(&app.ctx, &app.colors);
+                let context = app.windows[app.active_window].context_id;
+                if trusted {
+                    app.assistant_tool_modes
+                        .insert(context, crate::config::AssistantToolMode::TrustContext);
+                }
+            });
+            let context_id = h.with_app(|app| app.windows[app.active_window].context_id);
+            let mut assistant = crate::assistant::AssistantView::new_pi(
+                workspace.path().into(),
+                profile.path(),
+                context_id,
+            );
+            assistant
+                .model
+                .turns
+                .push(crate::assistant::model::Turn::now(
+                    crate::assistant::model::TurnRole::User,
+                    "Run the tests and fix what fails.",
+                ));
+            h.open_assistant_built(assistant, workspace.path().into());
+            h.run_steps(6);
+            let texts = painted_texts(&mut h);
+            painted_rect(&texts, "Tool calls");
+            if trusted {
+                painted_rect(&texts, "Trust this context");
+                assert!(!texts.iter().any(|(_, text)| text == "Trust this context?"));
+            } else {
+                painted_rect(&texts, "Trust this context?");
+                painted_rect(&texts, "Keep asking");
+                painted_rect(&texts, "Ask");
+            }
+            let shot = if trusted {
+                "mode_control"
+            } else {
+                "trust_offer"
+            };
+            h.save_screenshot(&evidence_png!(&format!("_{shot}_{theme}")))
+                .unwrap();
+        }
     }
 }

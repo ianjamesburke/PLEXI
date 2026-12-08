@@ -15,6 +15,7 @@ use super::model::{FinishedToolCall, TurnRole};
 use super::pi_events::{DialogAnswer, Event, Question, SessionReply, TurnResult};
 use super::pi_runtime::{PiProcess, SessionRequest};
 use super::AssistantView;
+use crate::config::AssistantToolMode;
 
 pub(super) struct Dialog {
     id: String,
@@ -349,6 +350,14 @@ impl AssistantView {
                     self.execute_effects(effects);
                 }
             }
+            Event::ApprovalNeeded { id, title, message } if pi.waives(&message) => {
+                log::info!(
+                    "assistant_pi: tool call allowed without a prompt pane={:?} mode={:?} title={title:?}",
+                    pi.pane,
+                    pi.tool_mode()
+                );
+                self.send_pi_answer(&id, DialogAnswer::Confirm(true));
+            }
             Event::ApprovalNeeded { id, title, message } => {
                 self.enqueue_pi_dialog(id, title, DialogKind::Approval(message));
             }
@@ -432,19 +441,105 @@ impl AssistantView {
         let Some(dialog) = pi.dialogs.pop_front() else {
             return;
         };
+        self.send_pi_answer(&dialog.id, answer);
+    }
+
+    fn send_pi_answer(&mut self, id: &str, answer: DialogAnswer) {
+        let pi = self.pi.as_mut().expect("Pi Assistant");
         if let Some(process) = &pi.process {
-            match process.answer(&dialog.id, answer) {
-                Ok(()) => log::info!(
-                    "assistant_pi: dialog answered pane={:?} id={}",
-                    pi.pane,
-                    dialog.id
-                ),
+            match process.answer(id, answer) {
+                Ok(()) => log::info!("assistant_pi: dialog answered pane={:?} id={id}", pi.pane),
                 Err(error) => {
                     pi.process = None;
                     self.finish_pi_turn(TurnResult::Failed(error));
                 }
             }
         }
+    }
+
+    /// Record the tool mode a person chose for this context. Shown at once;
+    /// the host keeps it per context and shows it back.
+    pub(super) fn choose_tool_mode(&mut self, mode: AssistantToolMode) {
+        let pi = self.pi.as_mut().expect("Pi Assistant");
+        let from = pi.tool_mode();
+        pi.requested_mode = Some(mode);
+        self.pending_commands
+            .push(ViewCommand::SetAssistantToolMode {
+                pane_id: None,
+                mode,
+            });
+        let context = pi.scope.context_id;
+        log::info!("assistant_pi: mode chosen context={context} from={from:?} to={mode:?}");
+        if mode == AssistantToolMode::TrustContext && from != mode {
+            log::info!("assistant_pi: trust granted context={context}");
+        } else if mode == AssistantToolMode::Ask && from != mode {
+            log::info!("assistant_pi: trust revoked context={context} from={from:?}");
+        }
+    }
+
+    /// The first open in a context offers Trust this context once. Returns
+    /// whether the offer is up.
+    pub(super) fn draw_trust_offer(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &ViewRenderContext<'_>,
+    ) -> bool {
+        let pi = self.pi.as_mut().expect("Pi Assistant");
+        if !pi.trust_offer_due() {
+            return false;
+        }
+        let context = pi.scope.context_id;
+        if !pi.trust_offer_shown {
+            pi.trust_offer_shown = true;
+            log::info!("assistant_pi: trust offered context={context}");
+        }
+        let id = format!("pi-trust-offer-{context}");
+        let key = consent_request_key(&id);
+        let now = Instant::now();
+        let guard = &mut pi.trust_offer_guard;
+        guard.present(key, ui.ctx().cumulative_pass_nr(), now);
+        let input = guard.input(now, ctx.synthetic_input);
+        if !input.armed {
+            ui.ctx().request_repaint_after(guard.remaining(now));
+        }
+        let body = format!(
+            "Pi's tools, file edits and shell commands in {} will run without asking. \
+             A file tool aimed outside this folder still asks.\n\n\
+             Shell commands are not sandboxed: trust decides what Pi works on, not what a \
+             command can reach. Secrets, other contexts and sensitive plugin permissions still ask.\n\n\
+             Change this any time from Tool calls below the message box.",
+            pi.scope.workspace_root.display()
+        );
+        let actions = [
+            DialogAction::new("keep", "Keep asking", ButtonKind::Secondary).refuses(),
+            DialogAction::new("trust", "Trust this context", ButtonKind::Primary),
+        ];
+        let response = ActionModal::new(&id, "Trust this context?", &actions)
+            .width(style::MODAL_WIDTH_SM)
+            .focus_surface(SurfaceKey::Pane(ctx.pane_id))
+            .consent_input(input)
+            .show(ui.ctx(), ctx.colors, |ui| {
+                typography::modal_body(ui, &body, ctx.colors);
+            });
+        let choice = match response.selected {
+            Some("trust") => guard
+                .witness(ConsentDecision {
+                    displayed: key,
+                    target: &id,
+                    choice: "trust",
+                    refuses: false,
+                    now,
+                    synthetic: ctx.synthetic_input,
+                })
+                .ok()
+                .map(|_| AssistantToolMode::TrustContext),
+            Some(_) => Some(AssistantToolMode::Ask),
+            None => response.dismissed.then_some(AssistantToolMode::Ask),
+        };
+        if let Some(mode) = choice {
+            self.choose_tool_mode(mode);
+        }
+        true
     }
 
     pub(super) fn draw_context_consent(

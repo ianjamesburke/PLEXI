@@ -2520,6 +2520,7 @@ impl PlexiApp {
             contexts: saved_contexts,
             windows: saved_windows,
             context_active_window: self.context_active_window.clone(),
+            assistant_tool_modes: self.assistant_tool_modes.clone(),
         };
 
         ws.save()

@@ -57,6 +57,12 @@ pub enum ViewCommand {
     },
     /// The person changed the shared Explorer preferences in one Explorer.
     SetExplorerPrefs(crate::file_browser::ExplorerPrefs),
+    /// The person chose the Assistant tool mode for the emitting pane's
+    /// context. The host stamps the pane when it drains the command.
+    SetAssistantToolMode {
+        pane_id: Option<u64>,
+        mode: crate::config::AssistantToolMode,
+    },
     /// A capability-gated effect returned by a WASM component. The plugin model
     /// executes it through the same host services that native plugins use.
     WasmHostEffect {
@@ -298,6 +304,7 @@ impl ViewCommand {
             Self::Fleet(_) => "Fleet",
             Self::ShowActions { .. } => "ShowActions",
             Self::SetExplorerPrefs(_) => "SetExplorerPrefs",
+            Self::SetAssistantToolMode { .. } => "SetAssistantToolMode",
             Self::WasmHostEffect { .. } => "WasmHostEffect",
             Self::ExposeTools { .. } => "ExposeTools",
             Self::ToolResult { .. } => "ToolResult",
@@ -522,6 +529,10 @@ pub trait View: Send {
     /// it changes or the view moves to another context. Only the Explorer
     /// uses it, to stop Esc at the root.
     fn show_context_root(&mut self, _root: Option<&std::path::Path>) {}
+
+    /// Show the Assistant tool mode chosen for this view's context, `None`
+    /// when none is chosen yet. Given again on every external-I/O pass.
+    fn show_assistant_tool_mode(&mut self, _mode: Option<crate::config::AssistantToolMode>) {}
 
     /// The plugin's current internal font size in points, if supported.
     #[cfg(test)]

@@ -1382,6 +1382,7 @@ mod tests {
         crate::broker::integrity::mark_clean_shutdown(dir);
 
         let layout = crate::workspace::WorkspaceFile {
+            assistant_tool_modes: Default::default(),
             version: 3,
             active_context: 0,
             sidebar_visible: false,

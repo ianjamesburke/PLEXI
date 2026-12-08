@@ -64,6 +64,18 @@ pub enum ComposerEvent {
     ReviewPermissions,
     /// Enter pressed in an open picker/manager overlay: apply the selection.
     OverlayConfirm,
+    /// The person chose a Pi tool mode in the mode control.
+    ToolMode(crate::config::AssistantToolMode),
+}
+
+/// The mode control's label for each Pi tool mode.
+pub(crate) fn tool_mode_label(mode: crate::config::AssistantToolMode) -> &'static str {
+    use crate::config::AssistantToolMode::{Ask, FullAuto, TrustContext};
+    match mode {
+        Ask => "Ask",
+        TrustContext => "Trust this context",
+        FullAuto => "Full auto",
+    }
 }
 
 /// Row label for a permission decision — "block" reads clearer than "deny" in
@@ -161,6 +173,7 @@ impl AssistantRenderer {
         text_cache: &mut MarkdownTextCache,
         colors: &Colors,
         host_pane_id: u64,
+        tool_mode: Option<crate::config::AssistantToolMode>,
     ) -> Option<ComposerEvent> {
         // Match the terminal/editor surface, not the darker plugin-pane base
         // fill — the assistant is host chrome, same as the scratchpad.
@@ -258,6 +271,29 @@ impl AssistantRenderer {
                         hints.push(HintGroup::new(&["Esc"], "stop"));
                     }
                     HintBar::new(&hints).show(ui, colors);
+                }
+                if let Some(mut mode) = tool_mode {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        crate::ui::typography::caption(ui, "Tool calls", colors);
+                        let changed = crate::ui::dropdown::select_value(
+                            ui,
+                            pane_id.with("assistant_tool_mode"),
+                            tool_mode_label(mode),
+                            &mut mode,
+                            || {
+                                use crate::config::AssistantToolMode::{
+                                    Ask, FullAuto, TrustContext,
+                                };
+                                [Ask, TrustContext, FullAuto]
+                                    .map(|mode| (mode, tool_mode_label(mode)))
+                            },
+                            colors,
+                        )
+                        .changed();
+                        if changed {
+                            event = Some(ComposerEvent::ToolMode(mode));
+                        }
+                    });
                 }
             });
 
