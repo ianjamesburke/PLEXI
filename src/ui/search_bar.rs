@@ -6,7 +6,7 @@
 //! (blinking caret, `Cmd+V` paste, `Alt+Backspace` word-delete, selection).
 
 use crate::ui::bounded::{self, Presentation, Slot};
-use crate::ui::focus::{claim_text_surface, register_default_text_surface, SurfaceKey};
+use crate::ui::focus::{claim_text_surface, SurfaceKey};
 use crate::ui::style;
 use crate::ui::text_field::{field_height_at, TextField};
 use crate::ui::theme::Colors;
@@ -210,20 +210,22 @@ impl<'a> SearchBar<'a> {
                 .max_rect(input_rect)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        let resp = TextField::singleline(self.id, self.hint)
+        let mut field = TextField::singleline(self.id, self.hint)
             .font_size(self.font_size)
-            .log_name("search_bar")
-            .show(&mut input_ui, query, colors);
+            .log_name("search_bar");
+        // Claim and register before drawing so the field reads keys typed in
+        // the frame it gains focus (stint 2136).
+        if let Some(surface_key) = self.surface {
+            if self.claim_focus || icon_clicked {
+                claim_text_surface(ui.ctx(), surface_key, self.id);
+            }
+            field = field.surface(surface_key);
+        }
+        let resp = field.show(&mut input_ui, query, colors);
         if query.is_empty() {
             resp.widget_info(move || {
                 egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, hint_label)
             });
-        }
-        if let Some(surface_key) = self.surface {
-            register_default_text_surface(ui.ctx(), surface_key, resp.id);
-            if self.claim_focus || icon_clicked {
-                claim_text_surface(ui.ctx(), surface_key, resp.id);
-            }
         }
 
         for slot in row

@@ -390,6 +390,12 @@ impl TextEditorView {
         &self.view
     }
 
+    /// Test accessor: the open find bar's query.
+    #[cfg(test)]
+    pub(crate) fn test_find_query(&self) -> Option<String> {
+        self.find_bar.as_ref().map(|bar| bar.query.clone())
+    }
+
     /// Test accessor: the document's current source line count.
     #[cfg(test)]
     pub(crate) fn test_line_count(&self) -> usize {
@@ -2897,7 +2903,12 @@ impl View for TextEditorView {
         editor_ui.visuals_mut().selection.stroke.color = colors.accent;
         let mut widget = EditorWidget::new(&mut self.doc, &mut self.view)
             .id(te_id)
-            .active(editor_focused && !self.input_released)
+            // A find bar claiming focus this frame (Cmd+F) owns its keys (stint 2136).
+            .active(
+                editor_focused
+                    && !self.input_released
+                    && !self.find_bar.as_ref().is_some_and(|bar| bar.claim_focus),
+            )
             .font_size(self.font_size)
             .mode(self.mode.clone())
             .highlights(
