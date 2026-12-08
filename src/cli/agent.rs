@@ -1041,6 +1041,7 @@ impl HarnessAdapter {
     /// `codex` receives persona/contract text via `-c developer_instructions=...` and runs in
     /// interactive mode (`--sandbox workspace-write -c sandbox_workspace_write.network_access=true`).
     /// `agy` runs in interactive mode via `--prompt-interactive`.
+    #[cfg(test)]
     pub fn spawn_command(
         &self,
         task: &str,
@@ -1371,8 +1372,9 @@ pub fn build_agent_spawn_command(
     adapter: &HarnessAdapter,
     task: &str,
     memory: Option<&Path>,
+    entries: &crate::config::AgentEntries,
 ) -> Result<String, String> {
-    build_agent_start_command(definition, adapter, non_empty_string(task), memory)
+    build_agent_start_command(definition, adapter, non_empty_string(task), memory, entries)
 }
 
 /// Pure function building the exact interactive shell command `plexi agent start` and
@@ -1382,11 +1384,14 @@ pub fn build_agent_spawn_command(
 /// - Never passes non-interactive print/exec flags (`-p`, `--print`, `exec`, `--prompt`)
 ///   unless `adapter.harness == AgentHarness::Script`.
 /// - Applies `AGENT.md` persona and `# Plexi worker contract` even when `message` is `None`.
+/// - A Pi launch with no `model` runs on the definition's `[agents.<name>]` entry
+///   (`default` when unnamed) from `entries`.
 pub fn build_agent_start_command(
     definition: &crate::agent::AgentDefinition,
     adapter: &HarnessAdapter,
     message: Option<&str>,
     memory: Option<&Path>,
+    entries: &crate::config::AgentEntries,
 ) -> Result<String, String> {
     let harness_cfg = definition.harness.as_ref().ok_or_else(|| {
         format!(
@@ -1403,6 +1408,16 @@ pub fn build_agent_start_command(
             &[],
         ));
     }
+    let flags = pi_entry_args(
+        adapter.harness,
+        harness_cfg.model.as_deref(),
+        definition.agent.as_deref(),
+        entries,
+    )
+    .map_err(|error| format!("agent '{}' {error}", definition.id))?
+    .into_iter()
+    .chain(harness_cfg.flags.iter().cloned())
+    .collect::<Vec<_>>();
     let append_prompt = native_instructions(definition, adapter.harness, memory);
     let initial_message = message.and_then(non_empty_string);
     let effective_message = if adapter.harness == AgentHarness::Agy {
@@ -1425,7 +1440,7 @@ pub fn build_agent_start_command(
             .is_some(),
         effective_message.is_some(),
         &harness_cfg.extensions,
-        &harness_cfg.flags,
+        &flags,
     );
     log::info!(
         "agent_spawn: role={} harness={} flags=\"{}\"",
@@ -1445,9 +1460,42 @@ pub fn build_agent_start_command(
         effective_message.as_deref(),
         harness_cfg.model.as_deref(),
         append_prompt.as_deref(),
-        &harness_cfg.flags,
+        &flags,
         &harness_cfg.extensions,
     ))
+}
+
+/// The `[agents.<name>]` entries a launch of `role` from `cwd` runs on: the
+/// global config overlaid by the config of the workspace `role` resolves in.
+pub(crate) fn launch_agent_entries(
+    role: &str,
+    cwd: &Path,
+) -> Result<crate::config::AgentEntries, String> {
+    let stops = crate::app::registry::workspace_walk_stops()?;
+    let root = resolve_agent_workspace_root_for(role, cwd, &stops);
+    Ok(crate::config::PlexiConfig::load_with_workspace(root.as_deref()).agent_entries())
+}
+
+/// The provider, model and thinking argv of a Pi launch with no model: its
+/// `[agents.<entry>]` (`default` when `None`), never the person's own Pi default.
+/// Empty for any other harness or an explicit model.
+pub(crate) fn pi_entry_args(
+    harness: AgentHarness,
+    model: Option<&str>,
+    entry: Option<&str>,
+    entries: &crate::config::AgentEntries,
+) -> Result<Vec<String>, String> {
+    if harness != AgentHarness::Pi || model.and_then(non_empty_string).is_some() {
+        return Ok(Vec::new());
+    }
+    let target = entries
+        .pi(entry)
+        .map_err(|error| format!("runs Pi with no model: {error}"))?;
+    log::info!(
+        "agent_spawn: pi entry {}",
+        entry.unwrap_or(crate::config::DEFAULT_AGENT_ENTRY)
+    );
+    Ok(target.launch_args().into())
 }
 
 /// A relaunch command, and the same command as host surfaces show it: the
@@ -1599,19 +1647,53 @@ impl<'a> RecordedAgent<'a> {
         definition: Option<&crate::agent::AgentDefinition>,
         instructions: Option<&str>,
     ) -> Vec<String> {
-        if self.composed_role().is_none() {
+        let Some(role) = self.composed_role() else {
             return Vec::new();
-        }
+        };
         let adapter = self.harness.adapter();
-        match definition.and_then(|definition| definition.harness.as_ref()) {
-            Some(config) => adapter.launch_args(
-                config.model.as_deref(),
-                instructions,
-                &config.flags,
-                &config.extensions,
-            ),
+        match definition.and_then(|definition| Some((definition, definition.harness.as_ref()?))) {
+            Some((definition, config)) => {
+                let flags: Vec<String> = self
+                    .entry_args(role, definition, config.model.as_deref())
+                    .into_iter()
+                    .chain(config.flags.iter().cloned())
+                    .collect();
+                adapter.launch_args(
+                    config.model.as_deref(),
+                    instructions,
+                    &flags,
+                    &config.extensions,
+                )
+            }
             None => adapter.launch_args(None, None, &[], &[]),
         }
+    }
+
+    /// The entry argv its start had ([`pi_entry_args`]), from today's config.
+    fn entry_args(
+        &self,
+        role: &str,
+        definition: &crate::agent::AgentDefinition,
+        model: Option<&str>,
+    ) -> Vec<String> {
+        use crate::agent::source::DefinitionSource;
+        let entries = match (&self.source, self.cwd) {
+            (Some(DefinitionSource::WorkspaceRoot(root)), _) => {
+                Ok(crate::config::PlexiConfig::load_with_workspace(Some(root)).agent_entries())
+            }
+            (_, Some(cwd)) => launch_agent_entries(role, cwd),
+            (_, None) => Ok(crate::config::PlexiConfig::load_with_workspace(None).agent_entries()),
+        };
+        entries
+            .and_then(|entries| {
+                pi_entry_args(self.harness, model, definition.agent.as_deref(), &entries)
+            })
+            .unwrap_or_else(|error| {
+                log::warn!(
+                    "agent_restore: agent '{role}' relaunches without its [agents] entry: {error}"
+                );
+                Vec::new()
+            })
     }
 
     /// Today's definition of `role`, from the recorded source only.
@@ -2381,6 +2463,7 @@ pub fn agent_show_in(
                 adapter,
                 "<TASK>",
                 memory.as_deref(),
+                &crate::config::PlexiConfig::load_with_workspace(workspace_root).agent_entries(),
             )?)
         }
         None => None,
@@ -4622,6 +4705,13 @@ fn stage_file_backup(path: &Path, backup: &Path) -> std::io::Result<bool> {
 mod agent_tests {
     use std::fs;
 
+    /// The entries a test launch resolves: a Pi `default`.
+    fn test_entries() -> crate::config::AgentEntries {
+        crate::config::AgentEntries::from_toml(
+            "[agents.default]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"vendor/fast\"\nthinking = \"low\"\n",
+        )
+    }
+
     #[test]
     fn completion_round_named_chat_cli_rejects_original_role() {
         const CHILD: &str = "PLEXI_1786_NAMED_CHAT_CLI_CHILD";
@@ -6153,6 +6243,7 @@ exit 0
             pi_adapter,
             "Find where AgentRegistry loads",
             None,
+            &test_entries(),
         )
         .unwrap();
         assert!(
@@ -6179,9 +6270,14 @@ exit 0
         // 2. claude: interactive (no -p), uses --append-system-prompt with persona + contract.
         let claude_def = make_def("claude", Some("claude-sonnet-4-5"));
         let claude_adapter = super::harness_adapter("claude").unwrap();
-        let claude_cmd =
-            super::build_agent_spawn_command(&claude_def, claude_adapter, "Audit module", None)
-                .unwrap();
+        let claude_cmd = super::build_agent_spawn_command(
+            &claude_def,
+            claude_adapter,
+            "Audit module",
+            None,
+            &test_entries(),
+        )
+        .unwrap();
         assert!(
             claude_cmd.starts_with(
                 "claude --model claude-sonnet-4-5 --append-system-prompt 'You are a fast codebase researcher.\n\n# Plexi worker contract"
@@ -6197,8 +6293,14 @@ exit 0
         // 3. codex: interactive (no exec); passes developer_instructions with # Persona + contract.
         let codex_def = make_def("codex", Some("gpt-5-codex"));
         let codex_adapter = super::harness_adapter("codex").unwrap();
-        let codex_cmd =
-            super::build_agent_spawn_command(&codex_def, codex_adapter, "Run suite", None).unwrap();
+        let codex_cmd = super::build_agent_spawn_command(
+            &codex_def,
+            codex_adapter,
+            "Run suite",
+            None,
+            &test_entries(),
+        )
+        .unwrap();
         assert!(
             codex_cmd.starts_with("codex --model gpt-5-codex --sandbox workspace-write -c 'sandbox_workspace_write.network_access=true' -c "),
             "unexpected codex command: {codex_cmd}"
@@ -6217,9 +6319,14 @@ exit 0
         // 4. agy: interactive (--prompt-interactive); prepends `# Persona\n<AGENT.md>\n\n` to task.
         let agy_def = make_def("agy", Some("gemini-2.5-pro"));
         let agy_adapter = super::harness_adapter("agy").unwrap();
-        let agy_cmd =
-            super::build_agent_spawn_command(&agy_def, agy_adapter, "Implement feature", None)
-                .unwrap();
+        let agy_cmd = super::build_agent_spawn_command(
+            &agy_def,
+            agy_adapter,
+            "Implement feature",
+            None,
+            &test_entries(),
+        )
+        .unwrap();
         assert!(
             agy_cmd.starts_with("agy --model gemini-2.5-pro --prompt-interactive "),
             "unexpected agy command: {agy_cmd}"
@@ -6239,9 +6346,66 @@ exit 0
             "[agent]\nid = \"helper\"\ndisplay_name = \"Helper\"\n\n[permissions]\ndefault_posture = \"ask\"\n",
         )
         .unwrap();
-        let err =
-            super::build_agent_spawn_command(&assistant_only, pi_adapter, "hi", None).unwrap_err();
+        let err = super::build_agent_spawn_command(
+            &assistant_only,
+            pi_adapter,
+            "hi",
+            None,
+            &test_entries(),
+        )
+        .unwrap_err();
         assert!(err.contains("[harness]"), "{err}");
+    }
+
+    #[test]
+    fn pi_without_model_launches_on_its_agents_entry_and_explicit_model_wins() {
+        let pi = super::harness_adapter("pi").unwrap();
+        let def = |extra: &str| {
+            crate::agent::AgentDefinition::parse(
+                "Persona.",
+                &format!(
+                    "[agent]\nid = \"w\"\ndisplay_name = \"W\"\n{extra}\n[harness]\ncli = \"pi\"\n"
+                ),
+            )
+            .unwrap()
+        };
+        let entries = crate::config::AgentEntries::from_toml(
+            "[agents.default]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"vendor/fast\"\nthinking = \"low\"\n\
+             [agents.slow]\nharness = \"pi\"\nprovider = \"anthropic\"\nmodel = \"big\"\nthinking = \"high\"\n",
+        );
+        let start = |d: &crate::agent::AgentDefinition, e: &crate::config::AgentEntries| {
+            super::build_agent_start_command(d, pi, None, None, e)
+        };
+
+        let default = start(&def(""), &entries).unwrap();
+        assert!(
+            default.starts_with("pi --no-extensions --no-mcp --models '*' --provider openrouter --model vendor/fast --thinking low --append-system-prompt "),
+            "{default}"
+        );
+        let named = start(&def("agent = \"slow\""), &entries).unwrap();
+        assert!(
+            named.contains(" --provider anthropic --model big --thinking high "),
+            "{named}"
+        );
+
+        let mut explicit = def("");
+        explicit.harness.as_mut().unwrap().model = Some("mine".into());
+        let explicit = start(&explicit, &entries).unwrap();
+        assert!(explicit.contains(" --model mine "), "{explicit}");
+        assert!(
+            !explicit.contains("--provider") && !explicit.contains("--thinking"),
+            "{explicit}"
+        );
+
+        let missing = start(&def(""), &crate::config::AgentEntries::default()).unwrap_err();
+        assert!(
+            missing.contains("agent 'w'") && missing.contains("no [agents.default] entry in "),
+            "{missing}"
+        );
+        assert!(
+            missing.contains(&crate::config::config_path().display().to_string()),
+            "{missing}"
+        );
     }
 
     #[test]
@@ -6253,8 +6417,14 @@ exit 0
             "[agent]\nid = \"worker\"\ndisplay_name = \"Worker\"\n\n[harness]\ncli = \"pi\"\nmodel = \"sonnet\"\n",
         )
         .unwrap();
-        let default_cmd =
-            super::build_agent_spawn_command(&default_def, pi_adapter, "do task", None).unwrap();
+        let default_cmd = super::build_agent_spawn_command(
+            &default_def,
+            pi_adapter,
+            "do task",
+            None,
+            &test_entries(),
+        )
+        .unwrap();
         assert!(
             default_cmd.starts_with(
                 "pi --no-extensions --no-mcp --models '*' --model sonnet --append-system-prompt 'Secret persona text that must not appear in flags log.\n\n# Plexi worker contract"
@@ -6278,11 +6448,17 @@ exit 0
             "[agent]\nid = \"worker\"\ndisplay_name = \"Worker\"\n\n[harness]\ncli = \"pi\"\nextensions = [\"/tmp/my ext.ts\", \"builtin:plan-mode\"]\n",
         )
         .unwrap();
-        let ext_cmd =
-            super::build_agent_spawn_command(&ext_def, pi_adapter, "do task", None).unwrap();
+        let ext_cmd = super::build_agent_spawn_command(
+            &ext_def,
+            pi_adapter,
+            "do task",
+            None,
+            &test_entries(),
+        )
+        .unwrap();
         assert!(
             ext_cmd.starts_with(
-                "pi --no-extensions --no-mcp --models '*' -e '/tmp/my ext.ts' -e builtin:plan-mode --append-system-prompt 'Secret persona text.\n\n# Plexi worker contract"
+                "pi --no-extensions --no-mcp --models '*' --provider openrouter --model vendor/fast --thinking low -e '/tmp/my ext.ts' -e builtin:plan-mode --append-system-prompt 'Secret persona text.\n\n# Plexi worker contract"
             ),
             "unexpected explicit-extension pi command: {ext_cmd}"
         );
@@ -6746,6 +6922,7 @@ exit 0
                 super::harness_adapter(harness).unwrap(),
                 None,
                 None,
+                &test_entries(),
             )
             .unwrap();
             assert!(
@@ -7433,7 +7610,9 @@ exit 0
         // 1. pi: interactive (no -p), applies persona + worker contract via --append-system-prompt.
         let pi_def = make_def("pi", Some("openrouter/~z-ai/glm-flash-latest"));
         let pi_adapter = super::harness_adapter("pi").unwrap();
-        let pi_cmd = super::build_agent_start_command(&pi_def, pi_adapter, None, None).unwrap();
+        let pi_cmd =
+            super::build_agent_start_command(&pi_def, pi_adapter, None, None, &test_entries())
+                .unwrap();
         assert!(
             pi_cmd.starts_with(
                 "pi --no-extensions --no-mcp --models '*' --model 'openrouter/~z-ai/glm-flash-latest' --append-system-prompt "
@@ -7447,9 +7626,14 @@ exit 0
         assert!(pi_cmd.contains("You are a fast codebase researcher."));
         assert!(pi_cmd.contains("# Plexi worker contract"));
 
-        let pi_with_msg =
-            super::build_agent_start_command(&pi_def, pi_adapter, Some("Inspect auth"), None)
-                .unwrap();
+        let pi_with_msg = super::build_agent_start_command(
+            &pi_def,
+            pi_adapter,
+            Some("Inspect auth"),
+            None,
+            &test_entries(),
+        )
+        .unwrap();
         assert!(
             pi_with_msg.ends_with("'Inspect auth'"),
             "pi start with initial message must append quoted message: {pi_with_msg}"
@@ -7459,9 +7643,14 @@ exit 0
         // 2. claude: interactive (no -p), applies persona + worker contract via --append-system-prompt.
         let claude_def = make_def("claude", Some("claude-sonnet-4-5"));
         let claude_adapter = super::harness_adapter("claude").unwrap();
-        let claude_cmd =
-            super::build_agent_start_command(&claude_def, claude_adapter, Some("Hello"), None)
-                .unwrap();
+        let claude_cmd = super::build_agent_start_command(
+            &claude_def,
+            claude_adapter,
+            Some("Hello"),
+            None,
+            &test_entries(),
+        )
+        .unwrap();
         assert!(
             claude_cmd.starts_with("claude --model claude-sonnet-4-5 --append-system-prompt "),
             "unexpected claude start command: {claude_cmd}"
@@ -7474,9 +7663,14 @@ exit 0
         // 3. codex: interactive (no `exec`), applies persona + worker contract via developer_instructions.
         let codex_def = make_def("codex", Some("gpt-5-codex"));
         let codex_adapter = super::harness_adapter("codex").unwrap();
-        let codex_cmd =
-            super::build_agent_start_command(&codex_def, codex_adapter, Some("Run checks"), None)
-                .unwrap();
+        let codex_cmd = super::build_agent_start_command(
+            &codex_def,
+            codex_adapter,
+            Some("Run checks"),
+            None,
+            &test_entries(),
+        )
+        .unwrap();
         assert!(
             codex_cmd.starts_with(
                 "codex --model gpt-5-codex --sandbox workspace-write -c 'sandbox_workspace_write.network_access=true' -c "
@@ -7493,9 +7687,14 @@ exit 0
         // 4. agy: interactive (`--prompt-interactive` instead of `--prompt`).
         let agy_def = make_def("agy", Some("gemini-2.5-pro"));
         let agy_adapter = super::harness_adapter("agy").unwrap();
-        let agy_cmd =
-            super::build_agent_start_command(&agy_def, agy_adapter, Some("Summarize"), None)
-                .unwrap();
+        let agy_cmd = super::build_agent_start_command(
+            &agy_def,
+            agy_adapter,
+            Some("Summarize"),
+            None,
+            &test_entries(),
+        )
+        .unwrap();
         assert!(
             agy_cmd.starts_with("agy --model gemini-2.5-pro --prompt-interactive "),
             "unexpected agy start command: {agy_cmd}"
