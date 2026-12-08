@@ -8,6 +8,41 @@ pub(crate) struct ContextSpawnPlacement {
     pub from: Option<u64>,
 }
 
+/// The calling pane's live context root, asked of the host; `None` outside a pane.
+/// Never `PLEXI_CONTEXT_ROOT`: it goes stale after `context set-root` (`src/host/AGENTS.md`).
+pub(crate) fn caller_pane_context_root(
+    mode: OutputMode,
+) -> Option<Result<std::path::PathBuf, String>> {
+    let pane = std::env::var_os("PLEXI_PANE_ID")?;
+    Some(query_pane_context_root(&pane, mode))
+}
+
+fn query_pane_context_root(
+    pane: &std::ffi::OsStr,
+    mode: OutputMode,
+) -> Result<std::path::PathBuf, String> {
+    let pane_id = pane
+        .to_str()
+        .and_then(|v| v.parse::<u64>().ok())
+        .ok_or_else(|| "PLEXI_PANE_ID is not a valid pane id".to_string())?;
+    let content = super::request(
+        serde_json::json!({"type":"get_pane_info", "pane_id":pane_id}),
+        "pane-context-root",
+        "pane context root",
+        mode,
+    )
+    .map_err(|code| format!("cannot query current scope for pane {pane_id} (exit {code})"))?;
+    let reply: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|error| format!("invalid pane context root reply: {error}"))?;
+    let root = reply
+        .get("context_root")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "host reply has no current context_root".to_string())?;
+    log::info!("context_root: pane={pane_id} current_root={root}");
+    Ok(std::path::PathBuf::from(root))
+}
+
 pub fn context_new_cli(
     name: Option<&str>,
     path: Option<&str>,

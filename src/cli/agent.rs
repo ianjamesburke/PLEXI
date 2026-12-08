@@ -1876,6 +1876,8 @@ pub struct AgentCreateOptions<'a> {
     pub display_name: Option<&'a str>,
     pub global: bool,
     pub cwd: Option<&'a Path>,
+    /// The calling pane's context root: the workspace, with no walk from `cwd`.
+    pub workspace_root: Option<&'a Path>,
     pub flags: &'a [String],
     /// Role ids written to `can_call` in `[harness]`.
     pub can_call: &'a [String],
@@ -1984,10 +1986,12 @@ pub fn agent_create_in(
         )
     } else {
         let stops = crate::app::registry::workspace_walk_stops()?;
-        let Some(ws_root) = crate::app::registry::resolve_agent_create_workspace_root_stopping_at(
-            &effective_cwd,
-            &stops,
-        ) else {
+        let Some(ws_root) = opts.workspace_root.map(Path::to_path_buf).or_else(|| {
+            crate::app::registry::resolve_agent_create_workspace_root_stopping_at(
+                &effective_cwd,
+                &stops,
+            )
+        }) else {
             return Err(format!(
                 "no project workspace (.plexi/ or .git) found at or above {}; run inside a project or pass --global",
                 effective_cwd.display()
@@ -2158,6 +2162,17 @@ pub fn agent_create_cli(
     can_handoff: &[String],
 ) -> i32 {
     log::info!("agent_create:cli: name={name} cli={cli} global={global} ephemeral={ephemeral}");
+    let context_root = match caller_scope(
+        "agent_create:cli",
+        global || cwd.is_some(),
+        OutputMode::Text,
+    ) {
+        Ok(root) => root,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
     let cwd_path = cwd.map(PathBuf::from);
     let opts = AgentCreateOptions {
         name,
@@ -2172,6 +2187,7 @@ pub fn agent_create_cli(
         display_name,
         global,
         cwd: cwd_path.as_deref(),
+        workspace_root: context_root.as_deref(),
         flags,
         can_call,
         can_handoff,
@@ -2709,6 +2725,27 @@ pub(crate) fn agent_start_payload(
     Ok(payload)
 }
 
+/// Scope for an agent command: an explicit flag wins; in a pane, the host's live
+/// context root; outside one, `None` and the caller walks up from cwd.
+fn caller_scope(
+    command: &str,
+    explicit: bool,
+    mode: OutputMode,
+) -> Result<Option<PathBuf>, String> {
+    let root = if explicit {
+        None
+    } else {
+        super::context_cli::caller_pane_context_root(mode).transpose()?
+    };
+    let source = match (explicit, &root) {
+        (true, _) => "flag",
+        (false, Some(_)) => "pane_context",
+        (false, None) => "cwd",
+    };
+    log::info!("{command}: scope_source={source} context_root={root:?}");
+    Ok(root)
+}
+
 fn resolve_effective_cwd(cwd: Option<&str>) -> Result<PathBuf, i32> {
     match cwd.and_then(non_empty_string) {
         Some(raw) => {
@@ -2770,7 +2807,18 @@ pub fn agent_start_cli(
         "agent_start:cli: name={agent_name} cwd={cwd:?} message_present={}",
         message.and_then(non_empty_string).is_some()
     );
-    let effective_cwd = match resolve_effective_cwd(cwd) {
+    let explicit_cwd = cwd.and_then(non_empty_string).is_some();
+    let context_root = match caller_scope("agent_start:cli", explicit_cwd, mode) {
+        Ok(root) => root,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let effective_cwd = match context_root
+        .clone()
+        .map_or_else(|| resolve_effective_cwd(cwd), Ok)
+    {
         Ok(d) => d,
         Err(code) => return code,
     };
@@ -2781,13 +2829,16 @@ pub fn agent_start_cli(
             return 1;
         }
     };
-    let payload = match agent_start_payload(agent_name, &effective_cwd, message, &stops) {
+    let mut payload = match agent_start_payload(agent_name, &effective_cwd, message, &stops) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
             return 1;
         }
     };
+    if let Some(root) = context_root {
+        payload["cwd"] = serde_json::json!(root);
+    }
     dispatch_agent_spawn_payload(payload, "agent-start-response", "agent start", mode)
 }
 
@@ -2805,7 +2856,16 @@ pub fn agent_spawn_cli(
     log::info!(
         "agent_spawn:cli: name={agent_name} subcontext={subcontext:?} ephemeral={ephemeral} anchor={anchor_pane:?}"
     );
-    let effective_cwd = match resolve_effective_cwd(cwd) {
+    let explicit_cwd = cwd.and_then(non_empty_string).is_some();
+    let context_root = match caller_scope("agent_spawn:cli", explicit_cwd, mode) {
+        Ok(root) => root,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let pinned_cwd = explicit_cwd || context_root.is_some();
+    let effective_cwd = match context_root.map_or_else(|| resolve_effective_cwd(cwd), Ok) {
         Ok(d) => d,
         Err(code) => return code,
     };
@@ -2831,8 +2891,7 @@ pub fn agent_spawn_cli(
             return 1;
         }
     };
-    if let Some(raw_cwd) = cwd.and_then(non_empty_string) {
-        let _ = raw_cwd;
+    if pinned_cwd {
         payload["cwd"] = serde_json::Value::String(effective_cwd.to_string_lossy().into_owned());
     }
     if let Some(anchor) = anchor_pane {
@@ -6123,6 +6182,7 @@ exit 0
             display_name: None,
             global: false,
             cwd: Some(&subdir),
+            workspace_root: None,
             flags: &[],
             can_call: &[],
             can_handoff: &[],
@@ -6212,6 +6272,146 @@ exit 0
         assert!(!profile.path().join("agents").join("orphan").exists());
     }
 
+    /// A host for pane 42 whose live context root is `root`: answers
+    /// `get_pane_info`, accepts `agent_spawn`, and returns every request it saw.
+    fn with_pane_context_host(
+        root: &std::path::Path,
+        body: impl FnOnce(),
+    ) -> Vec<serde_json::Value> {
+        use std::io::{BufRead, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let root = root.to_path_buf();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            while !stopped.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let mut line = String::new();
+                        std::io::BufReader::new(&stream)
+                            .read_line(&mut line)
+                            .unwrap();
+                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let reply = match request["type"].as_str() {
+                            Some("get_pane_info") => serde_json::json!({"context_root": root}),
+                            _ => serde_json::json!({"pane_id": 99}),
+                        };
+                        stream.write_all(reply.to_string().as_bytes()).unwrap();
+                        seen.push(request);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("pane context host: {e}"),
+                }
+            }
+            seen
+        });
+        let env = crate::cli::test_env::socket_env_guard();
+        env.set_pane_id("42");
+        env.set(&socket);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+        drop(env);
+        stop.store(true, Ordering::Relaxed);
+        let seen = server.join().unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+        seen
+    }
+
+    /// Stint 2085: from a pane whose cwd (this crate, a git checkout) lies
+    /// outside its context root, `agent create` lands in the root's agents dir.
+    #[test]
+    fn agent_create_in_a_pane_uses_the_hosts_context_root() {
+        let root = tempfile::tempdir().unwrap();
+        let mut code = None;
+        let seen = with_pane_context_host(root.path(), || {
+            code = Some(super::agent_create_cli(
+                "stint2085-probe",
+                "pi",
+                None,
+                None,
+                None,
+                Some("Work."),
+                None,
+                None,
+                false,
+                None,
+                false,
+                None,
+                &[],
+                &[],
+                &[],
+            ));
+        });
+        assert_eq!(code, Some(0));
+        let created = crate::agent::workspace_agents_dir(root.path()).join("stint2085-probe");
+        assert!(created.join("AGENT.md").is_file(), "{}", created.display());
+        assert_eq!(seen[0]["type"], "get_pane_info", "{seen:?}");
+        assert_eq!(seen[0]["pane_id"], 42);
+    }
+
+    /// Stint 2085: `agent spawn` starts the agent in the pane's context root;
+    /// an explicit `--cwd` still wins and never asks the host for scope.
+    #[test]
+    fn agent_spawn_in_a_pane_starts_in_the_hosts_context_root() {
+        let root = tempfile::tempdir().unwrap();
+        let explicit = tempfile::tempdir().unwrap();
+        let explicit_cwd = explicit.path().to_str().unwrap().to_string();
+        let mut codes = Vec::new();
+        let seen = with_pane_context_host(root.path(), || {
+            codes.push(super::agent_spawn_cli(
+                "worker",
+                "brief",
+                None,
+                false,
+                None,
+                None,
+                super::OutputMode::Text,
+            ));
+            codes.push(super::agent_spawn_cli(
+                "worker",
+                "brief",
+                None,
+                false,
+                None,
+                Some(&explicit_cwd),
+                super::OutputMode::Text,
+            ));
+        });
+        assert_eq!(codes, [0, 0]);
+        let kinds: Vec<_> = seen.iter().map(|r| r["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["get_pane_info", "agent_spawn", "agent_spawn"]);
+        assert_eq!(seen[1]["cwd"], root.path().to_str().unwrap());
+        assert_eq!(seen[2]["cwd"], explicit_cwd.as_str());
+    }
+
+    /// Stint 2085: `agent start` from a pane starts in the pane's context root.
+    #[test]
+    fn agent_start_in_a_pane_starts_in_the_hosts_context_root() {
+        let root = tempfile::tempdir().unwrap();
+        let mut code = None;
+        let seen = with_pane_context_host(root.path(), || {
+            code = Some(super::agent_start_cli(
+                "worker",
+                None,
+                None,
+                super::OutputMode::Text,
+            ));
+        });
+        assert_eq!(code, Some(0));
+        let start = seen.iter().find(|r| r["type"] == "agent_spawn").unwrap();
+        assert_eq!(start["cwd"], root.path().to_str().unwrap(), "{seen:?}");
+        assert_eq!(start["focus"], true);
+    }
+
     fn create_role<'a>(
         name: &'a str,
         root: &'a std::path::Path,
@@ -6231,6 +6431,7 @@ exit 0
             display_name: None,
             global: false,
             cwd: Some(root),
+            workspace_root: None,
             flags: &[],
             can_call,
             can_handoff,
@@ -6525,6 +6726,7 @@ exit 0
                 display_name: Some("Global Researcher"),
                 global: true,
                 cwd: Some(ws.path()),
+                workspace_root: None,
                 flags: &[],
                 can_call: &[],
                 can_handoff: &[],
@@ -6546,6 +6748,7 @@ exit 0
                 display_name: None,
                 global: true,
                 cwd: Some(ws.path()),
+                workspace_root: None,
                 flags: &[],
                 can_call: &[],
                 can_handoff: &[],
@@ -6569,6 +6772,7 @@ exit 0
                 display_name: Some("Workspace Researcher"),
                 global: false,
                 cwd: Some(ws.path()),
+                workspace_root: None,
                 flags: &[],
                 can_call: &[],
                 can_handoff: &[],
@@ -6885,6 +7089,7 @@ exit 0
                 display_name: None,
                 global: true,
                 cwd: None,
+                workspace_root: None,
                 flags: &flags,
                 can_call: &[],
                 can_handoff: &[],
@@ -7200,6 +7405,7 @@ exit 0
                 display_name: None,
                 global: true,
                 cwd: None,
+                workspace_root: None,
                 flags: &[],
                 can_call: &[],
                 can_handoff: &[],
@@ -7221,6 +7427,7 @@ exit 0
                 display_name: None,
                 global: true,
                 cwd: None,
+                workspace_root: None,
                 flags: &[],
                 can_call: &[],
                 can_handoff: &[],
@@ -7279,6 +7486,7 @@ exit 0
                 display_name: None,
                 global: false,
                 cwd: Some(&proj),
+                workspace_root: None,
                 flags: &[],
                 can_call: &[],
                 can_handoff: &[],
