@@ -148,7 +148,7 @@ fn register(ctx: &egui::Context, key: SurfaceKey, id: Id, is_default: bool) {
         }
     });
     if is_default {
-        crate::app::input_owner::grant_on_register(ctx, key, id, false);
+        crate::app::input_owner::grant_on_register(ctx, key, id);
     }
 }
 
@@ -166,7 +166,7 @@ pub(crate) fn claim_text_surface(ctx: &egui::Context, key: SurfaceKey, id: Id) {
         }
         registry.claims.push((key, id));
     });
-    crate::app::input_owner::grant_on_register(ctx, key, id, true);
+    crate::app::input_owner::grant_on_register(ctx, key, id);
 }
 
 /// Trap keyboard focus inside a modal's controls this frame (stint 1493):
