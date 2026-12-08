@@ -18,7 +18,7 @@ use super::backend::openrouter::{
     apply_usage_request, authorization_header, observe_chunk_usage, openrouter_endpoint,
 };
 use super::backend::BillingModel;
-use super::broker::{resolve_pi_openrouter_key, ApiKeyError, KeySource, OpenRouterKey};
+use super::broker::{resolve_pi_openrouter_key, ApiKeyError, OpenRouterKey};
 use super::ledger::{LedgerRow, RunTags};
 use super::spend::{self, Caller};
 
@@ -143,7 +143,7 @@ pub(crate) fn relay_test_request(
     connection(stream, monitor, endpoint, |_| {
         Ok(OpenRouterKey {
             value: key.into(),
-            source: KeySource::GlobalSecret("OPENROUTER_API_KEY".into()),
+            source: super::broker::KeySource::GlobalSecret("OPENROUTER_API_KEY".into()),
         })
     })
 }
