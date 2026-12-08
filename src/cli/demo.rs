@@ -522,6 +522,80 @@ mod tests {
             "file_browser"
         ));
     }
+
+    /// Stint 1928: step 6 waits for Balls to close. Drive the demo's own flow
+    /// (Balls covering a terminal, as the palette opens it) and feed every
+    /// event the host logs, serialized as `events.jsonl` holds it, to step 6.
+    fn balls_close_advances_step_6(close: egui::Event, modifiers: egui::Modifiers) {
+        let mut h = crate::testing::HostHarness::new();
+        let term = h.add_focused_terminal();
+        let workspace = h.workspace_root();
+        // An overlay reuses the covered pane's id, so the helper sees no new pane.
+        let opened = crate::testing::open_bundled_view(&mut h.app, "balls", &[], workspace);
+        let balls = term;
+        assert!(
+            h.app.windows[0]
+                .panes
+                .get(&balls)
+                .and_then(|pane| pane.as_view())
+                .is_some_and(|view| view.manifest_id == "balls" && view.overlay_replaced.is_some()),
+            "Balls must cover terminal {term} as the palette opens it ({opened:?})"
+        );
+        h.wait_for_first_render(balls);
+        crate::host::event_log::test_capture_events();
+        h.frame(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            modifiers,
+            events: vec![close],
+            ..Default::default()
+        });
+        h.run_frames(3);
+        let lines: Vec<serde_json::Value> = crate::host::event_log::test_take_events()
+            .iter()
+            .map(|event| serde_json::to_value(event).unwrap())
+            .collect();
+        assert!(
+            lines.iter().any(|obj| matches_catalog_view_on_pane(
+                obj["kind"].as_str().unwrap_or_default(),
+                obj,
+                "view_closed",
+                "balls",
+                balls
+            )),
+            "step 6 never sees Balls close on pane {balls} (terminal {term}); host logged {lines:?}"
+        );
+    }
+
+    #[test]
+    fn escape_on_balls_advances_step_6() {
+        balls_close_advances_step_6(
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Modifiers::NONE,
+        );
+    }
+
+    #[test]
+    fn cmd_w_on_balls_advances_step_6() {
+        balls_close_advances_step_6(
+            egui::Event::Key {
+                key: egui::Key::W,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            },
+            egui::Modifiers::COMMAND,
+        );
+    }
 }
 
 /// Tails `path` from `offset`, advancing the cursor as lines are consumed.
