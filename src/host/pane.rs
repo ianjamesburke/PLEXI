@@ -3268,6 +3268,13 @@ impl ViewRuntime {
         }
     }
 
+    /// Show a built-in view its context's Assistant tool mode.
+    pub(crate) fn show_assistant_tool_mode(&mut self, mode: Option<crate::config::AssistantToolMode>) {
+        if let ViewRuntime::Builtin(app) = self {
+            app.show_assistant_tool_mode(mode);
+        }
+    }
+
     pub(crate) fn sync_change_set(&mut self) -> bool {
         match self {
             ViewRuntime::Builtin(app) => app.sync_change_set(),

@@ -341,6 +341,7 @@ Settings for one built-in view, keyed by its id, such as `text-editor`, `assista
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `soft_grant_days` | integer | 30 | Expiry window in days for soft grants (`--grant tool=allow:soft`). After this window, a soft grant reverts to `ask`. Default: 30. |
+| `assistant_mode` | AssistantToolMode | `ask` | How the Assistant answers Pi's own tool prompts in a context that has no mode chosen in its pane: `ask`, `trust_context` or `full_auto`. Default: `ask`. Global config only. Secrets, other contexts and sensitive plugin permissions ask in every mode. |
 
 ### File handlers (`[file_handlers]`)
 
@@ -516,6 +517,7 @@ tips = true
 
 # [permissions]
 # soft_grant_days = 30         # expiry window in days for `--grant tool=allow:soft` grants; after expiry they revert to `ask`
+# assistant_mode = "ask"       # Assistant tool prompts where a context has no pane choice: ask, trust_context, full_auto (global only)
 
 # [file_handlers]
 # Choose which plugin opens each file type from the File Explorer (Enter / double-

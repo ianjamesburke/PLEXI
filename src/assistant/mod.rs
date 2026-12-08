@@ -5247,6 +5247,16 @@ impl View for AssistantView {
         }
     }
 
+    fn show_assistant_tool_mode(&mut self, mode: Option<crate::config::AssistantToolMode>) {
+        let Some(pi) = &mut self.pi else { return };
+        // Until the host applies this pane's choice it still shows the old one.
+        if pi.requested_mode.is_some_and(|requested| Some(requested) != mode) {
+            return;
+        }
+        pi.requested_mode = None;
+        pi.context_mode = Some(mode);
+    }
+
     fn show_context_root(&mut self, root: Option<&Path>) {
         if let (Some(pi), Some(root)) = (&mut self.pi, root) {
             if pi.scope.workspace_root != root {
@@ -5299,6 +5309,13 @@ impl View for AssistantView {
     }
 
     fn handle_key(&mut self, input: &crate::app::input_router::PlexiInput) -> KeyDisposition {
+        if self.pi.as_ref().is_some_and(pi_runtime::PiSession::trust_offer_due) {
+            if input.key_pressed(egui::Key::Escape) {
+                self.choose_tool_mode(crate::config::AssistantToolMode::Ask);
+                return KeyDisposition::Consumed;
+            }
+            return KeyDisposition::Passthrough;
+        }
         if let Some(pi) = &self.pi {
             if !pi.dialogs.is_empty() {
                 if input.key_pressed(egui::Key::Escape) {
@@ -5400,8 +5417,12 @@ impl View for AssistantView {
             &mut self.markdown_text_cache,
             ctx.colors,
             ctx.pane_id,
+            self.pi.as_ref().map(pi_runtime::PiSession::tool_mode),
         );
         if self.draw_context_consent(ui, ctx) {
+            return;
+        }
+        if self.pi.is_some() && self.draw_trust_offer(ui, ctx) {
             return;
         }
         if self.pi.as_ref().is_some_and(|pi| !pi.dialogs.is_empty()) {
@@ -5418,6 +5439,11 @@ impl View for AssistantView {
             Some(ComposerEvent::Permission(choice)) => {
                 self.permission_click(choice, ctx.synthetic_input)
             }
+            // An injected click cannot relax the tool prompts.
+            Some(ComposerEvent::ToolMode(mode)) if ctx.synthetic_input => {
+                log::warn!("assistant_pi: refused a synthetic tool mode change to {mode:?}");
+            }
+            Some(ComposerEvent::ToolMode(mode)) => self.choose_tool_mode(mode),
             Some(ComposerEvent::ReviewPermissions) => {
                 log::info!("assistant: review permissions opens the permissions pane");
                 self.pending_commands.push(ViewCommand::SpawnView {

@@ -144,6 +144,7 @@ tips = true
 
 # [permissions]
 # soft_grant_days = 30         # expiry window in days for `--grant tool=allow:soft` grants; after expiry they revert to `ask`
+# assistant_mode = "ask"       # Assistant tool prompts where a context has no pane choice: ask, trust_context, full_auto (global only)
 
 # [file_handlers]
 # Choose which plugin opens each file type from the File Explorer (Enter / double-

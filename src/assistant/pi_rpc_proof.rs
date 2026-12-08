@@ -1695,3 +1695,180 @@ fn the_assistants_pi_cannot_open_config_through_the_socket() {
     );
     harness.app.close_pane_by_id(pane);
 }
+
+fn bash_prompt(id: &str) -> super::pi_events::Event {
+    super::pi_events::Event::ApprovalNeeded {
+        id: id.into(),
+        title: "Allow bash?".into(),
+        message: "{\n  \"command\": \"cargo test\"\n}".into(),
+    }
+}
+
+/// Raise a Pi bash prompt in `pane` and report whether it waits for a person.
+fn bash_prompt_waits(harness: &mut crate::testing::HostHarness, pane: u64, id: &str) -> bool {
+    let assistant = harness.assistant_mut(pane);
+    assistant.apply_pi_event(bash_prompt(id));
+    let pi = assistant.pi.as_mut().unwrap();
+    assert!(
+        pi.process.is_some(),
+        "answering must not fail the Pi process"
+    );
+    let waiting = !pi.dialogs.is_empty();
+    pi.dialogs.clear();
+    waiting
+}
+
+/// Stint 2120: Trust this context answers Pi's bash prompt without a
+/// prompt, Ask prompts, and the choice is kept per context across reopen.
+#[test]
+fn assistant_tool_modes_are_kept_per_context_and_revocable() {
+    use crate::config::AssistantToolMode::{Ask, TrustContext};
+
+    with_assistant_pi_fixture(|harness, pane, root, _| {
+        let context = harness.app.router.active().context_id;
+        harness.run_frames(2);
+        let pi = harness.assistant_mut(pane).pi.as_ref().unwrap();
+        assert_eq!(pi.tool_mode(), Ask);
+        assert!(pi.trust_offer_due(), "the first open offers trust");
+        assert!(bash_prompt_waits(harness, pane, "ask-1"), "Ask prompts");
+
+        harness.assistant_mut(pane).choose_tool_mode(TrustContext);
+        harness.run_frames(2);
+        assert_eq!(
+            harness.app.assistant_tool_modes.get(&context),
+            Some(&TrustContext)
+        );
+        assert!(!harness
+            .assistant_mut(pane)
+            .pi
+            .as_ref()
+            .unwrap()
+            .trust_offer_due());
+        assert!(
+            !bash_prompt_waits(harness, pane, "trust-1"),
+            "Trust answers bash"
+        );
+
+        // A file tool aimed outside the context still asks in Trust.
+        let assistant = harness.assistant_mut(pane);
+        assistant.apply_pi_event(super::pi_events::Event::ApprovalNeeded {
+            id: "outside".into(),
+            title: "Allow write?".into(),
+            message: r#"{"path":"/etc/hosts"}"#.into(),
+        });
+        assert_eq!(assistant.pi.as_ref().unwrap().dialogs.len(), 1);
+        assistant.pi.as_mut().unwrap().dialogs.clear();
+
+        // Reopen: the new Assistant in this context keeps Trust.
+        harness.app.close_pane_by_id(pane);
+        harness.app.open_assistant_pane();
+        let (reopened, _) = harness
+            .app
+            .find_view_pane_by_type("assistant", Some(context))
+            .unwrap();
+        harness.run_frames(2);
+        let pi = harness.assistant_mut(reopened).pi.as_ref().unwrap();
+        assert_eq!(pi.tool_mode(), TrustContext);
+        assert!(!pi.trust_offer_due());
+
+        // Another context asks again.
+        let other_root = root.parent().unwrap().join("other-2120");
+        std::fs::create_dir(&other_root).unwrap();
+        harness.app.new_context_at_path(
+            other_root,
+            crate::broker::pane_authority::GrantSource::DesktopInput,
+        );
+        harness.app.open_assistant_pane();
+        let other_context = harness.app.router.active().context_id;
+        let (other, _) = harness
+            .app
+            .find_view_pane_by_type("assistant", Some(other_context))
+            .unwrap();
+        harness.run_frames(2);
+        let pi = harness.assistant_mut(other).pi.as_ref().unwrap();
+        assert_eq!(pi.tool_mode(), Ask);
+        assert!(pi.trust_offer_due(), "a second context offers trust again");
+
+        // Revoke restores prompting in the first context.
+        harness.assistant_mut(reopened).choose_tool_mode(Ask);
+        harness.run_frames(2);
+        assert_eq!(harness.app.assistant_tool_modes.get(&context), Some(&Ask));
+        assert_eq!(
+            harness
+                .assistant_mut(reopened)
+                .pi
+                .as_ref()
+                .unwrap()
+                .tool_mode(),
+            Ask
+        );
+    });
+}
+
+/// Stint 2120: Full auto answers only Pi's own tool prompts. A cross-context
+/// action from the same Pi still raises host consent and stays pending, and
+/// a secret read is still refused.
+#[test]
+fn full_auto_leaves_host_consents_asking() {
+    use crate::broker::caller::PeerWitness;
+    use crate::broker::gate::PermissionMonitor;
+    use crate::broker::pane_authority::GrantSource;
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, pane, root, pid| {
+        harness
+            .assistant_mut(pane)
+            .choose_tool_mode(crate::config::AssistantToolMode::FullAuto);
+        harness.run_frames(2);
+        assert!(
+            !bash_prompt_waits(harness, pane, "auto-1"),
+            "Full auto answers bash"
+        );
+
+        let peer = PeerWitness::for_live_pids(&[pid]);
+        let foreign_root = root.parent().unwrap().join("foreign-2120");
+        std::fs::create_dir(&foreign_root).unwrap();
+        harness
+            .app
+            .new_context_at_path(foreign_root, GrantSource::DesktopInput);
+        let foreign = harness.add_test_pane();
+        let reply = send(
+            harness,
+            json!({"type":"get_pane_state", "pane_id":foreign}),
+            Some(peer.clone()),
+        );
+        assert_eq!(reply["error_code"], "approval_required", "{reply}");
+        // The Assistant's socket refuses a secret read outright; no mode lifts that.
+        let secret = send(
+            harness,
+            json!({"type":"secret_get","name":"KEY_2120","workspace_root":root}),
+            Some(peer.clone()),
+        );
+        assert_eq!(secret["error_code"], "permission_denied", "{secret}");
+        // Secrets for a command in another context go to the broker's consent.
+        let foreign_root = harness.app.router.active().root.clone();
+        let run = send(
+            harness,
+            json!({"type":"run_secrets", "cwd":foreign_root,
+                "workspace_root":crate::cli::resolve_commands_workspace_root(&foreign_root),
+                "command":"missing-2120-test-command"}),
+            Some(peer.clone()),
+        );
+        assert_eq!(run["error_code"], "approval_required", "{run}");
+
+        harness.run_frames(4);
+        let monitor = PermissionMonitor::for_profile(harness.profile_dir()).unwrap();
+        let pending: Vec<_> = monitor
+            .host_records()
+            .pending()
+            .into_iter()
+            .map(|pending| pending.tool)
+            .collect();
+        assert!(
+            pending
+                .iter()
+                .any(|tool| tool == crate::broker::gate::ASSISTANT_CROSS_CONTEXT_TOOL),
+            "{pending:?}"
+        );
+    });
+}
