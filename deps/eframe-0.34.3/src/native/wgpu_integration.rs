@@ -723,13 +723,17 @@ impl WgpuWinitRunning<'_> {
 
         // ------------------------------------------------------------
 
+        // PLEXI patch: a hidden root window still runs `ui`, without painting,
+        // while the app holds injected input for it (`App::wants_hidden_ui_pass`).
+        let run_ui = paint_requested || (viewport_ui_cb.is_none() && app.wants_hidden_ui_pass());
+
         // Runs the update, which could call immediate viewports,
         // so make sure we hold no locks here!
         let full_output = integration.update(
             app.as_mut(),
             viewport_ui_cb.as_deref(),
             raw_input,
-            paint_requested,
+            run_ui,
         );
 
         // ------------------------------------------------------------

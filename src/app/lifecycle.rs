@@ -4601,17 +4601,10 @@ impl PlexiApp {
                 );
                 match super::key_str_to_egui_raw_input(key) {
                     Some(raw) => {
-                        let modifiers = raw.modifiers;
-                        // Host-key IPC enters after raw_input_hook, which marks
-                        // queued pane input. Mark this pass too: approval paths
-                        // must never mistake these injected events for desktop input.
-                        // No pane received it, so none supplies its authority.
-                        self.synthetic_input_frame = true;
-                        self.synthetic_input_pane = None;
-                        self.ctx.input_mut(|input| {
-                            input.modifiers = modifiers;
-                            input.events.extend(raw.events);
-                        });
+                        // Queued for `raw_input_hook`, which marks its pass
+                        // synthetic with no pane authority, and which a hidden
+                        // window also reaches (stints 2141, 1573).
+                        self.pending_host_keys.push(raw);
                         self.ctx.request_repaint_of(egui::ViewportId::ROOT);
                         write_json_response(response_file, serde_json::json!({"ok": true}));
                     }

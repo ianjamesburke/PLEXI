@@ -714,6 +714,9 @@ pub struct PlexiApp {
     /// positions.
     pub(crate) pending_pane_pointer_frames:
         HashMap<plexi_host_model::model::PaneId, std::collections::VecDeque<egui::RawInput>>,
+    /// Key batches from `HostRequest::HostKey`, delivered by `raw_input_hook`
+    /// like pane input, so a hidden window's forced UI pass receives them.
+    pub(crate) pending_host_keys: Vec<egui::RawInput>,
     pub zoom: zoom::ZoomState,
     pub attention_queue: attention_queue::AttentionQueueState,
     claude_questions: claude_question::ClaudeQuestions,
@@ -2142,6 +2145,7 @@ impl PlexiApp {
                     pending_pane_inputs: HashMap::new(),
                     pending_pane_drags: HashMap::new(),
                     pending_pane_pointer_frames: HashMap::new(),
+                    pending_host_keys: Vec::new(),
                     zoom: zoom::ZoomState::default(),
                     attention_queue: attention_queue::AttentionQueueState::default(),
                     claude_questions: Default::default(),
@@ -2440,6 +2444,7 @@ impl PlexiApp {
             pending_pane_inputs: HashMap::new(),
             pending_pane_drags: HashMap::new(),
             pending_pane_pointer_frames: HashMap::new(),
+            pending_host_keys: Vec::new(),
             zoom: zoom::ZoomState::default(),
             attention_queue: attention_queue::AttentionQueueState::default(),
             claude_questions: Default::default(),
@@ -3425,6 +3430,7 @@ impl PlexiApp {
             pending_pane_inputs: HashMap::new(),
             pending_pane_drags: HashMap::new(),
             pending_pane_pointer_frames: HashMap::new(),
+            pending_host_keys: Vec::new(),
             zoom: zoom::ZoomState::default(),
             attention_queue: attention_queue::AttentionQueueState::default(),
             claude_questions: Default::default(),
@@ -3740,10 +3746,26 @@ impl eframe::App for PlexiApp {
         self.synthetic_input_frame = false;
         self.synthetic_input_pane = None;
         self.fulfill_screenshot_events(ctx, raw_input);
-        // A hidden window (minimized/occluded) gets logic-only passes with no
-        // widget pass to receive events — leave queued pane inputs in place so
-        // the next visible frame delivers them instead of silently eating them.
-        if raw_input.viewport().visible() == Some(false) {
+        // A hidden window (minimized/occluded) runs `ui` only while injected
+        // input is queued (`wants_hidden_ui_pass`, stint 2141); on its other,
+        // logic-only passes the queue waits rather than being eaten.
+        if raw_input.viewport().visible() == Some(false) && !self.wants_hidden_ui_pass() {
+            return;
+        }
+        if !self.pending_host_keys.is_empty() {
+            // Host keys come from no pane, so their pass names none; queued
+            // pane input waits for the next pass to keep its own authority.
+            log::info!(
+                "pane_ipc: host_key: delivering {} queued batch(es) visible={:?}",
+                self.pending_host_keys.len(),
+                raw_input.viewport().visible()
+            );
+            self.synthetic_input_frame = true;
+            for batch in self.pending_host_keys.drain(..) {
+                raw_input.modifiers = batch.modifiers;
+                raw_input.events.extend(batch.events);
+            }
+            ctx.request_repaint();
             return;
         }
         let focused_pane = self.windows.get(self.active_window).and_then(|window| {
@@ -3804,6 +3826,16 @@ impl eframe::App for PlexiApp {
                 }
             }
         }
+    }
+
+    /// Injected input waits for a widget pass; a hidden window gets one
+    /// (unpainted) while any is queued, so agents can drive a covered host.
+    fn wants_hidden_ui_pass(&self) -> bool {
+        !self.pending_host_keys.is_empty()
+            || !self.pending_pane_inputs.is_empty()
+            || !self.pending_pane_pointer_frames.is_empty()
+            || !self.pending_pane_clicks.is_empty()
+            || !self.pending_pane_drags.is_empty()
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {

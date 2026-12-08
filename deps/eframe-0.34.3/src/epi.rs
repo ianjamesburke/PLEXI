@@ -288,6 +288,15 @@ pub trait App {
     ///
     /// This function does not return a value. Any changes to the input should be made directly to `_raw_input`.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, _raw_input: &mut egui::RawInput) {}
+
+    /// PLEXI patch: run [`Self::ui`] on this pass even though the window is
+    /// hidden (minimized or occluded). Nothing is painted or presented. Upstream
+    /// skips `ui` on every hidden pass with no override, so input injected into
+    /// a covered window could never reach a widget. Checked once per pass,
+    /// before [`Self::raw_input_hook`].
+    fn wants_hidden_ui_pass(&self) -> bool {
+        false
+    }
 }
 
 /// Selects the level of hardware graphics acceleration.
