@@ -1,6 +1,10 @@
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use super::workspace::{global_secret_lookup, GlobalSecret};
 use serde::Serialize;
+use std::time::{Duration, Instant};
+
+/// Long enough to click Approve in Needs you, short enough that an unattended run finishes.
+const OPENROUTER_KEY_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Serialize)]
 struct DoctorReport {
@@ -18,8 +22,7 @@ struct OpenRouterReport {
     /// Number of models returned by OpenRouter's /v1/models endpoint.
     /// None if the key is absent or the API call failed.
     model_count: Option<usize>,
-    /// Human-readable status string for non-JSON output.
-    #[serde(skip)]
+    /// Human-readable status, including `timed out: ...` when the host never answered.
     status: String,
     /// The host confirmed the key is not stored (not merely unreadable).
     #[serde(skip)]
@@ -41,16 +44,17 @@ struct LlmServerReport {
 
 /// Check whether an `OPENROUTER_API_KEY` global secret is stored and, if so,
 /// validate it against the OpenRouter models endpoint.
-fn check_openrouter() -> OpenRouterReport {
+fn check_openrouter(wait: Duration) -> OpenRouterReport {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         openrouter_report(
-            global_secret_lookup("OPENROUTER_API_KEY"),
+            global_secret_lookup("OPENROUTER_API_KEY", wait),
             probe_openrouter_key,
         )
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
+        let _ = wait;
         log::info!(
             "cli:doctor: openrouter check skipped -- keychain not available on this platform"
         );
@@ -100,6 +104,15 @@ fn openrouter_report(
             status: format!("not checked ({reason})"),
             missing: false,
         },
+        GlobalSecret::TimedOut => {
+            log::warn!("cli:doctor: openrouter key check timed out waiting for the host");
+            OpenRouterReport {
+                configured: false,
+                model_count: None,
+                status: "timed out: OpenRouter key (no answer or approval from Plexi)".into(),
+                missing: false,
+            }
+        }
     }
 }
 
@@ -221,10 +234,25 @@ fn discover_llm_servers() -> Vec<LlmServerReport> {
     found
 }
 
+/// Run one check, naming it on stderr before and after so a slow check is never silent.
+/// Each check bounds its own I/O: host replies, HTTP probes and the key wait all time out.
+fn check<T>(name: &str, run: impl FnOnce() -> T) -> T {
+    eprintln!("doctor: checking {name}...");
+    let started = Instant::now();
+    let value = run();
+    let elapsed = started.elapsed();
+    log::info!(
+        "cli:doctor: check {name} finished in {}ms",
+        elapsed.as_millis()
+    );
+    eprintln!("doctor: {name} done ({:.1}s)", elapsed.as_secs_f32());
+    value
+}
+
 pub fn doctor_cli(json: bool) -> i32 {
     log::info!("cli:doctor: starting capability audit (json={json})");
 
-    let (installation, installation_healthy) = installation_report();
+    let (installation, installation_healthy) = check("installation", installation_report);
     if !json {
         println!("Installation: {}", installation);
     }
@@ -235,9 +263,9 @@ pub fn doctor_cli(json: bool) -> i32 {
     );
 
     // Probe for local LLM servers and OpenRouter before the plugin audit.
-    let llm_servers = discover_llm_servers();
-    let openrouter = check_openrouter();
-    let pi_loader = crate::cli::agent::pi_loader_status();
+    let llm_servers = check("local LLM servers", discover_llm_servers);
+    let openrouter = check("OpenRouter key", || check_openrouter(OPENROUTER_KEY_WAIT));
+    let pi_loader = check("Pi loader", crate::cli::agent::pi_loader_status);
 
     let installed = registry.list();
     if installed.is_empty() {
@@ -267,18 +295,19 @@ pub fn doctor_cli(json: bool) -> i32 {
         return if installation_healthy { 0 } else { 1 };
     }
 
-    let mut sick_apps: Vec<PluginReport> = Vec::new();
     let total = installed.len();
-
-    for app in &installed {
-        let missing = registry.check_config_capabilities(&app.manifest.id, &config);
-        if !missing.is_empty() {
-            sick_apps.push(PluginReport {
-                id: app.manifest.id.clone(),
-                missing,
-            });
-        }
-    }
+    let sick_apps: Vec<PluginReport> = check("plugin capabilities", || {
+        installed
+            .iter()
+            .filter_map(|app| {
+                let missing = registry.check_config_capabilities(&app.manifest.id, &config);
+                (!missing.is_empty()).then(|| PluginReport {
+                    id: app.manifest.id.clone(),
+                    missing,
+                })
+            })
+            .collect()
+    });
 
     let healthy = sick_apps.is_empty() && installation_healthy;
     let sick_count = sick_apps.len();
@@ -455,7 +484,7 @@ mod tests {
         with_stored_openrouter_key(|| {
             BUNDLE_RESPONSE.set(Some(Box::new(|_| r#"{"status":"not_found"}"#.into())));
             take_test_store_calls();
-            assert!(!check_openrouter().configured);
+            assert!(!check_openrouter(Duration::from_secs(1)).configured);
             assert_eq!(take_test_store_calls(), 0);
             assert!(BUNDLE_RESPONSE.take().is_none());
         });
@@ -486,11 +515,38 @@ mod tests {
                 GlobalSecret::Unavailable("denied".into()),
                 "not checked (denied)",
             ),
+            (
+                GlobalSecret::TimedOut,
+                "timed out: OpenRouter key (no answer or approval from Plexi)",
+            ),
         ] {
             let report = openrouter_report(lookup, |_| panic!("no key to probe"));
             assert!(!report.configured);
             assert_eq!(report.model_count, None);
             assert_eq!(report.status, status);
         }
+    }
+
+    /// The 2143 hang: the host parks a global secret get on a Needs you approval
+    /// nobody clicks, so the reply never comes. Doctor must give up and say so.
+    #[cfg(unix)]
+    #[test]
+    fn openrouter_check_times_out_when_the_host_never_answers() {
+        let _env = crate::cli::test_env::socket_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("silent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let held = std::thread::spawn(move || listener.accept().map(|(stream, _)| stream));
+        crate::cli::set_command_socket_override(socket);
+        let started = Instant::now();
+        let report = check_openrouter(Duration::from_millis(500));
+        let elapsed = started.elapsed();
+        drop(held.join().unwrap().unwrap());
+        assert!(elapsed < Duration::from_secs(10), "waited {elapsed:?}");
+        assert!(!report.configured);
+        assert_eq!(
+            report.status,
+            "timed out: OpenRouter key (no answer or approval from Plexi)"
+        );
     }
 }

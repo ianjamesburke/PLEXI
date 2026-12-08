@@ -240,6 +240,10 @@ fn secret_request_for_workspace(
 
 const WAIT_NOTICE_DELAY: Duration = Duration::from_millis(700);
 
+/// How long a secret command waits for the host: the approval window plus transport slack.
+const SECRET_REPLY_WAIT: Duration =
+    Duration::from_secs(crate::workspace::secrets::APPROVAL_TIMEOUT.as_secs() + 10);
+
 fn no_secret_reply(label: &str) -> i32 {
     eprintln!(
         "error: {label}: the Plexi host did not answer at {}; start Plexi and try again.",
@@ -251,6 +255,7 @@ fn no_secret_reply(label: &str) -> i32 {
 fn receive_secret<T>(
     label: &str,
     payload: Value,
+    wait: Duration,
     decode: impl FnOnce(Result<String, crate::rpc::PollError>) -> T,
 ) -> Result<T, i32> {
     #[cfg(test)]
@@ -259,7 +264,6 @@ fn receive_secret<T>(
     }
     let (token, stream) = super::send_request_connected(payload, "secret-response", label)
         .map_err(|_| no_secret_reply(label))?;
-    let timeout = crate::workspace::secrets::APPROVAL_TIMEOUT + Duration::from_secs(10);
     let reply = std::thread::scope(|scope| {
         let (done, timer) = std::sync::mpsc::channel::<()>();
         scope.spawn(move || {
@@ -269,7 +273,7 @@ fn receive_secret<T>(
                 eprintln!("Waiting for approval in the Plexi window (Needs you)...");
             }
         });
-        let body = crate::rpc::read_secret_reply(&token, stream, timeout);
+        let body = crate::rpc::read_secret_reply(&token, stream, wait);
         drop(done);
         body
     });
@@ -280,9 +284,11 @@ pub(crate) enum GlobalSecret {
     Value(zeroize::Zeroizing<String>),
     NotSet,
     Unavailable(String),
+    /// No host answer within the caller's wait; dropping the connection withdraws the ask.
+    TimedOut,
 }
 
-pub(crate) fn global_secret_lookup(name: &str) -> GlobalSecret {
+pub(crate) fn global_secret_lookup(name: &str, wait: Duration) -> GlobalSecret {
     use super::reply::HostReply;
     use zeroize::Zeroizing;
 
@@ -294,7 +300,7 @@ pub(crate) fn global_secret_lookup(name: &str) -> GlobalSecret {
     }
 
     let reply = secret_request("get", name, true)
-        .and_then(|payload| receive_secret("secret get", payload, HostReply::decode));
+        .and_then(|payload| receive_secret("secret get", payload, wait, HostReply::decode));
     let outcome = match reply {
         Ok(HostReply::Payload(body)) => match serde_json::from_str(&Zeroizing::new(body)) {
             Ok(Payload::Value { value }) => GlobalSecret::Value(Zeroizing::new(value)),
@@ -310,6 +316,7 @@ pub(crate) fn global_secret_lookup(name: &str) -> GlobalSecret {
             GlobalSecret::Unavailable(refusal.host_message().unwrap_or(reason).into())
         }
         Ok(HostReply::Refused(refusal)) => GlobalSecret::Unavailable(refusal.coded_reason()),
+        Ok(HostReply::Transport(crate::rpc::PollError::TimedOut)) => GlobalSecret::TimedOut,
         Ok(HostReply::Transport(error)) => GlobalSecret::Unavailable(error.to_string()),
         Err(_) => GlobalSecret::Unavailable("host unavailable".into()),
     };
@@ -317,6 +324,7 @@ pub(crate) fn global_secret_lookup(name: &str) -> GlobalSecret {
         GlobalSecret::Value(_) => "value",
         GlobalSecret::NotSet => "not_found",
         GlobalSecret::Unavailable(_) => "unavailable",
+        GlobalSecret::TimedOut => "timed_out",
     };
     log::info!("secret_get:cli: name={name} global=true outcome={kind}");
     outcome
@@ -325,7 +333,7 @@ pub(crate) fn global_secret_lookup(name: &str) -> GlobalSecret {
 fn send_secret(op: &str, name: &str, payload: Value) -> Result<Value, i32> {
     use super::reply::HostReply;
     let label = format!("secret {op}");
-    let reply = receive_secret(&label, payload, HostReply::decode)?;
+    let reply = receive_secret(&label, payload, SECRET_REPLY_WAIT, HostReply::decode)?;
     let unconfirmed = || {
         if matches!(op, "get") {
             eprintln!("No value was received from Plexi");
@@ -449,8 +457,13 @@ pub fn workspace_secret_list(
         };
         serde_json::json!({"type":"secret_list", "cwd":cwd, "global":global})
     };
-    let reply = match receive_secret("secret list", payload, super::reply::HostReply::decode)
-        .and_then(|reply| reply.payload_or_report("secret list", mode))
+    let reply = match receive_secret(
+        "secret list",
+        payload,
+        SECRET_REPLY_WAIT,
+        super::reply::HostReply::decode,
+    )
+    .and_then(|reply| reply.payload_or_report("secret list", mode))
     {
         Ok(reply) => reply,
         Err(code) => return code,
@@ -603,13 +616,13 @@ pub(super) fn request_bundle(
 ) -> Result<plexi_protocol::ApprovedBundle, i32> {
     use super::reply::report_error;
     use plexi_protocol::SecretBundleReply as Reply;
-    let body = receive_secret(label, request, |reply| reply.map(zeroize::Zeroizing::new))?
-        .map_err(|_| {
-            eprintln!(
-                "No environment was received from Plexi for {label}. Check the host connection."
-            );
-            1
-        })?;
+    let body = receive_secret(label, request, SECRET_REPLY_WAIT, |reply| {
+        reply.map(zeroize::Zeroizing::new)
+    })?
+    .map_err(|_| {
+        eprintln!("No environment was received from Plexi for {label}. Check the host connection.");
+        1
+    })?;
     match serde_json::from_str(&body) {
         Ok(Reply::Values(bundle)) => Ok(bundle),
         Ok(Reply::Missing { names }) => {
@@ -710,13 +723,14 @@ pub(crate) mod secret_set_tests {
                 body.into()
             })));
             take_test_store_calls();
-            let lookup = global_secret_lookup("KEY");
+            let lookup = global_secret_lookup("KEY", std::time::Duration::from_secs(1));
             assert!(BUNDLE_RESPONSE.take().is_none());
             assert_eq!(take_test_store_calls(), 0);
             let actual = match &lookup {
                 GlobalSecret::Value(value) => Ok(Some(value.as_str())),
                 GlobalSecret::NotSet => Ok(None),
                 GlobalSecret::Unavailable(reason) => Err(reason.as_str()),
+                GlobalSecret::TimedOut => Err("timed out"),
             };
             assert_eq!(actual, expected);
         }
