@@ -3872,8 +3872,13 @@ fn claude_question_decision(content: &str) -> Option<serde_json::Value> {
 const NATIVE_HOOK_COMMAND: &str = "plexi agent hook-event --agent";
 
 /// Settings Claude Code merges via `--settings`, registering the state hooks.
-fn claude_state_settings() -> serde_json::Value {
-    let command = format!("{NATIVE_HOOK_COMMAND} claude-code");
+/// Claude runs these beside a global install and runs identical commands
+/// once, so the state hook is the shared script the global install registers.
+fn claude_state_settings() -> Result<serde_json::Value, String> {
+    let script = agent_state_script_path();
+    write_agent_state_script(&script, false)?;
+    let command = script.to_string_lossy();
+    log::info!("agent_hook: Claude launch state hooks run {command}");
     let mut hooks = serde_json::Map::new();
     for event in CLAUDE_CODE_HOOK_EVENTS {
         hooks.insert(
@@ -3890,7 +3895,7 @@ fn claude_state_settings() -> serde_json::Value {
             settings["hooks"][*event] = serde_json::json!([claude_question_hook_entry(event)]);
         }
     }
-    settings
+    Ok(settings)
 }
 
 fn claude_question_hook_entry(event: &str) -> serde_json::Value {
@@ -3940,7 +3945,7 @@ pub(crate) fn with_claude_auto_memory(command: &str, memory: &Path) -> Result<St
     let memory = memory
         .to_str()
         .ok_or_else(|| format!("Claude memory folder {} is not valid UTF-8", memory.display()))?;
-    let mut settings = claude_state_settings();
+    let mut settings = claude_state_settings()?;
     settings["autoMemoryDirectory"] = serde_json::json!(memory);
     log::info!("agent_memory: binding Claude auto memory folder={memory}");
     Ok(insert_after_binary(
@@ -4039,14 +4044,8 @@ pub(crate) fn provision_pi_package(profile: &Path) -> Result<PathBuf, String> {
 /// `hook install --codex`.
 pub fn with_auto_state_hooks(adapter: &HarnessAdapter, command: String) -> String {
     let result = match adapter.harness {
-        AgentHarness::Claude => {
-            let settings = claude_state_settings().to_string();
-            return insert_after_binary(
-                &command,
-                adapter.binary,
-                &["--settings".into(), shell_quote_arg(&settings)],
-            );
-        }
+        AgentHarness::Claude => claude_state_settings()
+            .map(|settings| vec!["--settings".into(), shell_quote_arg(&settings.to_string())]),
         AgentHarness::Pi => provision_pi_package(&crate::config::config_dir())
             .map(|path| vec!["-e".to_string(), shell_quote_arg(&path.to_string_lossy())]),
         _ => return command,
@@ -4778,8 +4777,55 @@ mod agent_tests {
     }
 
     #[test]
+    fn launched_claude_reports_each_hook_event_once_beside_a_global_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _shared = crate::config::set_test_shared_dir(tmp.path().join("shared"));
+        let launch = super::claude_state_settings().unwrap();
+        let script = super::agent_state_script_path();
+        // The launch must never reference a script that is not there.
+        assert!(script.is_file());
+        let global_path = tmp.path().join("settings.json");
+        let installed = super::install_json_agent_hooks(
+            &global_path,
+            super::CLAUDE_CODE_HOOK_EVENTS,
+            &script.to_string_lossy(),
+            None,
+            "Claude Code",
+        );
+        assert_eq!(installed, 0);
+        let global = super::read_json_settings(&global_path).unwrap();
+        let question = format!(
+            "{} {}",
+            super::NATIVE_HOOK_COMMAND,
+            super::CLAUDE_QUESTION_HOOK_AGENT
+        );
+        let state_commands = |settings: &serde_json::Value, event: &str| -> Vec<String> {
+            settings["hooks"][event]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(super::hook_entry_commands)
+                .filter(|command| *command != question)
+                .map(str::to_string)
+                .collect()
+        };
+        for event in super::CLAUDE_CODE_HOOK_EVENTS {
+            let launched = state_commands(&launch, event);
+            // One command string, so Claude runs it once beside the global install.
+            assert_eq!(launched, state_commands(&global, event), "{event}");
+            // Claude runs identical commands once across settings layers.
+            let mut merged = [launched, state_commands(&global, event)].concat();
+            merged.sort();
+            merged.dedup();
+            assert_eq!(merged.len(), 1, "{event} reports {merged:?}");
+        }
+    }
+
+    #[test]
     fn claude_question_hook_is_matched_and_keeps_only_decision_stdout() {
-        let settings = super::claude_state_settings();
+        let tmp = tempfile::tempdir().unwrap();
+        let _shared = crate::config::set_test_shared_dir(tmp.path().to_path_buf());
+        let settings = super::claude_state_settings().unwrap();
         let permission = &settings["hooks"]["PermissionRequest"];
         let entries = permission.as_array().unwrap();
         assert_eq!(entries.len(), 2);
@@ -4853,7 +4899,7 @@ mod agent_tests {
         let memory = shared.canonicalize().unwrap().join("agent_memory/walker");
         assert_eq!(settings["autoMemoryDirectory"], memory.to_str().unwrap());
         assert!(settings.get("autoMemoryEnabled").is_none());
-        let hooks = super::claude_state_settings();
+        let hooks = super::claude_state_settings().unwrap();
         assert_eq!(settings["hooks"], hooks["hooks"]);
         assert_eq!(command.matches("--settings ").count(), 1, "{command}");
         assert!(!command.contains("Your memory folder is"), "{command}");
@@ -4879,7 +4925,12 @@ mod agent_tests {
         let claude = adapter(super::AgentHarness::Claude);
         let cmd = super::with_auto_state_hooks(claude, "claude --model x 'task'".to_string());
         assert_inline_claude_settings(&cmd, " --model x 'task'");
-        assert!(!hooks.exists());
+        // The launch writes only the shared script its hooks run.
+        let written: Vec<_> = fs::read_dir(&hooks)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(written, [super::agent_state_script_path()]);
 
         let codex = adapter(super::AgentHarness::Codex);
         assert_eq!(
@@ -5272,7 +5323,7 @@ exit 0
         let hooks = shared.path().join("hooks");
         fs::create_dir(&hooks).unwrap();
         let settings = hooks.join("plexi-claude-settings.json");
-        let old_settings = super::claude_state_settings().to_string();
+        let old_settings = super::claude_state_settings().unwrap().to_string();
         fs::write(&settings, &old_settings).unwrap();
 
         super::refresh_shared_claude_hooks();
@@ -5408,7 +5459,7 @@ exit 0
             .unwrap_or_else(|| panic!("expected inline Claude settings in {command}"));
         let settings: serde_json::Value =
             serde_json::from_str(encoded).expect("Claude --settings argument must be JSON");
-        assert_eq!(settings, super::claude_state_settings());
+        assert_eq!(settings, super::claude_state_settings().unwrap());
     }
 
     #[cfg(unix)]
@@ -5439,9 +5490,14 @@ exit 0
             );
 
             assert_inline_claude_settings(&command, " --model x 'task'");
-            let mut entries = fs::read_dir(&hooks).unwrap();
-            assert_eq!(entries.next().unwrap().unwrap().path(), settings, "{label}");
-            assert!(entries.next().is_none(), "{label}");
+            let mut entries: Vec<_> = fs::read_dir(&hooks)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            entries.sort();
+            let mut expected = vec![super::agent_state_script_path(), settings.clone()];
+            expected.sort();
+            assert_eq!(entries, expected, "{label}");
             assert_eq!(fs::read_to_string(&settings).unwrap(), content, "{label}");
             if label == "symlink" {
                 assert_eq!(fs::read_link(&settings).unwrap(), target);
