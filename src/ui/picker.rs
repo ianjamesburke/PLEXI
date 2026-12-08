@@ -383,7 +383,7 @@ pub(crate) fn results<C: Clone + Eq + std::fmt::Debug>(
                     }
                 }
                 let is_selected = state.selected() == Some(&row.key);
-                let secondary = row.unavailable.unwrap_or(row.secondary.as_str());
+                let secondary = row.unavailable.as_deref().unwrap_or(row.secondary.as_str());
                 let age = row
                     .attention
                     .filter(|rank| rank.last_interaction_at != 0)
