@@ -436,8 +436,7 @@ fn install_one_local(
     // writes `target_root/<name>/manifest.toml`, etc. We just need to ensure
     // `dest` exists first; `extract` panics otherwise on macOS tempdirs.
     std::fs::create_dir_all(&dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
-    example
-        .extract(target_root)
+    extract_embedded(example, target_root)
         .map_err(|e| format!("extract local '{name}' → {}: {e}", target_root.display()))?;
     chmod_python_entries(&dest);
     provision_venv(provision, &id, &dest, &manifest)?;
@@ -1226,6 +1225,36 @@ pub(crate) fn image_matches_bundled_plugin(
     })
 }
 
+/// Write an embedded plugin under `target_root` without the entries the
+/// packager leaves out. `include_dir` embeds whatever the build checkout holds,
+/// so a developer's `.venv` would otherwise land with its interpreter as a
+/// non-executable copy and every exec of it fails with EACCES (stint 2102).
+fn extract_embedded(dir: &include_dir::Dir<'_>, target_root: &Path) -> std::io::Result<()> {
+    for entry in dir.entries() {
+        if entry
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(non_code_exclude)
+        {
+            log::info!(
+                "install: skipped bundled build artefact {}",
+                entry.path().display()
+            );
+            continue;
+        }
+        let path = target_root.join(entry.path());
+        match entry {
+            include_dir::DirEntry::Dir(child) => {
+                std::fs::create_dir_all(&path)?;
+                extract_embedded(child, target_root)?;
+            }
+            include_dir::DirEntry::File(file) => std::fs::write(&path, file.contents())?,
+        }
+    }
+    Ok(())
+}
+
 fn collect_embedded<'a>(
     dir: &'a include_dir::Dir<'a>,
     root: &Path,
@@ -1568,11 +1597,11 @@ pub(crate) mod test_support {
     pub fn extract_bundled(name: &str, target_root: &Path) -> PathBuf {
         let dest = target_root.join(name);
         std::fs::create_dir_all(&dest).unwrap();
-        EMBEDDED_APPS
-            .get_dir(name)
-            .expect("embedded plugin")
-            .extract(target_root)
-            .unwrap();
+        super::extract_embedded(
+            EMBEDDED_APPS.get_dir(name).expect("embedded plugin"),
+            target_root,
+        )
+        .unwrap();
         dest
     }
 
@@ -1943,6 +1972,34 @@ mod install_tests {
             !target.path().join("strict").exists(),
             "strict ref failure must not install default branch"
         );
+    }
+
+    /// Stint 2102: a checkout's git-ignored venv rides into the embedded tree
+    /// with its interpreter as a plain 0644 file; installing it made every
+    /// later exec fail with EACCES.
+    #[test]
+    fn bundled_extract_leaves_out_a_checkout_venv() {
+        use include_dir::{Dir, DirEntry, File};
+        static TREE: Dir<'static> = Dir::new(
+            "p",
+            &[
+                DirEntry::File(File::new("p/main.py", b"print()")),
+                DirEntry::File(File::new("p/.DS_Store", b"")),
+                DirEntry::Dir(Dir::new(
+                    "p/.venv",
+                    &[DirEntry::Dir(Dir::new(
+                        "p/.venv/bin",
+                        &[DirEntry::File(File::new("p/.venv/bin/python", b"\x7fELF"))],
+                    ))],
+                )),
+            ],
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("p")).unwrap();
+        extract_embedded(&TREE, tmp.path()).unwrap();
+        assert!(tmp.path().join("p/main.py").is_file());
+        assert!(!tmp.path().join("p/.venv").exists());
+        assert!(!tmp.path().join("p/.DS_Store").exists());
     }
 
     // D2: per-plugin Python venv path construction tests.
