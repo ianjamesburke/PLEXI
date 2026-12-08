@@ -217,7 +217,7 @@ fn assistant_context_delete_revokes_proxy_credential_and_stops_pi_before_disposa
 fn assert_assistant_removal_stops_pi(delete_context: bool) {
     use crate::broker::gate::PermissionMonitor;
     use crate::broker::pane_authority::GrantSource;
-    use crate::host::env::{HostEnv, set_test_env};
+    use crate::host::env::{set_test_env, HostEnv};
     use crate::platform::process::process_info;
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
@@ -341,12 +341,18 @@ fn assert_assistant_removal_stops_pi(delete_context: bool) {
     }
 }
 
-#[test]
-#[ignore = "requires installed Pi 1.7 on PATH; uses an isolated offline fixture model"]
-fn installed_pi_rpc_prompt_stream_abort_resume_from_assistant_pane() {
-    use crate::app::view_trait::View;
-    use crate::broker::caller::PeerWitness;
-    use crate::broker::gate::PermissionMonitor;
+/// A host harness whose Assistant pane runs installed Pi 1.7 against the
+/// offline fixture provider. Bind every field: the guards must outlive the harness.
+struct FixtureAssistant {
+    harness: crate::testing::HostHarness,
+    pane: u64,
+    terminal: u64,
+    _env: crate::host::env::TestEnvGuard,
+    _experiments: crate::release::TestExperimentsGuard,
+    _fixture: tempfile::TempDir,
+}
+
+fn fixture_assistant() -> FixtureAssistant {
     use crate::host::env::{set_test_env, HostEnv};
     use std::os::unix::fs::PermissionsExt;
 
@@ -385,6 +391,74 @@ fn installed_pi_rpc_prompt_stream_abort_resume_from_assistant_pane() {
         .find_view_pane_by_type("assistant", None)
         .unwrap();
     assert_ne!(pane, terminal);
+    FixtureAssistant {
+        harness,
+        pane,
+        terminal,
+        _env,
+        _experiments,
+        _fixture: fixture,
+    }
+}
+
+#[test]
+#[ignore = "requires installed Pi 1.7 on PATH; uses an isolated offline fixture model"]
+fn installed_pi_assistant_lists_the_workspace_with_pi_ls_without_asking() {
+    let FixtureAssistant {
+        mut harness,
+        pane,
+        _env,
+        _experiments,
+        _fixture,
+        ..
+    } = fixture_assistant();
+    let assistant = harness.assistant_mut(pane);
+    let effects = assistant.model.submit_prompt("show ls".into());
+    assistant.execute_effects(effects);
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(12));
+    let result = loop {
+        harness.assistant_mut(pane).pump_pi();
+        assert!(
+            harness
+                .assistant_mut(pane)
+                .pi
+                .as_ref()
+                .unwrap()
+                .dialogs
+                .is_empty(),
+            "Pi's ls inside the workspace raised an approval"
+        );
+        harness.run_frames(1);
+        if let Some(result) = harness
+            .app
+            .pane_results
+            .get(&pane)
+            .and_then(|state| state.committed.as_ref())
+        {
+            break result.clone();
+        }
+        assert!(Instant::now() < deadline, "Pi ls turn did not settle");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let text = result["text"].as_str().unwrap();
+    assert!(text.starts_with("ls ran: "), "unexpected reply: {text}");
+}
+
+#[test]
+#[ignore = "requires installed Pi 1.7 on PATH; uses an isolated offline fixture model"]
+fn installed_pi_rpc_prompt_stream_abort_resume_from_assistant_pane() {
+    use crate::app::view_trait::View;
+    use crate::broker::caller::PeerWitness;
+    use crate::broker::gate::PermissionMonitor;
+
+    let FixtureAssistant {
+        mut harness,
+        pane,
+        terminal,
+        _env,
+        _experiments,
+        _fixture,
+    } = fixture_assistant();
     let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
     let assistant = harness.assistant_mut(pane);
     let effects = assistant.model.submit_prompt("show select".into());

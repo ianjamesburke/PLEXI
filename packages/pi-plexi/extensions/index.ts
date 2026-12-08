@@ -24,6 +24,9 @@ const TOOLS_WITHOUT_CONFIRMATION = new Set([
   "plexi_needs_you_ask",
 ]);
 
+// Pi's built-in tools that only read below their path argument.
+const READ_ONLY_BUILTINS = new Set(["read", "ls", "grep", "find"]);
+
 async function readsInsideWorkspace(root: string | undefined, cwd: string, path: unknown): Promise<boolean> {
   if (!root || !isAbsolute(root) || !isAbsolute(cwd ?? "") || typeof path !== "string" || !path) {
     return false;
@@ -199,9 +202,10 @@ export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
     pi.on("tool_call", async (event: any, ctx: any) => {
       const input = event.input ?? event.args;
       if (active && TOOLS_WITHOUT_CONFIRMATION.has(event.toolName)) return;
-      if (event.toolName === "read"
-          && pi.getAllTools().some((tool: any) => tool.name === "read" && tool.sourceInfo?.source === "builtin")
-          && await readsInsideWorkspace(env.PLEXI_CONTEXT_ROOT, ctx.cwd, input?.path)) {
+      if (READ_ONLY_BUILTINS.has(event.toolName)
+          && pi.getAllTools().some((tool: any) => tool.name === event.toolName && tool.sourceInfo?.source === "builtin")
+          // Pi's ls, grep and find default to the current directory; read requires a path.
+          && await readsInsideWorkspace(env.PLEXI_CONTEXT_ROOT, ctx.cwd, event.toolName === "read" ? input?.path : input?.path ?? ".")) {
         return;
       }
       const message = JSON.stringify(input, null, 2);

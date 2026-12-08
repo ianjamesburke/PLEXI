@@ -46,9 +46,12 @@ export default function (pi: ExtensionAPI) {
             const tool = content.includes("show confirm") ? "proof_confirm"
                 : content.includes("show select") ? "proof_select"
                 : content.includes("show native question") ? "plexi_needs_you_ask"
+                : content.includes("show ls") ? "ls"
+                : content.includes("show bash") ? "bash"
                 : undefined;
             const args = tool === "plexi_needs_you_ask"
                 ? { summary: "Which fixture color?", choices: ["Blue", "Green"] }
+                : tool === "bash" ? { command: "true" }
                 : {};
             const block = { type: "text" as const, text: "" };
             const message = {
@@ -70,7 +73,11 @@ export default function (pi: ExtensionAPI) {
                     return;
                 }
                 stream.push({ type: "text_start", contentIndex: 0, partial: message });
-                block.text = pending ? "Waiting for abort." : "Pi RPC fixture reply.";
+                // Echo a built-in tool's outcome so a test can see what Pi ran.
+                const builtin = request?.role === "toolResult" && ["ls", "bash"].includes(request.toolName)
+                    ? `${request.toolName} ${request.isError ? "failed" : "ran"}: ${JSON.stringify(request.content)}`
+                    : undefined;
+                block.text = pending ? "Waiting for abort." : builtin ?? "Pi RPC fixture reply.";
                 stream.push({ type: "text_delta", contentIndex: 0, delta: block.text, partial: message });
                 stream.push({ type: "text_end", contentIndex: 0, content: block.text, partial: message });
                 if (pending) {

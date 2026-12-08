@@ -573,6 +573,43 @@ test("Pi tool gate asks for reads outside the pane workspace", async (t) => {
   assert.deepEqual(dialogs, Array(3).fill("Allow read?"));
 });
 
+test("Pi tool gate lets Pi's own ls, grep and find search inside the workspace", async (t) => {
+  const base = mkdtempSync(join(tmpdir(), "pi-tool-scope-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const cwd = join(base, "workspace");
+  const outside = join(base, "workspace-other");
+  mkdirSync(join(cwd, "src"), { recursive: true });
+  mkdirSync(outside);
+  symlinkSync(outside, join(cwd, "link"));
+
+  const { call, dialogs } = await toolGate(cwd);
+  for (const [tool, input] of [
+    ["ls", {}],
+    ["ls", { path: "src" }],
+    ["grep", { pattern: "todo" }],
+    ["grep", { pattern: "todo", path: "src", glob: "*.ts" }],
+    ["find", { pattern: "*.md" }],
+    ["find", { pattern: "*.md", path: "." }],
+  ]) {
+    assert.equal(await call(tool, input), false, `${tool} ${JSON.stringify(input)}`);
+  }
+  assert.deepEqual(dialogs, []);
+  for (const [tool, path] of [["ls", outside], ["grep", "../workspace-other"], ["find", "link"]]) {
+    assert.equal(await call(tool, { pattern: "x", path }), true, `${tool} ${path}`);
+  }
+  assert.deepEqual(dialogs, ["Allow ls?", "Allow grep?", "Allow find?"]);
+});
+
+test("Pi tool gate asks for read-only tools that an extension replaced", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-tool-scope-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const { call, dialogs } = await toolGate(cwd, undefined, { source: "extension" });
+  for (const tool of ["read", "ls", "grep", "find"]) {
+    assert.equal(await call(tool, { pattern: "x", path: "." }), true, tool);
+  }
+  assert.deepEqual(dialogs, ["Allow read?", "Allow ls?", "Allow grep?", "Allow find?"]);
+});
+
 test("Pi tool gate asks for plexi_run and unlisted tools", async () => {
   const { call, dialogs } = await toolGate();
   assert.equal(await call("plexi_run", { command: "hello" }), true);
@@ -587,9 +624,9 @@ test("Pi tool gate approves only boolean true", async () => {
   }
 });
 
-async function toolGate(cwd, response) {
+async function toolGate(cwd, response, sourceInfo = { source: "builtin" }) {
   const { pi, listeners } = makeFakePiHarness();
-  pi.registerTool({ name: "read", sourceInfo: { source: "builtin" } });
+  for (const name of ["read", "ls", "grep", "find"]) pi.registerTool({ name, sourceInfo });
   createPiPlexiExtension({
     env: { PLEXI_CONTEXT_ROOT: cwd },
     runner: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),

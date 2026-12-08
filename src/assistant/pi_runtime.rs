@@ -105,6 +105,8 @@ impl PiProcess {
             .arg(&agent_dir)
             .args(["--no-extensions", "-e"])
             .arg(package)
+            // Pi's own read-only tools; pi-plexi waives their prompt inside the workspace.
+            .args(["--tools", "+ls,+grep,+find"])
             .arg("--session-dir")
             .arg(sessions_dir)
             .args(["--session-id", session])
