@@ -461,6 +461,16 @@ impl AttentionQueueState {
             .find(|b| b.category == QueueCategory::Ask && b.context_id == ctx_id)
     }
 
+    /// The click approval `pane_id` is parked on, from the rows the bell
+    /// counts (stint 2032).
+    pub fn approval_wait_for_pane(&self, pane_id: u64) -> Option<&QueueBar> {
+        self.items.iter().find(|b| {
+            b.category == QueueCategory::Ask
+                && b.pane_id == pane_id
+                && matches!(b.source, QueueSource::BrokerPending { .. })
+        })
+    }
+
     pub fn first_ask_for_pane(&self, pane_id: u64) -> Option<&QueueBar> {
         self.items
             .iter()

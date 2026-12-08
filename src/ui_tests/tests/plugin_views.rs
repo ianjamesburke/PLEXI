@@ -2672,3 +2672,48 @@ fn trailing_footer_keys_sit_beside_the_actions_under_a_long_list_in_both_runtime
         assert!(h.harness().query_by_label("leave field").is_none(), "native={native}: no keys, no footer");
     }
 }
+
+/// Stint 2032: the host-drawn strip over a plugin pane whose request waits for
+/// the person's approval, at the smallest and a common pane size.
+#[test]
+fn screenshot_plugin_waiting_on_approval() {
+    use crate::broker::gate::{Admission, AdmitRequest, PermissionMonitor};
+    for (width, height) in [(320.0, 240.0), (800.0, 600.0)] {
+        let mut h = PlexiUiHarness::new_sized(width, height);
+        let (_fixture, pane) = open_plugin_failure_fixture(&mut h, &[]);
+        wait_for_plugin_label(&mut h, "Report ready (0)");
+        let ws = tempfile::tempdir().unwrap();
+        let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+        let admission = monitor.admit_plugin_capability(
+            AdmitRequest {
+                call_id: "waiting-shot",
+                tool: "ai.query",
+                input_json: r#"{"request":"waiting-shot"}"#,
+                principal: &crate::broker::principal::Principal::plugin_in_pane(
+                    "first-render-refusal",
+                    pane,
+                ),
+                actor_scope: crate::broker::ActorScope::User,
+                trust_origin: "host",
+                workspace_root: ws.path(),
+                context_id: h.with_app(|app| app.windows[app.active_window].context_id),
+                package_id: "",
+                instance_id: pane,
+                target_type: crate::broker::TargetType::Capability,
+            },
+            "first-render-refusal requests: ai.query",
+        );
+        let Admission::Required { pending_request_id } = admission else {
+            panic!("the request asks");
+        };
+        h.run_steps(3);
+        assert!(h.harness().query_by_label("Waiting on you").is_some());
+        h.save_screenshot(&evidence_png!(&format!("_{width}")))
+            .expect("waiting strip");
+        monitor
+            .approve_pending(&pending_request_id, crate::broker::gate::ApprovalChoice::Deny)
+            .unwrap();
+        h.run_steps(3);
+        assert!(h.harness().query_by_label("Waiting on you").is_none());
+    }
+}

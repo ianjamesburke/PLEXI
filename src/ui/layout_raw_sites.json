@@ -209,6 +209,13 @@
       "rationale": "A hover-only sense over the row's allocated text lane shows the whole run, whose detail may be elided. The command failure and progress toast fixtures exercise the lane beside its actions."
     },
     {
+      "source": "src/ui/approval_wait.rs",
+      "site": "pane | ui.horizontal(|ui| {",
+      "count": 1,
+      "surface": "src/ui/approval_wait.rs",
+      "rationale": "One row keeps a short plugin pane's view: fixed title and key chips, then the request elided to the remaining width."
+    },
+    {
       "source": "src/ui/plugin_failure.rs",
       "site": "pane | ui.horizontal_wrapped(|ui| {",
       "count": 1,

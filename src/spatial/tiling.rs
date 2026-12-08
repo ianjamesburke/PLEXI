@@ -494,6 +494,8 @@ pub struct PlexiBehavior<'a> {
     pub zoomed_pane: Option<TileId>,
     pub colors: Colors,
     pub pane_names: HashMap<PaneId, String>,
+    /// `(request id, summary)` of the approval each plugin pane is parked on.
+    pub approval_waits: HashMap<PaneId, (String, String)>,
     pub drag_cursor_pos: Option<egui::Pos2>,
     /// Cached once per frame — true if files are being dragged over the window.
     /// Avoids O(n) `ui.input()` calls inside `pane_ui` for each background pane.
@@ -769,6 +771,7 @@ impl PlexiBehavior<'_> {
                     pending_click,
                     &self.context_root,
                     self.synthetic_input_frame,
+                    self.approval_waits.get(pane_id),
                 );
             });
         } else if let Some(terminal) = pane.as_terminal_mut() {

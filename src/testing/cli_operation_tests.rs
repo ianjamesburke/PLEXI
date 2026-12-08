@@ -533,3 +533,113 @@ fn relaunch_retires_the_old_guests_cli_operation_asks() {
         );
     }
 }
+
+/// `plexi pane state` for `pane` as an outside caller sees it.
+fn pane_state(h: &mut HostHarness, pane: u64) -> serde_json::Value {
+    let peer = crate::broker::caller::PeerWitness::capture(std::process::id());
+    super::socket_policy_tests::send(
+        h,
+        serde_json::json!({"type": "get_pane_state", "pane_id": pane}),
+        Some(peer),
+    )
+}
+
+/// Stint 2032. A plugin pane whose operation is parked for approval reports
+/// the waiting request in its pane state, the host draws it, and both clear on
+/// the decision. The socket cannot approve it.
+#[test]
+fn a_parked_operation_shows_waiting_on_its_pane_until_decided() {
+    let mut e2e = E2e::new(true);
+    let pane = e2e.launch(
+        r#"[{"id":"r1","op":"fixture.echo","values":{"word":"hi"}},
+            {"id":"r2","op":"fixture.echo","values":{"word":"hi"}}]"#,
+    );
+    let first = e2e.wait_for_approval(pane, false);
+    let state = pane_state(&mut e2e.h, pane);
+    assert_eq!(state["waiting_on_you"]["id"], first, "{state}");
+
+    let peer = crate::broker::caller::PeerWitness::capture(std::process::id());
+    let refused = super::socket_policy_tests::send(
+        &mut e2e.h,
+        serde_json::json!({"type": "resolve_needs_you", "id": first, "approve": true}),
+        Some(peer),
+    );
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(
+        E2e::monitor().host_records().pending_id(&first).is_some(),
+        "the socket approved nothing"
+    );
+    assert_eq!(pane_state(&mut e2e.h, pane)["waiting_on_you"]["id"], first);
+
+    E2e::monitor()
+        .approve_pending(&first, ApprovalChoice::Once)
+        .unwrap();
+    e2e.until(pane, false, "the second ask", |_, _| {
+        E2e::pending()
+            .first()
+            .is_some_and(|row| row.pending_request_id != first)
+    });
+    let second = E2e::pending()[0].pending_request_id.clone();
+    let state = pane_state(&mut e2e.h, pane);
+    assert_eq!(
+        state["waiting_on_you"]["id"], second,
+        "approve cleared the first: {state}"
+    );
+
+    E2e::monitor()
+        .approve_pending(&second, ApprovalChoice::Deny)
+        .unwrap();
+    e2e.until(pane, false, "the denial", |_, t| {
+        t.as_deref() == Some("cliop:fail:r2:denied")
+    });
+    let state = pane_state(&mut e2e.h, pane);
+    assert!(
+        state["waiting_on_you"].is_null(),
+        "deny cleared it: {state}"
+    );
+}
+
+/// Stint 2032: how many clicks a plugin declaring four read operations costs
+/// on first use, each answered "Always allow" (recorded in AUTHORING.md).
+#[test]
+fn four_declared_read_operations_ask_once_each() {
+    let mut e2e = E2e::new(true);
+    let extra: String = ["fixture.two", "fixture.three", "fixture.four"]
+        .iter()
+        .map(|id| {
+            format!(
+                "[[cli_operation]]\nid = \"{id}\"\nexecutable = \"fixturecli\"\nargv = [\"echo\", \"{id}\"]\ntimeout_ms = 10000\n[cli_operation.output]\nformat = \"json\"\nmax_bytes = 4096\n[cli_operation.authority]\nmode = \"read\"\n\n"
+            )
+        })
+        .collect();
+    std::fs::write(
+        e2e.plugin_dir.join("manifest.toml"),
+        format!("{MANIFEST}\n{extra}"),
+    )
+    .unwrap();
+    let pane = e2e.launch(
+        r#"[{"id":"r1","op":"fixture.echo","values":{"word":"hi"}},
+            {"id":"r2","op":"fixture.two"},
+            {"id":"r3","op":"fixture.three"},
+            {"id":"r4","op":"fixture.four"},
+            {"id":"r5","op":"fixture.echo","values":{"word":"hi"}}]"#,
+    );
+    let mut clicks = Vec::new();
+    while clicks.len() < 4 {
+        e2e.until(pane, false, "the next ask", |_, _| {
+            E2e::pending()
+                .first()
+                .is_some_and(|row| !clicks.contains(&row.pending_request_id))
+        });
+        let id = E2e::pending()[0].pending_request_id.clone();
+        E2e::monitor()
+            .approve_pending(&id, ApprovalChoice::Always)
+            .unwrap();
+        clicks.push(id);
+    }
+    e2e.until(pane, false, "the fifth request runs unasked", |_, t| {
+        t.as_deref().is_some_and(|t| t.starts_with("cliop:ok:r5:"))
+    });
+    assert_eq!(clicks.len(), 4);
+    assert!(E2e::pending().is_empty());
+}
