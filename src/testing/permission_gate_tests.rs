@@ -3515,3 +3515,97 @@ fn launch_plan_credential_of_a_closed_pane_cannot_call_a_plugin() {
         "refused as a dead pane, not by the broker: {body}"
     );
 }
+
+/// Stint 2095: a checkout of bundled chess with `[plugin] id` and its view
+/// prefix renamed to `chess-dev` runs as its own plugin. Its hard-coded
+/// `chess.*` tool names register under `chess-dev`, and a grant bundled chess
+/// holds for the same caller does not reach it.
+#[test]
+fn a_bundled_checkout_under_a_dev_id_runs_with_its_own_empty_grants() {
+    let mut h = HostHarness::new();
+    isolate_tool_context(&mut h);
+    let bundled = h.launch_bundled_view("chess", &[]);
+    let mon = monitor();
+    let (_caller, credential, caller_pid) = terminal_caller(&mut h);
+    let state = |h: &mut HostHarness, plugin: &str, pane: u64| -> serde_json::Value {
+        let reply = socket_call_reply(
+            h,
+            Some(&credential),
+            &[caller_pid],
+            (plugin, "chess.state"),
+            Some(pane),
+            serde_json::json!({}),
+        );
+        crate::testing::reply::json(&reply)
+    };
+    let asked = state(&mut h, "chess", bundled);
+    assert_eq!(asked["error_code"], "permission_required", "{asked}");
+    mon.approve_pending(
+        asked["pending_request_id"].as_str().unwrap(),
+        ApprovalChoice::Session,
+    )
+    .unwrap();
+    let granted = state(&mut h, "chess", bundled);
+    assert_eq!(granted["output"]["revision"], 0, "{granted}");
+
+    let dev = tempfile::tempdir().unwrap();
+    let checkout = crate::cli::install_host::test_support::extract_bundled("chess", dev.path());
+    let manifest_path = checkout.join("manifest.toml");
+    let mut manifest: toml_edit::DocumentMut = std::fs::read_to_string(&manifest_path)
+        .unwrap()
+        .parse()
+        .unwrap();
+    manifest["plugin"]["id"] = toml_edit::value("chess-dev");
+    for view in manifest["contributes"]["views"]
+        .as_array_of_tables_mut()
+        .unwrap()
+        .iter_mut()
+    {
+        let renamed = view["id"]
+            .as_str()
+            .unwrap()
+            .replacen("chess.", "chess-dev.", 1);
+        view["id"] = toml_edit::value(renamed);
+    }
+    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+    h.trust_plugin_folder(dev.path());
+
+    let before = h.state().open_panes;
+    let workspace = h.workspace_root();
+    h.app
+        .launch_view_by_path_with_layout(
+            &checkout.to_string_lossy(),
+            Some("split_h".to_string()),
+            Some(workspace),
+            &[],
+        )
+        .expect("the renamed checkout opens");
+    let dev_pane = h
+        .state()
+        .open_panes
+        .into_iter()
+        .find(|id| !before.contains(id))
+        .expect("a dev pane");
+    h.wait_for_first_render(dev_pane);
+    h.wait_for_exposed_tools(dev_pane);
+    let identity = h
+        .app
+        .windows
+        .iter()
+        .find_map(|window| window.panes.get(&dev_pane))
+        .and_then(crate::host::pane::Pane::as_view)
+        .expect("a view pane")
+        .tool_identity();
+    assert_eq!(identity, "chess-dev");
+
+    let asked = state(&mut h, "chess-dev", dev_pane);
+    assert_eq!(asked["error_code"], "permission_required", "{asked}");
+    mon.approve_pending(
+        asked["pending_request_id"].as_str().unwrap(),
+        ApprovalChoice::Once,
+    )
+    .unwrap();
+    let ran = state(&mut h, "chess-dev", dev_pane);
+    assert_eq!(ran["output"]["revision"], 0, "{ran}");
+    log::info!("permission_gate: chess-dev checkout ran chess.state under its own id");
+}

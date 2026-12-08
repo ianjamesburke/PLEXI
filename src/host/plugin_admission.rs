@@ -72,6 +72,12 @@ pub(crate) enum Refusal {
     NotHost { id: String, dir: PathBuf },
 }
 
+/// How a copy whose id is taken runs as its own plugin. Tool names need no
+/// change: they register under the pane's plugin id (stint 2095 probe).
+const RUN_AS_OWN_PLUGIN: &str = "To run it as its own plugin, change [plugin] id and the \
+     prefix of every contributes.views and contributes.commands id in its manifest.toml \
+     to the new id.";
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -87,7 +93,7 @@ impl std::fmt::Display for Refusal {
                 f,
                 "plugin '{}' at {} was not loaded: it uses the id of a plugin bundled with \
                  Plexi, and a workspace or folder plugin cannot replace a bundled one. \
-                 Change [plugin] id in its manifest.toml.",
+                 {RUN_AS_OWN_PLUGIN}",
                 shown(id),
                 dir.display()
             ),
@@ -99,26 +105,27 @@ impl std::fmt::Display for Refusal {
             } => write!(
                 f,
                 "{} was not loaded: '{}' belongs to the plugin installed at {}. Remove this \
-                 copy or uninstall the installed plugin. To run it as its own plugin, change \
-                 [plugin] id and the prefix of every contributes.views and contributes.commands \
-                 id in its manifest.toml.",
+                 copy or uninstall the installed plugin. {RUN_AS_OWN_PLUGIN}",
                 shown(&dir.to_string_lossy()),
                 shown(id),
                 shown(&owner_dir.to_string_lossy())
             ),
-            Self::IdOwned { id, owner_dir, dir, .. } => write!(
+            Self::IdOwned {
+                id, owner_dir, dir, ..
+            } => write!(
                 f,
-                "'{}' is owned by the workspace plugin at {}. Open it by id, or change [plugin] id to run {}.",
+                "{} was not loaded: '{}' is owned by the workspace plugin at {}. Open it by \
+                 id instead. {RUN_AS_OWN_PLUGIN}",
+                shown(&dir.to_string_lossy()),
                 shown(id),
-                shown(&owner_dir.to_string_lossy()),
-                shown(&dir.to_string_lossy())
+                shown(&owner_dir.to_string_lossy())
             ),
             Self::InstallOverBundled { id, dir } => write!(
                 f,
                 "refused to install {} as '{}': that id or its install folder belongs to a \
                  plugin bundled with Plexi (ids differing only in case share a folder on \
-                 macOS) and these files differ from it, so nothing was changed. Change [plugin] id in \
-                 its manifest.toml.",
+                 macOS) and these files differ from it, so nothing was changed. \
+                 {RUN_AS_OWN_PLUGIN}",
                 dir.display(),
                 shown(id)
             ),
