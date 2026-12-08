@@ -31,8 +31,8 @@ The same notes are available from the CLI:
 plexi note "remember to update the docs"   # capture without the overlay
 plexi note list                            # print note paths, newest first
 plexi note show <path>                     # print one note
-plexi note open                            # pick a note with fzf
 plexi note rm <path>                       # delete one
+plexi open <path>                          # open one in Plexi's editor
 ```
 
 `plexi note list` covers the current context, any context nested below it, and

@@ -669,16 +669,16 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
-    /// Capture, list, read, open, and delete notes.
+    /// Capture, list, read, and delete notes.
     ///
     /// `plexi note "a thought"` captures a note. `plexi note list` prints note
-    /// paths, `plexi note show <path>` prints one note, `plexi note open` picks
-    /// one with fzf in the focused pane, and `plexi note rm <path>` deletes one.
+    /// paths, `plexi note show <path>` prints one note, and `plexi note rm <path>`
+    /// deletes one. A note is a file: open one with `plexi open <path from note list>`.
     /// Notes live in the tier of the current directory (its nearest ancestor
     /// holding `.plexi/`, else the global tier); see `src/host/AGENTS.md` for the
     /// tier contract. `list` also rolls up nested tiers and the global tier.
     ///
-    /// Text that is exactly `list`, `open`, `add`, `show`, or `rm` is read as
+    /// Text that is exactly `list`, `add`, `show`, or `rm` is read as
     /// that subcommand; shell quoting cannot tell them apart. Capture it with
     /// `plexi note add list`.
     ///
@@ -690,7 +690,7 @@ pub enum Commands {
         /// Note text to capture (shorthand for `note add`)
         text: Option<String>,
     },
-    /// Compatibility spelling of `plexi note list` / `plexi note open`.
+    /// Compatibility spelling of `plexi note list`.
     #[command(hide = true)]
     Notes {
         #[command(subcommand)]
@@ -3133,7 +3133,7 @@ pub enum RoutineCmd {
 
 #[derive(Subcommand)]
 pub enum NoteCmd {
-    /// Capture a note explicitly, even when the text is `list`, `open`, or `add`.
+    /// Capture a note explicitly, even when the text is `list`, `show`, or `add`.
     ///
     /// Writes a timestamped note into the tier of the current directory.
     ///
@@ -3148,11 +3148,6 @@ pub enum NoteCmd {
     /// holding a `.plexi/` directory), any tier nested below it, and the global
     /// tier. Resolved from the working directory, never from the environment.
     List,
-    /// Open a note picker with fzf in the focused terminal pane.
-    ///
-    /// Candidates come from `plexi note list`. Requires fzf and a running host;
-    /// both are reported as errors rather than silently degrading.
-    Open,
     /// Print one note's contents by the path `plexi note list` printed.
     ///
     /// Refuses any path outside a notes tier visible from the current directory,
@@ -3835,14 +3830,12 @@ mod tests {
         assert_eq!(text.as_deref(), Some("a thought"));
         let (cmd, text) = note(parse(&["note"]).unwrap());
         assert!(cmd.is_none() && text.is_none());
-        for (word, want_list) in [("list", true), ("open", false)] {
-            let (cmd, text) = note(parse(&["note", word]).unwrap());
-            assert!(text.is_none());
-            assert!(matches!(
-                (cmd, want_list),
-                (Some(NoteCmd::List), true) | (Some(NoteCmd::Open), false)
-            ));
-        }
+        let (cmd, text) = note(parse(&["note", "list"]).unwrap());
+        assert!(text.is_none() && matches!(cmd, Some(NoteCmd::List)));
+        // `open` is no longer a subcommand (notes open with `plexi open`), so it is note text.
+        let (cmd, text) = note(parse(&["note", "open"]).unwrap());
+        assert!(cmd.is_none());
+        assert_eq!(text.as_deref(), Some("open"));
         for word in ["list", "open", "add", "show", "rm"] {
             let (cmd, _) = note(parse(&["note", "add", word]).unwrap());
             assert!(matches!(cmd, Some(NoteCmd::Add { text }) if text == word));
@@ -3866,7 +3859,6 @@ mod tests {
         for (args, ok) in [
             (vec!["plexi", "notes"], true),
             (vec!["plexi", "notes", "list"], true),
-            (vec!["plexi", "notes", "open"], true),
         ] {
             let c = Cli::try_parse_from(args).unwrap();
             assert!(ok && matches!(c.command, Some(Commands::Notes { .. })));
@@ -3878,10 +3870,13 @@ mod tests {
                 cmd: Some(NoteCmd::List)
             })
         ));
+        assert!(Cli::try_parse_from(["plexi", "notes", "open"]).is_err());
         let root = <Cli as clap::CommandFactory>::command();
         assert!(root
             .find_subcommand("notes")
             .is_some_and(|c| c.is_hide_set()));
+        let help = root.find_subcommand("note").unwrap().get_long_about().unwrap();
+        assert!(help.to_string().contains("plexi open <path from note list>"));
         assert!(root
             .find_subcommand("note")
             .is_some_and(|c| !c.is_hide_set()));

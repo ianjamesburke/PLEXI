@@ -2575,25 +2575,24 @@ Each argument must be in KEY=VALUE form (e.g. theme.preset=dracula font_size=14)
 
 ## `plexi note`
 
-Capture, list, read, open, and delete notes.
+Capture, list, read, and delete notes.
 
-`plexi note "a thought"` captures a note. `plexi note list` prints note paths, `plexi note show <path>` prints one note, `plexi note open` picks one with fzf in the focused pane, and `plexi note rm <path>` deletes one. Notes live in the tier of the current directory (its nearest ancestor holding `.plexi/`, else the global tier); see `src/host/AGENTS.md` for the tier contract. `list` also rolls up nested tiers and the global tier.
+`plexi note "a thought"` captures a note. `plexi note list` prints note paths, `plexi note show <path>` prints one note, and `plexi note rm <path>` deletes one. A note is a file: open one with `plexi open <path from note list>`. Notes live in the tier of the current directory (its nearest ancestor holding `.plexi/`, else the global tier); see `src/host/AGENTS.md` for the tier contract. `list` also rolls up nested tiers and the global tier.
 
-Text that is exactly `list`, `open`, `add`, `show`, or `rm` is read as that subcommand; shell quoting cannot tell them apart. Capture it with `plexi note add list`.
+Text that is exactly `list`, `add`, `show`, or `rm` is read as that subcommand; shell quoting cannot tell them apart. Capture it with `plexi note add list`.
 
 Example: plexi note "remember to update the docs"
 
 | Subcommand | Description |
 |---|---|
-| `add` | Capture a note explicitly, even when the text is `list`, `open`, or `add` |
+| `add` | Capture a note explicitly, even when the text is `list`, `show`, or `add` |
 | `list` | Print paths of every note in every visible tier, newest first |
-| `open` | Open a note picker with fzf in the focused terminal pane |
 | `show` | Print one note's contents by the path `plexi note list` printed |
 | `rm` | Delete one note by the path `plexi note list` printed |
 
 ### `plexi note add`
 
-Capture a note explicitly, even when the text is `list`, `open`, or `add`.
+Capture a note explicitly, even when the text is `list`, `show`, or `add`.
 
 Writes a timestamped note into the tier of the current directory.
 
@@ -2608,12 +2607,6 @@ Example: plexi note add "remember to update the docs"
 Print paths of every note in every visible tier, newest first.
 
 Tiers are the current directory's context tier (its nearest ancestor holding a `.plexi/` directory), any tier nested below it, and the global tier. Resolved from the working directory, never from the environment.
-
-### `plexi note open`
-
-Open a note picker with fzf in the focused terminal pane.
-
-Candidates come from `plexi note list`. Requires fzf and a running host; both are reported as errors rather than silently degrading.
 
 ### `plexi note show`
 

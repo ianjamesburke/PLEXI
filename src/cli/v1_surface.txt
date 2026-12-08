@@ -78,7 +78,6 @@ host stop
 note
 note add
 note list
-note open
 note rm
 note show
 notify
