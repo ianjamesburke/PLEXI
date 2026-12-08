@@ -1645,9 +1645,9 @@ fn main() -> eframe::Result {
                             let pane_id = current_pane(pane_id.as_ref(), "pane heartbeat");
                             cli::trace::exit(cli::pane_heartbeat_cli(pane_id, every.as_deref(), text.as_deref(), while_idle_only.then_some(true), off, mode))
                         }
-                        PaneCmd::State { pane_id, stale_after } => {
+                        PaneCmd::State { pane_id, stale_after, capture_lines } => {
                             let pane_id = current_pane(pane_id.as_ref(), "pane state");
-                            cli::trace::exit(cli::pane_state_cli(pane_id, stale_after, mode))
+                            cli::trace::exit(cli::pane_state_cli(pane_id, stale_after, capture_lines, mode))
                         }
                         PaneCmd::Slot { cmd } => match cmd {
                             PaneSlotCmd::Write {

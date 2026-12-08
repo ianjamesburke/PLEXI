@@ -1114,6 +1114,8 @@ pub(crate) enum UseDecision {
     Denied,
 }
 
+pub(crate) const ASSISTANT_CROSS_CONTEXT_TOOL: &str = "assistant.context.access";
+
 /// The broker's answer to a live plugin start ([`PermissionMonitor::begin_plugin_start`]).
 pub enum PluginStartDecision<'m> {
     /// Allowed now; the admission lock is held until the guard drops.
@@ -1841,7 +1843,18 @@ impl PermissionMonitor {
     pub(crate) fn admit_plugin_use(&self, req: AdmitRequest<'_>, disclosure: &str) -> UseDecision {
         debug_assert!(req.principal.actor_type() == ActorType::Plugin);
         debug_assert!(req.target_type == TargetType::Capability);
-        self.admit_use(req, None, Some(disclosure), None)
+        self.admit_disclosed_use(req, None, disclosure)
+    }
+
+    /// Claim one use through the normal pending decision flow, with a
+    /// host-written description in place of the raw argument JSON.
+    pub(crate) fn admit_disclosed_use(
+        &self,
+        req: AdmitRequest<'_>,
+        posture: Option<&crate::broker::PermissionPosture>,
+        disclosure: &str,
+    ) -> UseDecision {
+        self.admit_use(req, posture, Some(disclosure), None)
     }
 
     /// [`Self::admit_plugin_use`] for a pane with no room to wait on another
@@ -7589,6 +7602,15 @@ pub(crate) fn revisions_from_output(output: Option<&str>) -> (String, String) {
 
 pub(crate) fn resource_of(tool: &str, input_json: &str) -> (ResourceScope, Option<String>) {
     let parsed = serde_json::from_str::<serde_json::Value>(input_json).ok();
+    if tool == ASSISTANT_CROSS_CONTEXT_TOOL {
+        let scope = if parsed.as_ref().is_some_and(|args| args["pane"].is_u64()) {
+            ResourceScope::Pane
+        } else {
+            ResourceScope::Workspace
+        };
+        let id = parsed.as_ref().and_then(|args| args["resource"].as_str()).map(str::to_owned);
+        return (scope, id);
+    }
     if tool.starts_with(CLI_OPERATION_TOOL_PREFIX) {
         // The caller derives `binding` from verified package, workspace,
         // definition and executable identity. A missing one yields no resource,

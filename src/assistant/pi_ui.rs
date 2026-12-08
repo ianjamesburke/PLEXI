@@ -2,6 +2,8 @@ use std::time::{Duration, Instant};
 
 use crate::app::view_trait::{ViewCommand, ViewRenderContext};
 use crate::broker::consent::{consent_request_key, ConsentDecision, ConsentGuard, ConsentInput};
+use crate::broker::gate::{ApprovalChoice, ASSISTANT_CROSS_CONTEXT_TOOL};
+use crate::broker::principal::Principal;
 use crate::ui::button::ButtonKind;
 use crate::ui::dialog::{ActionModal, DialogAction, DialogField};
 use crate::ui::focus::SurfaceKey;
@@ -443,6 +445,78 @@ impl AssistantView {
                 }
             }
         }
+    }
+
+    pub(super) fn draw_context_consent(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &ViewRenderContext<'_>,
+    ) -> bool {
+        let Some(pi) = self.pi.as_mut() else {
+            return false;
+        };
+        let Some(process) = &pi.process else {
+            return false;
+        };
+        let (_, _, authority) = process.binding();
+        let workspace = authority.scope().workspace_root;
+        let principal = Principal::Pane(authority.principal());
+        let Some(pending) = self
+            .monitor
+            .records_for(&principal)
+            .pending_in_workspace(&workspace)
+            .into_iter()
+            .find(|pending| pending.tool == ASSISTANT_CROSS_CONTEXT_TOOL)
+        else {
+            return false;
+        };
+
+        let id = &pending.pending_request_id;
+        let key = consent_request_key(id);
+        let now = Instant::now();
+        let guard = &mut pi.context_consent_guard;
+        guard.present(key, ui.ctx().cumulative_pass_nr(), now);
+        let input = guard.input(now, ctx.synthetic_input);
+        if !input.armed {
+            ui.ctx().request_repaint_after(guard.remaining(now));
+        }
+        let actions = [
+            DialogAction::new("deny", "Deny", ButtonKind::Secondary).refuses(),
+            DialogAction::new("once", "Allow once", ButtonKind::Secondary),
+            DialogAction::new("pane", "Allow until this pane closes", ButtonKind::Primary),
+        ];
+        let response = ActionModal::new(id, "Allow access to another context?", &actions)
+            .width(style::MODAL_WIDTH_SM)
+            .focus_surface(SurfaceKey::Pane(ctx.pane_id))
+            .consent_input(input)
+            .show(ui.ctx(), ctx.colors, |ui| {
+                typography::modal_body(ui, &pending.input_summary, ctx.colors);
+            });
+        let choice = match response.selected {
+            Some("once") => Some(ApprovalChoice::Once),
+            Some("pane") => Some(ApprovalChoice::Session),
+            Some("deny") => Some(ApprovalChoice::Deny),
+            _ => response.dismissed.then_some(ApprovalChoice::Deny),
+        };
+        if let Some(choice) = choice {
+            let result = guard
+                .witness(ConsentDecision {
+                    displayed: key,
+                    target: id,
+                    choice: &format!("{choice:?}"),
+                    refuses: choice == ApprovalChoice::Deny,
+                    now,
+                    synthetic: ctx.synthetic_input,
+                })
+                .map_err(|error| error.to_string())
+                .and_then(|evidence| self.monitor.decide_pending(&evidence, id, choice));
+            if let Err(error) = result {
+                log::warn!("assistant_socket: could not decide {id}: {error}");
+                let effects = self.model.push_error(error);
+                self.execute_effects(effects);
+            }
+        }
+        true
     }
 
     pub(super) fn draw_pi_prompt(&mut self, ui: &mut egui::Ui, ctx: &ViewRenderContext<'_>) {

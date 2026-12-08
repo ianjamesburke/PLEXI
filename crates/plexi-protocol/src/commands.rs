@@ -1206,6 +1206,9 @@ pub enum HostRequest {
         response_file: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stale_after_secs: Option<u64>,
+        /// Include a terminal capture in the same response and admission.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_lines: Option<usize>,
     },
 
     /// Capture the live host window as a PNG through the real render

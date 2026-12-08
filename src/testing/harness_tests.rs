@@ -1170,6 +1170,7 @@ fn pane_state_ipc_returns_non_empty_semantic_tree_for_live_builtin_view() {
         pane_id,
         response_file: response_file.clone(),
         stale_after_secs: None,
+        capture_lines: None,
     });
     h.run_hidden_frames(1);
 
@@ -1254,6 +1255,7 @@ default = true
         pane_id,
         response_file: response_file.clone(),
         stale_after_secs: None,
+        capture_lines: None,
     });
     h.run_hidden_frames(1);
 
@@ -1296,6 +1298,7 @@ fn pane_state_response_always_carries_claimed_and_observed_state_together() {
         pane_id,
         response_file: response_file.clone(),
         stale_after_secs: None,
+        capture_lines: None,
     });
     h.run_hidden_frames(1);
 
@@ -1362,6 +1365,7 @@ fn pane_state_reports_an_ended_agent_turn_next_to_a_working_claim() {
             pane_id,
             response_file: response_file.clone(),
             stale_after_secs: None,
+            capture_lines: None,
         });
         h.run_hidden_frames(1);
         crate::testing::reply::json(&response_file)
@@ -1452,6 +1456,7 @@ fn pane_state_reports_dead_process_truthfully_even_while_claimed_state_says_runn
         pane_id,
         response_file: response_file.clone(),
         stale_after_secs: None,
+        capture_lines: None,
     });
     h.run_hidden_frames(1);
     drop(owner_held);
@@ -1513,6 +1518,7 @@ fn pane_state_raises_stale_claim_only_when_a_window_is_given_and_exceeded() {
         pane_id,
         response_file: no_window_response.clone(),
         stale_after_secs: None,
+        capture_lines: None,
     });
     h.run_hidden_frames(1);
     assert!(
@@ -1525,6 +1531,7 @@ fn pane_state_raises_stale_claim_only_when_a_window_is_given_and_exceeded() {
         pane_id,
         response_file: stale_response.clone(),
         stale_after_secs: Some(60),
+        capture_lines: None,
     });
     h.run_hidden_frames(1);
     let response = crate::testing::reply::json(&stale_response);
@@ -10873,6 +10880,7 @@ fn editor_gate_pane_state_captures_rendered_text_with_experiments_off() {
             pane_id,
             response_file: response.clone(),
             stale_after_secs: None,
+            capture_lines: None,
         };
         (response, request)
     };

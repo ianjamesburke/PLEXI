@@ -133,6 +133,9 @@ pub(super) fn help_text(pi_mode: bool) -> String {
     for (name, purpose) in filter_commands("", pi_mode) {
         out.push_str(&format!("- `/{name}` — {purpose}\n"));
     }
+    if pi_mode {
+        out.push_str("\nThe context is a relevance boundary. Pi’s built-in shell and file tools still run with your permissions.\n");
+    }
     out
 }
 

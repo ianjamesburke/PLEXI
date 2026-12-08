@@ -26,22 +26,32 @@ const TOOLS_WITHOUT_CONFIRMATION = new Set([
 // Pi's built-in tools that only read below their path argument.
 const READ_ONLY_BUILTINS = new Set(["read", "ls", "grep", "find"]);
 
-async function readsInsideWorkspace(root: string | undefined, cwd: string, path: unknown): Promise<boolean> {
-  if (!root || !isAbsolute(root) || !isAbsolute(cwd ?? "") || typeof path !== "string" || !path) {
-    return false;
+const HOST_SCOPED_READS = new Set(["plexi_pane_inspect", "plexi_app_tools"]);
+
+const NORMALIZED_BY_PI = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/u;
+
+async function workspaceReadPath(root: unknown, cwd: unknown, path: unknown): Promise<string | undefined> {
+  if (typeof root !== "string" || !isAbsolute(root)
+      || typeof cwd !== "string" || !isAbsolute(cwd) || typeof path !== "string" || !path) {
+    return;
   }
   // Pi expands these spellings and tries alternate filenames when its first
   // lookup fails. Only waive confirmation for a verified literal target.
-  if (/^(?:[@~]|file:\/\/)|[\u00A0\u2000-\u200A\u202F\u205F\u3000]/u.test(path)
+  if (/^(?:[@~]|file:\/\/)/u.test(path) || NORMALIZED_BY_PI.test(path)
       || path.split(sep).includes("..")) {
-    return false;
+    return;
   }
   try {
-    const [workspace, target] = await Promise.all([realpath(root), realpath(resolve(cwd, path))]);
+    const workspace = await realpath(root);
+    const target = await realpath(resolve(cwd, path));
     const fromRoot = relative(workspace, target);
-    return !isAbsolute(fromRoot) && fromRoot !== ".." && !fromRoot.startsWith(`..${sep}`);
+    if (!isAbsolute(fromRoot) && fromRoot !== ".." && !fromRoot.startsWith(`..${sep}`)
+        && !NORMALIZED_BY_PI.test(target) && target === target.normalize("NFD")
+        && !/'| (?:AM|PM)\./u.test(target)) {
+      return target;
+    }
   } catch {
-    return false;
+    // An unverifiable path uses the ordinary read confirmation.
   }
 }
 
@@ -191,12 +201,25 @@ export function createPiPlexiExtension(options: PiPlexiExtensionOptions = {}) {
 
     pi.on("tool_call", async (event: any, ctx: any) => {
       const input = event.input ?? event.args;
+      const assistant = env.PLEXI_PI_ASSISTANT === "1";
       if (active && TOOLS_WITHOUT_CONFIRMATION.has(event.toolName)) return;
-      if (READ_ONLY_BUILTINS.has(event.toolName)
-          && pi.getAllTools().some((tool: any) => tool.name === event.toolName && tool.sourceInfo?.source === "builtin")
-          // Pi's ls, grep and find default to the current directory; read requires a path.
-          && await readsInsideWorkspace(env.PLEXI_CONTEXT_ROOT, ctx.cwd, event.toolName === "read" ? input?.path : input?.path ?? ".")) {
-        return;
+      // The Assistant's command socket owns consent for pane and tool
+      // discovery. A Pi confirmation cannot authorize cross-context access.
+      if (active && assistant && HOST_SCOPED_READS.has(event.toolName)) return;
+      if (READ_ONLY_BUILTINS.has(event.toolName) && input
+          && pi.getAllTools().some((tool: any) => tool.name === event.toolName && tool.sourceInfo?.source === "builtin")) {
+        let root = env.PLEXI_CONTEXT_ROOT;
+        if (assistant) {
+          const pane = await client.getPaneInfo();
+          root = pane.ok ? pane.data?.context_root : undefined;
+        }
+        // Pi's ls, grep and find default to the current directory; read requires a path.
+        const requested = event.toolName === "read" ? input.path : input.path ?? ".";
+        const path = await workspaceReadPath(root, ctx.cwd, requested);
+        if (path) {
+          if (assistant) input.path = path;
+          return;
+        }
       }
       const message = JSON.stringify(input, null, 2);
       const confirmed = ctx.hasUI && !ctx.signal?.aborted &&

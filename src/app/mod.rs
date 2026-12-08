@@ -16,6 +16,7 @@ mod cli_actions;
 pub mod cli_operation;
 mod conjoined;
 pub(crate) mod context_scope;
+mod assistant_socket;
 pub(crate) mod core_only;
 pub(crate) mod debounce;
 mod directed_pipes;

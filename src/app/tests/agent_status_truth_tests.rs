@@ -970,6 +970,7 @@ fn every_surface_agrees_that_an_agent_waits() {
             pane_id: pane,
             response_file,
             stale_after_secs: None,
+            capture_lines: None,
         });
         let liveness = state["agent_activity"]["state"].clone();
         let shown = h

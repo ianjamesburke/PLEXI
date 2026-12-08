@@ -94,11 +94,20 @@ impl PlexiApp {
             }
         };
         let (subject, posture, discovery_root) = match origin.socket_caller() {
-            Some(SocketCaller::Pane(pane)) => {
+            Some(caller @ SocketCaller::Pane(pane)) => {
                 let id = pane.terminal_pane;
                 let scope = AdmittedScope::of(&pane.authority);
                 let authority = self.pane_context_authority_root(id);
                 let target = match &ask {
+                    // Assistant command bundles are scoped by workspace. The
+                    // canonical cwd is bound separately in the bundle approval.
+                    SecretAsk::Bundle {
+                        cwd,
+                        command: (_, Some(root)),
+                    } if cwd.starts_with(root) && self.assistant_socket_pane(caller).is_some() =>
+                    {
+                        Some(root)
+                    }
                     SecretAsk::Workspace(Some(path))
                     | SecretAsk::Bundle { cwd: path, .. } => Some(path),
                     SecretAsk::Global | SecretAsk::Inventory(_) | SecretAsk::Workspace(None) => None,

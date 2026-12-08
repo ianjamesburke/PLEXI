@@ -11,6 +11,103 @@ const MAX_SLOT_CONTENT_SIZE: usize = 10 * 1024 * 1024;
 
 use crate::rpc::{write_json_response, write_response};
 
+fn terminal_capture(
+    pane: &crate::host::pane::Pane,
+    pane_id: u64,
+    lines: usize,
+    full_output: bool,
+    from_cursor: Option<u64>,
+) -> serde_json::Value {
+    let Some(term) = pane.as_terminal() else {
+        log::warn!("pane_ipc: capture_pane: pane_id={pane_id} is not a terminal pane");
+        return serde_json::json!({"error": format!("pane {pane_id} is not a terminal pane")});
+    };
+    if let Some(banner) = term.standby_banner() {
+        let mut captured_lines = vec![banner];
+        if let Some(tail) = term
+            .tail_preview
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            captured_lines.extend(tail.lines().map(ToString::to_string));
+        }
+        serde_json::json!({
+            "lines": captured_lines,
+            "cursor": 0,
+            "missed": false,
+            "standby": true,
+            "tail_preview": term.tail_preview,
+        })
+    } else if let Some(cursor) = from_cursor {
+        let (mut captured_lines, new_cursor, missed) = term.backend.capture_lines_since(cursor);
+        if !full_output {
+            let trimmed = captured_lines
+                .iter()
+                .rposition(|l| !l.trim().is_empty())
+                .map(|pos| pos + 1)
+                .unwrap_or(0);
+            captured_lines.truncate(trimmed);
+        }
+        log::info!(
+            "pane_ipc: capture_pane: cursor={cursor} new_cursor={new_cursor} missed={missed} lines={}",
+            captured_lines.len()
+        );
+        serde_json::json!({
+            "lines": captured_lines,
+            "cursor": new_cursor,
+            "missed": missed,
+            "standby": false,
+            "tail_preview": term.tail_preview,
+        })
+    } else {
+        let (mut captured, lw) = term.backend.capture_lines_with_cursor(lines);
+        if !full_output {
+            let trimmed = captured
+                .iter()
+                .rposition(|l| !l.trim().is_empty())
+                .map(|pos| pos + 1)
+                .unwrap_or(0);
+            captured.truncate(trimmed);
+            log::info!(
+                "pane_ipc: capture_pane: stripped trailing empty lines, result len={}",
+                captured.len()
+            );
+        }
+        if term
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.state == plexi_protocol::AgentState::Interrupted)
+        {
+            if let Some(tail) = term
+                .tail_preview
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let first_tail_line = tail.lines().next().unwrap_or("");
+                if !first_tail_line.is_empty()
+                    && !captured.iter().any(|l| l.contains(first_tail_line))
+                {
+                    let mut with_tail: Vec<String> =
+                        tail.lines().map(ToString::to_string).collect();
+                    with_tail.extend(captured);
+                    captured = with_tail;
+                }
+            }
+        }
+        log::info!(
+            "pane_ipc: capture_pane: lines={} cursor={lw}",
+            captured.len()
+        );
+        serde_json::json!({
+            "lines": captured,
+            "cursor": lw,
+            "missed": false,
+            "standby": false,
+            "tail_preview": term.tail_preview,
+        })
+    }
+}
+
 fn slot_error(response_file: &str, message: impl Into<String>) {
     write_json_response(
         response_file,
@@ -1190,6 +1287,7 @@ impl PlexiApp {
             } => {
                 let caller = self.classify_socket_peer(peer.as_ref());
                 let admitted = socket_policy::admit(&caller, frame.policy()).and_then(|()| {
+                    self.admit_assistant_stream(&caller, frame)?;
                     let dashboard = scope
                         .map(|workspace| self.admit_dashboard_workspace(&caller, &workspace))
                         .transpose()?;
@@ -1214,11 +1312,12 @@ impl PlexiApp {
                 request,
             } => {
                 let caller = self.classify_socket_peer(peer.as_ref());
-                let request = *request;
+                let mut request = *request;
                 let policy = socket_policy::socket_policy(&request);
                 let admitted = policy
                     .clone()
-                    .and_then(|policy| socket_policy::admit_request(&caller, &request, policy));
+                    .and_then(|policy| socket_policy::admit_request(&caller, &request, policy))
+                    .and_then(|()| self.admit_assistant_socket_request(&caller, &mut request));
                 match admitted {
                     Ok(()) => self.handle_pane_ipc_request(RequestOrigin::Socket(caller), request),
                     Err(refusal) => {
@@ -1886,9 +1985,13 @@ impl PlexiApp {
                     response_file
                 );
                 let active_ctx_id = self.router.active().context_id;
+                let assistant_context = origin.socket_caller()
+                    .and_then(|caller| self.assistant_socket_pane(caller))
+                    .map(|pane| pane.context_id);
                 let entries: Vec<serde_json::Value> = self
                     .router
                     .iter()
+                    .filter(|ctx| assistant_context.is_none_or(|id| ctx.context_id == id))
                     .map(|ctx| {
                         serde_json::json!({
                             "context_id": ctx.context_id,
@@ -4022,15 +4125,29 @@ impl PlexiApp {
                 log::info!(
                     "pane_ipc: kind=click_pane pane_id={pane_id} x={x} y={y} button={button:?}"
                 );
-                let click_abs = self
-                    .find_pane_in_any_window(*pane_id)
-                    .and_then(|(win, tile)| {
-                        self.windows[win]
-                            .tree
-                            .tiles
-                            .rect(tile)
-                            .map(|rect| rect.min + egui::vec2(*x, *y))
-                    });
+                let location = self.find_pane_in_any_window(*pane_id);
+                let click_abs = location.and_then(|(win, tile)| {
+                    self.windows[win]
+                        .tree
+                        .tiles
+                        .rect(tile)
+                        .map(|rect| rect.min + egui::vec2(*x, *y))
+                });
+                let assistant = origin.socket_caller()
+                    .and_then(|caller| self.assistant_socket_pane(caller))
+                    .is_some();
+                if assistant && !location.zip(click_abs).is_some_and(|(target, pos)| {
+                    self.assistant_pointer_is_within_pane(*pane_id, target, &[pos])
+                }) {
+                    if let Some(path) = response_file {
+                        write_json_response(path, serde_json::json!({
+                            "ok": false,
+                            "error_code": "permission_denied",
+                            "error": "Click coordinates must be inside the visible target pane.",
+                        }));
+                    }
+                    return;
+                }
                 if self.refuse_synthetic_approval(
                     &origin,
                     *pane_id,
@@ -4041,7 +4158,7 @@ impl PlexiApp {
                     // A socket click on an approval button or surface is not a grant.
                 } else {
                     let result: Result<serde_json::Value, String> = (|| {
-                        let Some((win_idx, tile_id)) = self.find_pane_in_any_window(*pane_id)
+                        let Some((win_idx, tile_id)) = location
                         else {
                             return Err(format!("pane {pane_id} not found"));
                         };
@@ -4065,6 +4182,16 @@ impl PlexiApp {
                                 "pane {pane_id}: click injection is only supported for view panes"
                             ));
                         };
+                        if assistant && is_builtin {
+                            // The builtin path queues window-wide pointer events.
+                            let error = "The Assistant cannot click in builtin panes.";
+                            log::info!("assistant_socket: refused click pane={pane_id}: {error}");
+                            return Ok(serde_json::json!({
+                                "ok": false,
+                                "error_code": "permission_denied",
+                                "error": error,
+                            }));
+                        }
                         if !self.pane_navigate(*pane_id) {
                             return Err(format!("pane {pane_id} could not be focused"));
                         }
@@ -4236,6 +4363,10 @@ impl PlexiApp {
                     "pane_ipc: kind=drag_pane pane_id={pane_id} from={from:?} from_node={from_node:?} \
                      to={to:?} to_node={to_node:?} steps={steps:?} button={button:?}"
                 );
+                let assistant = origin
+                    .socket_caller()
+                    .and_then(|caller| self.assistant_socket_pane(caller))
+                    .is_some();
                 let result: Result<serde_json::Value, String> = (|| {
                     let Some((win_idx, tile_id)) = self.find_pane_in_any_window(*pane_id) else {
                         return Err(format!("pane {pane_id} not found"));
@@ -4306,6 +4437,25 @@ impl PlexiApp {
                     };
                     let from_abs = resolve(from, from_node, "from")?;
                     let to_abs = resolve(to, to_node, "to")?;
+                    if assistant && is_builtin {
+                        let error = if self.assistant_pointer_is_within_pane(
+                            *pane_id,
+                            (win_idx, tile_id),
+                            &[from_abs, to_abs],
+                        ) {
+                            // The builtin path replays raw input across several
+                            // frames, where the pane's geometry can change.
+                            "The Assistant cannot drag in builtin panes."
+                        } else {
+                            "Drag endpoints must be inside the visible target pane."
+                        };
+                        log::info!("assistant_socket: refused drag pane={pane_id}: {error}");
+                        return Ok(serde_json::json!({
+                            "ok": false,
+                            "error_code": "permission_denied",
+                            "error": error,
+                        }));
+                    }
                     let steps = steps.unwrap_or(8).clamp(1, 256);
                     let button_str = match button.as_deref() {
                         Some("right") => "right",
@@ -4397,117 +4547,14 @@ impl PlexiApp {
                     "pane_ipc: kind=capture_pane pane_id={pane_id} lines={lines} full_output={full_output} from_cursor={from_cursor:?} response_file={:?}",
                     response_file
                 );
-                let result: Result<serde_json::Value, String> = match self
-                    .windows
-                    .iter()
-                    .find_map(|win| win.panes.get(pane_id))
-                {
+                let capture = match self.windows.iter().find_map(|win| win.panes.get(pane_id)) {
+                    Some(pane) => terminal_capture(pane, *pane_id, *lines, *full_output, *from_cursor),
                     None => {
                         log::warn!("pane_ipc: capture_pane: pane_id={pane_id} not found");
-                        Err(format!("pane {pane_id} not found"))
+                        serde_json::json!({"error": format!("pane {pane_id} not found")})
                     }
-                    Some(pane) => match pane.as_terminal() {
-                        None => {
-                            log::warn!(
-                                "pane_ipc: capture_pane: pane_id={pane_id} is not a terminal pane"
-                            );
-                            Err(format!("pane {pane_id} is not a terminal pane"))
-                        }
-                        Some(term) => {
-                            if let Some(banner) = term.standby_banner() {
-                                let mut captured_lines = vec![banner];
-                                if let Some(tail) = term
-                                    .tail_preview
-                                    .as_deref()
-                                    .filter(|s| !s.trim().is_empty())
-                                {
-                                    captured_lines.extend(tail.lines().map(ToString::to_string));
-                                }
-                                Ok(serde_json::json!({
-                                    "lines": captured_lines,
-                                    "cursor": 0,
-                                    "missed": false,
-                                    "standby": true,
-                                    "tail_preview": term.tail_preview,
-                                }))
-                            } else if let Some(cursor) = from_cursor {
-                                let (mut captured_lines, new_cursor, missed) =
-                                    term.backend.capture_lines_since(*cursor);
-                                if !full_output {
-                                    let trimmed = captured_lines
-                                        .iter()
-                                        .rposition(|l| !l.trim().is_empty())
-                                        .map(|pos| pos + 1)
-                                        .unwrap_or(0);
-                                    captured_lines.truncate(trimmed);
-                                }
-                                log::info!(
-                                    "pane_ipc: capture_pane: cursor={cursor} new_cursor={new_cursor} missed={missed} lines={}",
-                                    captured_lines.len()
-                                );
-                                Ok(serde_json::json!({
-                                    "lines": captured_lines,
-                                    "cursor": new_cursor,
-                                    "missed": missed,
-                                    "standby": false,
-                                    "tail_preview": term.tail_preview,
-                                }))
-                            } else {
-                                let (mut captured, lw) =
-                                    term.backend.capture_lines_with_cursor(*lines);
-                                if !full_output {
-                                    let trimmed = captured
-                                        .iter()
-                                        .rposition(|l| !l.trim().is_empty())
-                                        .map(|pos| pos + 1)
-                                        .unwrap_or(0);
-                                    captured.truncate(trimmed);
-                                    log::info!(
-                                        "pane_ipc: capture_pane: stripped trailing empty lines, result len={}",
-                                        captured.len()
-                                    );
-                                }
-                                if term.agent.as_ref().is_some_and(|a| {
-                                    a.state == plexi_protocol::AgentState::Interrupted
-                                }) {
-                                    if let Some(tail) = term
-                                        .tail_preview
-                                        .as_deref()
-                                        .filter(|s| !s.trim().is_empty())
-                                    {
-                                        let first_tail_line = tail.lines().next().unwrap_or("");
-                                        if !first_tail_line.is_empty()
-                                            && !captured.iter().any(|l| l.contains(first_tail_line))
-                                        {
-                                            let mut with_tail: Vec<String> =
-                                                tail.lines().map(ToString::to_string).collect();
-                                            with_tail.extend(captured);
-                                            captured = with_tail;
-                                        }
-                                    }
-                                }
-                                log::info!(
-                                    "pane_ipc: capture_pane: lines={} cursor={lw}",
-                                    captured.len()
-                                );
-                                Ok(serde_json::json!({
-                                    "lines": captured,
-                                    "cursor": lw,
-                                    "missed": false,
-                                    "standby": false,
-                                    "tail_preview": term.tail_preview,
-                                }))
-                            }
-                        }
-                    },
                 };
-                let json_str = match result {
-                    Ok(v) => serde_json::to_string(&v).unwrap_or_else(|_| {
-                        r#"{"lines":[],"cursor":0,"missed":false}"#.to_string()
-                    }),
-                    Err(msg) => serde_json::json!({"error": msg}).to_string(),
-                };
-                write_response(response_file, json_str.as_bytes());
+                write_json_response(response_file, capture);
             }
             plexi_protocol::HostRequest::PaneStatus {
                 pane_id,
@@ -4619,9 +4666,10 @@ impl PlexiApp {
                 pane_id,
                 response_file,
                 stale_after_secs,
+                capture_lines,
             } => {
                 log::info!(
-                    "pane_ipc: kind=get_pane_state pane_id={pane_id} response_file={response_file:?} stale_after_secs={stale_after_secs:?}"
+                    "pane_ipc: kind=get_pane_state pane_id={pane_id} response_file={response_file:?} stale_after_secs={stale_after_secs:?} capture_lines={capture_lines:?}"
                 );
                 // Where the pane sits on screen: builtin node bounds are
                 // absolute, and `pane click <x> <y>` takes pane-relative points.
@@ -4701,6 +4749,9 @@ impl PlexiApp {
                             for (key, value) in fields {
                                 response[key.as_str()] = value;
                             }
+                        }
+                        if let Some(lines) = capture_lines {
+                            response["capture"] = terminal_capture(pane, *pane_id, *lines, false, None);
                         }
                         response.to_string()
                     }

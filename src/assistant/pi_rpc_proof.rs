@@ -214,6 +214,375 @@ fn assistant_context_delete_revokes_proxy_credential_and_stops_pi_before_disposa
     assert_assistant_removal_stops_pi(true);
 }
 
+#[test]
+fn assistant_pi_cross_context_socket_consent() {
+    use crate::broker::caller::PeerWitness;
+    use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+    use crate::broker::pane_authority::GrantSource;
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, pane, root, pid| {
+        let peer = PeerWitness::for_live_pids(&[pid]);
+        let own_context = harness.app.router.active().context_id;
+        let foreign_root = root.parent().unwrap().join("other-workspace");
+        std::fs::create_dir(&foreign_root).unwrap();
+        harness.app.new_context_at_path(foreign_root, GrantSource::DesktopInput);
+        let foreign_context = harness.app.router.active().context_id;
+        assert_ne!(own_context, foreign_context);
+        let foreign = harness.add_test_pane();
+        let inspect = |harness: &mut crate::testing::HostHarness, target| {
+            send(harness, json!({"type":"get_pane_state", "pane_id":target}), Some(peer.clone()))
+        };
+        assert_eq!(inspect(harness, pane)["pane_id"], pane);
+        let refused = inspect(harness, foreign);
+        assert_eq!(refused["error_code"], "approval_required", "{refused}");
+        let monitor = PermissionMonitor::for_profile(harness.profile_dir()).unwrap();
+        let pending = monitor.host_records().pending();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        let request = &pending[0].pending_request_id;
+        assert_eq!(inspect(harness, foreign)["error_code"], "approval_required");
+        assert_eq!(monitor.host_records().pending().len(), 1);
+        assert!(monitor.host_records().open().iter().any(|item| &item.id == request));
+
+        // This fixture exercises the same decision function as a desktop click.
+        monitor.approve_pending(request, ApprovalChoice::Session).unwrap();
+        assert_eq!(inspect(harness, foreign)["pane_id"], foreign);
+        let audit = monitor.host_records().audit();
+        assert!(audit.iter().any(|row| row.kind == "ask"));
+        let allowed = audit.iter().find(|row| row.kind == "grant").unwrap();
+        assert!(monitor.revoke_grant_id(&allowed.grant_id).unwrap());
+        assert_eq!(inspect(harness, foreign)["error_code"], "approval_required");
+        assert!(monitor.host_records().audit().iter().any(|row| {
+            row.kind == "revoke" && row.grant_id == allowed.grant_id
+        }));
+    });
+}
+
+#[test]
+fn assistant_pi_fix_permission_list_only_reports_local_panes() {
+    use crate::broker::caller::PeerWitness;
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, pane, _, pid| {
+        harness.run_frames(2);
+        let request = json!({"type":"list_permission_requests"});
+        let outside = PeerWitness::for_live_pids(&[std::process::id()]);
+        let all = send(harness, request.clone(), Some(outside));
+        assert!(all["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == pane));
+        assert!(all["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] != pane));
+
+        let reply = send(harness, request, Some(PeerWitness::for_live_pids(&[pid])));
+        let panes = reply["panes"].as_array().unwrap();
+        assert_eq!(panes.len(), 1, "{reply}");
+        assert_eq!(panes[0]["id"], pane);
+    });
+}
+
+#[test]
+fn assistant_pi_click_refuses_builtin_and_requires_cross_context_grant_for_canvas() {
+    use crate::broker::caller::PeerWitness;
+    use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+    use crate::broker::pane_authority::GrantSource;
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, pane, root, pid| {
+        let peer = PeerWitness::for_live_pids(&[pid]);
+        let click = |harness: &mut crate::testing::HostHarness, pane_id, x| {
+            send(
+                harness,
+                json!({"type":"click_pane", "pane_id":pane_id, "x":x, "y":15.0}),
+                Some(peer.clone()),
+            )
+        };
+        harness.run_frames(2);
+        let outside = click(harness, pane, -100.0);
+        assert_eq!(outside["error_code"], "permission_denied", "{outside}");
+        assert!(!harness.app.pending_pane_inputs.contains_key(&pane));
+
+        let inside = click(harness, pane, 15.0);
+        assert_eq!(inside["error_code"], "permission_denied", "{inside}");
+        assert_eq!(
+            inside["error"],
+            "The Assistant cannot click in builtin panes."
+        );
+        assert!(!harness.app.pending_pane_inputs.contains_key(&pane));
+
+        let foreign_root = root.parent().unwrap().join("click-workspace");
+        std::fs::create_dir(&foreign_root).unwrap();
+        harness
+            .app
+            .new_context_at_path(foreign_root, GrantSource::DesktopInput);
+        let foreign = harness.launch_dev_view("canvas-click-probe");
+        harness.run_frames(2);
+        let refused = click(harness, foreign, 15.0);
+        assert_eq!(refused["error_code"], "approval_required", "{refused}");
+
+        let monitor = PermissionMonitor::for_profile(harness.profile_dir()).unwrap();
+        let pending = monitor.host_records().pending();
+        assert_eq!(pending.len(), 1);
+        monitor
+            .approve_pending(&pending[0].pending_request_id, ApprovalChoice::Once)
+            .unwrap();
+        let allowed = click(harness, foreign, 15.0);
+        assert_eq!(allowed["ok"], true, "{allowed}");
+        assert_eq!(
+            click(harness, foreign, 15.0)["error_code"],
+            "approval_required"
+        );
+    });
+}
+
+#[test]
+fn assistant_pi_drag_checks_both_builtin_endpoints_and_refuses_window_pointer_input() {
+    use crate::broker::caller::PeerWitness;
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, pane, _, pid| {
+        let foreign = harness.add_test_pane();
+        let peer = PeerWitness::for_live_pids(&[pid]);
+        let drag = |harness: &mut crate::testing::HostHarness, pane_id, from_x, to_x| {
+            send(
+                harness,
+                json!({"type":"drag_pane", "pane_id":pane_id,
+                    "from":[from_x,15.0], "to":[to_x,30.0]}),
+                Some(peer.clone()),
+            )
+        };
+        let refused = drag(harness, foreign, -100.0, 30.0);
+        assert_eq!(refused["error_code"], "approval_required", "{refused}");
+
+        harness.run_frames(2);
+        for (from, to) in [(-100.0, 30.0), (15.0, -100.0)] {
+            let outside = drag(harness, pane, from, to);
+            assert!(
+                harness.app.pending_pane_pointer_frames.is_empty(),
+                "{outside}"
+            );
+            assert_eq!(outside["error_code"], "permission_denied", "{outside}");
+            assert_eq!(
+                outside["error"],
+                "Drag endpoints must be inside the visible target pane."
+            );
+        }
+        let inside = drag(harness, pane, 15.0, 30.0);
+        assert!(
+            harness.app.pending_pane_pointer_frames.is_empty(),
+            "{inside}"
+        );
+        assert_eq!(inside["error_code"], "permission_denied", "{inside}");
+        assert_eq!(
+            inside["error"],
+            "The Assistant cannot drag in builtin panes."
+        );
+    });
+}
+
+#[test]
+fn assistant_pi_drag_requires_a_revocable_cross_context_grant_for_canvas() {
+    use crate::broker::caller::PeerWitness;
+    use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+    use crate::broker::pane_authority::GrantSource;
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, _, root, pid| {
+        let foreign_root = root.parent().unwrap().join("drag-workspace");
+        std::fs::create_dir(&foreign_root).unwrap();
+        harness
+            .app
+            .new_context_at_path(foreign_root, GrantSource::DesktopInput);
+        let foreign_context = harness.app.router.active().context_id;
+        let foreign = harness.launch_dev_view("canvas-click-probe");
+        let peer = PeerWitness::for_live_pids(&[pid]);
+        let drag = |harness: &mut crate::testing::HostHarness| {
+            send(
+                harness,
+                json!({"type":"drag_pane", "pane_id":foreign,
+                    "from":[15.0,15.0], "to":[30.0,30.0]}),
+                Some(peer.clone()),
+            )
+        };
+        for _ in 0..2 {
+            let refused = drag(harness);
+            assert_eq!(refused["error_code"], "approval_required", "{refused}");
+            assert!(!harness.app.pending_pane_drags.contains_key(&foreign));
+        }
+        let monitor = PermissionMonitor::for_profile(harness.profile_dir()).unwrap();
+        let pending = monitor.host_records().pending();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        monitor
+            .approve_pending(&pending[0].pending_request_id, ApprovalChoice::Session)
+            .unwrap();
+        let allowed = drag(harness);
+        assert_eq!(allowed["ok"], true, "{allowed}");
+        assert!(harness.app.pending_pane_drags.remove(&foreign).is_some());
+        assert!(harness.app.pending_pane_pointer_frames.is_empty());
+
+        let audit = monitor.host_records().audit();
+        let resource = format!("context:{foreign_context}/pane:{foreign}");
+        let grant = audit
+            .iter()
+            .find(|row| row.kind == "grant" && row.resource_id == resource)
+            .unwrap();
+        assert!(monitor.revoke_grant_id(&grant.grant_id).unwrap());
+        let revoked = drag(harness);
+        assert_eq!(revoked["error_code"], "approval_required", "{revoked}");
+        assert!(!harness.app.pending_pane_drags.contains_key(&foreign));
+        assert!(monitor.host_records().audit().iter().any(|row| {
+            row.kind == "revoke" && row.grant_id == grant.grant_id
+        }));
+    });
+}
+
+#[test]
+fn assistant_pi_fix_one_grant_reads_terminal_state_and_capture() {
+    use crate::broker::caller::PeerWitness;
+    use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, _, _, pid| {
+        let target = *harness.app.windows[0]
+            .panes
+            .iter()
+            .find(|(_, pane)| pane.as_terminal().is_some())
+            .unwrap()
+            .0;
+        let peer = PeerWitness::for_live_pids(&[pid]);
+        let inspect = |harness: &mut crate::testing::HostHarness| {
+            send(
+                harness,
+                json!({"type":"get_pane_state", "pane_id":target, "capture_lines":5}),
+                Some(peer.clone()),
+            )
+        };
+        assert_eq!(inspect(harness)["error_code"], "approval_required");
+        let monitor = PermissionMonitor::for_profile(harness.profile_dir()).unwrap();
+        let pending = monitor.host_records().pending();
+        assert_eq!(pending.len(), 1);
+        monitor
+            .approve_pending(&pending[0].pending_request_id, ApprovalChoice::Once)
+            .unwrap();
+        let reply = inspect(harness);
+        assert_eq!(reply["pane_id"], target);
+        assert!(reply["capture"]["lines"].is_array(), "{reply}");
+        assert!(monitor.host_records().pending().is_empty());
+        assert_eq!(inspect(harness)["error_code"], "approval_required");
+    });
+}
+
+#[test]
+fn assistant_pi_fix_local_run_secrets_reaches_secret_broker() {
+    use crate::broker::caller::PeerWitness;
+    use crate::broker::pane_authority::GrantSource;
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, _, root, pid| {
+        let root = root.canonicalize().unwrap();
+        let peer = PeerWitness::for_live_pids(&[pid]);
+        let run = |harness: &mut crate::testing::HostHarness, cwd: &Path| {
+            let workspace = crate::cli::resolve_commands_workspace_root(cwd);
+            send(
+                harness,
+                json!({"type":"run_secrets", "cwd":cwd,
+                "workspace_root":workspace, "command":"missing-2108-test-command"}),
+                Some(peer.clone()),
+            )
+        };
+        // A missing command exercises broker discovery and exits before any store access.
+        let subdirectory = root.join("app");
+        std::fs::create_dir(&subdirectory).unwrap();
+        assert_eq!(
+            crate::cli::resolve_commands_workspace_root(&subdirectory).as_deref(),
+            Some(root.as_path())
+        );
+        for cwd in [&root, &subdirectory] {
+            let reply = run(harness, cwd);
+            assert_eq!(reply["status"], "error", "{reply}");
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("has no secret-bearing definition"),
+                "{reply}"
+            );
+        }
+
+        let foreign = root.parent().unwrap().join("secret-workspace");
+        std::fs::create_dir(&foreign).unwrap();
+        harness
+            .app
+            .new_context_at_path(foreign.clone(), GrantSource::DesktopInput);
+        let refused = run(harness, &foreign);
+        assert_eq!(refused["error_code"], "approval_required", "{refused}");
+    });
+}
+
+#[test]
+fn assistant_pi_launches_in_its_context_root() {
+    with_assistant_pi_fixture(|_, _, root, _| {
+        let deadline =
+            Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        loop {
+            if let Ok(cwd) = std::fs::read_to_string(root.join("pi-cwd")) {
+                if !cwd.is_empty() {
+                    assert_eq!(Path::new(cwd.trim()), root.canonicalize().unwrap());
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "Pi did not start in {}", root.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+}
+
+fn with_assistant_pi_fixture(test: impl FnOnce(&mut crate::testing::HostHarness, u64, &Path, u32)) {
+    use crate::app::view_trait::View;
+    use crate::broker::pane_authority::GrantSource;
+    use crate::host::env::{set_test_env, HostEnv};
+    use std::os::unix::fs::PermissionsExt;
+
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::Assistant]);
+    let mut harness = crate::testing::HostHarness::new();
+    harness.add_focused_terminal();
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    harness
+        .app
+        .new_context_at_path(root.clone(), GrantSource::DesktopInput);
+    assert_eq!(harness.app.router.active().root, root);
+
+    let wrapper = fixture.path().join("pi");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\n/bin/pwd -P > pi-cwd\n/bin/cat > /dev/null\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _env = set_test_env(HostEnv::resolve(
+        [("HOME".into(), fixture.path().as_os_str().into())],
+        Some(fixture.path().to_str().unwrap().to_owned()),
+        None,
+    ));
+    harness.app.open_assistant_pane();
+    let (pane, _) = harness
+        .app
+        .find_view_pane_by_type("assistant", None)
+        .unwrap();
+    let assistant = harness.assistant_mut(pane);
+    assistant.start_pi_turn("context-fixture", "fixture prompt".into());
+    let pid = assistant.child_call_binding().expect("Pi started").pid;
+    test(&mut harness, pane, &root, pid);
+}
+
 fn assert_assistant_removal_stops_pi(delete_context: bool) {
     use crate::broker::gate::PermissionMonitor;
     use crate::broker::pane_authority::GrantSource;
