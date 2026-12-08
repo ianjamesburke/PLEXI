@@ -1549,6 +1549,16 @@ pub enum HostRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pane_id: Option<u64>,
     },
+    /// Move one existing pane into an existing direct child context of the
+    /// pane's own context. Sent by `plexi pane move`. Host replies
+    /// `{"ok":true,"pane_id":N,"context_id":N,"context":"name"}`, or
+    /// `{"error":"..."}` naming the pane or context and what is wrong.
+    MovePaneIntoContext {
+        pane_id: u64,
+        context_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_file: Option<String>,
+    },
 
     /// Query the rolled-up `ContextState` for a context (#1518).
     /// The requesting plugin must be in an ancestor (or the same) context.

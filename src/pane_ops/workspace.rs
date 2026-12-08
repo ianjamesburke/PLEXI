@@ -2000,6 +2000,30 @@ impl PlexiApp {
             .any(|pane| pane.portal_target() == Some(child_ctx_id))
     }
 
+    /// The page of `context_id` that opens first: the remembered one, else the
+    /// first page with a layout (the remembered page may be empty), else the
+    /// first page, in grid order.
+    pub(crate) fn primary_window_id(&self, context_id: u64) -> Option<u64> {
+        let mut pages: Vec<_> = self
+            .windows
+            .iter()
+            .filter(|w| w.context_id == context_id)
+            .map(|w| (w.grid_y, w.grid_x, w.window_id))
+            .collect();
+        pages.sort_unstable();
+        let has_layout = |window_id: &u64| {
+            self.windows
+                .iter()
+                .any(|w| w.window_id == *window_id && w.tree.root.is_some() && !w.panes.is_empty())
+        };
+        self.context_active_window
+            .get(&context_id)
+            .copied()
+            .filter(|active| pages.iter().any(|(_, _, id)| id == active) && has_layout(active))
+            .or_else(|| pages.iter().map(|(_, _, id)| *id).find(has_layout))
+            .or_else(|| pages.first().map(|(_, _, id)| *id))
+    }
+
     /// Dissolve a portal: remove the context boundary while preserving the child
     /// layout. The active child window is grafted into the Portal tile's exact
     /// position; any remaining child windows are promoted as parent-context windows.
@@ -2041,31 +2065,7 @@ impl PlexiApp {
             .collect();
         child_windows.sort_by_key(|(window_id, grid_y, grid_x)| (*grid_y, *grid_x, *window_id));
 
-        // The remembered page may be empty; graft the first page that actually
-        // has a layout so the dissolve never silently does nothing.
-        let has_layout = |window_id: &u64| {
-            self.windows
-                .iter()
-                .any(|w| w.window_id == *window_id && w.tree.root.is_some() && !w.panes.is_empty())
-        };
-        let Some(primary_child_window_id) = self
-            .context_active_window
-            .get(&child_ctx_id)
-            .copied()
-            .filter(|active_id| {
-                child_windows
-                    .iter()
-                    .any(|(window_id, _, _)| window_id == active_id)
-                    && has_layout(active_id)
-            })
-            .or_else(|| {
-                child_windows
-                    .iter()
-                    .map(|(window_id, _, _)| *window_id)
-                    .find(has_layout)
-            })
-            .or_else(|| child_windows.first().map(|(window_id, _, _)| *window_id))
-        else {
+        let Some(primary_child_window_id) = self.primary_window_id(child_ctx_id) else {
             log::warn!(
                 "dissolve_portal: ctx={child_ctx_id} has no child windows; removing portal only"
             );

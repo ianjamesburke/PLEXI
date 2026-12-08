@@ -5854,6 +5854,27 @@ impl PlexiApp {
                 );
                 self.push_pane_to_subcontext(name.clone(), *pane_id);
             }
+            plexi_protocol::HostRequest::MovePaneIntoContext {
+                pane_id,
+                context_id,
+                response_file,
+            } => {
+                log::info!(
+                    "pane_ipc: kind=move_pane_into_context pane_id={pane_id} context_id={context_id}"
+                );
+                let reply = match self.move_pane_into_child_context(*pane_id, *context_id) {
+                    Ok(context) => serde_json::json!({
+                        "ok": true,
+                        "pane_id": pane_id,
+                        "context_id": context_id,
+                        "context": context,
+                    }),
+                    Err(error) => serde_json::json!({ "error": error }),
+                };
+                if let Some(file) = response_file {
+                    write_json_response(file, reply);
+                }
+            }
             plexi_protocol::HostRequest::ListPermissions { response_file } => {
                 log::info!("pane_ipc: kind=list_permissions response_file={response_file:?}");
                 self.handle_list_permissions(&origin, response_file);

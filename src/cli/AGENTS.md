@@ -199,6 +199,12 @@ in the existing monitor; the inventory only observes them.
 
 The `pane layout` workflow is documented in `skills/plexi-cli/intro.md` under Inspect the host and manage capacity. It reads the published strip snapshot and must not include pane content.
 
+## Pane move
+
+`pane move <PANE> --into <CONTEXT>` calls `move_pane_into_child_context`, the one host operation stint 1152 builds its palette moves on. `<PANE>` is required: no default to the calling or focused pane, and a stale id never falls back to ambient focus. The host validates the whole request first and refuses without changing anything when the pane is missing or a portal, the context is missing or not a direct child of the pane's current context, the pane is the last non-portal pane of its context, or it is the parent of a conjoined context. Names resolve in the CLI (`PaneTarget`, `ContextTarget`); the host takes ids.
+
+Placement: the pane joins the destination's active page (the first page with a layout when the remembered one is empty) as a new column at the end; panes already there are untouched. The pane keeps its id and runtime. A move never switches the active context or moves the person; if the moved pane held focus in its window, focus goes to the successor a close would pick. An emptied source page is removed when the context has other pages.
+
 ## Workspace rollback
 
 The `host workspace-rollback` workflow is documented in `skills/plexi-cli/intro.md` under Inspect the host and manage capacity. It exports only to a new channel profile.

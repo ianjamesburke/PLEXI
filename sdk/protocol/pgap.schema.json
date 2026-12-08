@@ -3925,6 +3925,38 @@
         },
         {
           "additionalProperties": false,
+          "description": "Move one existing pane into an existing direct child context of the\npane's own context. Sent by `plexi pane move`. Host replies\n`{\"ok\":true,\"pane_id\":N,\"context_id\":N,\"context\":\"name\"}`, or\n`{\"error\":\"...\"}` naming the pane or context and what is wrong.",
+          "properties": {
+            "context_id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pane_id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "response_file": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "move_pane_into_context",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "pane_id",
+            "context_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Query the rolled-up `ContextState` for a context (#1518).\nThe requesting plugin must be in an ancestor (or the same) context.\nHost responds with `PlexiEvent::ContextStateResponse`.",
           "properties": {
             "context_id": {

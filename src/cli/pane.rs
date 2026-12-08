@@ -794,6 +794,49 @@ pub fn close_pane_outcome(response: &str) -> (Option<String>, Option<String>, i3
     (None, None, 0)
 }
 
+/// The text and exit code for the host's `move_pane_into_context` reply.
+fn pane_move_outcome(content: &str, mode: OutputMode) -> (String, i32) {
+    if mode.is_json() {
+        return (content.trim().to_string(), 0);
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(content) else {
+        return (format!("error: invalid JSON from host: {content}"), 1);
+    };
+    (
+        format!(
+            "moved pane {} into context {} ({})",
+            v["pane_id"],
+            v["context"].as_str().unwrap_or("?"),
+            v["context_id"]
+        ),
+        0,
+    )
+}
+
+/// `plexi pane move <pane_id> --into <context_id>`
+///
+/// Moves one existing pane into an existing direct child context. The host
+/// answers with the destination, or a refusal naming what is wrong.
+pub fn pane_move_cli(pane_id: u64, context_id: u64, mode: OutputMode) -> i32 {
+    log::info!("pane_move:cli: pane_id={pane_id} context_id={context_id}");
+    let payload = serde_json::json!({
+        "type": "move_pane_into_context",
+        "pane_id": pane_id,
+        "context_id": context_id,
+    });
+    let content = match super::request(payload, "move-pane-response", "pane move", mode) {
+        Ok(content) => content,
+        Err(code) => return code,
+    };
+    let (text, code) = pane_move_outcome(&content, mode);
+    if code == 0 {
+        println!("{text}");
+    } else {
+        eprintln!("{text}");
+    }
+    code
+}
+
 /// `plexi pane close <pane_id>`
 ///
 /// Sends a `close_pane` command to PLEXI_SOCKET. When closing another pane,
@@ -1956,6 +1999,56 @@ mod pane_result_tests {
 
         let plumbing = pane_result_read_outcome(Err(PollError::TimedOut));
         assert_eq!(plumbing.exit_code(), 1);
+    }
+
+    #[test]
+    fn move_outcome_prints_the_destination_and_json_carries_the_ids() {
+        let reply = r#"{"ok":true,"pane_id":7,"context_id":12,"context":"research"}"#;
+        assert_eq!(
+            pane_move_outcome(reply, OutputMode::Text),
+            ("moved pane 7 into context research (12)".to_string(), 0)
+        );
+        let (json, code) = pane_move_outcome(reply, OutputMode::Json);
+        assert_eq!(code, 0);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            (
+                v["ok"].clone(),
+                v["pane_id"].clone(),
+                v["context_id"].clone()
+            ),
+            (true.into(), 7.into(), 12.into())
+        );
+        assert_eq!(pane_move_outcome("not JSON", OutputMode::Text).1, 1);
+    }
+
+    #[test]
+    fn move_cli_exits_zero_on_success_and_nonzero_on_a_refusal() {
+        let env = socket_env_guard();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = dir.path().join("notify.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind socket");
+        env.set(&socket_path);
+
+        let handle = std::thread::spawn(move || {
+            for reply in [
+                serde_json::json!({"ok": true, "pane_id": 7, "context_id": 12, "context": "research"}),
+                serde_json::json!({"error": "context 13 (other) is not a direct child of context 1, which holds pane 7"}),
+            ] {
+                let (stream, _) = listener.accept().expect("accept");
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).expect("read");
+                let payload: serde_json::Value = serde_json::from_str(&line).expect("json");
+                crate::cli::test_env::hold_reply_stream(&payload, stream);
+                assert_eq!(payload["type"], "move_pane_into_context");
+                assert_eq!(payload["pane_id"], 7);
+                crate::rpc::write_json_response(payload["response_file"].as_str().unwrap(), reply);
+            }
+        });
+
+        assert_eq!(pane_move_cli(7, 12, OutputMode::Text), 0);
+        assert_eq!(pane_move_cli(7, 13, OutputMode::Text), 1);
+        handle.join().expect("listener thread");
     }
 
     #[test]

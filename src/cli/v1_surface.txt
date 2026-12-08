@@ -100,6 +100,7 @@ pane list
 pane message
 pane message recv
 pane message send
+pane move
 pane name
 pane new
 pane result

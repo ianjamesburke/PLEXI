@@ -1046,6 +1046,7 @@ const SOCKET_OPERATIONS: &[(Op, VerbPolicy)] = {
         (Request("zoom_into_context"), Operator),
         (Request("zoom_out_of_context"), Operator),
         (Request("push_pane_to_subcontext"), Operator),
+        (Request("move_pane_into_context"), Operator),
         (Request("pane_secret_list"), Protected),
         (Request("secret_list"), Protected),
         (Request("openrouter_secret_status"), Protected),

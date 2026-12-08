@@ -1501,6 +1501,11 @@ fn main() -> eframe::Result {
                             let pane_id = current_pane(pane_id.as_ref(), "pane swap");
                             cli::trace::exit(cli::host_action_cli(serde_json::json!({"type":"pane_swap", "direction":direction, "pane_id":pane_id}), None, mode))
                         }
+                        PaneCmd::Move { pane_id, into } => {
+                            let pane_id = resolve_pane(&pane_id);
+                            let context_id = resolve_ctx(&into);
+                            cli::trace::exit(cli::pane_move_cli(pane_id, context_id, mode))
+                        }
                         PaneCmd::Close { pane_id } => {
                             let id = current_pane(pane_id.as_ref(), "pane close");
                             log::info!("pane_close:cli: pane_id={id}");

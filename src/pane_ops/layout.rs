@@ -292,6 +292,14 @@ pub(crate) fn insert_split_tile(
     new_tile
 }
 
+/// A pane [`PlexiApp::unlink_pane_tile`] took out of its window.
+pub(crate) struct Unlinked {
+    pub(crate) pane_id: PaneId,
+    pub(crate) pane: Option<Pane>,
+    /// Focus moved to a successor tile.
+    pub(crate) refocused: bool,
+}
+
 impl PlexiApp {
     pub(crate) fn split_with_new_pane_at(
         &mut self,
@@ -881,11 +889,103 @@ impl PlexiApp {
             &[closing],
             plexi_protocol::PipeCloseReason::PeerClosed,
         );
-        // Resolved up front, before Phase 3 takes a mutable borrow of
-        // `self.windows[ctx_idx]` that would otherwise conflict with a
-        // `&self` router lookup at the `PaneClosed` emit site below.
+        // Resolved up front: the unlink takes a mutable borrow of the window
+        // that a `&self` router lookup at the emit site would conflict with.
         let context_root = self.context_root_for(self.windows[ctx_idx].context_id);
+        let Some(Unlinked {
+            pane_id: unlinked_id,
+            pane: mut removed_pane,
+            refocused,
+        }) = self.unlink_pane_tile(ctx_idx, tile_id)
+        else {
+            return;
+        };
+        log::info!("close_tile: emitting PaneClosed pane_id={unlinked_id}");
+        crate::host::event_log::emit_scoped(
+            crate::host::event_log::HostEvent::PaneClosed {
+                pane_id: unlinked_id,
+                timestamp: crate::host::event_log::now_timestamp(),
+            },
+            context_root.as_deref(),
+        );
+        let closed_pane_id = Some(unlinked_id);
 
+        // ctx borrow is released — reap any routine live-run record for this
+        // pane (the destroy half of the overlap guard's register/reap pair;
+        // without it a closed run would block its routine forever), then park
+        // background WASM plugin runtimes; drop everything else.
+        if let Some(pane_id) = closed_pane_id {
+            let win_context_id = self.windows[ctx_idx].context_id;
+            if let Some(strip) = self.host.strip_mut(win_context_id) {
+                if strip.remove_pane(pane_id) {
+                    log::info!(
+                        "close_tile: removed pane {pane_id} from authoritative strip, cols={}",
+                        strip.column_count()
+                    );
+                }
+            }
+            if let Some(ref pane) = removed_pane {
+                let win_path = self.windows[ctx_idx].path.clone();
+                self.record_closed_agent_pane(win_context_id, &win_path, pane);
+                if let Some(slots) = pane.slots() {
+                    if !slots.is_empty() {
+                        self.closed_pane_slots.insert(pane_id, slots.clone());
+                    }
+                }
+            }
+            self.mark_workspace_dirty();
+            match crate::host::plugin_timeline::global().lock() {
+                Ok(mut timeline) => timeline.close_lifecycle_pane(pane_id),
+                Err(error) => log::error!("pane_lifecycle: closing pane {pane_id}: {error}"),
+            }
+            if let Some(pane) = removed_pane.as_mut() {
+                pane.revoke_credentials();
+            }
+            if self.pane_heartbeats.remove(&pane_id).is_some() {
+                log::info!("pane_heartbeat: pane_id={pane_id} removed reason=closed");
+            }
+            if self.pane_mailboxes.remove(&pane_id).is_some() {
+                log::info!("pane_mailbox: pane_id={pane_id} cleared reason=closed");
+            }
+            self.mark_panes_closed(&[pane_id]);
+            self.reclaim_pane_worktree(pane_id);
+            for name in self.scheduler.reap_pane(pane_id) {
+                log::info!("scheduler: routine '{name}' run ended — pane {pane_id} closed");
+            }
+        }
+        if let Some(Pane::View(view_pane)) = removed_pane {
+            let pane_id = view_pane.id;
+            // Hot reload (#83): drop any active watcher for this pane.
+            // Idempotent — no-op when the pane wasn't being watched.
+            self.hot_reload.unwatch(pane_id);
+            // State watch (stint 0644): same lifecycle, same idempotence.
+            self.state_watch.unwatch(pane_id);
+            // Tombstone any notifications this pane posted — they stay visible but
+            // their action buttons are hidden since the plugin can no longer respond.
+            self.tombstone_pane_notifications(pane_id);
+            // else: builtin view pane drops here
+        }
+
+        // The settled focus, not the chosen tile: simplify may have re-id'd it.
+        if let Some(new_focus) = self.windows[ctx_idx].focused_pane.filter(|_| refocused) {
+            self.record_close_focus_column(ctx_idx, new_focus);
+        }
+        if closed_pane_id.is_some() {
+            let context_id = self.windows[ctx_idx].context_id;
+            self.dissolve_sole_portal_after_close(context_id);
+        }
+    }
+
+    /// Take the pane in `tile_id` out of its window with the layout and focus
+    /// fixups a close does: sibling shares and the active tab settle, focus
+    /// goes to the successor [`Self::choose_focus_after_close`] picks when the
+    /// tile held it, and zoom on it clears. The pane is returned, not dropped,
+    /// and no close side effect runs: a close and a move both call this.
+    pub(crate) fn unlink_pane_tile(&mut self, ctx_idx: usize, tile_id: TileId) -> Option<Unlinked> {
+        let Some(Tile::Pane(pane_id)) = self.windows.get(ctx_idx)?.tree.tiles.get(tile_id) else {
+            return None;
+        };
+        let pane_id = *pane_id;
         // Snapshot focus/zoom state before any mutation so Phase 2 guards are accurate.
         let is_focused = self.windows[ctx_idx]
             .focused_pane
@@ -968,8 +1068,7 @@ impl PlexiApp {
             });
 
         // Phase 3: Remove tile and extract pane — defer drop so background plugins can be parked.
-        let mut closed_pane_id = None;
-        let mut removed_pane = {
+        let pane = {
             let ctx = &mut self.windows[ctx_idx];
             if let Some(parent_id) = ctx.tree.tiles.parent_of(tile_id) {
                 if let Some(Tile::Container(parent)) = ctx.tree.tiles.get_mut(parent_id) {
@@ -977,20 +1076,8 @@ impl PlexiApp {
                 }
             }
 
-            let removed = if let Some(Tile::Pane(pane_id)) = ctx.tree.tiles.remove(tile_id) {
-                log::info!("close_tile: emitting PaneClosed pane_id={pane_id}");
-                crate::host::event_log::emit_scoped(
-                    crate::host::event_log::HostEvent::PaneClosed {
-                        pane_id,
-                        timestamp: crate::host::event_log::now_timestamp(),
-                    },
-                    context_root.as_deref(),
-                );
-                closed_pane_id = Some(pane_id);
-                ctx.take_pane(pane_id)
-            } else {
-                None
-            };
+            ctx.tree.tiles.remove(tile_id);
+            let removed = ctx.take_pane(pane_id);
 
             // Only update focused_pane when focus actually needs to transfer.
             // A background-pane close must not steal focus from the current pane.
@@ -1023,71 +1110,11 @@ impl PlexiApp {
 
             removed
         };
-
-        // ctx borrow is released — reap any routine live-run record for this
-        // pane (the destroy half of the overlap guard's register/reap pair;
-        // without it a closed run would block its routine forever), then park
-        // background WASM plugin runtimes; drop everything else.
-        if let Some(pane_id) = closed_pane_id {
-            let win_context_id = self.windows[ctx_idx].context_id;
-            if let Some(strip) = self.host.strip_mut(win_context_id) {
-                if strip.remove_pane(pane_id) {
-                    log::info!(
-                        "close_tile: removed pane {pane_id} from authoritative strip, cols={}",
-                        strip.column_count()
-                    );
-                }
-            }
-            if let Some(ref pane) = removed_pane {
-                let win_path = self.windows[ctx_idx].path.clone();
-                self.record_closed_agent_pane(win_context_id, &win_path, pane);
-                if let Some(slots) = pane.slots() {
-                    if !slots.is_empty() {
-                        self.closed_pane_slots.insert(pane_id, slots.clone());
-                    }
-                }
-            }
-            self.mark_workspace_dirty();
-            match crate::host::plugin_timeline::global().lock() {
-                Ok(mut timeline) => timeline.close_lifecycle_pane(pane_id),
-                Err(error) => log::error!("pane_lifecycle: closing pane {pane_id}: {error}"),
-            }
-            if let Some(pane) = removed_pane.as_mut() {
-                pane.revoke_credentials();
-            }
-            if self.pane_heartbeats.remove(&pane_id).is_some() {
-                log::info!("pane_heartbeat: pane_id={pane_id} removed reason=closed");
-            }
-            if self.pane_mailboxes.remove(&pane_id).is_some() {
-                log::info!("pane_mailbox: pane_id={pane_id} cleared reason=closed");
-            }
-            self.mark_panes_closed(&[pane_id]);
-            self.reclaim_pane_worktree(pane_id);
-            for name in self.scheduler.reap_pane(pane_id) {
-                log::info!("scheduler: routine '{name}' run ended — pane {pane_id} closed");
-            }
-        }
-        if let Some(Pane::View(view_pane)) = removed_pane {
-            let pane_id = view_pane.id;
-            // Hot reload (#83): drop any active watcher for this pane.
-            // Idempotent — no-op when the pane wasn't being watched.
-            self.hot_reload.unwatch(pane_id);
-            // State watch (stint 0644): same lifecycle, same idempotence.
-            self.state_watch.unwatch(pane_id);
-            // Tombstone any notifications this pane posted — they stay visible but
-            // their action buttons are hidden since the plugin can no longer respond.
-            self.tombstone_pane_notifications(pane_id);
-            // else: builtin view pane drops here
-        }
-
-        // The settled focus, not `next`: simplify may have re-id'd that tile.
-        if let Some(new_focus) = next.and(self.windows[ctx_idx].focused_pane) {
-            self.record_close_focus_column(ctx_idx, new_focus);
-        }
-        if closed_pane_id.is_some() {
-            let context_id = self.windows[ctx_idx].context_id;
-            self.dissolve_sole_portal_after_close(context_id);
-        }
+        Some(Unlinked {
+            pane_id,
+            pane,
+            refocused: next.is_some(),
+        })
     }
 
     /// Choose focus after closing a focused tile without leaving its window.
