@@ -16395,6 +16395,72 @@ mod pane_send_submit_tests {
     }
 }
 
+/// Stint 2149: every close of a Python view logs exactly one `view_closed`
+/// with the catalog id, runtime kind and pane id, whatever its placement.
+/// Split and tab closes run `close_tile`; overlay closes run
+/// `restore_overlay_replacement`. Neither may log it twice.
+#[test]
+fn closing_a_view_logs_one_view_closed_for_every_placement() {
+    for layout in ["split_h", "tab", "overlay"] {
+        for modifiers in [egui::Modifiers::NONE, egui::Modifiers::COMMAND] {
+            let key = if modifiers.command {
+                egui::Key::W
+            } else {
+                egui::Key::Escape
+            };
+            let mut h = HostHarness::new();
+            let term = h.add_focused_terminal();
+            let workspace = h.workspace_root();
+            let opened = crate::testing::open_bundled_view_with_layout(
+                &mut h.app,
+                "balls",
+                Some(layout),
+                &[],
+                workspace,
+            );
+            // An overlay reuses the covered pane's id, so the helper sees no new pane.
+            let view = if layout == "overlay" {
+                term
+            } else {
+                opened.unwrap()
+            };
+            let type_id = h.app.windows[0]
+                .panes
+                .get(&view)
+                .and_then(Pane::as_view)
+                .filter(|pane| {
+                    pane.manifest_id == "balls"
+                        && pane.overlay_replaced.is_some() == (layout == "overlay")
+                })
+                .map(|pane| pane.runtime.type_id().to_string())
+                .unwrap_or_else(|| {
+                    panic!("{layout}: Balls is not placed as {layout} on pane {view}")
+                });
+            h.wait_for_first_render(view);
+            crate::host::event_log::test_capture_events();
+            h.press_key(key, modifiers);
+            h.run_frames(3);
+            let closed: Vec<_> = crate::host::event_log::test_take_events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    crate::host::event_log::HostEvent::ViewClosed {
+                        plugin_id,
+                        type_id,
+                        pane_id,
+                        ..
+                    } => Some((plugin_id, type_id, pane_id)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                closed,
+                vec![("balls".to_string(), type_id, view)],
+                "{layout} closed by {key:?}: expected exactly one view_closed"
+            );
+        }
+    }
+}
+
 /// Stint 0549: a continuous-cadence plugin's decoder must let ready frames ride
 /// the repaint the frame scheduler already scheduled, instead of forcing a
 /// second full-host repaint per guest frame. Drives the bundled Balls
