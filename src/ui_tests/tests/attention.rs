@@ -556,6 +556,35 @@ fn screenshot_attention_queue_all_states_themes() {
     }
 }
 
+/// Stint 2043: the ask body's command text is readable in light and dark presets.
+#[test]
+fn screenshot_permission_ask_body_light_and_dark() {
+    for theme in ["catppuccin-latte", "plexi-night"] {
+        let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
+        let pane_id = add_focused_pane(&mut h);
+        h.with_app_mut(|app| {
+            let cfg = crate::ui::theme::preset_colors(theme).unwrap();
+            app.colors = crate::ui::theme::Colors::from_config(&cfg);
+            app.theme = crate::ui::theme::terminal_theme(
+                &cfg,
+                crate::config::DEFAULT_TERMINAL_MINIMUM_CONTRAST,
+            );
+            crate::ui::theme::setup_style(&app.ctx, &app.colors);
+            app.enqueue_ask(
+                "ask-theme",
+                pane_id,
+                "rm -rf ./target && cargo build --release",
+                1_000,
+                Vec::new(),
+            );
+            assert!(app.open_decision_overlay_for_ask("ask-theme"));
+        });
+        h.run_steps(4);
+        h.save_screenshot(&evidence_png!(&format!("_{theme}")))
+            .unwrap();
+    }
+}
+
 #[test]
 fn screenshot_attention_queue_realistic_asks_and_results() {
     let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
