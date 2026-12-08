@@ -292,7 +292,7 @@ fn mouse_and_enter_resolve_the_same_action() {
 fn unavailable_row_stays_listed_and_refuses_enter() {
     let (mut state, _) = opened(THREE_STOPS);
     let mut parked = row("commands", "parked", 0, None);
-    parked.unavailable = Some("no live window");
+    parked.unavailable = Some("no live window".into());
     answer(&mut state, vec![parked]);
     assert_eq!(state.rows().len(), 1);
     assert!(state

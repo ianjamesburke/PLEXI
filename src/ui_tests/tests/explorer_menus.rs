@@ -657,11 +657,14 @@ fn rename_with_two_selected_is_unavailable_with_its_reason() {
             .rows()
             .iter()
             .find(|row| row.key.as_str() == "commands:explorer/rename")
-            .map(|row| (row.title.clone(), row.unavailable))
+            .map(|row| (row.title.clone(), row.unavailable.clone()))
     });
     assert_eq!(
         row,
-        Some(("Rename file".to_string(), Some("Select one item to rename")))
+        Some((
+            "Rename file".to_string(),
+            Some("Select one item to rename".into())
+        ))
     );
     press(&mut h, egui::Key::Enter);
     assert_eq!(rename_target(&mut h, pane), None);

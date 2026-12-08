@@ -467,8 +467,10 @@ pub(crate) fn is_builtin_view_id(id: &str) -> bool {
     )
 }
 
-fn release_feature_for_plugin_id(id: &str) -> Option<crate::release::ReleaseFeature> {
+/// The experiment a view belongs to, keyed on its plugin id.
+pub(crate) fn release_feature_for_plugin_id(id: &str) -> Option<crate::release::ReleaseFeature> {
     match id {
+        "assistant" => Some(crate::release::ReleaseFeature::Assistant),
         "audio-player" | "video-player" => Some(crate::release::ReleaseFeature::MediaIo),
         "com.plexi.daw-engine-poc" => Some(crate::release::ReleaseFeature::Daw),
         "agents-dashboard" => Some(crate::release::ReleaseFeature::AgentsDashboard),
