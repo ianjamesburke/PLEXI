@@ -613,3 +613,70 @@ fn assistant_transcript_and_picker_render() {
     painted_rect(&texts, "Summarize the open PRs for this repo, please.");
     h.save_screenshot(&evidence_png!()).expect("render failed");
 }
+
+/// Stint 2134: replies to the same "echo hello" request must render at their
+/// natural width; the bubble was sized from the raw markdown source, so a
+/// fenced or inline-code reply measured only the narrow backticks and the
+/// rendered `hello` wrapped one character per line.
+#[test]
+fn screenshot_assistant_short_replies_keep_natural_width() {
+    use crate::assistant::model::{Turn, TurnRole};
+
+    const REPLIES: [&str; 5] = [
+        "Command output: hello",
+        "Command output: hello",
+        "```\nhello\n```",
+        "`hello`",
+        "**hello**",
+    ];
+    let ws = tempfile::tempdir().unwrap();
+    let row = |role: TurnRole, text: &str, at: String| Turn {
+        role,
+        text: text.to_string(),
+        created_at: at,
+        status: None,
+        thoughts: None,
+        detail: None,
+        input_summary: None,
+        output_preview: None,
+    };
+    let mut turns = Vec::new();
+    for (i, reply) in REPLIES.iter().enumerate() {
+        let at = |n: usize| format!("2026-12-08T00:00:{:02}Z", i * 3 + n);
+        turns.push(row(
+            TurnRole::User,
+            "run the shell command: echo hello",
+            at(0),
+        ));
+        let mut tool = row(TurnRole::Tool, "host.shell.run", at(1));
+        tool.status = Some(crate::assistant::model::ToolStatus::Succeeded);
+        tool.input_summary = Some("{command: echo hello}".to_string());
+        tool.output_preview = Some("hello".to_string());
+        turns.push(tool);
+        turns.push(row(TurnRole::Assistant, reply, at(2)));
+    }
+
+    for (width, height) in [(800.0, 600.0), (1280.0, 800.0)] {
+        let mut h = PlexiUiHarness::new_sized(width, height);
+        h.step();
+        let broker: std::sync::Arc<dyn crate::plexi_ai::broker::AiBroker> =
+            std::sync::Arc::new(crate::plexi_ai::broker::LiveAiBroker::new(None));
+        let mut assistant =
+            crate::assistant::AssistantView::new(ws.path().to_path_buf(), broker, ws.path(), 1);
+        assistant.model.turns = turns.clone();
+        h.open_assistant_built(assistant, ws.path().to_path_buf());
+        h.run_steps(3);
+        let line = painted_rect(&painted_texts(&mut h), "run the shell command").height();
+        h.save_screenshot(&evidence_png!(format!("{width}x{height}")))
+            .expect("render failed");
+        let wrapped: Vec<_> = painted_texts(&mut h)
+            .into_iter()
+            .filter(|(rect, text)| text.trim() == "hello" && rect.height() > line * 1.5)
+            .collect();
+        assert!(
+            wrapped.is_empty(),
+            "short reply wrapped narrower than its text at {width}x{height} \
+             (one line is {line:.1}px tall): {wrapped:?}"
+        );
+    }
+}

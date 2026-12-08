@@ -876,20 +876,19 @@ impl AssistantRenderer {
     /// The soft, left-aligned assistant reply bubble, rendered as markdown.
     /// Shared by committed turns (`draw_turn_row`) and the in-flight streaming
     /// row so the background is identical from the first frame of a turn — it
-    /// must not pop in only once the turn commits. Shrinks to fit: the bubble
-    /// is capped to the measured wrapped width of the source, so a one-line
-    /// reply gets a one-line bubble rather than a full-cap slab.
+    /// must not pop in only once the turn commits. Shrinks to fit: egui sizes
+    /// the frame to what the markdown renderer actually lays out, capped at
+    /// the bubble max; never measure the markdown source, whose backticks and
+    /// markers are not what gets painted (stint 2134).
     fn assistant_bubble(
         ui: &mut egui::Ui,
         colors: &Colors,
         md_cache: &mut egui_commonmark::CommonMarkCache,
         markdown: &str,
     ) {
-        let inner_w = Self::measure_wrapped_width(ui, markdown, Self::bubble_content_cap(ui, 0.0));
+        let cap = Self::bubble_content_cap(ui, 0.0);
         Self::chat_bubble(ui, colors, BubbleSide::Left, false, |ui| {
-            // Left origin, so `set_width` both constrains the fill-width
-            // markdown renderer and keeps the frame anchored left.
-            ui.set_width(inner_w);
+            ui.set_max_width(cap);
             Self::markdown_body(ui, md_cache, colors, markdown);
         });
     }
@@ -899,7 +898,7 @@ impl AssistantRenderer {
     /// pinned to the pane edge by the row's `Align::Max` cross-align and must
     /// shrink to a fixed-size child (the caller paints a pre-measured galley);
     /// a left bubble shares the row's left origin, so the caller may
-    /// `set_width` to constrain fill-width content. The frame chrome is
+    /// `set_max_width` to cap its content. The frame chrome is
     /// identical bar the outline — `stroke` gives the user bubble its border.
     fn chat_bubble(
         ui: &mut egui::Ui,
@@ -936,21 +935,6 @@ impl AssistantRenderer {
     fn bubble_content_cap(ui: &egui::Ui, stroke_width: f32) -> f32 {
         (ui.available_width() * Self::BUBBLE_MAX_FRACTION - 2.0 * (style::SPACE_SM + stroke_width))
             .max(0.0)
-    }
-
-    /// Natural wrapped width `text` wants at body scale, clamped to `cap`. Used
-    /// to size the assistant bubble to its content; the user bubble measures a
-    /// galley directly so it can also paint it.
-    fn measure_wrapped_width(ui: &egui::Ui, text: &str, cap: f32) -> f32 {
-        let galley = ui.fonts_mut(|f| {
-            f.layout(
-                text.to_owned(),
-                egui::FontId::proportional(style::TEXT_BODY),
-                egui::Color32::PLACEHOLDER,
-                cap,
-            )
-        });
-        galley.size().x.ceil()
     }
 
     fn draw_streaming_row(
