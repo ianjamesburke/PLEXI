@@ -607,7 +607,7 @@ Outside a pane, context state uses the nearest `.plexi` ancestor of cwd.
 - `plexi config`: Check your Plexi config file for errors
 - `plexi config reload`: Reload configuration in the running host
 - `plexi config check`: Validate the selected config.toml and report any errors
-- `plexi config edit`: Open the selected config.toml in your $EDITOR
+- `plexi config edit`: Open the selected config.toml: in Plexi's text editor from a Plexi pane, otherwise in your $EDITOR
 - `plexi config get`: Print a config key from the selected config.toml to stdout
 - `plexi config reset`: Overwrite the selected config.toml with the built-in default template
 - `plexi config list`: Print all known config keys with type, current value, and description

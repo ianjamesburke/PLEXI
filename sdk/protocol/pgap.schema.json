@@ -120,6 +120,23 @@
             }
           ]
         },
+        "ConfigScope": {
+          "description": "Which config.toml a config command targets.",
+          "oneOf": [
+            {
+              "enum": [
+                "global",
+                "workspace"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "effective",
+              "description": "The workspace config inside a workspace, otherwise the global one.",
+              "type": "string"
+            }
+          ]
+        },
         "EventStreamDecl": {
           "description": "One declared plugin event stream (`HostRequest::DeclareEventStreams`).",
           "properties": {
@@ -3212,6 +3229,28 @@
           "required": [
             "type",
             "path",
+            "response_file"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Open a config.toml in Plexi's text editor beside the calling pane\n(`plexi config edit` from a pane), the route Cmd+, takes. The host\npicks the file from `scope` and the caller's context; no path is sent.",
+          "properties": {
+            "response_file": {
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/ConfigScope"
+            },
+            "type": {
+              "const": "config_open",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "scope",
             "response_file"
           ],
           "type": "object"

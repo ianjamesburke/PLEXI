@@ -982,6 +982,7 @@ const SOCKET_OPERATIONS: &[(Op, VerbPolicy)] = {
         (Request("get_build_info"), Open),
         (Request("wake"), Open),
         (Request("file_open"), Open),
+        (Request("config_open"), Open),
         (Request("shutdown"), Open),
         (Request("show_host"), Operator),
         (Request("spawn_receipt"), Operator),
@@ -3008,4 +3009,80 @@ fn a_short_lived_clients_identity_independent_request_is_applied() {
     h.run_frames(2);
     let name = h.app.terminal_incarnation(pane).and_then(|t| t.name.clone());
     assert_eq!(name.as_deref(), Some("renamed-1285"));
+}
+
+/// Stint 2123: `config_open` opens the scope's config.toml in the text
+/// editor beside the calling terminal, the Cmd+, route. The global file lies
+/// outside the context root, which `file_open` would refuse.
+#[test]
+fn config_open_opens_each_scope_in_the_text_editor_and_reuses_it() {
+    let mut h = HostHarness::new();
+    let caller = h.add_focused_terminal();
+    let peer = pane_witness(&h, caller);
+    let open = |h: &mut HostHarness, scope: &str| {
+        send(
+            h,
+            serde_json::json!({"type": "config_open", "scope": scope}),
+            Some(peer.clone()),
+        )
+    };
+    let editor_for = |h: &HostHarness, reply: &serde_json::Value| {
+        let path = std::path::PathBuf::from(reply["path"].as_str().expect("path"));
+        let pane = h
+            .app
+            .find_open_text_editor_pane_any_window(&path)
+            .expect("a text editor holds the config");
+        assert_eq!(reply["pane_id"], pane, "{reply}");
+        path.canonicalize().unwrap()
+    };
+    let global = crate::config::config_path();
+    let root = h.workspace_root();
+
+    // No workspace yet: --workspace is refused, the default is global.
+    let refused = open(&mut h, "workspace");
+    assert_eq!(refused["error_code"], "not_in_workspace", "{refused}");
+    let effective = open(&mut h, "effective");
+    assert_eq!(effective["status"], "opened", "{effective}");
+    assert_eq!(editor_for(&h, &effective), global.canonicalize().unwrap());
+
+    let panes = h.app.windows.iter().map(|w| w.panes.len()).sum::<usize>();
+    let again = open(&mut h, "global");
+    assert_eq!(again["status"], "reused", "{again}");
+    assert_eq!(again["pane_id"], effective["pane_id"], "{again}");
+    assert_eq!(
+        h.app.windows.iter().map(|w| w.panes.len()).sum::<usize>(),
+        panes,
+        "a second open focuses the editor instead of stacking one"
+    );
+
+    let workspace_config = crate::config::ensure_workspace_config_file(&root)
+        .canonicalize()
+        .unwrap();
+    for scope in ["workspace", "effective"] {
+        h.app.pane_navigate(caller);
+        let reply = open(&mut h, scope);
+        assert!(
+            matches!(reply["status"].as_str(), Some("opened" | "reused")),
+            "{scope}: {reply}"
+        );
+        assert_eq!(editor_for(&h, &reply), workspace_config, "{scope}");
+    }
+}
+
+/// Only a shell in a terminal pane may ask: an outside process is refused
+/// and nothing opens. The Assistant's Pi is pinned in
+/// `assistant::pi_rpc_proof`, where its process can be bound.
+#[test]
+fn config_open_refuses_an_outside_process() {
+    let mut h = HostHarness::new();
+    h.add_focused_terminal();
+    let panes = |h: &HostHarness| h.app.windows.iter().map(|w| w.panes.len()).sum::<usize>();
+    let before = panes(&h);
+    let reply = send(
+        &mut h,
+        serde_json::json!({"type": "config_open", "scope": "global"}),
+        Some(outside()),
+    );
+    assert_eq!(reply["error_code"], "caller_not_terminal", "{reply}");
+    assert_eq!(panes(&h), before);
 }

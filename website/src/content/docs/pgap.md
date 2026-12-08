@@ -939,6 +939,15 @@ Open one file or directory in the Plexi surface that handles it (`plexi file ope
 | `placement` | `variant` | no |
 | `response_file` | `string` | yes |
 
+### `config_open`
+
+Open a config.toml in Plexi's text editor beside the calling pane (`plexi config edit` from a pane), the route Cmd+, ...
+
+| Field | Type | Required |
+|-------|------|----------|
+| `response_file` | `string` | yes |
+| `scope` | `ConfigScope` | yes |
+
 ### `list_needs_you`
 
 List items waiting on the human. The host expires due items first.

@@ -1,4 +1,4 @@
-use crate::cli::args::ConfigScope;
+use plexi_protocol::ConfigScope;
 use std::path::PathBuf;
 
 /// Static registry of all known config keys: (dotted_key, type_name, description).
@@ -444,6 +444,34 @@ pub fn config_check(scope: ConfigScope) -> i32 {
 }
 
 pub fn config_edit(scope: ConfigScope) -> i32 {
+    // In a pane the host opens it in Plexi's editor, as Cmd+, does. A host
+    // that refuses or never answers is the error: no second editor appears.
+    if std::env::var_os("PLEXI_PANE_ID").is_some() && super::command_socket_available() {
+        log::info!("config_edit: opening in the Plexi editor scope={scope:?}");
+        let request = plexi_protocol::HostRequest::ConfigOpen {
+            scope,
+            response_file: String::new(),
+        };
+        let payload = match serde_json::to_value(&request) {
+            Ok(payload) => payload,
+            Err(error) => {
+                eprintln!("error: internal: config open request did not serialize: {error}");
+                return 1;
+            }
+        };
+        return match super::request(
+            payload,
+            "config-open",
+            "config open",
+            super::OutputMode::Text,
+        ) {
+            Ok(receipt) => {
+                println!("{receipt}");
+                0
+            }
+            Err(code) => code,
+        };
+    }
     let path = match writable_config_path(scope) {
         Ok(path) => path,
         Err(msg) => {
@@ -922,6 +950,129 @@ fn parse_value_for_type(raw: &str, type_name: Option<&str>) -> Result<toml_edit:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake `$EDITOR` that records the path it was given, and the host env
+    /// that names it. `config_edit` reads `EDITOR` through that env.
+    fn recording_editor() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        crate::host::env::TestEnvGuard,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("editor-ran");
+        let editor = dir.path().join("editor");
+        std::fs::write(
+            &editor,
+            format!("#!/bin/sh\nprintf %s \"$1\" > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let env = crate::host::env::set_test_env(crate::host::env::HostEnv::resolve(
+            [("EDITOR".into(), editor.into_os_string())],
+            Some("/usr/bin:/bin".into()),
+            None,
+        ));
+        (dir, marker, env)
+    }
+
+    /// A host on `PLEXI_SOCKET` that answers one request with `reply`
+    /// (`None`: closes without answering) and hands back what it was sent.
+    fn fake_host(
+        env: &crate::cli::test_env::SocketEnvGuard,
+        dir: &std::path::Path,
+        reply: Option<&'static str>,
+    ) -> std::thread::JoinHandle<serde_json::Value> {
+        use std::io::{BufRead, BufReader};
+        let socket = dir.join("host.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        env.set(&socket);
+        env.set_pane_id("7");
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            // Bounded, so a CLI that never connects fails the test instead of hanging it.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() > deadline {
+                            return serde_json::Value::Null;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("fake host accept: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let payload: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if let Some(reply) = reply {
+                crate::cli::test_env::hold_reply_stream(&payload, stream);
+                let file = payload["response_file"].as_str().unwrap();
+                assert!(crate::rpc::write_response(file, reply.as_bytes()));
+            }
+            payload
+        })
+    }
+
+    #[test]
+    fn config_edit_in_a_pane_asks_the_host_and_never_runs_editor() {
+        let env = crate::cli::test_env::socket_env_guard();
+        let (dir, marker, _editor) = recording_editor();
+        for (scope, wire) in [
+            (ConfigScope::Workspace, "workspace"),
+            (ConfigScope::Global, "global"),
+            (ConfigScope::Effective, "effective"),
+        ] {
+            let host = fake_host(
+                &env,
+                dir.path(),
+                Some(r#"{"status":"opened","path":"/w/config.toml","pane_id":9}"#),
+            );
+            assert_eq!(config_edit(scope), 0, "{wire}");
+            let sent = host.join().unwrap();
+            assert_eq!(sent["type"], "config_open", "{sent}");
+            assert_eq!(sent["scope"], wire, "{sent}");
+            assert!(sent.get("path").is_none(), "no path on the wire: {sent}");
+            std::fs::remove_file(dir.path().join("host.sock")).unwrap();
+        }
+        assert!(!marker.exists(), "$EDITOR must not run in a pane");
+    }
+
+    #[test]
+    fn a_refused_or_unanswered_config_open_fails_without_editor() {
+        let env = crate::cli::test_env::socket_env_guard();
+        let (dir, marker, _editor) = recording_editor();
+        let host = fake_host(
+            &env,
+            dir.path(),
+            Some(r#"{"error":"not inside a Plexi workspace","error_code":"not_in_workspace"}"#),
+        );
+        assert_eq!(config_edit(ConfigScope::Workspace), 1);
+        host.join().unwrap();
+        std::fs::remove_file(dir.path().join("host.sock")).unwrap();
+
+        let host = fake_host(&env, dir.path(), None);
+        assert_ne!(config_edit(ConfigScope::Global), 0, "no answer is an error");
+        host.join().unwrap();
+        assert!(
+            !marker.exists(),
+            "no $EDITOR fallback after the host was asked"
+        );
+    }
+
+    #[test]
+    fn config_edit_outside_a_pane_runs_editor() {
+        let _env = crate::cli::test_env::socket_env_guard();
+        let (_dir, marker, _editor) = recording_editor();
+        assert_eq!(config_edit(ConfigScope::Global), 0);
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            crate::config::config_path().display().to_string()
+        );
+    }
 
     #[test]
     fn core_only_config_cli_writes_boolean_and_rejects_invalid_value() {

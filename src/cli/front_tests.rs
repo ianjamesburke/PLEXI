@@ -213,7 +213,7 @@ fn the_child_tail_is_forwarded_untouched() {
     else {
         panic!("expected config check");
     };
-    assert_eq!(scope.scope(), crate::cli::args::ConfigScope::Workspace);
+    assert_eq!(scope.scope(), plexi_protocol::ConfigScope::Workspace);
 }
 
 /// Round 4 P2: parent display is not lost to child requirements.

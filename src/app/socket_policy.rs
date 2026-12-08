@@ -265,7 +265,7 @@ pub(crate) fn socket_policy(request: &HostRequest) -> Result<VerbPolicy, Refusal
         | HostRequest::ShutdownForRestart { .. } => Open,
         // Its handler answers every caller class with a typed receipt
         // (`caller_unidentified`, `no_anchor`, `outside_authority`).
-        HostRequest::FileOpen { .. } => Open,
+        HostRequest::FileOpen { .. } | HostRequest::ConfigOpen { .. } => Open,
 
         HostRequest::ShowHost { .. }
         | HostRequest::SpawnReceipt { .. }

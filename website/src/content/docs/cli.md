@@ -2495,7 +2495,7 @@ Check your Plexi config file for errors
 |---|---|
 | `reload` | Reload configuration in the running host |
 | `check` | Validate the selected config.toml and report any errors |
-| `edit` | Open the selected config.toml in your $EDITOR |
+| `edit` | Open the selected config.toml: in Plexi's text editor from a Plexi pane, otherwise in your $EDITOR |
 | `get` | Print a config key from the selected config.toml to stdout |
 | `reset` | Overwrite the selected config.toml with the built-in default template |
 | `list` | Print all known config keys with type, current value, and description |
@@ -2518,9 +2518,9 @@ Reads the workspace config inside a workspace, otherwise the global config.
 
 ### `plexi config edit`
 
-Open the selected config.toml in your $EDITOR.
+Open the selected config.toml: in Plexi's text editor from a Plexi pane, otherwise in your $EDITOR.
 
-Opens the workspace config inside a workspace, otherwise the global config.
+Opens the workspace config inside a workspace, otherwise the global config. From a pane the host picks the file from the pane's context and focuses an editor already showing it; a refusal is an error, never a second editor.
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
