@@ -312,16 +312,16 @@ impl AgentDefinition {
         }
         let has_harness = settings.harness.is_some();
         if settings.agent.default_tier.is_some() {
-            return Err(
-                "settings.toml: [agent] default_tier was removed; set `agent = \"<name>\"` to an [agents.<name>] config entry, or omit it for `default`"
-                    .to_string(),
-            );
+            return Err(retired_route_error(
+                "[agent] default_tier",
+                "Replace the default_tier line with",
+            ));
         }
         if settings.models.is_some() {
-            return Err(
-                "settings.toml: [models] was removed; set [agent] `agent = \"<name>\"` to an [agents.<name>] config entry"
-                    .to_string(),
-            );
+            return Err(retired_route_error(
+                "[models]",
+                "Delete the [models] tables and add under [agent]",
+            ));
         }
         let agent_entry = match settings.agent.agent.as_deref().map(str::trim) {
             Some("") => {
@@ -520,6 +520,17 @@ impl AgentDefinition {
     }
 }
 
+/// Why a removed tier key no longer loads, with the paste-ready `[agent]` line
+/// and the `[agents.default]` config entry it names. The file is never rewritten.
+fn retired_route_error(key: &str, action: &str) -> String {
+    let entry = crate::config::DEFAULT_AGENT_ENTRY;
+    format!(
+        "settings.toml: {key} was removed; set `agent = \"<name>\"` to an [agents.<name>] config entry, or omit it for `default`. {action}:\nagent = \"{entry}\"\nIf {} has no [agents.{entry}] entry, add this to it:\n{}",
+        crate::config::config_path().display(),
+        crate::config::agent_snippet(entry)
+    )
+}
+
 /// Local discovery projection. An empty interface list advertises no A2A server.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -570,6 +581,7 @@ impl AgentCard {
 pub struct AgentRegistry {
     active: BTreeMap<String, AgentDefinition>,
     shadowed: BTreeMap<String, Vec<AgentDefinition>>,
+    failed: Vec<UnrecognisedAgentDir>,
 }
 
 impl AgentRegistry {
@@ -580,10 +592,11 @@ impl AgentRegistry {
     pub fn load_with_optional_workspace(profile_dir: &Path, workspace_root: Option<&Path>) -> Self {
         let builtin = builtin_agents();
         let user_dir = profile_dir.join("agents");
-        let user_agents = load_agents_dir(&user_dir, AgentSource::User);
-        let workspace_agents = workspace_root
+        let (user_agents, mut failed) = load_agents_dir(&user_dir, AgentSource::User);
+        let (workspace_agents, workspace_failed) = workspace_root
             .map(load_workspace_agent_definitions)
             .unwrap_or_default();
+        failed.extend(workspace_failed);
         log::info!(
             "assistant: agent registry sources built-in={} user={} workspace={}",
             builtin.len(),
@@ -614,7 +627,11 @@ impl AgentRegistry {
             resolved_builtin.join(", "),
             shadowed.values().map(Vec::len).sum::<usize>()
         );
-        Self { active, shadowed }
+        Self {
+            active,
+            shadowed,
+            failed,
+        }
     }
 
     pub fn active(&self, id: &str) -> Option<&AgentDefinition> {
@@ -626,6 +643,11 @@ impl AgentRegistry {
     }
     pub fn shadowed(&self, id: &str) -> &[AgentDefinition] {
         self.shadowed.get(id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Definitions that did not load, user tier first, each with the reason.
+    pub fn load_failures(&self) -> &[UnrecognisedAgentDir] {
+        &self.failed
     }
 }
 
@@ -704,8 +726,11 @@ pub fn legacy_workspace_agents_dir(workspace_root: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Read workspace definitions, migrating a legacy channel directory first.
-pub fn load_workspace_agent_definitions(workspace_root: &Path) -> Vec<AgentDefinition> {
+/// Read workspace definitions, migrating a legacy channel directory first,
+/// with the definitions that failed to load.
+pub fn load_workspace_agent_definitions(
+    workspace_root: &Path,
+) -> (Vec<AgentDefinition>, Vec<UnrecognisedAgentDir>) {
     migrate_legacy_workspace_agents(workspace_root);
     load_agents_dir(
         &workspace_agents_dir(workspace_root),
@@ -913,20 +938,26 @@ fn append_migration_receipt(canonical: &Path, name: &str) {
     }
 }
 
-/// Every agent directory under `dir`, in sorted path order. A missing dir means
-/// no agents (not an error); a broken agent dir is logged loudly and skipped so
-/// one bad agent cannot take down the rest.
-pub fn load_agents_dir(dir: &Path, source: AgentSource) -> Vec<AgentDefinition> {
+/// Every agent directory under `dir`, in sorted path order, and the ones that
+/// failed to load. A missing dir means no agents (not an error); a broken agent
+/// dir is skipped so one bad agent cannot take down the rest, and returned with
+/// its reason so callers can show it.
+pub fn load_agents_dir(
+    dir: &Path,
+    source: AgentSource,
+) -> (Vec<AgentDefinition>, Vec<UnrecognisedAgentDir>) {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (Vec::new(), Vec::new())
+        }
         Err(error) => {
             log::error!(
                 "assistant: failed to read {} agent directory {}: {error}",
                 source.label(),
                 dir.display()
             );
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
     };
     let mut paths = Vec::new();
@@ -958,9 +989,10 @@ pub fn load_agents_dir(dir: &Path, source: AgentSource) -> Vec<AgentDefinition> 
         }
     }
     paths.sort();
-    paths
-        .into_iter()
-        .filter_map(|path| match AgentDefinition::load_dir(&path, source) {
+    let mut definitions = Vec::new();
+    let mut failed = Vec::new();
+    for path in paths {
+        match AgentDefinition::load_dir(&path, source) {
             Ok(definition) => {
                 log::info!(
                     "assistant: loaded {} agent '{}' ({}) from {}",
@@ -969,7 +1001,7 @@ pub fn load_agents_dir(dir: &Path, source: AgentSource) -> Vec<AgentDefinition> 
                     definition.display_name,
                     path.display()
                 );
-                Some(definition)
+                definitions.push(definition);
             }
             Err(error) => {
                 log::error!(
@@ -977,10 +1009,14 @@ pub fn load_agents_dir(dir: &Path, source: AgentSource) -> Vec<AgentDefinition> 
                     source.label(),
                     path.display()
                 );
-                None
+                failed.push(UnrecognisedAgentDir {
+                    path,
+                    issue: AgentDirIssue::InvalidDefinition { error },
+                });
             }
-        })
-        .collect()
+        }
+    }
+    (definitions, failed)
 }
 
 // ── Agent directory scan ─────────────────────────────────────────────────────
@@ -998,6 +1034,9 @@ pub enum AgentDirIssue {
     },
     /// The directory lacks a file an agent definition requires.
     MissingRequiredFile { missing: &'static str },
+    /// The files are there but the definition does not load; `error` names
+    /// the problem and, where there is one, the paste-ready fix.
+    InvalidDefinition { error: String },
 }
 
 impl AgentDirIssue {
@@ -1016,6 +1055,7 @@ impl AgentDirIssue {
                 }
             }
             Self::MissingRequiredFile { missing } => format!("missing {missing}"),
+            Self::InvalidDefinition { error } => error.clone(),
         }
     }
 }
@@ -1266,7 +1306,7 @@ impl AgentHost {
             return;
         };
         self.workspace_root = root.clone();
-        for def in load_workspace_agent_definitions(&root) {
+        for def in load_workspace_agent_definitions(&root).0 {
             self.attach(def);
         }
         log::info!(
@@ -1822,7 +1862,7 @@ default = "ask"
         assert!(dir.join("settings.toml").is_file());
         assert!(dir.join("persona.md").is_file());
 
-        let definitions = load_workspace_agent_definitions(ws.path());
+        let (definitions, _) = load_workspace_agent_definitions(ws.path());
         let default = definitions
             .iter()
             .find(|d| d.id == "default")
@@ -2315,17 +2355,15 @@ display_name = "A"
         assert_eq!(def.id, "chess-opponent");
         assert!(AgentDefinition::load_dir(&broken, AgentSource::Workspace).is_err());
 
-        let agents = load_agents_dir(&agents_dir, AgentSource::Workspace);
+        let (agents, _) = load_agents_dir(&agents_dir, AgentSource::Workspace);
         assert_eq!(agents.len(), 1, "broken agent must be skipped, not fatal");
         assert_eq!(agents[0].id, "chess-opponent");
 
         // No agents dir at all → empty, not an error.
         let empty_ws = tempfile::tempdir().unwrap();
-        assert!(load_agents_dir(
-            &workspace_agents_dir(empty_ws.path()),
-            AgentSource::Workspace
-        )
-        .is_empty());
+        let (agents, failed) =
+            load_agents_dir(&workspace_agents_dir(empty_ws.path()), AgentSource::Workspace);
+        assert!(agents.is_empty() && failed.is_empty());
     }
 
     /// A row that is live only on the broker's clock tells the monitor query
@@ -2710,6 +2748,55 @@ display_name = "A"
         // A user-caused event triggers a turn.
         host.handle_deliveries(0, vec![delivery(3, PluginEventActor::User, "chess", None)]);
         assert_eq!(host.agents[0].in_flight, 1, "user event must trigger");
+    }
+
+    /// Stint 2153: a definition the registry cannot load is kept with its
+    /// path, the reason and a paste-ready fix, never only logged; valid
+    /// agents beside it still load.
+    #[test]
+    fn registry_keeps_each_load_failure_with_path_reason_and_fix() {
+        let profile = tempfile::tempdir().unwrap();
+        let agents = profile.path().join("agents");
+        let write = |name: &str, settings: &str| {
+            let dir = agents.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("AGENT.md"), "prompt").unwrap();
+            std::fs::write(dir.join("settings.toml"), settings).unwrap();
+            dir
+        };
+        write("chess-opponent", SETTINGS);
+        let tiered = write(
+            "tiered",
+            &SETTINGS
+                .replace("chess-opponent", "tiered")
+                .replace("agent = \"deep\"", "default_tier = \"medium\""),
+        );
+        let broken = write("broken", "not toml ][[");
+
+        let registry = AgentRegistry::load_with_optional_workspace(profile.path(), None);
+        assert!(registry.active("chess-opponent").is_some());
+        assert!(registry.active("tiered").is_none());
+        let failures = registry.load_failures();
+        let paths: Vec<&Path> = failures.iter().map(|f| f.path.as_path()).collect();
+        assert_eq!(paths, [broken.as_path(), tiered.as_path()]);
+        let tiered_error = failures[1].issue.describe();
+        assert!(
+            tiered_error.contains("[agent] default_tier was removed"),
+            "{tiered_error}"
+        );
+        assert!(
+            tiered_error.contains("\nagent = \"default\"\n"),
+            "{tiered_error}"
+        );
+        assert!(
+            tiered_error.contains(&crate::config::agent_snippet("default")),
+            "{tiered_error}"
+        );
+        assert!(
+            failures[0].issue.describe().contains("invalid settings.toml"),
+            "{}",
+            failures[0].issue.describe()
+        );
     }
 
     #[test]

@@ -127,6 +127,11 @@ impl PlexiApp {
                 "Old AI ledger found",
                 crate::plexi_ai::ledger::retired_ledger_error(),
             ),
+            (
+                "agent-load-failures",
+                "Agent not loaded",
+                agent_load_failures_notice(),
+            ),
         ];
         let mut reported = 0usize;
         for (condition, title, error) in checks {
@@ -261,6 +266,40 @@ impl PlexiApp {
             },
         );
     }
+}
+
+/// Agent definitions in the global and active workspace tiers that do not load
+/// (stint 2153), each with its path, the reason and the fix. Never rewritten.
+fn agent_load_failures_notice() -> Option<String> {
+    let workspace = crate::config::active_workspace_root();
+    let registry = crate::agent::AgentRegistry::load_with_optional_workspace(
+        &crate::config::config_dir(),
+        workspace.as_deref(),
+    );
+    let failures = registry.load_failures();
+    log::info!(
+        "launch notice: agent definitions not loaded={}",
+        failures.len()
+    );
+    (!failures.is_empty()).then(|| {
+        failures
+            .iter()
+            // The agent name and reason lead: the queue row shows only the first line.
+            .map(|failure| {
+                let name = failure.path.file_name().unwrap_or_default();
+                let text = failure.issue.describe();
+                let (reason, fix) = text.split_once('\n').unwrap_or((&text, ""));
+                format!(
+                    "{}: {reason}\n{}\n{fix}",
+                    name.to_string_lossy(),
+                    failure.path.display()
+                )
+                .trim_end()
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    })
 }
 
 #[cfg(test)]
