@@ -765,6 +765,12 @@ confined; `authority` is a declaration for review, not a sandbox. The program
 must be a self-contained native executable. Scripts are refused because their
 interpreter would be unbound.
 
+Each declared operation is approved on its own: a plugin declaring four read
+operations costs four clicks on first use when each is answered "Always allow"
+(`four_declared_read_operations_ask_once_each`). While a request waits, the
+host shows "Waiting on you" on your pane and `plexi pane state` reports it as
+`waiting_on_you`; the person decides in Needs you (Cmd+I).
+
 ## Dev / Test Loop
 
 Test-first. Define done by the test, not the code.

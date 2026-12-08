@@ -29,6 +29,7 @@ pub(crate) fn chrome_height(has_overtake: bool, has_nav: bool) -> f32 {
     }) + (if has_nav { NAV_BAR_HEIGHT } else { 0.0 })
 }
 
+#[expect(clippy::too_many_arguments)]
 pub fn render(
     ui: &mut egui::Ui,
     view_pane: &mut ViewPane,
@@ -37,6 +38,7 @@ pub fn render(
     pending_click: Option<crate::host::pane::PendingPaneClick>,
     context_root: &std::path::Path,
     synthetic_input: bool,
+    approval_wait: Option<&(String, String)>,
 ) {
     // Refresh before the plugin pumps its bridge messages: a persist handled in
     // this frame must resolve against this frame's context root.
@@ -150,6 +152,26 @@ pub fn render(
         pane_id: view_pane.id,
         synthetic_input,
     };
+    // -- Waiting on you --
+    let wait_id = egui::Id::new(("view_pane_approval_wait", view_pane.id));
+    let shown = approval_wait.map(|(id, _)| id.clone());
+    if ui
+        .ctx()
+        .data(|d| d.get_temp::<Option<String>>(wait_id))
+        .flatten()
+        != shown
+    {
+        match &shown {
+            Some(id) => log::info!("approval_wait: pane={} shown request={id}", view_pane.id),
+            None => log::info!("approval_wait: pane={} cleared", view_pane.id),
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(wait_id, shown));
+    }
+    if let Some((_, summary)) = approval_wait {
+        ui.push_id(("approval_wait", view_pane.id), |ui| {
+            crate::ui::approval_wait::pane(ui, colors, summary)
+        });
+    }
     let drawn_failure = view_pane
         .runtime
         .plugin_failures()
