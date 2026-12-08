@@ -626,6 +626,36 @@ test("Pi tool gate lets Pi's own ls, grep and find search inside the workspace",
   assert.deepEqual(dialogs, ["Allow ls?", "Allow grep?", "Allow find?"]);
 });
 
+test("Assistant ls, grep and find run unprompted only inside the live context root", async (t) => {
+  const base = mkdtempSync(join(tmpdir(), "pi-assistant-scope-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const root = join(base, "workspace");
+  const outside = join(base, "workspace-other");
+  mkdirSync(join(root, "src"), { recursive: true });
+  mkdirSync(outside);
+  symlinkSync(outside, join(root, "link"));
+
+  const inside = await toolGate(root, false, true, root);
+  for (const tool of ["ls", "grep", "find"]) {
+    const input = { pattern: "x", path: "src" };
+    assert.equal(await inside.call(tool, input), false, tool);
+    assert.equal(input.path, realpathSync(join(root, "src")), tool);
+    assert.equal(await inside.call(tool, { pattern: "x" }), false, `${tool} default`);
+  }
+  assert.deepEqual(inside.dialogs, []);
+  for (const [tool, path] of [["ls", "../workspace-other"], ["grep", "link"], ["find", outside]]) {
+    assert.equal(await inside.call(tool, { pattern: "x", path }), true, `${tool} ${path}`);
+  }
+  assert.deepEqual(inside.dialogs, ["Allow ls?", "Allow grep?", "Allow find?"]);
+
+  // Launched from outside the live root, the default "." search is outside too.
+  const away = await toolGate(outside, false, true, root);
+  for (const tool of ["ls", "grep", "find"]) {
+    assert.equal(await away.call(tool, { pattern: "x" }), true, tool);
+  }
+  assert.deepEqual(away.dialogs, ["Allow ls?", "Allow grep?", "Allow find?"]);
+});
+
 test("Pi tool gate asks for read-only tools that an extension replaced", async (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-tool-scope-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
