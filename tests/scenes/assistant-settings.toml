@@ -25,8 +25,8 @@ run_steps = 3
 [[steps]]
 assert_label = { target = "assistant", label = "Assistant settings" }
 
-# /model (no args) now opens the interactive tier/agent picker instead of
-# printing static text. Enter opens it; a tier row is visible.
+# /model (no args) opens the interactive model/agent picker. Its Model rows
+# are the `[agents.<name>]` Pi entries; the default config has only `default`.
 [[steps]]
 text = { target = "assistant", value = "/model" }
 
@@ -37,15 +37,12 @@ key = { target = "assistant", value = "enter" }
 run_steps = 3
 
 [[steps]]
-assert_label = { target = "assistant", label = "medium" }
+assert_label = { target = "assistant", label = "default" }
 
 [[steps]]
 shot = "assistant-settings.png"
 
-# Arrow down to the next tier and confirm; the session tier is applied.
-[[steps]]
-key = { target = "assistant", value = "down" }
-
+# Confirm the selected entry; the session model is applied.
 [[steps]]
 key = { target = "assistant", value = "enter" }
 
@@ -53,7 +50,7 @@ key = { target = "assistant", value = "enter" }
 run_steps = 3
 
 [[steps]]
-assert_label = { target = "assistant", label = "Model tier set to " }
+assert_label = { target = "assistant", label = "Model set to " }
 
 # Regression: escape inside the picker must close only the overlay, not the
 # whole pane. Escape has a plain host binding (CloseApp, AppActive context)
@@ -79,4 +76,4 @@ run_steps = 3
 assert = { target = "assistant", exists = true, focused = true, pane_count = 1 }
 
 [[steps]]
-assert_label = { target = "assistant", label = "Model tier set to " }
+assert_label = { target = "assistant", label = "Model set to " }
