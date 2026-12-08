@@ -3,6 +3,7 @@ use clap::{
     builder::ValueHint,
     Args, Parser, Subcommand,
 };
+use plexi_protocol::ConfigScope;
 
 fn plexi_styles() -> Styles {
     Styles::styled()
@@ -2996,9 +2997,11 @@ pub enum ConfigCmd {
         #[command(flatten)]
         scope: ConfigScopeArgs,
     },
-    /// Open the selected config.toml in your $EDITOR.
+    /// Open the selected config.toml: in Plexi's text editor from a Plexi pane, otherwise in your $EDITOR.
     ///
     /// Opens the workspace config inside a workspace, otherwise the global config.
+    /// From a pane the host picks the file from the pane's context and focuses an
+    /// editor already showing it; a refusal is an error, never a second editor.
     Edit {
         #[command(flatten)]
         scope: ConfigScopeArgs,
@@ -3071,13 +3074,6 @@ impl ConfigScopeArgs {
             ConfigScope::Effective
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConfigScope {
-    Effective,
-    Global,
-    Workspace,
 }
 
 #[derive(Subcommand)]
@@ -3693,8 +3689,9 @@ pub enum AiCmd {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Commands, ConfigCmd, ConfigScope, NotifyCmd, PluginCmd, SecretCmd, ViewCmd};
+    use super::{Cli, Commands, ConfigCmd, NotifyCmd, PluginCmd, SecretCmd, ViewCmd};
     use clap::Parser;
+    use plexi_protocol::ConfigScope;
 
     #[test]
     fn plugin_rename_new_namespaces_parse() {

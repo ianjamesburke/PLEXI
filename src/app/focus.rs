@@ -1706,7 +1706,7 @@ mod tests {
 
             // The host and `config check` reject the same pair of files.
             let (report, code) = crate::cli::config_cli::config_check_report(
-                crate::cli::args::ConfigScope::Effective,
+                plexi_protocol::ConfigScope::Effective,
                 Some(root.path()),
             )
             .unwrap();

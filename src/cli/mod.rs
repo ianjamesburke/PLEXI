@@ -1732,7 +1732,7 @@ fn send_line_to_socket(
 const IDENTITY_ACK_VERBS: &[&str] = &[
     "agent_ask", "agent_call", "agent_done", "agent_message", "agent_new_chat", "agent_open",
     "agent_reopen", "agent_spawn", "agent_wait", "agents_api", "call_plugin_tool",
-    "caller_context", "create_context", "create_sub_context", "dismiss_notification",
+    "caller_context", "config_open", "create_context", "create_sub_context", "dismiss_notification",
     "file_open", "focus_context", "list_plugin_tools", "needs_you_api", "notify",
     "pane_message_send", "secret_get", "secret_set", "secret_delete", "run_secrets", "pane_secret_list", "permissions", "resource_lease",
     "send_to_pane", "set_agent_state", "spawn_pane",

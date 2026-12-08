@@ -1011,6 +1011,101 @@ impl PlexiApp {
         });
     }
 
+    /// `plexi config edit` from a pane (stint 2123). The Cmd+, route, not
+    /// `file.open`: the global config lies outside every context root, so
+    /// the host picks the file itself and the request names no path. Only a
+    /// terminal pane's shell is served; a view's child (the Assistant's Pi)
+    /// is refused.
+    pub(super) fn serve_config_open(
+        &mut self,
+        scope: plexi_protocol::ConfigScope,
+        origin: &crate::broker::caller::RequestOrigin,
+        response_file: &str,
+    ) {
+        let reply = self.config_open(scope, origin).unwrap_or_else(|(code, error)| {
+            log::info!(
+                "config.open: refused scope={scope:?} caller={} source=cli error_code={code} error={error}",
+                origin.class()
+            );
+            serde_json::json!({"error": error, "error_code": code})
+        });
+        crate::rpc::write_json_response(response_file, reply);
+    }
+
+    fn config_open(
+        &mut self,
+        scope: plexi_protocol::ConfigScope,
+        origin: &crate::broker::caller::RequestOrigin,
+    ) -> Result<serde_json::Value, (&'static str, String)> {
+        use crate::broker::caller::{RequestOrigin, SocketCaller};
+        use plexi_protocol::ConfigScope;
+        let RequestOrigin::Socket(SocketCaller::Pane(caller)) = origin else {
+            return Err((
+                "caller_not_terminal",
+                format!(
+                    "config.open is served to a Plexi terminal pane, not {}",
+                    origin.class()
+                ),
+            ));
+        };
+        if let Some(sealed) = caller.authority.grant().sealed_reason() {
+            return Err(("caller_unidentified", sealed.explanation()));
+        }
+        let is_terminal = self
+            .find_pane_in_any_window(caller.terminal_pane)
+            .and_then(|(window, _)| self.windows[window].panes.get(&caller.terminal_pane))
+            .is_some_and(|pane| pane.as_terminal().is_some());
+        if !is_terminal {
+            return Err((
+                "caller_not_terminal",
+                format!(
+                    "config.open is served to a shell in a terminal pane; pane {} is not one",
+                    caller.terminal_pane
+                ),
+            ));
+        }
+        let root = self
+            .context_authority_root(caller.context_id)
+            .ok_or_else(|| {
+                (
+                    "no_context",
+                    format!("context {} is gone", caller.context_id),
+                )
+            })?;
+        let workspace = crate::app::registry::resolve_workspace_root(&root);
+        let path = match (scope, workspace) {
+            (ConfigScope::Global, _) | (ConfigScope::Effective, None) => {
+                crate::config::ensure_config_file()
+            }
+            (ConfigScope::Workspace | ConfigScope::Effective, Some(workspace)) => {
+                crate::config::ensure_workspace_config_file(&workspace)
+            }
+            (ConfigScope::Workspace, None) => {
+                return Err((
+                    "not_in_workspace",
+                    format!(
+                        "not inside a Plexi workspace (context root {})",
+                        root.display()
+                    ),
+                ))
+            }
+        };
+        self.pane_navigate(caller.visible_pane);
+        let (pane_id, reused) = self
+            .open_config_editor(path.clone(), None)
+            .map_err(|error| ("open_failed", error))?;
+        log::info!(
+            "config.open: scope={scope:?} source=cli caller_pane={} path={} pane_id={pane_id} reused={reused}",
+            caller.terminal_pane,
+            path.display()
+        );
+        Ok(serde_json::json!({
+            "status": if reused { "reused" } else { "opened" },
+            "path": path,
+            "pane_id": pane_id,
+        }))
+    }
+
     fn file_open_anchor(
         &self,
         from_pane_id: Option<PaneId>,
