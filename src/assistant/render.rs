@@ -1428,8 +1428,10 @@ impl AssistantRenderer {
             colors.border
         };
 
+        // The field is the pane's own surface, outlined: a `bg_active` fill
+        // reads as a dark box in light presets.
         let frame_response = egui::Frame::new()
-            .fill(colors.bg_active)
+            .fill(colors.terminal_bg)
             .stroke(egui::Stroke::new(1.0_f32, stroke_color))
             .corner_radius(style::RADIUS_MD)
             .inner_margin(egui::Margin::symmetric(
