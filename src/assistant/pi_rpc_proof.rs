@@ -531,7 +531,7 @@ fn fixture_assistant() -> FixtureAssistant {
 
 #[test]
 #[ignore = "requires installed Pi 1.7 on PATH; uses an isolated offline fixture model"]
-fn installed_pi_assistant_lists_the_workspace_with_pi_ls_without_asking() {
+fn installed_pi_rpc_assistant_lists_the_workspace_with_pi_ls_without_asking() {
     let FixtureAssistant {
         mut harness,
         pane,
@@ -574,7 +574,7 @@ fn installed_pi_assistant_lists_the_workspace_with_pi_ls_without_asking() {
 
 #[test]
 #[ignore = "requires installed Pi 1.7 on PATH; uses an isolated offline fixture model"]
-fn installed_pi_assistant_files_a_waiting_bash_approval_in_needs_you() {
+fn installed_pi_rpc_assistant_files_a_waiting_bash_approval_in_needs_you() {
     let FixtureAssistant {
         mut harness,
         pane,
