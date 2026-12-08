@@ -340,7 +340,11 @@ mod tests {
         let mut h = HostHarness::new();
         std::fs::write(
             h.profile_dir().join("config.toml"),
-            "[experiments]\nagent_mesh = true\n",
+            // The built-in team's Pi member runs on [agents.default].
+            format!(
+                "[experiments]\nagent_mesh = true\n{}",
+                crate::config::agent_snippet(crate::config::DEFAULT_AGENT_ENTRY)
+            ),
         )
         .unwrap();
         h.add_test_pane();
@@ -365,7 +369,11 @@ mod tests {
         let mut h = HostHarness::new();
         std::fs::write(
             h.profile_dir().join("config.toml"),
-            "[experiments]\nagent_mesh = true\n",
+            // The built-in team's Pi member runs on [agents.default].
+            format!(
+                "[experiments]\nagent_mesh = true\n{}",
+                crate::config::agent_snippet(crate::config::DEFAULT_AGENT_ENTRY)
+            ),
         )
         .unwrap();
         h.add_focused_terminal();
@@ -436,6 +444,33 @@ mod tests {
 
         assert!(error.contains("outside the caller's context"), "{error}");
         assert!(h.app.team_runs.is_empty());
+    }
+
+    /// Stint 2152: a Pi member with no model and no config entry fails the
+    /// run naming the entry, never launching on the person's own Pi default.
+    #[test]
+    fn pi_member_without_agents_entry_fails_the_team_naming_the_entry() {
+        let (mut h, workspace) = scripted_fixture();
+        let path = workspace
+            .join(crate::config::workspace_channel_dir())
+            .join("teams/test-team.toml");
+        let mut team: crate::agent::team::Team =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        team.members[0].harness = "pi".into();
+        team.members[0].command = None;
+        std::fs::write(&path, toml::to_string(&team).unwrap()).unwrap();
+        let reply = crate::testing::reply::expect("pi-entry");
+        h.app.start_team(&json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace.join("out")}), &team_caller(), reply.as_str()).unwrap();
+        let response = crate::testing::reply::read_to_string(&reply).unwrap();
+        assert!(h.app.team_runs.is_empty(), "{response}");
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["ok"], false, "{response}");
+        let text = response.to_string();
+        assert!(
+            text.contains("team member 'pragmatist' runs Pi with no model")
+                && text.contains("no [agents.default] entry in "),
+            "{response}"
+        );
     }
 
     #[test]
@@ -831,6 +866,9 @@ impl PlexiApp {
             } else {
                 let harness = crate::cli::AgentHarness::parse(&member.harness)
                     .ok_or_else(|| "invalid member harness".to_string())?;
+                let entries =
+                    crate::cli::agent::launch_agent_entries(&member.role, &run.execution_cwd)?;
+                let named = |error: String| format!("team member '{}' {error}", member.role);
                 let member_cmd = if let Ok((mut def, _)) = crate::cli::agent::resolve_agent_definition_in(
                     &member.role,
                     &crate::config::config_dir(),
@@ -845,20 +883,31 @@ impl PlexiApp {
                     // of the agent's chats, so it is given no memory folder.
                     let root = run.execution_cwd.canonicalize().ok();
                     definition_source = crate::agent::source::DefinitionSource::of(&def, root)?;
-                    let entries = crate::config::PlexiConfig::load_with_workspace(
-                        crate::app::registry::resolve_agent_lookup_workspace_root(&run.execution_cwd).as_deref(),
+                    crate::cli::agent::build_agent_start_command(
+                        &def,
+                        harness.adapter(),
+                        Some(&task),
+                        None,
+                        &entries,
                     )
-                    .agent_entries();
-                    crate::cli::agent::build_agent_start_command(&def, harness.adapter(), Some(&task), None, &entries).ok()
+                    .map_err(named)?
                 } else {
-                    None
-                };
-                let member_cmd = member_cmd.unwrap_or_else(|| {
                     definition_source = crate::agent::source::DefinitionSource::Unbound;
-                    harness
-                        .adapter()
-                        .spawn_command(&task, member.model.as_deref(), None)
-                });
+                    let flags = crate::cli::agent::pi_entry_args(
+                        harness,
+                        member.model.as_deref(),
+                        None,
+                        &entries,
+                    )
+                    .map_err(named)?;
+                    harness.adapter().spawn_command_with_flags_and_extensions(
+                        &task,
+                        member.model.as_deref(),
+                        None,
+                        &flags,
+                        &[],
+                    )
+                };
                 crate::cli::agent::with_auto_state_hooks(harness.adapter(), member_cmd)
             };
             let command = format!(

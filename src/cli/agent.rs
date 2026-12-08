@@ -1041,6 +1041,7 @@ impl HarnessAdapter {
     /// `codex` receives persona/contract text via `-c developer_instructions=...` and runs in
     /// interactive mode (`--sandbox workspace-write -c sandbox_workspace_write.network_access=true`).
     /// `agy` runs in interactive mode via `--prompt-interactive`.
+    #[cfg(test)]
     pub fn spawn_command(
         &self,
         task: &str,
@@ -1407,27 +1408,16 @@ pub fn build_agent_start_command(
             &[],
         ));
     }
-    // Pi with no model runs on its config entry, never the person's own Pi default.
-    let flags = if adapter.harness == AgentHarness::Pi && harness_cfg.model.is_none() {
-        let target = entries
-            .pi(definition.agent.as_deref())
-            .map_err(|error| format!("agent '{}' runs Pi with no model: {error}", definition.id))?;
-        log::info!(
-            "agent_spawn: role={} pi entry {}",
-            definition.id,
-            definition
-                .agent
-                .as_deref()
-                .unwrap_or(crate::config::DEFAULT_AGENT_ENTRY)
-        );
-        target
-            .launch_args()
-            .into_iter()
-            .chain(harness_cfg.flags.iter().cloned())
-            .collect()
-    } else {
-        harness_cfg.flags.clone()
-    };
+    let flags = pi_entry_args(
+        adapter.harness,
+        harness_cfg.model.as_deref(),
+        definition.agent.as_deref(),
+        entries,
+    )
+    .map_err(|error| format!("agent '{}' {error}", definition.id))?
+    .into_iter()
+    .chain(harness_cfg.flags.iter().cloned())
+    .collect::<Vec<_>>();
     let append_prompt = native_instructions(definition, adapter.harness, memory);
     let initial_message = message.and_then(non_empty_string);
     let effective_message = if adapter.harness == AgentHarness::Agy {
@@ -1473,6 +1463,39 @@ pub fn build_agent_start_command(
         &flags,
         &harness_cfg.extensions,
     ))
+}
+
+/// The `[agents.<name>]` entries a launch of `role` from `cwd` runs on: the
+/// global config overlaid by the config of the workspace `role` resolves in.
+pub(crate) fn launch_agent_entries(
+    role: &str,
+    cwd: &Path,
+) -> Result<crate::config::AgentEntries, String> {
+    let stops = crate::app::registry::workspace_walk_stops()?;
+    let root = resolve_agent_workspace_root_for(role, cwd, &stops);
+    Ok(crate::config::PlexiConfig::load_with_workspace(root.as_deref()).agent_entries())
+}
+
+/// The provider, model and thinking argv of a Pi launch with no model: its
+/// `[agents.<entry>]` (`default` when `None`), never the person's own Pi default.
+/// Empty for any other harness or an explicit model.
+pub(crate) fn pi_entry_args(
+    harness: AgentHarness,
+    model: Option<&str>,
+    entry: Option<&str>,
+    entries: &crate::config::AgentEntries,
+) -> Result<Vec<String>, String> {
+    if harness != AgentHarness::Pi || model.and_then(non_empty_string).is_some() {
+        return Ok(Vec::new());
+    }
+    let target = entries
+        .pi(entry)
+        .map_err(|error| format!("runs Pi with no model: {error}"))?;
+    log::info!(
+        "agent_spawn: pi entry {}",
+        entry.unwrap_or(crate::config::DEFAULT_AGENT_ENTRY)
+    );
+    Ok(target.launch_args().into())
 }
 
 /// A relaunch command, and the same command as host surfaces show it: the
@@ -1624,19 +1647,53 @@ impl<'a> RecordedAgent<'a> {
         definition: Option<&crate::agent::AgentDefinition>,
         instructions: Option<&str>,
     ) -> Vec<String> {
-        if self.composed_role().is_none() {
+        let Some(role) = self.composed_role() else {
             return Vec::new();
-        }
+        };
         let adapter = self.harness.adapter();
-        match definition.and_then(|definition| definition.harness.as_ref()) {
-            Some(config) => adapter.launch_args(
-                config.model.as_deref(),
-                instructions,
-                &config.flags,
-                &config.extensions,
-            ),
+        match definition.and_then(|definition| Some((definition, definition.harness.as_ref()?))) {
+            Some((definition, config)) => {
+                let flags: Vec<String> = self
+                    .entry_args(role, definition, config.model.as_deref())
+                    .into_iter()
+                    .chain(config.flags.iter().cloned())
+                    .collect();
+                adapter.launch_args(
+                    config.model.as_deref(),
+                    instructions,
+                    &flags,
+                    &config.extensions,
+                )
+            }
             None => adapter.launch_args(None, None, &[], &[]),
         }
+    }
+
+    /// The entry argv its start had ([`pi_entry_args`]), from today's config.
+    fn entry_args(
+        &self,
+        role: &str,
+        definition: &crate::agent::AgentDefinition,
+        model: Option<&str>,
+    ) -> Vec<String> {
+        use crate::agent::source::DefinitionSource;
+        let entries = match (&self.source, self.cwd) {
+            (Some(DefinitionSource::WorkspaceRoot(root)), _) => {
+                Ok(crate::config::PlexiConfig::load_with_workspace(Some(root)).agent_entries())
+            }
+            (_, Some(cwd)) => launch_agent_entries(role, cwd),
+            (_, None) => Ok(crate::config::PlexiConfig::load_with_workspace(None).agent_entries()),
+        };
+        entries
+            .and_then(|entries| {
+                pi_entry_args(self.harness, model, definition.agent.as_deref(), &entries)
+            })
+            .unwrap_or_else(|error| {
+                log::warn!(
+                    "agent_restore: agent '{role}' relaunches without its [agents] entry: {error}"
+                );
+                Vec::new()
+            })
     }
 
     /// Today's definition of `role`, from the recorded source only.
