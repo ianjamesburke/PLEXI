@@ -314,7 +314,16 @@ impl CodeBlock {
         ui: &Ui,
         text: &str,
     ) -> egui::text::LayoutJob {
-        simple_highlighting(ui, text, extension)
+        // PLEXI PATCH: egui_extras paints untagged and unknown languages a
+        // hard-coded gray that misses 4.5:1 on light code surfaces, and
+        // upstream has no hook; they take the theme text colour instead. The
+        // list mirrors egui_extras' private `Language::new`.
+        match extension.to_lowercase().as_str() {
+            "c" | "h" | "hpp" | "cpp" | "c++" | "py" | "python" | "rs" | "rust" | "toml" => {
+                simple_highlighting(ui, text, extension)
+            }
+            _ => plain_highlighting(ui, text),
+        }
     }
 }
 
