@@ -4683,6 +4683,8 @@ impl PlexiApp {
                     .find_pane_in_any_window(*pane_id)
                     .and_then(|(win, tile)| self.windows[win].tree.tiles.rect(tile))
                     .map(|rect| [rect.min.x, rect.min.y, rect.max.x, rect.max.y]);
+                // A hidden window renders no frame, so the queue is refreshed here.
+                self.sync_attention_queue();
                 let json_str = match self.windows.iter().find_map(|win| win.panes.get(pane_id)) {
                     None => {
                         log::warn!("pane_ipc: get_pane_state: pane_id={pane_id} not found");
@@ -4731,6 +4733,10 @@ impl PlexiApp {
                                 "frame": frame,
                                 "semantic": semantic,
                                 "app_state": plugin_state,
+                                "waiting_on_you": self
+                                    .attention_queue
+                                    .approval_wait_for_pane(*pane_id)
+                                    .map(|bar| serde_json::json!({"id": bar.id, "summary": bar.summary})),
                             })
                         } else if let Some(term) = pane.as_terminal() {
                             let title = term.name.clone().unwrap_or_else(|| "terminal".to_string());

@@ -474,6 +474,15 @@
       "minimum": "One row per run: mark, name and step or state, elided detail, then whole Copy error (failure only) and ring; actions drop below the text when the inline minimum does not fit"
     },
     {
+      "id": "src/ui/approval_wait.rs",
+      "fixture": {
+        "file": "src/ui_tests/tests/plugin_views.rs",
+        "test": "screenshot_plugin_waiting_on_approval"
+      },
+      "states": "A plugin pane whose request waits for approval, at 320x240 and 800x600",
+      "minimum": "One row above the plugin view: title, the Cmd+I chips, then the request elided to the remaining width"
+    },
+    {
       "id": "src/ui/plugin_failure.rs",
       "fixture": {
         "file": "src/ui_tests/tests/plugin_views.rs",

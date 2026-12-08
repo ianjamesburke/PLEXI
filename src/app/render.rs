@@ -779,6 +779,16 @@ impl PlexiApp {
                     }
                 }
 
+                let approval_waits = ctx
+                    .panes
+                    .iter()
+                    .filter(|(_, pane)| pane.as_view().is_some())
+                    .filter_map(|(id, _)| {
+                        self.attention_queue
+                            .approval_wait_for_pane(*id)
+                            .map(|bar| (*id, (bar.id.clone(), bar.summary.clone())))
+                    })
+                    .collect();
                 let mut behavior = PlexiBehavior {
                     panes: &mut ctx.panes,
                     child_agent_strips,
@@ -795,6 +805,7 @@ impl PlexiApp {
                     zoomed_pane,
                     colors: self.colors,
                     pane_names,
+                    approval_waits,
                     drag_cursor_pos,
                     hovered_files,
                     workspace_root,

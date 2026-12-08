@@ -181,6 +181,10 @@ impl PlexiApp {
             .find(|c| c.context_id == self.windows[window].context_id)
             .map(|c| c.root.clone())
             .unwrap_or_default();
+        let approval_wait = self
+            .attention_queue
+            .approval_wait_for_pane(parent)
+            .map(|bar| (bar.id.clone(), bar.summary.clone()));
         let pane = self.windows[window].panes.get_mut(&parent);
         ui.scope_builder(
             egui::UiBuilder::new()
@@ -216,6 +220,7 @@ impl PlexiApp {
                             None,
                             &root,
                             self.synthetic_input_frame,
+                            approval_wait.as_ref(),
                         );
                     }
                 }
