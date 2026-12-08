@@ -27,7 +27,7 @@ pub trait NonDestructiveStore: Send + Sync {
     fn get(&self, account: &str) -> Option<Zeroizing<String>>;
     /// Background read (no authentication UI) that keeps backend errors, so a
     /// refused item never reads as a missing one.
-    // shortcut: Linux and Windows backends still fold read errors into `None` here; give them their own `try_get` when those platforms ship.
+    // shortcut: a backend without its own `try_get` still folds read errors into `None`; give each backend one before it ships.
     fn try_get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
         Ok(self.get(account))
     }
@@ -122,7 +122,7 @@ pub enum SecretError {
     ValueChanged(String),
     /// The keychain holds the item but refused its value to this binary.
     #[cfg(any(test, target_os = "macos"))]
-    #[error("the keychain {keychain} refused to give Plexi secret {account} to this Plexi binary (status {status}). The item's access list trusts only the Plexi channel or build that created it, and `secret set` from another channel does not change that list. Either remove the secret with `secret rm` and set it again from this channel (the creating channel then loses access), or add this Plexi app to the item's Access Control in Keychain Access")]
+    #[error("{}", item_refused_message(account, keychain, *status))]
     ItemRefused {
         account: String,
         keychain: String,
@@ -186,6 +186,17 @@ impl KeychainStage {
 #[cfg(any(test, target_os = "macos"))]
 pub(super) fn keychain_status_is_authentication(status: i32) -> bool {
     matches!(status, -25293 | -25308 | -128)
+}
+
+/// Why the keychain refused an item's value, and what fixes each case.
+#[cfg(any(test, target_os = "macos"))]
+fn item_refused_message(account: &str, keychain: &str, status: i32) -> String {
+    let refused = format!("the keychain {keychain} did not give Plexi secret {account} to this Plexi binary (status {status})");
+    match status {
+        -25308 => format!("{refused}: the keychain is locked and Plexi does not show an unlock dialog for a background read. Unlock the keychain, then retry"),
+        -128 => format!("{refused}: access was cancelled at the keychain dialog. Retry and allow access"),
+        _ => format!("{refused}. The item's access list trusts only the Plexi channel or build that created it, and `secret set` from another channel does not change that list. Add this Plexi app to the item's Access Control in Keychain Access"),
+    }
 }
 
 #[cfg(any(test, target_os = "macos"))]

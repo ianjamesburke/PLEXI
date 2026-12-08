@@ -1331,7 +1331,11 @@ mod tests {
 
     #[test]
     fn a_refused_read_names_the_item_and_its_keychain_and_never_reads_as_absent() {
-        for status in [-25293, -25308, -128] {
+        for (status, cause) in [
+            (-25293, "trusts only the Plexi channel or build"),
+            (-25308, "the keychain is locked"),
+            (-128, "access was cancelled"),
+        ] {
             let mut fake = Fake::new(&[1, 2], 1).holding(2, ACCOUNT, "v");
             fake.copy_status = Some(status);
             let error = read(&fake, ACCOUNT, false).unwrap_err();
@@ -1340,7 +1344,10 @@ mod tests {
             assert!(message.contains(ACCOUNT), "{message}");
             assert!(message.contains("/keychains/2.keychain-db"), "{message}");
             assert!(message.contains(&format!("status {status}")), "{message}");
-            assert!(message.contains("created"), "{message}");
+            assert!(message.contains(cause), "{message}");
+            let access_list = message.contains("access list");
+            assert_eq!(access_list, status == -25293, "{message}");
+            assert!(!message.contains("secret rm"), "{message}");
         }
         let mut other = Fake::new(&[1], 1).holding(1, ACCOUNT, "v");
         other.copy_status = Some(-25295);
