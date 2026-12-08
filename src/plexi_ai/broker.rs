@@ -460,14 +460,14 @@ pub(crate) enum KeySource {
 }
 
 impl KeySource {
-    /// How the person puts a different key in its place.
-    pub(crate) fn replace_hint(&self) -> String {
+    /// How the person puts a different key in its place with the CLI `bin`.
+    pub(crate) fn replace_hint(&self, bin: &str) -> String {
         match self {
             Self::GlobalSecret(name) => {
-                format!("Replace it with `plexi secret set {name} --global`.")
+                format!("Replace it with `{bin} secret set {name} --global`.")
             }
             Self::WorkspaceSecret(name) => {
-                format!("Replace it with `plexi secret set {name}` in this folder.")
+                format!("Replace it with `{bin} secret set {name}` in this folder.")
             }
             Self::Env(name) => format!("Change {name} in your shell profile."),
         }

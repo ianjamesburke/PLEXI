@@ -373,7 +373,7 @@ fn post_upstream(
             format!(
                 "provider_key_rejected: OpenRouter refused the key in {} (HTTP {status}). {}",
                 key.source,
-                key.source.replace_hint()
+                key.source.replace_hint(&crate::cli::setup::cli_name())
             ),
         )),
         Ok(_) | Err(ureq::Error::Status(_, _)) => Err(Failure::new(
@@ -747,14 +747,30 @@ mod tests {
                 ),
                 "{body}"
             );
-            assert!(
-                body.contains("plexi secret set OPENROUTER_API_KEY --global"),
-                "{body}"
+            let advice = format!(
+                "`{} secret set OPENROUTER_API_KEY --global`",
+                crate::cli::setup::cli_name()
             );
+            assert!(body.contains(&advice), "{body}");
             assert!(!body.contains("api_key_missing"), "{body}");
             assert!(!body.contains(FAKE_KEY), "{body}");
         }
         provider.join().unwrap();
+    }
+
+    #[test]
+    fn rejected_key_advice_uses_the_channel_cli() {
+        use crate::plexi_ai::broker::KeySource;
+        for bin in ["plexi", "plexi-alpha", "plexi-beta", "plexi-pr-3555"] {
+            assert_eq!(
+                KeySource::GlobalSecret("OPENROUTER_API_KEY".into()).replace_hint(bin),
+                format!("Replace it with `{bin} secret set OPENROUTER_API_KEY --global`.")
+            );
+            assert_eq!(
+                KeySource::WorkspaceSecret("openrouter_personal".into()).replace_hint(bin),
+                format!("Replace it with `{bin} secret set openrouter_personal` in this folder.")
+            );
+        }
     }
 
     #[test]
