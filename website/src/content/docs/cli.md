@@ -1557,6 +1557,7 @@ For an ordinary shell command in a terminal pane, use `plexi pane command <id> "
 | `action` | Send a semantic action to a running view pane |
 | `layout` | Show active workspace strip membership and geometry |
 | `zoom` | Focus a pane and toggle fullscreen zoom, or enter its sub-context |
+| `move` | Move one existing pane into an existing direct child context of its own context |
 | `swap` | Focus a pane and swap it with a directional neighbor |
 | `wait` | Wait for current idle, blocked, or exited state; print its lifecycle record. Exit 0 on match, 2 on timeout, 1 on invalid predicate, plumbing failure, or a pane that closes or exits before it is idle or blocked. Runs from inside a Plexi pane: a process outside every pane is refused with exit 1 (poll with `pane list`, `pane state` or `pane slot wait` instead) |
 | `events` | Follow brokered pane lifecycle records as NDJSON until interrupted. Runs from inside a Plexi pane: a process outside every pane is refused with exit 1 |
@@ -1607,6 +1608,19 @@ Focus a pane and toggle fullscreen zoom, or enter its sub-context
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
 | `<pane_id>` | string | no | Target pane id or name (defaults to the calling pane) |
+
+### `plexi pane move`
+
+Move one existing pane into an existing direct child context of its own context.
+
+The pane keeps its id and its running process. It joins the child's active page as a new column at the end; panes already there stay as they are. Refused, with the reason on stderr, when the pane is a portal, the context is not a direct child of the pane's current context, or the pane is the last non-portal pane of its context.
+
+Example: plexi pane move 42 --into research
+
+| Flag / Arg | Type | Required | Description |
+|---|---|---|---|
+| `<pane_id>` | string | yes | Pane id or name to move (from `plexi pane list`) |
+| `--into` | string | yes | Destination context id or name (from `plexi context list`) |
 
 ### `plexi pane swap`
 

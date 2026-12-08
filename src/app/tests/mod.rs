@@ -13,6 +13,7 @@ mod cli_parity_tests;
 mod strip_regression_tests;
 mod zoom_tests;
 
+mod move_tests;
 mod wrap_tests;
 
 mod close_confirm_target_tests;

@@ -7927,6 +7927,45 @@ fn moving_an_end_to_another_context_ends_its_connections() {
     assert!(pipe_closed_events(d_inbox).is_empty());
 }
 
+/// Stint 2131: moving an existing pane into a child context retires a
+/// connection that now crosses the boundary, as a wrap does, and leaves the
+/// connections that stay inside one context open.
+#[test]
+fn moving_a_pane_into_a_child_context_retires_the_connection_it_crossed() {
+    use plexi_protocol::PipeCloseReason;
+    let mut h = HostHarness::new();
+    let parent = h.app.windows[0].context_id;
+    let views = lay_out_pipe_test_views(&mut h, 0, 4);
+    let [(a, _), (b, b_inbox), (c, c_inbox), (d, d_inbox)] = &views[..] else {
+        unreachable!()
+    };
+    let (a, b, c, d) = (*a, *b, *c, *d);
+    h.app
+        .set_context_columns(parent, vec![vec![a], vec![b], vec![c], vec![d]]);
+    let across = open_directed_test_pipe(&mut h, b, b_inbox, c, "across");
+    let staying = open_directed_test_pipe(&mut h, c, c_inbox, d, "staying");
+    assert!(h.app.wrap_panes_to_subcontext(&[a], a, None));
+    let child = h
+        .app
+        .router
+        .iter()
+        .find(|context| context.parent_id == Some(parent))
+        .expect("wrap creates a child context")
+        .context_id;
+
+    assert!(h.app.move_pane_into_child_context(b, child).is_ok());
+
+    let moved = ("across".to_string(), across, PipeCloseReason::Moved);
+    assert_eq!(pipe_closed_events(b_inbox), vec![moved.clone()]);
+    assert_eq!(pipe_closed_events(c_inbox), vec![moved]);
+    assert!(h.app.directed_pipes.get(across).is_none());
+    assert!(
+        h.app.directed_pipes.get(staying).is_some(),
+        "c and d never changed context"
+    );
+    assert!(pipe_closed_events(d_inbox).is_empty());
+}
+
 /// Stint 1681: moving an end to another page of the same context keeps its
 /// connections; the same instance is still the end.
 #[test]

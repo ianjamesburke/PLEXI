@@ -1159,6 +1159,16 @@ Push a pane into a new sub-context. Sent by `plexi context push`. `pane_id` targ
 | `name` | `string?` | no |
 | `pane_id` | `integer?` | no |
 
+### `move_pane_into_context`
+
+Move one existing pane into an existing direct child context of the pane's own context. Sent by `plexi pane move`. Ho...
+
+| Field | Type | Required |
+|-------|------|----------|
+| `context_id` | `integer` | yes |
+| `pane_id` | `integer` | yes |
+| `response_file` | `string?` | no |
+
 ### `query_context_state`
 
 Query the rolled-up `ContextState` for a context (#1518). The requesting plugin must be in an ancestor (or the same) ...

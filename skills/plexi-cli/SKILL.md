@@ -519,6 +519,7 @@ Outside a pane, context state uses the nearest `.plexi` ancestor of cwd.
 - `plexi pane action`: Send a semantic action to a running view pane
 - `plexi pane layout`: Show active workspace strip membership and geometry
 - `plexi pane zoom`: Focus a pane and toggle fullscreen zoom, or enter its sub-context
+- `plexi pane move`: Move one existing pane into an existing direct child context of its own context
 - `plexi pane swap`: Focus a pane and swap it with a directional neighbor
 - `plexi pane wait`: Wait for current idle, blocked, or exited state; print its lifecycle record
 - `plexi pane events`: Follow brokered pane lifecycle records as NDJSON until interrupted

@@ -511,6 +511,7 @@ mod waiter_tests {
             "slot list" => pane::pane_slot_list_cli(Some(42), mode),
             "slot delete" => pane::pane_slot_delete_cli("result", Some(42), mode),
             "close" => pane::pane_close_cli(42, mode),
+            "pane move" | "pane move json" => pane::pane_move_cli(42, 12, mode),
             "submit" => pane::pane_send_cli(42, "fixture", true, false),
             "slot wait long" => pane::pane_slot_wait_cli("result", Some(42), ".*", 20.0),
             "message recv" => pane::pane_message_recv_cli(Some(42), true, 1.0),
@@ -991,6 +992,8 @@ mod waiter_tests {
     }
 
     refusal_test!(close_reports_refusal, "close", CODE_ONLY, false);
+    refusal_test!(pane_move_reports_refusal, "pane move", REFUSAL, false);
+    refusal_test!(pane_move_reports_refusal_json, "pane move json", REFUSAL, true);
     refusal_test!(submit_reports_refusal, "submit", CODE_ONLY, false);
     refusal_test!(boot_reports_refusal, "boot", CODE_ONLY, false);
     refusal_test!(secret_get_reports_refusal, "secret get", REFUSAL, false);

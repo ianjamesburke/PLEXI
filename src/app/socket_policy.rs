@@ -330,7 +330,8 @@ pub(crate) fn socket_policy(request: &HostRequest) -> Result<VerbPolicy, Refusal
         | HostRequest::SetContextDescription { .. }
         | HostRequest::ZoomIntoContext { .. }
         | HostRequest::ZoomOutOfContext
-        | HostRequest::PushPaneToSubcontext { .. } => Operator,
+        | HostRequest::PushPaneToSubcontext { .. }
+        | HostRequest::MovePaneIntoContext { .. } => Operator,
 
         HostRequest::PaneSecretList { .. }
         | HostRequest::SecretList { .. }

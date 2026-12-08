@@ -2099,6 +2099,21 @@ pub enum PaneCmd {
         /// Target pane id or name (defaults to the calling pane).
         pane_id: Option<PaneTarget>,
     },
+    /// Move one existing pane into an existing direct child context of its own context.
+    ///
+    /// The pane keeps its id and its running process. It joins the child's active page as a
+    /// new column at the end; panes already there stay as they are. Refused, with the reason
+    /// on stderr, when the pane is a portal, the context is not a direct child of the pane's
+    /// current context, or the pane is the last non-portal pane of its context.
+    ///
+    /// Example: plexi pane move 42 --into research
+    Move {
+        /// Pane id or name to move (from `plexi pane list`).
+        pane_id: PaneTarget,
+        /// Destination context id or name (from `plexi context list`).
+        #[arg(long)]
+        into: ContextTarget,
+    },
     /// Focus a pane and swap it with a directional neighbor.
     Swap {
         #[arg(value_parser = ["left", "right", "up", "down"])]

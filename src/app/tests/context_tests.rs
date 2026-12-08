@@ -4069,7 +4069,7 @@ fn registry_watcher_covers_an_inactive_contexts_root_and_rescans_it_alone() {
 
 /// Send `request` through the real IPC channel and return the JSON the host
 /// wrote to its `response_file`.
-fn ipc_json_reply(
+pub(super) fn ipc_json_reply(
     h: &mut crate::testing::HostHarness,
     make: impl FnOnce(String) -> plexi_protocol::HostRequest,
 ) -> serde_json::Value {
