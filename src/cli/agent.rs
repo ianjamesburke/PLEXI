@@ -2807,7 +2807,18 @@ pub fn agent_start_cli(
         "agent_start:cli: name={agent_name} cwd={cwd:?} message_present={}",
         message.and_then(non_empty_string).is_some()
     );
-    let effective_cwd = match resolve_effective_cwd(cwd) {
+    let explicit_cwd = cwd.and_then(non_empty_string).is_some();
+    let context_root = match caller_scope("agent_start:cli", explicit_cwd, mode) {
+        Ok(root) => root,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let effective_cwd = match context_root
+        .clone()
+        .map_or_else(|| resolve_effective_cwd(cwd), Ok)
+    {
         Ok(d) => d,
         Err(code) => return code,
     };
@@ -2818,13 +2829,16 @@ pub fn agent_start_cli(
             return 1;
         }
     };
-    let payload = match agent_start_payload(agent_name, &effective_cwd, message, &stops) {
+    let mut payload = match agent_start_payload(agent_name, &effective_cwd, message, &stops) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
             return 1;
         }
     };
+    if let Some(root) = context_root {
+        payload["cwd"] = serde_json::json!(root);
+    }
     dispatch_agent_spawn_payload(payload, "agent-start-response", "agent start", mode)
 }
 
@@ -6377,6 +6391,25 @@ exit 0
         assert_eq!(kinds, ["get_pane_info", "agent_spawn", "agent_spawn"]);
         assert_eq!(seen[1]["cwd"], root.path().to_str().unwrap());
         assert_eq!(seen[2]["cwd"], explicit_cwd.as_str());
+    }
+
+    /// Stint 2085: `agent start` from a pane starts in the pane's context root.
+    #[test]
+    fn agent_start_in_a_pane_starts_in_the_hosts_context_root() {
+        let root = tempfile::tempdir().unwrap();
+        let mut code = None;
+        let seen = with_pane_context_host(root.path(), || {
+            code = Some(super::agent_start_cli(
+                "worker",
+                None,
+                None,
+                super::OutputMode::Text,
+            ));
+        });
+        assert_eq!(code, Some(0));
+        let start = seen.iter().find(|r| r["type"] == "agent_spawn").unwrap();
+        assert_eq!(start["cwd"], root.path().to_str().unwrap(), "{seen:?}");
+        assert_eq!(start["focus"], true);
     }
 
     fn create_role<'a>(
