@@ -363,7 +363,7 @@ fn assistant_without_a_default_entry_shows_the_paste_ready_entry() {
     let expected = format!(
         "no [agents.default] entry in {}; none are configured. Add this to it:\n{}",
         crate::config::config_path().display(),
-        crate::config::default_agent_snippet()
+        crate::config::agent_snippet(crate::config::DEFAULT_AGENT_ENTRY)
     );
     assert!(
         assistant
