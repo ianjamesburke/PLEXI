@@ -18,7 +18,7 @@ use super::backend::openrouter::{
     apply_usage_request, authorization_header, observe_chunk_usage, openrouter_endpoint,
 };
 use super::backend::BillingModel;
-use super::broker::{resolve_pi_openrouter_key, PROXY_KEY_MISSING};
+use super::broker::{resolve_pi_openrouter_key, ApiKeyError, PROXY_KEY_MISSING};
 use super::ledger::{LedgerRow, RunTags};
 use super::spend::{self, Caller};
 
@@ -147,7 +147,7 @@ fn connection(
     mut stream: TcpStream,
     monitor: &PermissionMonitor,
     endpoint: &str,
-    resolve_key: impl FnOnce(&std::path::Path) -> Result<String, String>,
+    resolve_key: impl FnOnce(&std::path::Path) -> Result<String, ApiKeyError>,
 ) -> io::Result<()> {
     let RequestOutcome::Json { body, auth: pane } = mcp_http::read_json_post(
         &stream,
@@ -219,14 +219,18 @@ impl ProxyRequest<'_> {
         &self,
         stream: &mut TcpStream,
         mut body: Value,
-        resolve_key: impl FnOnce(&std::path::Path) -> Result<String, String>,
+        resolve_key: impl FnOnce(&std::path::Path) -> Result<String, ApiKeyError>,
     ) -> Result<(u16, usize), Failure> {
         let scope = self.pane.scope();
         let config = PlexiConfig::load().ai.unwrap_or_default();
         let reservation = spend::reserve(ASSISTANT_AI_LEDGER_ID, Caller::HostTurn, &config)
             .map_err(|error| Failure::new(429, error.code(), error.to_string()))?;
-        let key = resolve_key(&scope.workspace_root)
-            .map_err(|error| Failure::new(503, "api_key_missing", error))?;
+        // 403, not 5xx: Pi retries 429 and 5xx, and a refused secret stays
+        // refused until a person changes the keychain item.
+        let key = resolve_key(&scope.workspace_root).map_err(|error| match error {
+            ApiKeyError::Missing(message) => Failure::new(503, "api_key_missing", message),
+            ApiKeyError::Unreadable(message) => Failure::new(403, "secret_unreadable", message),
+        })?;
         if self.pane.is_revoked() {
             return Err(Failure::new(
                 401,
@@ -503,7 +507,7 @@ mod tests {
     use crate::broker::pane_authority::{
         CredentialScope, GrantRequest, GrantSource, LivePaneAuthority, PaneAuthority,
     };
-    use crate::plexi_ai::broker::resolve_pi_key_from_store;
+    use crate::plexi_ai::broker::{resolve_pi_key_from_store, ApiKeyError};
     use crate::workspace::secrets::{keychain_user_name, InMemoryKeychain, NonDestructiveStore};
 
     const FAKE_KEY: &str = "provider-fixture-2107";
@@ -536,7 +540,7 @@ mod tests {
         endpoint: &str,
         credential: Option<&str>,
         model: &str,
-        resolve_key: impl FnOnce(&std::path::Path) -> Result<String, String>,
+        resolve_key: impl FnOnce(&std::path::Path) -> Result<String, ApiKeyError>,
     ) -> (u16, String) {
         let proxy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = proxy.local_addr().unwrap();
@@ -576,7 +580,7 @@ mod tests {
         pane.mark_live();
         let credential = monitor.issue_pane_credential(&pane);
         let (status, body) = post_to_proxy(&monitor, "", Some(&credential), "fake/model", |_| {
-            Err("fixture missing key".into())
+            Err(ApiKeyError::Missing("fixture missing key".into()))
         });
         assert_eq!(status, 403, "{body}");
         assert!(body.contains("assistant_pane_required"));
@@ -610,7 +614,7 @@ mod tests {
             .unwrap();
             let (status, body) =
                 post_to_proxy(&monitor, "", Some(&credential), "fake/model", |_| {
-                    Err("fixture missing key".into())
+                    Err(ApiKeyError::Missing("fixture missing key".into()))
                 });
             assert_eq!(status, 429, "{cap}: {body}");
             assert!(body.contains(message), "{body}");
@@ -630,10 +634,30 @@ mod tests {
             "",
             Some(&credential),
             "~z-ai/glm-flash-latest",
-            |_| Err("fixture missing key".into()),
+            |_| Err(ApiKeyError::Missing("fixture missing key".into())),
         );
         assert_eq!(status, 503, "{body}");
         assert!(body.contains("api_key_missing"));
+    }
+
+    /// Pi 1.7 retries 429 and 5xx (and transient wording), so a refused
+    /// keychain item must answer with a status it gives up on at once.
+    #[test]
+    fn pi_proxy_answers_a_refused_secret_with_a_status_pi_does_not_retry() {
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().to_owned());
+        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+        let pane = test_pane(profile.path(), GrantSource::DesktopInput, 42);
+        pane.mark_live();
+        let credential = monitor.issue_pane_credential_for(&pane, ASSISTANT_AI_LEDGER_ID);
+        let store = InMemoryKeychain::refusing(&keychain_user_name("OPENROUTER_API_KEY"));
+        let (status, body) = post_to_proxy(&monitor, "", Some(&credential), "fake/model", |root| {
+            resolve_pi_key_from_store(&monitor, root, &store)
+        });
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains("\"code\":\"secret_unreadable\""), "{body}");
+        assert!(body.contains("plexi:user:OPENROUTER_API_KEY"), "{body}");
+        assert!(!body.contains("api_key_missing"), "{body}");
     }
 
     #[test]

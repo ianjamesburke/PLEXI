@@ -21,7 +21,16 @@ use std::collections::HashMap;
 /// destructive op in a migration is a compile error, not a review catch.
 /// `account` is the full namespaced key (e.g. `plexi:abc-123:openai_prod`).
 pub trait NonDestructiveStore: Send + Sync {
+    /// Background read that folds a backend error into `None`. Use
+    /// [`Self::try_get`] wherever "unreadable" and "not set" need different
+    /// handling.
     fn get(&self, account: &str) -> Option<Zeroizing<String>>;
+    /// Background read (no authentication UI) that keeps backend errors, so a
+    /// refused item never reads as a missing one.
+    // shortcut: a backend without its own `try_get` still folds read errors into `None`; give each backend one before it ships.
+    fn try_get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
+        Ok(self.get(account))
+    }
     /// Explicit or permission-admitted read. Unlike background `get`, errors
     /// must reach the caller and must never trigger fallback to another scope.
     fn get_interactive(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
@@ -111,15 +120,25 @@ pub enum SecretError {
     /// the caller copied. Callers must keep the item and report a conflict.
     #[error("keychain account value changed since it was read: {0}")]
     ValueChanged(String),
+    /// The keychain holds the item but refused its value to this binary.
+    #[cfg(any(test, target_os = "macos"))]
+    #[error("{}", item_refused_message(account, keychain, *status))]
+    ItemRefused {
+        account: String,
+        keychain: String,
+        status: i32,
+    },
 }
 
 impl SecretError {
     pub fn outcome(&self) -> &'static str {
         #[cfg(any(test, target_os = "macos"))]
-        if let Self::Keychain { status, .. } = self {
-            if keychain_status_is_authentication(*status) {
-                return "auth_failed";
+        match self {
+            Self::ItemRefused { .. } => return "auth_failed",
+            Self::Keychain { status, .. } if keychain_status_is_authentication(*status) => {
+                return "auth_failed"
             }
+            _ => {}
         }
         "backend_error"
     }
@@ -165,8 +184,19 @@ impl KeychainStage {
 
 /// `errSecAuthFailed`, `errSecInteractionNotAllowed`, `userCanceledErr`.
 #[cfg(any(test, target_os = "macos"))]
-fn keychain_status_is_authentication(status: i32) -> bool {
+pub(super) fn keychain_status_is_authentication(status: i32) -> bool {
     matches!(status, -25293 | -25308 | -128)
+}
+
+/// Why the keychain refused an item's value, and what fixes each case.
+#[cfg(any(test, target_os = "macos"))]
+fn item_refused_message(account: &str, keychain: &str, status: i32) -> String {
+    let refused = format!("the keychain {keychain} did not give Plexi secret {account} to this Plexi binary (status {status})");
+    match status {
+        -25308 => format!("{refused}: the keychain is locked and Plexi does not show an unlock dialog for a background read. Unlock the keychain, then retry"),
+        -128 => format!("{refused}: access was cancelled at the keychain dialog. Retry and allow access"),
+        _ => format!("{refused}. The item's access list trusts only the Plexi channel or build that created it, and `secret set` from another channel does not change that list. Add this Plexi app to the item's Access Control in Keychain Access"),
+    }
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -325,16 +355,17 @@ impl NonDestructiveStore for MacKeychain {
     }
 
     fn get(&self, account: &str) -> Option<Zeroizing<String>> {
+        self.try_get(account).unwrap_or(None)
+    }
+
+    fn try_get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
         let _lock = keychain_call_lock();
-        match super::mac_keychain::read(&super::mac_keychain::SecurityFramework, account, false) {
-            Ok(value) => value,
-            Err(error) => {
+        super::mac_keychain::read(&super::mac_keychain::SecurityFramework, account, false)
+            .inspect_err(|error| {
                 log::warn!(
                     "workspace_secrets::MacKeychain::get: keychain error for account={account}: {error}"
                 );
-                None
-            }
-        }
+            })
     }
 
     fn add_new(&self, account: &str, value: &str) -> Result<(), SecretError> {
@@ -499,6 +530,9 @@ pub struct InMemoryKeychain {
     delete_fails: bool,
     /// Account whose reads always miss, however it was written.
     unreadable: Option<String>,
+    /// Account the keychain refuses to this binary, as macOS does for an item
+    /// another channel created.
+    refused: Option<String>,
     /// `(account, stale_value)` — the FIRST read of `account` returns
     /// `stale_value` instead of the stored value. Models a cross-process
     /// write landing between a caller's read and its later guarded delete.
@@ -512,6 +546,7 @@ impl InMemoryKeychain {
             store: std::sync::Mutex::new(HashMap::new()),
             delete_fails: false,
             unreadable: None,
+            refused: None,
             stale_read: std::sync::Mutex::new(None),
         }
     }
@@ -541,6 +576,14 @@ impl InMemoryKeychain {
             ..Self::new()
         }
     }
+
+    /// Models an item whose access list rejects this binary (`errSecAuthFailed`).
+    pub fn refusing(account: &str) -> Self {
+        Self {
+            refused: Some(account.to_string()),
+            ..Self::new()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -555,7 +598,7 @@ impl NonDestructiveStore for InMemoryKeychain {
     fn get(&self, account: &str) -> Option<Zeroizing<String>> {
         note_test_store_call();
         TEST_VALUE_READS.with(|count| count.set(count.get() + 1));
-        if self.unreadable.as_deref() == Some(account) {
+        if [&self.unreadable, &self.refused].contains(&&Some(account.to_string())) {
             return None;
         }
         if let Ok(mut hook) = self.stale_read.lock() {
@@ -570,6 +613,18 @@ impl NonDestructiveStore for InMemoryKeychain {
             .get(account)
             .cloned()
             .map(Zeroizing::new)
+    }
+
+    fn try_get(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
+        let value = self.get(account);
+        if self.refused.as_deref() == Some(account) {
+            return Err(SecretError::ItemRefused {
+                account: account.to_string(),
+                keychain: "/test/login.keychain-db".to_string(),
+                status: -25293,
+            });
+        }
+        Ok(value)
     }
 
     fn add_new(&self, account: &str, value: &str) -> Result<(), SecretError> {

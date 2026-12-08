@@ -18,7 +18,7 @@
 
 use zeroize::Zeroizing;
 
-use super::store::{DeleteOutcome, KeychainStage, SecretError};
+use super::store::{keychain_status_is_authentication, DeleteOutcome, KeychainStage, SecretError};
 use super::KEYCHAIN_SERVICE;
 
 /// `errSecItemNotFound`.
@@ -69,6 +69,8 @@ pub(super) trait Native {
     ) -> (i32, Option<Self::Item>);
     /// `SecKeychainItemCopyContent` on a selected item.
     fn copy_data(&self, item: &Self::Item) -> Result<Zeroizing<Vec<u8>>, i32>;
+    /// Path of the keychain file that holds a selected item.
+    fn item_keychain_path(&self, item: &Self::Item) -> Result<Vec<u8>, SecretError>;
     /// `SecKeychainItemDelete` on a selected item.
     fn delete_item(&self, item: &Self::Item) -> i32;
     /// `SecKeychainItemModifyAttributesAndData` replacing the data only.
@@ -202,17 +204,33 @@ pub(super) fn remove_if_value<N: Native>(
             survivor: None,
         });
     };
-    let current = item_text(native, &item)?;
+    let current = item_text(native, &item, account)?;
     if current.as_str() != expected {
         return Err(SecretError::ValueChanged(account.to_string()));
     }
     delete_selected(native, &domain, &item, account)
 }
 
-fn item_text<N: Native>(native: &N, item: &N::Item) -> Result<Zeroizing<String>, SecretError> {
-    let data = native
-        .copy_data(item)
-        .map_err(|status| fail(KeychainStage::Read, status))?;
+/// A refused read names the item's keychain, because the fix happens there.
+fn item_text<N: Native>(
+    native: &N,
+    item: &N::Item,
+    account: &str,
+) -> Result<Zeroizing<String>, SecretError> {
+    let data = native.copy_data(item).map_err(|status| {
+        if !keychain_status_is_authentication(status) {
+            return fail(KeychainStage::Read, status);
+        }
+        let keychain = match native.item_keychain_path(item) {
+            Ok(path) => String::from_utf8_lossy(&path).into_owned(),
+            Err(error) => format!("an unidentified keychain ({error})"),
+        };
+        SecretError::ItemRefused {
+            account: account.to_string(),
+            keychain,
+            status,
+        }
+    })?;
     Ok(Zeroizing::new(
         String::from_utf8_lossy(&data).trim().to_string(),
     ))
@@ -233,7 +251,7 @@ pub(super) fn read<N: Native>(
         None
     };
     match select(native, &domain.search, account)? {
-        Some(item) => item_text(native, &item).map(Some),
+        Some(item) => item_text(native, &item, account).map(Some),
         None => Ok(None),
     }
 }
@@ -390,6 +408,10 @@ mod production {
             keychain: SecKeychainRef,
             io_path_length: *mut u32,
             path_name: *mut std::os::raw::c_char,
+        ) -> i32;
+        fn SecKeychainItemCopyKeychain(
+            item: SecKeychainItemRef,
+            keychain: *mut SecKeychainRef,
         ) -> i32;
         fn SecKeychainItemCopyContent(
             item: SecKeychainItemRef,
@@ -633,6 +655,19 @@ mod production {
             Ok(bytes)
         }
 
+        fn item_keychain_path(&self, item: &SecKeychainItem) -> Result<Vec<u8>, SecretError> {
+            let mut keychain: SecKeychainRef = std::ptr::null_mut();
+            let status =
+                unsafe { SecKeychainItemCopyKeychain(item.as_concrete_TypeRef(), &mut keychain) };
+            if status != 0 || keychain.is_null() {
+                return Err(SecretError::Keychain {
+                    stage: KeychainStage::Identify,
+                    status,
+                });
+            }
+            keychain_path(&unsafe { SecKeychain::wrap_under_create_rule(keychain) })
+        }
+
         fn delete_item(&self, item: &SecKeychainItem) -> i32 {
             let status = unsafe {
                 security_framework_sys::keychain_item::SecKeychainItemDelete(
@@ -732,6 +767,7 @@ mod tests {
         ListAccounts,
         Find,
         CopyData,
+        KeychainPath,
         Delete,
         Modify,
         Add(u8),
@@ -747,6 +783,7 @@ mod tests {
         destination: Destination,
         items: RefCell<Vec<(u8, String, String)>>,
         find_override: Option<(i32, bool)>,
+        copy_status: Option<i32>,
         delete_status: Option<i32>,
         identity_status: Option<i32>,
         /// Distinct handles that name one file, as the OS hands out.
@@ -764,6 +801,7 @@ mod tests {
                 destination: Destination::OsDefault,
                 items: RefCell::new(Vec::new()),
                 find_override: None,
+                copy_status: None,
                 delete_status: None,
                 identity_status: None,
                 same_file: Vec::new(),
@@ -856,9 +894,17 @@ mod tests {
 
         fn copy_data(&self, item: &(u8, String)) -> Result<Zeroizing<Vec<u8>>, i32> {
             self.calls.borrow_mut().push(Call::CopyData);
+            if let Some(status) = self.copy_status {
+                return Err(status);
+            }
             self.in_keychain(item.0, &item.1)
                 .map(|value| Zeroizing::new(value.into_bytes()))
                 .ok_or(ITEM_NOT_FOUND)
+        }
+
+        fn item_keychain_path(&self, item: &(u8, String)) -> Result<Vec<u8>, SecretError> {
+            self.calls.borrow_mut().push(Call::KeychainPath);
+            Ok(format!("/keychains/{}.keychain-db", item.0).into_bytes())
         }
 
         fn delete_item(&self, item: &(u8, String)) -> i32 {
@@ -1281,6 +1327,33 @@ mod tests {
                 expect(second)
             );
         }
+    }
+
+    #[test]
+    fn a_refused_read_names_the_item_and_its_keychain_and_never_reads_as_absent() {
+        for (status, cause) in [
+            (-25293, "trusts only the Plexi channel or build"),
+            (-25308, "the keychain is locked"),
+            (-128, "access was cancelled"),
+        ] {
+            let mut fake = Fake::new(&[1, 2], 1).holding(2, ACCOUNT, "v");
+            fake.copy_status = Some(status);
+            let error = read(&fake, ACCOUNT, false).unwrap_err();
+            assert_eq!(error.outcome(), "auth_failed");
+            let message = error.to_string();
+            assert!(message.contains(ACCOUNT), "{message}");
+            assert!(message.contains("/keychains/2.keychain-db"), "{message}");
+            assert!(message.contains(&format!("status {status}")), "{message}");
+            assert!(message.contains(cause), "{message}");
+            let access_list = message.contains("access list");
+            assert_eq!(access_list, status == -25293, "{message}");
+            assert!(!message.contains("secret rm"), "{message}");
+        }
+        let mut other = Fake::new(&[1], 1).holding(1, ACCOUNT, "v");
+        other.copy_status = Some(-25295);
+        let error = read(&other, ACCOUNT, false).unwrap_err();
+        assert_eq!(stage_status(&error), (KeychainStage::Read, -25295));
+        assert!(!other.calls().contains(&Call::KeychainPath));
     }
 
     #[test]

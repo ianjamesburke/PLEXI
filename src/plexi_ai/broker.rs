@@ -421,7 +421,7 @@ fn resolve_openrouter_api_key(workspace_root: Option<&std::path::Path>) -> Resul
         ) {
             Ok(Some(key)) => return Ok(key),
             Ok(None) => {}
-            Err(msg) => return Err(msg),
+            Err(error) => return Err(error.to_string()),
         }
     }
 
@@ -439,12 +439,36 @@ fn resolve_openrouter_api_key(workspace_root: Option<&std::path::Path>) -> Resul
 
 pub(super) const PROXY_KEY_MISSING: &str = "api_key_missing: set the Plexi OpenRouter secret with `plexi secret set openrouter-api-key --global`";
 
+/// Why the brokered provider key is not available.
+#[derive(Debug)]
+pub(crate) enum ApiKeyError {
+    /// No key is stored, or workspace policy withholds it.
+    Missing(String),
+    /// A key is stored but the secret store refused to read it. Setting the
+    /// secret again does not fix this, so it must never read as missing.
+    Unreadable(String),
+}
+
+impl std::fmt::Display for ApiKeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(message) | Self::Unreadable(message) => f.write_str(message),
+        }
+    }
+}
+
+fn unreadable(account: &str, error: crate::workspace::secrets::SecretError) -> ApiKeyError {
+    log::warn!("ai_broker: secret {account} is stored but unreadable: {error}");
+    ApiKeyError::Unreadable(format!("secret_unreadable: {error}"))
+}
+
 /// The Pi gateway takes its key from broker-owned secret storage only.
 pub(super) fn resolve_pi_openrouter_key(
     monitor: &crate::broker::gate::PermissionMonitor,
     workspace_root: &std::path::Path,
-) -> Result<String, String> {
-    let host = crate::broker::custody::host_process().map_err(|_| PROXY_KEY_MISSING.to_string())?;
+) -> Result<String, ApiKeyError> {
+    let host = crate::broker::custody::host_process()
+        .map_err(|_| ApiKeyError::Missing(PROXY_KEY_MISSING.to_string()))?;
     let store = crate::workspace::secrets::system_store(&host);
     resolve_pi_key_from_store(monitor, workspace_root, store)
 }
@@ -453,16 +477,19 @@ pub(super) fn resolve_pi_key_from_store(
     monitor: &crate::broker::gate::PermissionMonitor,
     workspace_root: &std::path::Path,
     store: &dyn crate::workspace::secrets::NonDestructiveStore,
-) -> Result<String, String> {
-    resolve_openrouter_api_key_from_store(
+) -> Result<String, ApiKeyError> {
+    let missing = || ApiKeyError::Missing(PROXY_KEY_MISSING.to_string());
+    match resolve_openrouter_api_key_from_store(
         monitor,
         "OPENROUTER_API_KEY",
         Some(workspace_root),
         None,
         store,
-    )
-    .map_err(|_| PROXY_KEY_MISSING.to_string())?
-    .ok_or_else(|| PROXY_KEY_MISSING.to_string())
+    ) {
+        Ok(Some(key)) => Ok(key),
+        Ok(None) | Err(ApiKeyError::Missing(_)) => Err(missing()),
+        Err(unreadable @ ApiKeyError::Unreadable(_)) => Err(unreadable),
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -472,7 +499,7 @@ fn resolve_openrouter_api_key_from_store(
     workspace_root: Option<&std::path::Path>,
     process_env: Option<&str>,
     store: &dyn crate::workspace::secrets::NonDestructiveStore,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, ApiKeyError> {
     use crate::workspace::secrets::{
         bind_workspace, keychain_user_name, resolve_with_source, FolderAccess,
         ResolveWithSourceOutcome, WorkspaceConfig, WorkspaceSecrets,
@@ -486,18 +513,27 @@ fn resolve_openrouter_api_key_from_store(
     if let Some(root) = workspace_root {
         match (WorkspaceConfig::load(root), WorkspaceSecrets::load(root)) {
             (Ok(Some(cfg)), Ok(Some(router))) => {
-                let workspace = match bind_workspace(monitor, store, &cfg.id, root, 0)
-                    .map_err(|error| format!("api_key_missing: {api_key_env}: {error}"))?
-                {
-                    FolderAccess::Bound(workspace) => Some(workspace),
-                    FolderAccess::Empty { .. } => None,
-                    FolderAccess::Held(held) => {
-                        held.ask_in_passing(monitor);
-                        log::info!("ai_broker: workspace secrets held back, folder not approved");
-                        return Err(format!("api_key_missing: {api_key_env}: {}", held.message(monitor)));
-                    }
-                };
-                match resolve_with_source(workspace.as_ref(), "host", api_key_env, &router, store) {
+                let workspace =
+                    match bind_workspace(monitor, store, &cfg.id, root, 0).map_err(|error| {
+                        ApiKeyError::Missing(format!("api_key_missing: {api_key_env}: {error}"))
+                    })? {
+                        FolderAccess::Bound(workspace) => Some(workspace),
+                        FolderAccess::Empty { .. } => None,
+                        FolderAccess::Held(held) => {
+                            held.ask_in_passing(monitor);
+                            log::info!(
+                                "ai_broker: workspace secrets held back, folder not approved"
+                            );
+                            return Err(ApiKeyError::Missing(format!(
+                                "api_key_missing: {api_key_env}: {}",
+                                held.message(monitor)
+                            )));
+                        }
+                    };
+                let resolved =
+                    resolve_with_source(workspace.as_ref(), "host", api_key_env, &router, store)
+                        .map_err(|error| unreadable(api_key_env, error))?;
+                match resolved {
                     ResolveWithSourceOutcome::Found(found) => {
                         log::info!(
                             "ai_broker: resolved {api_key_env} from workspace secrets source={:?}",
@@ -507,9 +543,9 @@ fn resolve_openrouter_api_key_from_store(
                     }
                     ResolveWithSourceOutcome::PromptUser => {
                         if router.route_for("host", api_key_env).is_some() || !router.fallback {
-                            return Err(format!(
+                            return Err(ApiKeyError::Missing(format!(
                                 "api_key_missing: {api_key_env} missing from workspace secret policy"
-                            ));
+                            )));
                         }
                         // No route means `resolve_with_source`'s Step 3 already
                         // probed `keychain_user_name(api_key_env)` as its
@@ -523,9 +559,9 @@ fn resolve_openrouter_api_key_from_store(
                         log::warn!(
                             "ai_broker: workspace secret {api_key_env} unavailable: {reason}"
                         );
-                        return Err(format!(
+                        return Err(ApiKeyError::Missing(format!(
                             "api_key_missing: {api_key_env} blocked by workspace secret policy: {reason}"
-                        ));
+                        )));
                     }
                 }
             }
@@ -534,18 +570,18 @@ fn resolve_openrouter_api_key_from_store(
                     "ai_broker: failed to load workspace.toml for secret resolution at {}: {e}",
                     root.display()
                 );
-                return Err(format!(
+                return Err(ApiKeyError::Missing(format!(
                     "api_key_missing: {api_key_env} blocked because workspace secret policy could not load: {e}"
-                ));
+                )));
             }
             (_, Err(e)) => {
                 log::warn!(
                     "ai_broker: failed to load secrets.toml for secret resolution at {}: {e}",
                     root.display()
                 );
-                return Err(format!(
+                return Err(ApiKeyError::Missing(format!(
                     "api_key_missing: {api_key_env} blocked because workspace secret policy could not load: {e}"
-                ));
+                )));
             }
             _ => {
                 log::info!(
@@ -569,7 +605,10 @@ fn resolve_openrouter_api_key_from_store(
                 continue;
             }
             let account = keychain_user_name(name);
-            if let Some(key) = store.get(&account) {
+            let stored = store
+                .try_get(&account)
+                .map_err(|error| unreadable(&account, error))?;
+            if let Some(key) = stored {
                 if !key.is_empty() {
                     log::info!(
                         "ai_broker: resolved OpenRouter key from global Plexi secret {name}"
@@ -1360,6 +1399,16 @@ mod tests {
         process_env: Option<&str>,
         store: &dyn crate::workspace::secrets::NonDestructiveStore,
     ) -> Result<Option<String>, String> {
+        resolve_typed(api_key_env, workspace_root, process_env, store).map_err(|e| e.to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn resolve_typed(
+        api_key_env: &str,
+        workspace_root: Option<&std::path::Path>,
+        process_env: Option<&str>,
+        store: &dyn crate::workspace::secrets::NonDestructiveStore,
+    ) -> Result<Option<String>, ApiKeyError> {
         let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
         if let Some((root, cfg)) = workspace_root.and_then(|root| {
             let cfg = crate::workspace::secrets::WorkspaceConfig::load(root).ok()??;
@@ -1628,6 +1677,7 @@ mod tests {
                 &store,
             )
             .expect_err("held")
+            .to_string()
         };
         let waiting = error();
         assert!(waiting.contains("held back"), "{waiting}");
@@ -1738,6 +1788,20 @@ mod tests {
             self.inner.get(account)
         }
 
+        fn try_get(
+            &self,
+            account: &str,
+        ) -> Result<Option<zeroize::Zeroizing<String>>, crate::workspace::secrets::SecretError>
+        {
+            *self
+                .calls
+                .lock()
+                .unwrap()
+                .entry(account.to_string())
+                .or_insert(0) += 1;
+            self.inner.try_get(account)
+        }
+
         fn add_new(
             &self,
             account: &str,
@@ -1793,6 +1857,44 @@ mod tests {
             "the same Keychain item must be read at most once per resolution — \
              every extra read is another ACL prompt for one credential"
         );
+    }
+
+    /// A refused item is a stored key this binary may not read: it must stop
+    /// resolution with its own error, read no other name, and never become
+    /// `api_key_missing` (which tells the person to set a key they already set).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_refused_openrouter_key_is_unreadable_not_missing() {
+        use crate::workspace::secrets::{InMemoryKeychain, SecretStore};
+
+        let refused = "plexi:user:OPENROUTER_API_KEY";
+        let backing = InMemoryKeychain::refusing(refused);
+        backing
+            .set("plexi:user:openrouter-api-key", "sk-other-name")
+            .unwrap();
+        let store = CountingStore::new(&backing);
+        let error = resolve_typed("OPENROUTER_API_KEY", None, None, &store).unwrap_err();
+        let ApiKeyError::Unreadable(message) = &error else {
+            panic!("a keychain refusal must not read as missing: {error:?}");
+        };
+        assert!(message.starts_with("secret_unreadable:"), "{message}");
+        assert!(message.contains(refused), "{message}");
+        assert!(message.contains("/test/login.keychain-db"), "{message}");
+        assert!(!message.contains("api_key_missing"), "{message}");
+        assert_eq!(store.get_calls("plexi:user:openrouter-api-key"), 0);
+
+        let ws = tempfile::tempdir().unwrap();
+        write_secret_workspace(ws.path(), "ws-refused");
+        let routed = resolve_typed("OPENROUTER_API_KEY", Some(ws.path()), None, &store);
+        assert!(
+            matches!(routed, Err(ApiKeyError::Unreadable(_))),
+            "the workspace resolver's user-scope read must keep the refusal: {routed:?}"
+        );
+
+        let bare = tempfile::tempdir().unwrap();
+        let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
+        let pi = resolve_pi_key_from_store(&monitor, bare.path(), &backing);
+        assert!(matches!(pi, Err(ApiKeyError::Unreadable(_))), "{pi:?}");
     }
 
     #[cfg(target_os = "macos")]
