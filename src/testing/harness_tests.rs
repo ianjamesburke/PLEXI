@@ -12287,6 +12287,23 @@ fn quick_note_takes_only_text_typed_after_its_chord() {
     assert_eq!(h.app.quick_note_text, "ab");
 }
 
+/// An Enter typed before Cmd+R in the same delivery was the pane's, not the
+/// rename dialog's: the dialog stays open and nothing is committed.
+#[test]
+fn rename_pane_ignores_enter_typed_before_its_chord() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    h.run_frames(2);
+    frame_with_events(
+        &mut h,
+        vec![pressed_key(egui::Key::Enter), command_key(egui::Key::R)],
+    );
+    h.run_frames(1);
+    assert!(h.app.focus_stack.contains(&crate::app::FocusKind::RenamePane));
+    assert_eq!(h.app.renaming_pane, Some(pane), "the rename is not committed");
+}
+
 /// The first-ever Cmd+0 frame is also egui's sizing pass for the new modal
 /// `Area` (`request_discard` in `src/ui/overlay.rs`); the text still lands.
 #[test]
