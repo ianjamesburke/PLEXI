@@ -5013,6 +5013,7 @@ mod tests {
                 display_name: None,
                 global: false,
                 cwd: Some(root),
+                workspace_root: None,
                 flags: &[],
                 can_call: &can_call,
                 can_handoff: &can_handoff,

@@ -13,7 +13,7 @@ which class your resource is in *before* writing path or visibility code.
 |---|---|---|---|---|
 | `scope.rs` — `ScopeOrigin` / `Scope` / `evaluate_reach` | in-memory and wire resources: connector tools, event streams, directed and typed pipes, notifications | `context_id` (runtime reachability) | n/a | nothing; a resource is owned in exactly one context |
 | `state_scope.rs` — `StateScope` / `UserDataKind` | files a user owns: app state, notes | canonical context root (a file address) | **neutral** `.plexi` | accumulation; both tiers are real and both are read |
-| `../app/registry.rs` — `RegistrySource` | layered config discovery: apps, agents | workspace root walked up from cwd | **scoped** `workspace_channel_dir()` | shadowing; a local entry replaces a global one of the same id |
+| `../app/registry.rs` — `RegistrySource` | layered config discovery: apps, agents | context root from the host in a pane, cwd walk outside one | **scoped** `workspace_channel_dir()` | shadowing; a local entry replaces a global one of the same id |
 
 Three rules follow from the table, and each one has been violated at least once:
 

@@ -42,31 +42,8 @@ fn caller_label() -> String {
 
 /// Resolve current scope from the host in a pane, or the filesystem outside one.
 fn cli_context_root(mode: OutputMode) -> Result<PathBuf, String> {
-    let root = match std::env::var_os("PLEXI_PANE_ID") {
-        Some(pane) => {
-            let pane_id = pane
-                .to_str()
-                .and_then(|v| v.parse::<u64>().ok())
-                .ok_or_else(|| "PLEXI_PANE_ID is not a valid pane id".to_string())?;
-            let content = super::request(
-                serde_json::json!({"type":"get_pane_info", "pane_id":pane_id}),
-                "app-state-scope",
-                "plugin state scope",
-                mode,
-            )
-            .map_err(|code| {
-                format!("cannot query current scope for pane {pane_id} (exit {code})")
-            })?;
-            let reply: serde_json::Value = serde_json::from_str(&content)
-                .map_err(|error| format!("invalid plugin state scope reply: {error}"))?;
-            let root = reply
-                .get("context_root")
-                .and_then(|v| v.as_str())
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| "host reply has no current context_root".to_string())?;
-            log::info!("app_state: scope pane={pane_id} current_root={root}");
-            PathBuf::from(root)
-        }
+    let root = match super::context_cli::caller_pane_context_root(mode) {
+        Some(root) => root?,
         None => {
             let cwd =
                 std::env::current_dir().map_err(|error| format!("plugin state cwd: {error}"))?;
