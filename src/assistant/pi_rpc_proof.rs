@@ -446,6 +446,69 @@ fn installed_pi_assistant_lists_the_workspace_with_pi_ls_without_asking() {
 
 #[test]
 #[ignore = "requires installed Pi 1.7 on PATH; uses an isolated offline fixture model"]
+fn installed_pi_assistant_files_a_waiting_bash_approval_in_needs_you() {
+    let FixtureAssistant {
+        mut harness,
+        pane,
+        _env,
+        _experiments,
+        _fixture,
+        ..
+    } = fixture_assistant();
+    let rows = |pane: u64| {
+        crate::app::attention_queue::open_needs_you_items()
+            .into_iter()
+            .filter(|row| row.details.as_ref().and_then(|d| d.pane_id) == Some(pane))
+            .map(|row| (row.kind, row.summary))
+            .collect::<Vec<_>>()
+    };
+    let wait_for_approval = |harness: &mut crate::testing::HostHarness| {
+        let assistant = harness.assistant_mut(pane);
+        let effects = assistant.model.submit_prompt("show bash".into());
+        assistant.execute_effects(effects);
+        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(12));
+        while harness
+            .assistant_mut(pane)
+            .pi
+            .as_ref()
+            .unwrap()
+            .dialogs
+            .is_empty()
+        {
+            harness.assistant_mut(pane).pump_pi();
+            assert!(Instant::now() < deadline, "Pi bash approval did not arrive");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    wait_for_approval(&mut harness);
+    assert_eq!(
+        rows(pane),
+        [(
+            crate::broker::gate::NeedsYouKind::Question,
+            "Allow bash?".to_owned()
+        )]
+    );
+    // The row points at the pane; only the click there answers Pi.
+    harness
+        .assistant_mut(pane)
+        .answer_pi_dialog(super::pi_events::DialogAnswer::Confirm(false));
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(12));
+    while harness.assistant_mut(pane).model.streaming.in_flight {
+        harness.assistant_mut(pane).pump_pi();
+        assert!(Instant::now() < deadline, "denied bash turn did not settle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(rows(pane), []);
+
+    wait_for_approval(&mut harness);
+    assert_eq!(rows(pane).len(), 1);
+    harness.app.close_pane_by_id(pane);
+    assert_eq!(rows(pane), []);
+}
+
+#[test]
+#[ignore = "requires installed Pi 1.7 on PATH; uses an isolated offline fixture model"]
 fn installed_pi_rpc_prompt_stream_abort_resume_from_assistant_pane() {
     use crate::app::view_trait::View;
     use crate::broker::caller::PeerWitness;

@@ -245,6 +245,7 @@ impl AssistantView {
             self.apply_pi_event(event);
             changed = true;
         }
+        self.sync_pi_needs_you();
         if !self.pi_session_command_pending()
             && !self.model.streaming.in_flight
             && self.model.queued_user_turns > 0
@@ -268,6 +269,47 @@ impl AssistantView {
             changed = true;
         }
         changed
+    }
+
+    /// Mirror the waiting Pi approval into Needs you, as a terminal agent's
+    /// permission prompt is. The row grants nothing: only the click in this
+    /// pane answers Pi.
+    pub(super) fn sync_pi_needs_you(&mut self) {
+        let pi = self.pi.as_mut().expect("Pi Assistant");
+        let waiting = pi
+            .dialogs
+            .iter()
+            .find(|dialog| matches!(dialog.kind, DialogKind::Approval(_)))
+            .map(|dialog| dialog.title.clone());
+        if pi.filed_approval.as_ref().map(|(_, summary)| summary) == waiting.as_ref() {
+            return;
+        }
+        if let Some((owner, _)) = pi.filed_approval.take() {
+            let withdrawn = self.monitor.withdraw_agent_needs_you(
+                &owner,
+                crate::broker::gate::AgentQuestionEnd::StateReport,
+                &[],
+            );
+            log::info!(
+                "assistant_pi: approval left Needs you pane={:?} withdrawn={withdrawn:?}",
+                pi.pane
+            );
+        }
+        let (Some(summary), Some(pane), Some(process)) = (waiting, pi.pane, &pi.process) else {
+            return;
+        };
+        let owner = process.binding().2.principal();
+        // Failure is logged by the filer; remembering it stops a retry every frame.
+        let _ = crate::app::attention_queue::file_pane_needs_you(
+            &self.monitor,
+            owner.clone(),
+            pane,
+            crate::broker::gate::NeedsYouKind::Question,
+            summary.clone(),
+            None,
+            false,
+        );
+        pi.filed_approval = Some((owner, summary));
     }
 
     pub(super) fn apply_pi_event(&mut self, event: Event) {

@@ -5226,6 +5226,8 @@ impl View for AssistantView {
     fn stop_bound_child(&mut self) {
         if let Some(pi) = &mut self.pi {
             pi.process = None;
+            pi.dialogs.clear();
+            self.sync_pi_needs_you();
         }
     }
 

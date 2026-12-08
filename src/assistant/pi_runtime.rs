@@ -263,6 +263,8 @@ pub(super) struct PiSession {
     pub(super) tools: HashMap<String, String>,
     pub(super) dialogs: std::collections::VecDeque<super::pi_ui::Dialog>,
     pub(super) pending: Option<super::pi_ui::PendingSessionCommand>,
+    /// The waiting approval mirrored into Needs you: its owner and summary.
+    pub(super) filed_approval: Option<(crate::broker::principal::PanePrincipal, String)>,
 }
 
 impl PiSession {
@@ -278,6 +280,7 @@ impl PiSession {
             tools: HashMap::new(),
             dialogs: Default::default(),
             pending: None,
+            filed_approval: None,
         }
     }
 
