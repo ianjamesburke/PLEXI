@@ -489,7 +489,36 @@ fn installed_pi_assistant_files_a_waiting_bash_approval_in_needs_you() {
             "Allow bash?".to_owned()
         )]
     );
-    // The row points at the pane; only the click there answers Pi.
+    // The row points at the pane; the socket can neither answer Pi through it
+    // nor, by dismissing it, settle Pi's confirm.
+    let monitor =
+        crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+    let id = crate::app::attention_queue::open_needs_you_items()
+        .into_iter()
+        .find(|row| row.details.as_ref().and_then(|d| d.pane_id) == Some(pane))
+        .unwrap()
+        .id;
+    use crate::broker::gate::{NeedsYouResolveError, ResolveSurface};
+    assert_eq!(
+        monitor
+            .resolve_needs_you_from(&id, true, ResolveSurface::Socket)
+            .unwrap_err(),
+        NeedsYouResolveError::Refused
+    );
+    monitor
+        .resolve_needs_you_from(&id, false, ResolveSurface::Socket)
+        .unwrap();
+    assert_eq!(rows(pane), []);
+    let settle = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < settle {
+        harness.assistant_mut(pane).pump_pi();
+        harness.run_frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let assistant = harness.assistant_mut(pane);
+    assert_eq!(assistant.pi.as_ref().unwrap().dialogs.len(), 1);
+    assert!(assistant.model.streaming.in_flight);
+    // Only the click in the pane answers Pi.
     harness
         .assistant_mut(pane)
         .answer_pi_dialog(super::pi_events::DialogAnswer::Confirm(false));
