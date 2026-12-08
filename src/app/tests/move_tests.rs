@@ -422,3 +422,193 @@ fn move_request_replies_with_the_destination_or_the_reason() {
     assert_eq!(reply["context_id"], child);
     assert_eq!(reply["context"], "child");
 }
+
+#[test]
+fn move_refuses_a_destination_that_already_holds_the_id_before_changing_anything() {
+    let mut h = HostHarness::new();
+    let ([_a, b, _c], _parent, child) = parent_with_child(&mut h);
+    let squatter = h.add_test_pane();
+    let idx = h
+        .app
+        .windows
+        .iter()
+        .position(|w| w.panes.contains_key(&squatter))
+        .unwrap();
+    let pane = h.app.windows[idx].take_pane(squatter).unwrap();
+    let dest = h
+        .app
+        .windows
+        .iter()
+        .position(|w| w.context_id == child)
+        .unwrap();
+    h.app.windows[dest].panes.insert(b, pane).unwrap();
+    let before = snapshot(&h);
+
+    let error = h
+        .app
+        .move_pane_into_child_context(b, child)
+        .expect_err("occupied");
+
+    assert!(error.contains("already taken"), "{error}");
+    assert_eq!(snapshot(&h), before, "the source is untouched");
+}
+
+#[test]
+fn moving_the_focused_pane_reveals_the_successor_column_in_the_source_strip() {
+    let mut h = HostHarness::new();
+    let panes: Vec<u64> = (0..6).map(|_| h.add_test_pane()).collect();
+    let parent = h.app.router.active().context_id;
+    h.app
+        .set_context_columns(parent, panes.iter().map(|p| vec![*p]).collect());
+    h.run_frames(2);
+    assert!(h
+        .app
+        .wrap_panes_to_subcontext(&[panes[0]], panes[0], Some("child".into())));
+    let child = h.app.router.active().context_id;
+    enter(&mut h, parent);
+    let (last, successor) = (panes[5], panes[4]);
+    assert!(h.app.focus_pane_in_strip(last));
+    h.app.host.strip_mut(parent).unwrap().scroll_offset_px = 0.0;
+
+    assert!(h.app.move_pane_into_child_context(last, child).is_ok());
+
+    let strip = h.app.host.strip(parent).expect("the source strip is kept");
+    assert_eq!(strip.focused_pane, Some(successor));
+    assert!(
+        strip.scroll_offset_px > 0.0,
+        "the successor's column was scrolled into view"
+    );
+}
+
+#[test]
+fn move_clears_zoom_on_the_destination_page() {
+    let mut h = HostHarness::new();
+    let ([a, b, _c], _parent, child) = parent_with_child(&mut h);
+    let dest = h
+        .app
+        .windows
+        .iter()
+        .position(|w| w.context_id == child)
+        .unwrap();
+    let tile = h.app.windows[dest].tree.tiles.find_pane(&a).unwrap();
+    h.app.windows[dest].zoom_to(tile);
+    assert!(h.app.windows[dest].zoomed_pane.is_some());
+
+    assert!(h.app.move_pane_into_child_context(b, child).is_ok());
+
+    assert_eq!(h.app.windows[dest].zoomed_pane, None);
+    assert!(h.app.windows[dest].tree.tiles.find_pane(&b).is_some());
+}
+
+#[test]
+fn move_retires_the_movers_pending_approval_and_leaves_other_panes_alone() {
+    use crate::broker::gate::{Admission, AdmitRequest, NeedsYouResolution, PermissionMonitor};
+    use crate::broker::{ActorScope, TargetType};
+    let mut h = HostHarness::new();
+    let a = h.add_focused_terminal();
+    let b = h.add_focused_terminal();
+    let c = h.add_focused_terminal();
+    let _d = h.add_focused_terminal();
+    let parent = h.app.router.active().context_id;
+    assert!(h
+        .app
+        .wrap_panes_to_subcontext(&[a], a, Some("child".into())));
+    let child = h.app.router.active().context_id;
+    enter(&mut h, parent);
+    let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+    let workspace = h.workspace_root();
+    let ask = |h: &HostHarness, pane: u64, call: &str| {
+        let principal =
+            crate::broker::principal::Principal::Pane(h.app.pane_principal(pane).unwrap());
+        match monitor.admit(AdmitRequest {
+            call_id: call,
+            tool: "pane.send",
+            input_json: &format!(r#"{{"pane_id":42,"operation_id":"{call}"}}"#),
+            principal: &principal,
+            actor_scope: ActorScope::User,
+            trust_origin: "host",
+            workspace_root: &workspace,
+            context_id: parent,
+            package_id: "",
+            instance_id: 0,
+            target_type: TargetType::Capability,
+        }) {
+            Admission::Required { pending_request_id } => pending_request_id,
+            _ => panic!("expected approval"),
+        }
+    };
+    let moved_ask = ask(&h, b, "move-b");
+    let other_ask = ask(&h, c, "move-c");
+
+    assert!(h.app.move_pane_into_child_context(b, child).is_ok());
+
+    let resolution = |id: &str| monitor.host_records().question(id).unwrap().resolution;
+    assert_eq!(resolution(&moved_ask), Some(NeedsYouResolution::Retired));
+    assert_eq!(resolution(&other_ask), None);
+}
+
+#[test]
+fn move_into_a_tabs_root_appends_a_column_beside_the_tabs() {
+    let mut h = HostHarness::new();
+    let ([a, b, _c], _parent, child) = parent_with_child(&mut h);
+    let dest = h
+        .app
+        .windows
+        .iter()
+        .position(|w| w.context_id == child)
+        .unwrap();
+    let tile = h.app.windows[dest].tree.tiles.find_pane(&a).unwrap();
+    let tabs = h.app.windows[dest].tree.tiles.insert_tab_tile(vec![tile]);
+    h.app.windows[dest].tree.root = Some(tabs);
+
+    assert!(h.app.move_pane_into_child_context(b, child).is_ok());
+
+    assert_eq!(strip_panes(&h, child), vec![vec![a], vec![b]]);
+    let tree = &h.app.windows[dest].tree;
+    let Some(egui_tiles::Tile::Container(egui_tiles::Container::Linear(root))) =
+        tree.root.and_then(|r| tree.tiles.get(r))
+    else {
+        panic!("the new root is a linear split")
+    };
+    assert_eq!(root.dir, egui_tiles::LinearDir::Horizontal);
+    assert_eq!(root.children.len(), 2);
+    let last = tree.tiles.find_pane(&b).unwrap();
+    assert_eq!(
+        h.app.windows[dest].find_first_pane_in(root.children[1]),
+        Some(last)
+    );
+}
+
+#[test]
+fn move_lands_on_the_first_page_with_a_layout_when_the_remembered_page_is_empty() {
+    let mut h = HostHarness::new();
+    let ([a, b, _c], _parent, child) = parent_with_child(&mut h);
+    let populated = window_of(&h, child).window_id;
+    let empty = crate::host::context::Window {
+        name: String::new(),
+        path: std::env::temp_dir(),
+        tree: egui_tiles::Tree::empty("empty_page"),
+        panes: Default::default(),
+        focused_pane: None,
+        zoomed_pane: None,
+        grid_x: 1,
+        grid_y: 0,
+        window_id: h.app.next_window_id,
+        context_id: child,
+        tree_history: Default::default(),
+    };
+    h.app.context_active_window.insert(child, empty.window_id);
+    h.app.next_window_id += 1;
+    h.app.windows.push(empty);
+
+    assert!(h.app.move_pane_into_child_context(b, child).is_ok());
+
+    let landed = h
+        .app
+        .windows
+        .iter()
+        .find(|w| w.panes.contains_key(&b))
+        .unwrap();
+    assert_eq!(landed.window_id, populated);
+    assert!(landed.panes.contains_key(&a));
+}

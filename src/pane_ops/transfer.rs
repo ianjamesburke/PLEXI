@@ -78,6 +78,18 @@ impl PlexiApp {
             .and_then(|id| self.windows.iter().position(|w| w.window_id == id))
             .ok_or_else(|| format!("context {context_id} has no page to receive pane {pane_id}"))?;
 
+        if self.windows[dest_idx].panes.contains_key(&pane_id) {
+            return Err(format!(
+                "pane {pane_id} id is already taken in context {context_id}"
+            ));
+        }
+
+        // Past this point nothing refuses: `unlink_pane_tile` checks before it
+        // changes anything, and the destination slot was just found vacant.
+        crate::app::attention_queue::retire_requester_approvals(self, &[pane_id], None);
+        let Some(unlinked) = self.unlink_pane_tile(source_idx, tile) else {
+            return Err(format!("pane {pane_id} has no runtime in its window"));
+        };
         let window_id = self.windows[source_idx].window_id;
         if self
             .host
@@ -86,16 +98,14 @@ impl PlexiApp {
         {
             self.host.clear_pane_selection(window_id);
         }
-        let Some(pane) = self
-            .unlink_pane_tile(source_idx, tile)
-            .and_then(|unlinked| unlinked.pane)
-        else {
-            return Err(format!("pane {pane_id} left its window without a runtime"));
-        };
+        if let Some(focus) = self.windows[source_idx]
+            .focused_pane
+            .filter(|_| unlinked.refocused)
+        {
+            self.record_close_focus_column(source_idx, focus);
+        }
         let dest = &mut self.windows[dest_idx];
-        dest.panes
-            .insert(pane_id, pane)
-            .map_err(|_| format!("pane {pane_id} id is already taken in context {context_id}"))?;
+        dest.adopt_panes(unlinked.pane.into_iter().map(|p| (pane_id, p)).collect());
         let share =
             crate::host::command::ShareRatio::new(1.0, 1.0).expect("1:1 is a valid ShareRatio");
         let new_tile =
@@ -103,6 +113,8 @@ impl PlexiApp {
         if dest.focused_pane.is_none() {
             dest.focused_pane = Some(new_tile);
         }
+        // A zoomed page would hide the pane that just arrived.
+        dest.clear_zoom();
         dest.simplify_and_reconcile();
 
         // The close path's page rule: an emptied page goes when others remain.

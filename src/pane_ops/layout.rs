@@ -986,6 +986,9 @@ impl PlexiApp {
             return None;
         };
         let pane_id = *pane_id;
+        if !self.windows[ctx_idx].panes.contains_key(&pane_id) {
+            return None;
+        }
         // Snapshot focus/zoom state before any mutation so Phase 2 guards are accurate.
         let is_focused = self.windows[ctx_idx]
             .focused_pane
@@ -1290,7 +1293,7 @@ impl PlexiApp {
             .map(|tile_id| (tile_id, CloseFocusRule::NearestColumn))
     }
 
-    fn record_close_focus_column(&mut self, ctx_idx: usize, tile_id: TileId) {
+    pub(super) fn record_close_focus_column(&mut self, ctx_idx: usize, tile_id: TileId) {
         let Some(window) = self.windows.get(ctx_idx) else {
             return;
         };
