@@ -324,37 +324,10 @@ pub fn plugin_check_cli(path: &str, sizes: &[String], png_dir: Option<&str>) -> 
             }
         }
     }
-    // Stint 0751: mcp.client spawns an unsandboxed process on the host's
-    // behalf, so it is beta-gated (`ReleaseFeature::McpClient`). A stable
-    // build cannot resolve this check on its own binary tier, so surface it
-    // as a warning here rather than only discovering it at runtime.
-    if manifest
-        .plugin
-        .capabilities
-        .capabilities
-        .iter()
-        .any(|c| c == "mcp.client")
-        && !crate::release::feature_enabled(crate::release::ReleaseFeature::McpClient)
-    {
-        warnings.push(format!(
-            "mcp.client — {}",
-            crate::release::feature_unavailable_message(crate::release::ReleaseFeature::McpClient)
-        ));
-    }
-    if manifest.runtime.kind == crate::app::registry::ManifestType::Python
-        && manifest
-            .plugin
-            .capabilities
-            .capabilities
-            .iter()
-            .any(|c| c == "ai.query")
-        && !crate::release::feature_enabled(crate::release::ReleaseFeature::PluginAi)
-    {
-        warnings.push(format!(
-            "ai.query — {}",
-            crate::release::feature_unavailable_message(crate::release::ReleaseFeature::PluginAi)
-        ));
-    }
+    warnings.extend(experiment_warnings(
+        &manifest.plugin.capabilities.capabilities,
+        manifest.runtime.kind == crate::app::registry::ManifestType::Python,
+    ));
     warnings.extend(scaffold_metadata_warnings(plugin_dir));
 
     let is_python_entry = entry_path.extension().and_then(|ext| ext.to_str()) == Some("py");
@@ -1359,6 +1332,22 @@ pub(super) fn load_local_plugin(plugin_dir: &Path) -> Result<(PluginManifest, Pa
     }
 
     Ok((manifest, entry_path))
+}
+
+/// A declared capability the host refuses while its experiment is off.
+fn experiment_warnings(capabilities: &[String], python: bool) -> Vec<String> {
+    capabilities
+        .iter()
+        .filter_map(|id| crate::app::permissions::Capability::try_from(id.as_str()).ok())
+        .filter_map(|cap| Some((cap, cap.experiment(python)?)))
+        .filter(|(_, feature)| !crate::release::feature_enabled(*feature))
+        .map(|(cap, feature)| {
+            format!(
+                "{cap} — {}",
+                crate::release::feature_unavailable_message(feature)
+            )
+        })
+        .collect()
 }
 
 fn scaffold_metadata_warnings(plugin_dir: &Path) -> Vec<String> {
@@ -2679,6 +2668,32 @@ site = Path(sysconfig.get_path("purelib"))
             }
             TypeCheckOutcome::Unavailable(reason) => panic!("mypy vanished mid-test: {reason}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod experiment_warning_tests {
+    use crate::release::{set_test_experiments, ReleaseFeature};
+
+    #[test]
+    fn a_capability_behind_an_off_experiment_warns_with_the_enable_command() {
+        let _channel = crate::config::set_test_channel("pr-3503");
+        let caps = ["cli.operations".to_string(), "timer".to_string()];
+        let _off = set_test_experiments(&[]);
+        assert_eq!(
+            super::experiment_warnings(&caps, true),
+            ["cli.operations — cli_operations is an experiment: enable it with `plexi-pr-3503 experiments enable cli_operations`, then restart the host."]
+        );
+        let _on = set_test_experiments(&[ReleaseFeature::CliOperations]);
+        assert!(super::experiment_warnings(&caps, true).is_empty());
+    }
+
+    #[test]
+    fn ai_query_is_gated_only_for_python() {
+        let _off = set_test_experiments(&[]);
+        let caps = ["ai.query".to_string()];
+        assert_eq!(super::experiment_warnings(&caps, true).len(), 1);
+        assert!(super::experiment_warnings(&caps, false).is_empty());
     }
 }
 

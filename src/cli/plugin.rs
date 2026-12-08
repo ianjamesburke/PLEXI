@@ -883,7 +883,7 @@ fn trust_sheet_lines(
         lines.push("capabilities: (none)".to_string());
     } else if !report.capabilities.is_empty() {
         lines.push("capabilities:".to_string());
-        push_capability_rows(&mut lines, &report.capabilities);
+        push_capability_rows(&mut lines, report);
     }
     if !report.wasm_required_capabilities.is_empty() {
         lines.push("wasm required capabilities:".to_string());
@@ -901,18 +901,35 @@ fn trust_sheet_lines(
     lines
 }
 
-fn push_capability_rows(lines: &mut Vec<String>, caps: &[crate::app::permissions::Capability]) {
-    for cap in caps {
+fn push_capability_rows(lines: &mut Vec<String>, report: &crate::app::package::PackageReport) {
+    let python = report.runtime == crate::app::package::PackageRuntime::Python;
+    for cap in &report.capabilities {
         let sensitive = if cap.is_sensitive() {
             " [sensitive]"
         } else {
             ""
         };
+        let off = cap
+            .experiment(python)
+            .filter(|feature| !crate::release::feature_enabled(*feature));
+        let marker = if off.is_some() { " [off]" } else { "" };
         lines.push(format!(
-            "  {:<18}{}{sensitive}",
+            "  {:<18}{}{sensitive}{marker}",
             cap.as_str(),
             cap.description()
         ));
+        if let Some(feature) = off {
+            log::info!(
+                "plugin::install: {} declares {cap} but experiment {} is off",
+                report.id,
+                feature.key()
+            );
+            lines.push(format!(
+                "  {:<18}{}",
+                "",
+                crate::release::feature_unavailable_text(feature)
+            ));
+        }
     }
 }
 
@@ -1292,9 +1309,16 @@ fn plugin_install_with_pin_inner(
         "Installed '{plugin_id}' v{plugin_version} from {}.",
         src.display()
     );
-    println!("Run `plexi view open {plugin_id}` to launch it.");
+    println!("{}", launch_hint(&plugin_id));
     println!("The first time it opens, Plexi asks you to allow it in its window (Cmd+I).");
     0
+}
+
+fn launch_hint(plugin_id: &str) -> String {
+    format!(
+        "Run `{} view open {plugin_id}` to launch it.",
+        crate::cli::setup::cli_name()
+    )
 }
 
 /// Install writes no permission (stint 1291): the CLI process is not the
@@ -3019,6 +3043,43 @@ mod install_confirm_tests {
             .iter()
             .any(|line| line == "wasm optional capabilities:"));
         assert!(lines.iter().any(|line| line.contains("ai.query")));
+    }
+
+    #[test]
+    fn trust_sheet_marks_a_capability_whose_experiment_is_off() {
+        use crate::app::permissions::Capability;
+        use crate::release::{set_test_experiments, ReleaseFeature};
+        let _channel = crate::config::set_test_channel("pr-3503");
+        let mut r = report();
+        r.capabilities = vec![Capability::CliOperations];
+        let row = |lines: &[String]| {
+            let at = lines
+                .iter()
+                .position(|line| line.starts_with("  cli.operations"))
+                .unwrap();
+            lines[at..].to_vec()
+        };
+
+        let _off = set_test_experiments(&[]);
+        let off = row(&trust_sheet_lines(&r, TrustLabel::PythonUnreviewed));
+        assert!(off[0].ends_with(" [off]"), "{off:?}");
+        assert!(
+            off[1].contains("enable it with `plexi-pr-3503 experiments enable cli_operations`, then restart the host"),
+            "{off:?}"
+        );
+
+        let _on = set_test_experiments(&[ReleaseFeature::CliOperations]);
+        let on = row(&trust_sheet_lines(&r, TrustLabel::PythonUnreviewed));
+        assert_eq!(on, [off[0].trim_end_matches(" [off]").to_string()]);
+    }
+
+    #[test]
+    fn launch_hint_names_the_invoking_cli() {
+        let _channel = crate::config::set_test_channel("pr-3503");
+        assert_eq!(
+            super::launch_hint("stint-board"),
+            "Run `plexi-pr-3503 view open stint-board` to launch it."
+        );
     }
 
     #[test]
