@@ -18828,7 +18828,7 @@ pub(super) fn assert_claude_memory_command(
     );
     assert_eq!(
         settings["hooks"]["SessionStart"][0]["hooks"][0]["command"],
-        "plexi agent hook-event --agent claude-code"
+        crate::cli::agent::agent_state_script_path().to_str().unwrap()
     );
     assert!(settings.get("autoMemoryEnabled").is_none());
     assert_claude_question_permission_hook(&settings);
@@ -18916,7 +18916,7 @@ mod agent_state_restoration_tests {
             serde_json::from_str(settings).expect("parse Claude settings");
         assert_eq!(
             json["hooks"]["SubagentStop"][0]["hooks"][0]["command"],
-            "plexi agent hook-event --agent claude-code"
+            crate::cli::agent::agent_state_script_path().to_str().unwrap()
         );
         assert_claude_question_permission_hook(&json);
     }
