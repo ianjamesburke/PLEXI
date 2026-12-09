@@ -910,12 +910,12 @@ fn the_outside_alternatives_to_pane_wait_answer_an_outside_caller() {
     }
 }
 
-/// Stint 1936: `pane state` is observation, not a boundary (`VerbPolicy::Operator`),
-/// so a pane of another context reads an Explorer's folder and selection exactly
-/// as it reads an editor's `path`. The Explorer adds no leak; a caller in any
-/// context could list the same paths from its own shell.
+/// Stint 1969: `pane state` stops at the context wall. A pane of a child
+/// context asking for an Explorer in its parent's context gets an error and
+/// none of its paths; a pane in the Explorer's own context and a caller
+/// outside every pane still get the folder and selection.
 #[test]
-fn pane_state_serves_an_explorer_to_a_pane_of_another_context() {
+fn pane_state_refuses_an_explorer_to_a_pane_of_another_context() {
     let mut h = HostHarness::new();
     let caller = h.add_focused_terminal();
     let dir = tempfile::tempdir().expect("tempdir");
@@ -936,16 +936,21 @@ fn pane_state_serves_an_explorer_to_a_pane_of_another_context() {
         .keys()
         .find(|id| !before.contains(id))
         .expect("the new Explorer pane");
-    let (foreign, foreign_context) = h
-        .app
-        .spawn_agent_worker_pane(
-            "elsewhere", "script", "sleep 30", "", Some("other-context"), false,
-            Some(caller), None, None, None, false, None,
-        )
-        .unwrap();
+    let (foreign, foreign_context) = spawn_in(&mut h, caller, "other-context");
     assert_ne!(foreign_context, h.app.windows[0].context_id);
     let request = serde_json::json!({"type": "get_pane_state", "pane_id": explorer});
-    for peer in [pane_witness(&h, foreign), outside()] {
+
+    let peer = pane_witness(&h, foreign);
+    let reply = send(&mut h, request.clone(), Some(peer));
+    assert!(reply.get("app_state").is_none(), "{reply}");
+    let text = reply.to_string();
+    assert!(!text.contains(folder.to_string_lossy().as_ref()), "{reply}");
+    assert!(
+        reply["error"].as_str().is_some_and(|e| e.contains(&format!("pane {explorer}"))),
+        "{reply}"
+    );
+
+    for peer in [pane_witness(&h, caller), outside()] {
         let reply = send(&mut h, request.clone(), Some(peer));
         let state = &reply["app_state"];
         assert_eq!(state["kind"], "file_browser", "{reply}");
@@ -956,6 +961,65 @@ fn pane_state_serves_an_explorer_to_a_pane_of_another_context() {
             "{reply}"
         );
     }
+}
+
+/// `agent spawn --subcontext` from `parent`; returns `(pane, context)`.
+fn spawn_in(h: &mut HostHarness, parent: u64, subcontext: &str) -> (u64, u64) {
+    h.app
+        .spawn_agent_worker_pane(
+            subcontext, "script", "sleep 30", "", Some(subcontext), false,
+            Some(parent), None, None, None, false, None,
+        )
+        .unwrap()
+}
+
+/// Whether `reader` gets `target`'s state, capture and status, or the wall's
+/// refusal on all three.
+fn reads(h: &mut HostHarness, reader: u64, target: u64) -> bool {
+    let peer = pane_witness(h, reader);
+    let replies: Vec<serde_json::Value> = [
+        serde_json::json!({"type": "get_pane_state", "pane_id": target}),
+        serde_json::json!({"type": "capture_pane", "pane_id": target, "lines": 5}),
+        serde_json::json!({"type": "pane_status", "pane_id": target}),
+    ]
+    .into_iter()
+    .map(|request| send(h, request, Some(peer.clone())))
+    .collect();
+    let refused: Vec<bool> = replies
+        .iter()
+        .map(|r| r["error"].as_str().is_some_and(|e| e.contains("context wall")))
+        .collect();
+    assert!(
+        refused.iter().all(|r| *r == refused[0]),
+        "state, capture and status disagree for {reader} on {target}: {replies:?}"
+    );
+    !refused[0]
+}
+
+/// Stint 1969: the one exception to the wall is descent. A pane reads panes in
+/// its own context and every context beneath it (its spawned children and
+/// theirs); never upward, never into a sibling context.
+#[test]
+fn pane_reads_cross_contexts_only_downward() {
+    let mut h = HostHarness::new();
+    let parent = h.add_focused_terminal();
+    let neighbour = h.add_focused_terminal();
+    let (child_a, ctx_a) = spawn_in(&mut h, parent, "ctx-a");
+    let (child_b, ctx_b) = spawn_in(&mut h, parent, "ctx-b");
+    let (grandchild, ctx_g) = spawn_in(&mut h, child_a, "ctx-g");
+    assert_eq!(
+        [ctx_a, ctx_b, ctx_g].iter().collect::<std::collections::HashSet<_>>().len(),
+        3
+    );
+
+    assert!(reads(&mut h, parent, neighbour), "same context");
+    assert!(reads(&mut h, parent, child_a), "parent on its child");
+    assert!(reads(&mut h, parent, grandchild), "parent on its grandchild");
+    assert!(reads(&mut h, child_a, grandchild), "child on its own child");
+    assert!(!reads(&mut h, child_a, parent), "child on its parent");
+    assert!(!reads(&mut h, grandchild, child_a), "grandchild on its parent");
+    assert!(!reads(&mut h, child_a, child_b), "sibling across contexts");
+    assert!(!reads(&mut h, child_b, grandchild), "into a sibling's subtree");
 }
 
 // ── SOCKET_OPERATIONS: one row per socket operation ──────────────────────

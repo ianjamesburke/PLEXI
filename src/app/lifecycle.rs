@@ -4553,9 +4553,13 @@ impl PlexiApp {
                     "pane_ipc: kind=capture_pane pane_id={pane_id} lines={lines} full_output={full_output} from_cursor={from_cursor:?} response_file={:?}",
                     response_file
                 );
-                let capture = match self.windows.iter().find_map(|win| win.panes.get(pane_id)) {
-                    Some(pane) => terminal_capture(pane, *pane_id, *lines, *full_output, *from_cursor),
-                    None => {
+                let pane = self.windows.iter().find_map(|win| win.panes.get(pane_id));
+                let capture = match (pane, self.pane_read_wall(&origin, *pane_id, "capture")) {
+                    (_, Err(error)) => serde_json::json!({"error": error}),
+                    (Some(pane), Ok(())) => {
+                        terminal_capture(pane, *pane_id, *lines, *full_output, *from_cursor)
+                    }
+                    (None, Ok(())) => {
                         log::warn!("pane_ipc: capture_pane: pane_id={pane_id} not found");
                         serde_json::json!({"error": format!("pane {pane_id} not found")})
                     }
@@ -4570,10 +4574,13 @@ impl PlexiApp {
                     "pane_ipc: kind=pane_status pane_id={pane_id} response_file={response_file:?}"
                 );
                 let result = self
-                    .windows
-                    .iter()
-                    .find_map(|window| window.panes.get(pane_id))
-                    .ok_or_else(|| format!("pane {pane_id} not found"))
+                    .pane_read_wall(&origin, *pane_id, "status")
+                    .and_then(|()| {
+                        self.windows
+                            .iter()
+                            .find_map(|window| window.panes.get(pane_id))
+                            .ok_or_else(|| format!("pane {pane_id} not found"))
+                    })
                     .and_then(|pane| {
                         let terminal = pane
                             .as_terminal()
@@ -4684,13 +4691,16 @@ impl PlexiApp {
                     .map(|rect| [rect.min.x, rect.min.y, rect.max.x, rect.max.y]);
                 // A hidden window renders no frame, so the queue is refreshed here.
                 self.sync_attention_queue();
-                let json_str = match self.windows.iter().find_map(|win| win.panes.get(pane_id)) {
-                    None => {
+                let wall = self.pane_read_wall(&origin, *pane_id, "state");
+                let pane = self.windows.iter().find_map(|win| win.panes.get(pane_id));
+                let json_str = match (wall, pane) {
+                    (Err(error), _) => serde_json::json!({"error": error}).to_string(),
+                    (Ok(()), None) => {
                         log::warn!("pane_ipc: get_pane_state: pane_id={pane_id} not found");
                         serde_json::json!({"error": format!("pane {pane_id} not found")})
                             .to_string()
                     }
-                    Some(pane) => {
+                    (Ok(()), Some(pane)) => {
                         let liveness = crate::host::pane_liveness::compute(pane, *stale_after_secs);
                         let mut response = if let Some(view_pane) = pane.as_view() {
                             if matches!(
