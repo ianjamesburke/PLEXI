@@ -3596,6 +3596,7 @@ impl HeadlessBackend {
                 let argv: Vec<std::ffi::OsString> =
                     ["set", "--priority=p1", "--", "1175"].map(Into::into).to_vec();
                 let ask = crate::host::cli_ops::service::Disclosure {
+                    operation_id: "task.set_priority",
                     mode: authority.mode,
                     executable: std::path::Path::new("/Users/demo/.cargo/bin/stint"),
                     executable_sha256: "9f2c41ab07e35d1c8a6e",

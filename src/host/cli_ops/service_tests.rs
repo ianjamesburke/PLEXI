@@ -486,7 +486,7 @@ fn approved_once_returns_a_correlated_result_and_the_disclosure_names_ambient_au
         rig.workspace.canonicalize().unwrap()
     );
     let text = pending[0].ask.lines().join("\n");
-    for needle in ["not enforced", "Plexi does not sandbox"] {
+    for needle in ["not enforced", "Plexi does not sandbox", "(operation fixture.echo)"] {
         assert!(text.contains(needle), "the ask must say {needle}: {text}");
     }
     assert!(

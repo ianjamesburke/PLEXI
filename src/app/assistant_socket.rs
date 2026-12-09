@@ -169,7 +169,7 @@ impl PlexiApp {
             crate::broker::ask::Target::Context(target_context),
             crate::broker::ask::Target::Pane,
         );
-        let ask = crate::broker::ask::Ask::new(vec![if read {
+        let mut ask = crate::broker::ask::Ask::new(vec![if read {
             crate::broker::ask::Scope::Read { target: place }
         } else {
             let mut args = vec![match place {
@@ -188,6 +188,10 @@ impl PlexiApp {
                 args,
             }
         }]);
+        ask.facts.push(crate::broker::ask::Fact::InContext {
+            id: target_context,
+            name: self.context_name_for(target_context),
+        });
         let arguments = json!({
             "resource": resource,
             "pane": target,

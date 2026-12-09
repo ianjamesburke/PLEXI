@@ -126,7 +126,7 @@ fn kinds() -> Vec<Kind> {
                 r.instance_id = 0;
                 r.package_id = "";
                 let ask = super::ask::Ask::new(vec![super::ask::Scope::Load {
-                    package: "probe".into(),
+                    plugins: super::ask::Plugins::Id("probe".into()),
                     path: ws.to_path_buf(),
                 }]);
                 match m.begin_plugin_start(r, &ask) {

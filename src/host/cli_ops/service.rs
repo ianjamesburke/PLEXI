@@ -514,6 +514,7 @@ impl CliOpService {
         .to_string();
         let call_id = format!("cliop_{request_id}_{}", uuid::Uuid::new_v4().simple());
         let ask = Disclosure {
+            operation_id: &admitted.decl.id,
             mode,
             executable: &admitted.identity.path,
             executable_sha256: &admitted.identity.sha256,
@@ -813,6 +814,7 @@ fn binding_digest(
 /// seeded scene and the live prompt cannot drift apart. The operation binding digest covers the
 /// program, its hash and the definition; the fingerprint covers the values.
 pub struct Disclosure<'a> {
+    pub operation_id: &'a str,
     pub mode: OperationMode,
     pub executable: &'a Path,
     pub executable_sha256: &'a str,
@@ -839,6 +841,7 @@ impl Disclosure<'_> {
                 sha256: self.executable_sha256.to_string(),
             }),
             commands: vec![Command {
+                operation: Some(self.operation_id.to_string()),
                 argv: self
                     .argv
                     .iter()

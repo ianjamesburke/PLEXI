@@ -267,6 +267,7 @@ fn unapproved_secret_folder_ask_names_the_other_folder_and_counts() {
         format!("Same workspace id as {}.", root.display()),
         "Shares 3 saved secrets.".to_string(),
         "Its own files ask for 1 secret by name".to_string(),
+        "Reopen terminals already open in it".to_string(),
     ] {
         assert!(painted.iter().any(|text| text.contains(&shown)), "{shown}: {painted:?}");
     }
@@ -394,6 +395,76 @@ fn decision_overlay_refusal_names_the_arm_delay_or_synthetic_input() {
         "Ignored: only the person at the desktop can do this.",
         "synthetic input keeps its refusal once armed"
     );
+}
+
+/// Review of #3579: each plugin ask names what Allow covers, the folder's
+/// every plugin or the installed id with its reinstalls, as alpha's did.
+#[test]
+fn plugin_load_asks_name_what_allow_covers() {
+    let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
+    add_focused_pane(&mut h);
+    h.step();
+    let write = |parent: &std::path::Path, id: &str| {
+        let dir = parent.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.toml"),
+            format!("schema_version = 2\n\n[plugin]\nid = \"{id}\"\nname = \"{id}\"\nversion = \"0.0.1\"\n\n[runtime]\nkind = \"python\"\nentry = \"main.py\"\n\n[[contributes.views]]\nid = \"{id}.main\"\ndefault = true\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("main.py"), "print('hi')\n").unwrap();
+        dir
+    };
+    let monitor = crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+    let pending = |tool: &str| {
+        monitor
+            .host_records()
+            .pending()
+            .into_iter()
+            .find(|pending| pending.tool == tool)
+            .unwrap_or_else(|| panic!("no {tool} ask"))
+            .pending_request_id
+    };
+    let painted = |h: &mut PlexiUiHarness, request: &str| {
+        h.with_app_mut(|app| assert!(app.open_decision_overlay_for_ask(request)));
+        h.run_steps(4);
+        painted_texts(h)
+            .iter()
+            .map(|(_, text)| text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let outside = tempfile::tempdir().unwrap();
+    let dir = write(outside.path(), "probe");
+    let error = h
+        .with_app_mut(|app| app.launch_view_by_path_with_layout(&dir.to_string_lossy(), None, None, &[]))
+        .unwrap_err();
+    assert!(error.contains("are not trusted"), "{error}");
+    let folder = crate::platform::path::canonical_or_self(outside.path());
+    let text = painted(&mut h, &pending(crate::host::plugin_admission::TRUST_FOLDER_TOOL));
+    for shown in [
+        format!("Load every plugin in {}, including later changes", folder.display()),
+        "probe (name is self-declared) asked to load from there.".to_string(),
+    ] {
+        assert!(text.contains(&shown), "{shown}: {text}");
+    }
+    h.save_screenshot(&evidence_png!("_folder_trust")).unwrap();
+    h.with_app_mut(|app| app.attention_queue.decision_overlay = None);
+
+    let plugins = crate::config::config_dir().join("plugins");
+    write(&plugins, "installed-probe");
+    h.with_app_mut(|app| {
+        app.registries = crate::app::registry_views::RegistryViews::new_with_global(&plugins);
+        app.launch_view_by_id_with_layout("installed-probe", None, &[], None)
+    })
+    .unwrap_err();
+    let text = painted(&mut h, &pending(crate::host::plugin_admission::LOAD_INSTALLED_TOOL));
+    assert!(
+        text.contains("Load plugin installed-probe from") && text.contains("including later edits or reinstalls of it"),
+        "{text}"
+    );
+    h.save_screenshot(&evidence_png!("_installed")).unwrap();
 }
 
 #[test]

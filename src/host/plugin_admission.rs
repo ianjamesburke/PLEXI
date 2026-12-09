@@ -462,18 +462,25 @@ impl Subject {
         }
     }
 
-    /// The ask a load files (stint 2038): the plugin id and the place the
-    /// decision binds, the profile's plugin folder for an installed copy or
-    /// the folder to trust.
+    /// The ask a load files (stint 2038), naming what the allow covers: this
+    /// plugin id in the profile's plugin folder, or every plugin in the folder
+    /// to trust, with the plugin that asked as a fact.
     fn ask(&self, profile_plugins: &Path) -> crate::broker::ask::Ask {
-        let (package, path) = match self {
-            Self::Copy { id, .. } => (id, profile_plugins),
-            Self::Folder { id, folder } => (id, folder.as_path()),
-        };
-        crate::broker::ask::Ask::new(vec![crate::broker::ask::Scope::Load {
-            package: package.clone(),
-            path: path.to_path_buf(),
-        }])
+        use crate::broker::ask::{Ask, Fact, Plugins, Scope};
+        match self {
+            Self::Copy { id, .. } => Ask::new(vec![Scope::Load {
+                plugins: Plugins::Id(id.clone()),
+                path: profile_plugins.to_path_buf(),
+            }]),
+            Self::Folder { id, folder } => {
+                let mut ask = Ask::new(vec![Scope::Load {
+                    plugins: Plugins::Every,
+                    path: folder.clone(),
+                }]);
+                ask.facts.push(Fact::AskedToLoad { plugin: id.clone() });
+                ask
+            }
+        }
     }
 
     fn waiting(&self) -> Refusal {

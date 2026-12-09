@@ -198,6 +198,7 @@ impl HeldFolder {
                 count: self.wanted,
             });
         }
+        ask.facts.push(Fact::ReopenTerminals);
         ask
     }
 
@@ -295,6 +296,7 @@ mod tests {
                 }
             }
             assert!(!ask.contains(".toml"), "{ask}");
+            assert!(ask.contains("Reopen terminals already open in it"), "{ask}");
         };
 
         // Closed at the upgrade: no folder is approved for the id.

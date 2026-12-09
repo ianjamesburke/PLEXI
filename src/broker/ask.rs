@@ -65,7 +65,7 @@ pub enum Scope {
     Ai,
     Timer,
     Load {
-        package: String,
+        plugins: Plugins,
         path: PathBuf,
     },
     /// A tool none of the other verbs describes, with each argument as data.
@@ -76,6 +76,16 @@ pub enum Scope {
     },
 }
 
+/// Which plugins a load allow covers: the grant, not the plugin that asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum Plugins {
+    /// This plugin id, including later edits or reinstalls of it.
+    Id(String),
+    /// Every plugin in the folder, including later changes.
+    Every,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Resolved {
     pub path: PathBuf,
@@ -84,6 +94,9 @@ pub struct Resolved {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Command {
+    /// The plugin's operation id this command runs, when it runs one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
     /// Arguments after the program, one element each, exactly as run.
     pub argv: Vec<String>,
     /// The definition says it changes data. A claim.
@@ -126,7 +139,8 @@ pub enum SecretChange {
     Delete,
 }
 
-/// What the host observed when it filed the ask. Not part of the binding.
+/// What the host observed or knows about the grant when it filed the ask.
+/// Not part of the binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "fact", rename_all = "snake_case")]
 pub enum Fact {
@@ -138,6 +152,12 @@ pub enum Fact {
     FilesAskFor { count: Option<usize> },
     /// An approved folder holds the same workspace id.
     SameIdAs { folder: PathBuf, present: bool },
+    /// The plugin whose load filed the ask. Its id is self-declared.
+    AskedToLoad { plugin: String },
+    /// Terminals open in the folder before the allow do not get its secrets.
+    ReopenTerminals,
+    /// The name of the context the target is in.
+    InContext { id: u64, name: String },
 }
 
 /// How long an allow lasts, narrowest first.
@@ -344,6 +364,9 @@ impl Ask {
             }
             for command in commands {
                 let mut line = format!("  {}", argv(&command.argv));
+                if let Some(operation) = &command.operation {
+                    line.push_str(&format!("  (operation {})", cell(operation)));
+                }
                 if command.changes {
                     line.push_str("  [changes data]");
                 }
@@ -473,12 +496,17 @@ impl Scope {
             Self::Type { pane } => format!("text into pane {pane}"),
             Self::Ai => "prompts leave this computer".to_string(),
             Self::Timer => "wake itself later".to_string(),
-            Self::Load { package, path } => {
-                format!(
-                    "{} from {}",
-                    cell(package),
-                    cell(&path.display().to_string())
-                )
+            Self::Load { plugins, path } => {
+                let path = cell(&path.display().to_string());
+                match plugins {
+                    Plugins::Id(id) => format!(
+                        "plugin {} from {path}, including later edits or reinstalls of it",
+                        cell(id)
+                    ),
+                    Plugins::Every => {
+                        format!("every plugin in {path}, including later changes")
+                    }
+                }
             }
             Self::Use { tool, args } => {
                 let mut text = cell(tool);
@@ -531,6 +559,14 @@ impl Fact {
                     ", which is no longer there"
                 }
             ),
+            Self::AskedToLoad { plugin } => format!(
+                "{} (name is self-declared) asked to load from there.",
+                cell(plugin)
+            ),
+            Self::ReopenTerminals => {
+                "Reopen terminals already open in it to give them the secrets.".to_string()
+            }
+            Self::InContext { id, name } => format!("In context {} (#{id}).", cell(name)),
         }
     }
 }
@@ -562,6 +598,7 @@ fn argv(argv: &[String]) -> String {
 #[cfg(test)]
 pub(crate) fn run_fixture() -> Ask {
     let command = |argv: &[&str], changes: bool| Command {
+        operation: None,
         argv: argv.iter().map(|arg| arg.to_string()).collect(),
         changes,
         mark: None,
@@ -603,6 +640,7 @@ mod tests {
                 program: "git".into(),
                 resolved: None,
                 commands: vec![Command {
+                    operation: None,
                     argv: vec![hostile.into()],
                     changes: false,
                     mark: None,
@@ -613,7 +651,7 @@ mod tests {
                 hosts: vec![hostile.into()],
             },
             Scope::Load {
-                package: "probe".into(),
+                plugins: Plugins::Id("probe".into()),
                 path: PathBuf::from(format!("/tmp/{hostile}")),
             },
         ];
@@ -657,6 +695,7 @@ mod tests {
                     sha256: "ab".into(),
                 }),
                 commands: vec![Command {
+                    operation: None,
                     argv: vec!["set".into(), "--json".into()],
                     changes: true,
                     mark: None,
