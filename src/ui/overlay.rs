@@ -82,7 +82,19 @@ impl<'a> ModalShell<'a> {
         colors: &Colors,
         add_body: impl FnOnce(&mut egui::Ui) -> R,
     ) -> ModalResponse {
-        self.show_frame(ctx, colors, add_body)
+        self.show_frame(ctx, colors, add_body, None)
+    }
+
+    /// `add_footer` is pinned below the body: a body taller than the window
+    /// scrolls and the footer stays on screen (stint 2038).
+    pub(crate) fn show_with_footer<R>(
+        self,
+        ctx: &egui::Context,
+        colors: &Colors,
+        add_body: impl FnOnce(&mut egui::Ui) -> R,
+        add_footer: impl FnOnce(&mut egui::Ui),
+    ) -> ModalResponse {
+        self.show_frame(ctx, colors, add_body, Some(Box::new(add_footer)))
     }
 
     pub(crate) fn show_scroll_body<R>(
@@ -93,16 +105,21 @@ impl<'a> ModalShell<'a> {
         id_salt: impl std::hash::Hash,
         add_body: impl FnOnce(&mut egui::Ui) -> R,
     ) -> ModalResponse {
-        self.show_frame(ctx, colors, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt(id_salt)
-                .max_height(max_height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    add_body(ui);
-                });
-        })
+        self.show_frame(
+            ctx,
+            colors,
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(id_salt)
+                    .max_height(max_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        add_body(ui);
+                    });
+            },
+            None,
+        )
     }
 
     fn show_frame<R>(
@@ -110,6 +127,7 @@ impl<'a> ModalShell<'a> {
         ctx: &egui::Context,
         colors: &Colors,
         add_body: impl FnOnce(&mut egui::Ui) -> R,
+        add_footer: Option<Footer<'_>>,
     ) -> ModalResponse {
         let mut dismissed = self.escape
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -191,10 +209,22 @@ impl<'a> ModalShell<'a> {
                         if self.width > 0.0 {
                             ui.set_width(content_width);
                             within_width(ui, content_width, |ui| {
-                                self.show_content(ui, colors, max_frame_content_height, add_body)
+                                self.show_content(
+                                    ui,
+                                    colors,
+                                    max_frame_content_height,
+                                    add_body,
+                                    add_footer,
+                                )
                             })
                         } else {
-                            self.show_content(ui, colors, max_frame_content_height, add_body)
+                            self.show_content(
+                                ui,
+                                colors,
+                                max_frame_content_height,
+                                add_body,
+                                add_footer,
+                            )
                         }
                     })
                     .inner
@@ -209,6 +239,7 @@ impl<'a> ModalShell<'a> {
         colors: &Colors,
         max_frame_content_height: f32,
         add_body: impl FnOnce(&mut egui::Ui) -> R,
+        add_footer: Option<Footer<'_>>,
     ) -> R {
         let fit_height = self.width > 0.0 && self.fit_height;
         if fit_height {
@@ -226,11 +257,21 @@ impl<'a> ModalShell<'a> {
             crate::ui::typography::modal_title(ui, title, colors);
             ui.add_space(style::SPACE_MD);
         }
-        if fit_height {
+        // The footer is measured where it is painted, so the body's budget
+        // uses last pass's height; a change re-runs the frame.
+        let footer_slot = self.id.with("pinned_footer_height");
+        let footer_height = if add_footer.is_some() {
+            ui.ctx()
+                .data(|d| d.get_temp::<f32>(footer_slot))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let result = if fit_height {
             // A body taller than the window scrolls.
             let title_height = ui.cursor().min.y - ui.min_rect().min.y;
-            let max_body_height =
-                (max_frame_content_height - title_height).max(style::MODAL_BODY_MIN_H);
+            let max_body_height = (max_frame_content_height - title_height - footer_height)
+                .max(style::MODAL_BODY_MIN_H);
             if ui.is_sizing_pass() {
                 log::info!(
                     "modal {:?}: body height budget {max_body_height:.1} (screen {:.1})",
@@ -246,7 +287,17 @@ impl<'a> ModalShell<'a> {
                 .inner
         } else {
             add_body(ui)
+        };
+        if let Some(add_footer) = add_footer {
+            let top = ui.cursor().min.y;
+            add_footer(ui);
+            let height = ui.cursor().min.y - top;
+            if (height - footer_height).abs() > 0.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(footer_slot, height));
+                ui.ctx().request_discard("modal footer height changed");
+            }
         }
+        result
     }
 }
 
@@ -286,6 +337,8 @@ fn within_width<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui
     ));
     result
 }
+
+type Footer<'f> = Box<dyn FnOnce(&mut egui::Ui) + 'f>;
 
 pub(crate) struct ModalResponse {
     pub(crate) dismissed: bool,

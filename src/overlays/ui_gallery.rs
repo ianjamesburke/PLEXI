@@ -125,6 +125,9 @@ pub(crate) struct GalleryFixture {
 pub(crate) struct UiGalleryPreview {
     pub(crate) mode: UiGalleryDataMode,
     pub(crate) narrow: bool,
+    /// The permission modal fixture on screen in place of the gallery, and
+    /// its picked lifetime.
+    pub(crate) permission: Option<(usize, usize)>,
 }
 
 impl UiGalleryPreview {
@@ -527,6 +530,25 @@ impl PlexiApp {
             d.get_temp::<UiGalleryPreview>(UiGalleryPreview::id())
                 .unwrap_or_default()
         });
+        if let Some((index, mut picked)) = preview.permission {
+            let asks = crate::ui::permission::gallery_asks();
+            let fixture = &asks[index.min(asks.len() - 1)];
+            let input = crate::broker::consent::ConsentInput {
+                armed: true,
+                synthetic: false,
+            };
+            let choice = crate::ui::permission::PermissionModal::new(
+                "ui_gallery_permission",
+                &fixture.requester,
+                fixture.reason,
+                &fixture.ask,
+                input,
+            )
+            .show(ctx, &colors, &mut picked);
+            preview.permission = choice.is_none().then_some((index, picked));
+            ctx.data_mut(|d| d.insert_temp(UiGalleryPreview::id(), preview));
+            return;
+        }
         let response = ModalShell::centered("host_ui_gallery")
             .title("Host UI Gallery")
             .width(style::MODAL_WIDTH_NOTIFY)
@@ -731,6 +753,29 @@ impl PlexiApp {
                                 );
                                 KitSpecimen::StatusChip.show(ui, &colors, false, "error", "");
                                 KitSpecimen::StatusChip.show(ui, &colors, false, "empty", "");
+                            });
+                        });
+
+                        chrome_section(ui, "Permission modal", &colors, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for (index, fixture) in
+                                    crate::ui::permission::gallery_asks().iter().enumerate()
+                                {
+                                    if (KitSpecimen::GalleryButton {
+                                        kind: ButtonKind::Ghost,
+                                        label: fixture.label,
+                                        min_width: 0.0,
+                                    })
+                                    .show(ui, &colors, false, "", "")
+                                    .clicked()
+                                    {
+                                        log::info!(
+                                            "ui_gallery: permission fixture {}",
+                                            fixture.key
+                                        );
+                                        preview.permission = Some((index, 0));
+                                    }
+                                }
                             });
                         });
 

@@ -1,0 +1,113 @@
+# Stint 2038 slice 2: the permission modal kit pieces, not wired. Each
+# gallery ask (the six of the approved mockup, plus the folder-trust ask)
+# draws over a fixture pane: header, one row per scope, the lifetime picker
+# beside Allow and Deny in the pinned footer. Nothing clips or overlaps and
+# every action stays on screen, at both sizes and in a dark and light theme.
+sizes = [[800.0, 600.0], [1280.0, 800.0]]
+themes = ["plexi-dusk", "plexi-dawn"]
+suite = true
+
+[[steps]]
+open = { kind = "builtin", id = "permission-modal-fixture", as = "plugin-first-open", args = ["plugin-first-open"] }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { layout_valid = true, layout_surfaces = ["modal_action"] }
+
+[[steps]]
+shot = "permission-plugin-first-open.png"
+
+[[steps]]
+close = "plugin-first-open"
+
+[[steps]]
+open = { kind = "builtin", id = "permission-modal-fixture", as = "agent-one", args = ["agent-one"] }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { layout_valid = true, layout_surfaces = ["modal_action"] }
+
+[[steps]]
+shot = "permission-agent-one.png"
+
+[[steps]]
+close = "agent-one"
+
+[[steps]]
+open = { kind = "builtin", id = "permission-modal-fixture", as = "agent-set", args = ["agent-set"] }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { layout_valid = true, layout_surfaces = ["modal_action"] }
+
+[[steps]]
+shot = "permission-agent-set.png"
+
+[[steps]]
+close = "agent-set"
+
+[[steps]]
+open = { kind = "builtin", id = "permission-modal-fixture", as = "plugin-sensitive", args = ["plugin-sensitive"] }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { layout_valid = true, layout_surfaces = ["modal_action"] }
+
+[[steps]]
+shot = "permission-plugin-sensitive.png"
+
+[[steps]]
+close = "plugin-sensitive"
+
+[[steps]]
+open = { kind = "builtin", id = "permission-modal-fixture", as = "plugin-returning", args = ["plugin-returning"] }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { layout_valid = true, layout_surfaces = ["modal_action"] }
+
+[[steps]]
+shot = "permission-plugin-returning.png"
+
+[[steps]]
+close = "plugin-returning"
+
+[[steps]]
+open = { kind = "builtin", id = "permission-modal-fixture", as = "outside-secret", args = ["outside-secret"] }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { layout_valid = true, layout_surfaces = ["modal_action"] }
+
+[[steps]]
+shot = "permission-outside-secret.png"
+
+[[steps]]
+close = "outside-secret"
+
+[[steps]]
+open = { kind = "builtin", id = "permission-modal-fixture", as = "folder-trust", args = ["folder-trust"] }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { layout_valid = true, layout_surfaces = ["modal_action"] }
+
+[[steps]]
+shot = "permission-folder-trust.png"
+
+[[steps]]
+close = "folder-trust"
