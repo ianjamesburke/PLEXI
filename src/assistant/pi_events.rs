@@ -7,10 +7,14 @@ pub(super) enum Event {
     ToolStarted {
         id: String,
         name: String,
+        /// Pi's `args` object as JSON text.
+        input: String,
     },
     ToolFinished {
         id: String,
         error: bool,
+        /// The text blocks of Pi's `result.content`, joined by newlines.
+        output: String,
     },
     ApprovalNeeded {
         id: String,
@@ -81,6 +85,7 @@ impl Translator {
                     (Some(id), Some(name)) => Some(Event::ToolStarted {
                         id: id.into(),
                         name: name.into(),
+                        input: record["args"].to_string(),
                     }),
                     _ => None,
                 }
@@ -89,6 +94,13 @@ impl Translator {
                 record["toolCallId"].as_str().map(|id| Event::ToolFinished {
                     id: id.into(),
                     error: record["isError"].as_bool().unwrap_or(false),
+                    output: record["result"]["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|block| block["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
                 })
             }
             Some("extension_ui_request") => Self::dialog(&record),
@@ -267,6 +279,31 @@ mod tests {
                     Event::Question { .. },
                     Event::ToolFinished { error: false, .. },
                 ] if text == "Pi RPC fixture reply."
+            ),
+            "{events:#?}"
+        );
+    }
+
+    #[test]
+    fn recorded_pi_tool_calls_carry_input_and_output() {
+        let mut translator = Translator::default();
+        let events: Vec<Event> = include_str!("../../tests/fixtures/pi-rpc-tool-trace.jsonl")
+            .lines()
+            .filter_map(|line| translator.translate(line).unwrap())
+            .collect();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    Event::ToolStarted { name, input, .. },
+                    Event::ToolFinished { error: false, output, .. },
+                    Event::ToolStarted { input: missing, .. },
+                    Event::ToolFinished { error: true, output: failure, .. },
+                ] if name == "read"
+                    && input == r#"{"path":"notes.txt"}"#
+                    && output == "alpha\nbeta\n"
+                    && missing == r#"{"path":"missing.txt"}"#
+                    && failure.starts_with("ENOENT: no such file or directory")
             ),
             "{events:#?}"
         );
