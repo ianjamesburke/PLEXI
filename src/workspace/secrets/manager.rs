@@ -153,17 +153,14 @@ pub struct SecretInventory {
 pub const GRANT_DETAILS_FROM_HOST: &str =
     "Grant and last-used details come from the running Plexi host and are not available to this command.";
 
-/// Whether a global secret is stored under its canonical or a legacy spelling.
-/// Scans account attributes only: no value is read and nothing is migrated.
+/// Whether a global secret is stored. Scans account attributes only: no value
+/// is read.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub fn global_secret_stored(name: &str) -> Result<bool, String> {
     let accounts = super::system_store(&host_process()?)
         .scan_accounts()
         .map_err(|error| error.to_string())?;
-    Ok(std::iter::once(name)
-        .chain(super::reconcile::legacy_friendly_names(name))
-        .map(super::keychain_user_name)
-        .any(|account| accounts.contains(&account)))
+    Ok(accounts.contains(&super::keychain_user_name(name)))
 }
 
 pub fn secret_inventory(cwd: &Path, global_only: bool) -> Result<Vec<SecretEntry>, String> {
@@ -246,11 +243,9 @@ fn inventory_for_scope(
     } else {
         match super::reconcile_index_with_keychain(&host) {
             Ok(report) if !report.is_noop() => log::info!(
-                "secrets_manager: reconciled index adopted={} renamed={} stale={} conflicts={}",
+                "secrets_manager: reconciled index adopted={} stale={}",
                 report.adopted.len(),
-                report.renamed.len(),
-                report.stale.len(),
-                report.conflicts.len()
+                report.stale.len()
             ),
             Ok(_) => {}
             Err(error) => {

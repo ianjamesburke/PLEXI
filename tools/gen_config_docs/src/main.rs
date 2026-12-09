@@ -402,7 +402,7 @@ Visible notifications open the modal unless `focus_mode` is enabled. There is on
 API keys are NOT stored in `config.toml`. Export `OPENROUTER_API_KEY` in your shell profile (`~/.zshrc`, `~/.zprofile`, etc.), or store it in the Plexi secret store:
 
 ```sh
-plexi secret set openrouter-api-key --global
+plexi secret set OPENROUTER_API_KEY --global
 ```
 
 "#

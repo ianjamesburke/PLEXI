@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-const PROXY_UNAVAILABLE = "ai_proxy_unavailable: Plexi's OpenRouter broker is unreachable. Open a new Plexi pane and set the host secret with `plexi secret set openrouter-api-key --global`.";
+const PROXY_UNAVAILABLE = "ai_proxy_unavailable: Plexi's OpenRouter broker is unreachable. Open a new Plexi pane and set the host secret with `plexi secret set OPENROUTER_API_KEY --global`.";
 
 export function registerOpenRouterProxy(pi: any, env: Record<string, string | undefined>) {
   if (env.PLEXI_PI_ASSISTANT !== "1" || !env.PLEXI_PANE_ID) return;

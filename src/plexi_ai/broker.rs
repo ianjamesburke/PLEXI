@@ -524,7 +524,7 @@ impl std::fmt::Display for KeySource {
     }
 }
 
-const PROXY_KEY_MISSING: &str = "api_key_missing: set the Plexi OpenRouter secret with `plexi secret set openrouter-api-key --global`";
+const PROXY_KEY_MISSING: &str = "api_key_missing: set the Plexi OpenRouter secret with `plexi secret set OPENROUTER_API_KEY --global`";
 
 /// Why the brokered provider key is not available.
 #[derive(Debug)]
@@ -593,7 +593,7 @@ fn resolve_openrouter_api_key_from_store(
     };
 
     // Set when `resolve_with_source`'s user-scope fallback step already read
-    // `plexi:user:<api_key_env>` — the loop below must not read it again, or
+    // `plexi:user:<api_key_env>` — the global step below must not read it again, or
     // the same Keychain item raises its ACL prompt twice for one init.
     let mut user_canonical_already_probed = false;
 
@@ -706,25 +706,20 @@ fn resolve_openrouter_api_key_from_store(
         }));
     }
 
-    if api_key_env == "OPENROUTER_API_KEY" {
-        for name in ["OPENROUTER_API_KEY", "openrouter-api-key"] {
-            if name == api_key_env && user_canonical_already_probed {
-                continue;
-            }
-            let account = keychain_user_name(name);
-            let stored = store
-                .get(&account)
-                .map_err(|error| unreadable(&account, error))?;
-            if let Some(key) = stored {
-                if !key.is_empty() {
-                    log::info!(
-                        "ai_broker: resolved OpenRouter key from global Plexi secret {name}"
-                    );
-                    return Ok(Some(OpenRouterKey {
-                        value: key.to_string(),
-                        source: KeySource::GlobalSecret(name.into()),
-                    }));
-                }
+    if api_key_env == "OPENROUTER_API_KEY" && !user_canonical_already_probed {
+        let account = keychain_user_name(api_key_env);
+        let stored = store
+            .get(&account)
+            .map_err(|error| unreadable(&account, error))?;
+        if let Some(key) = stored {
+            if !key.is_empty() {
+                log::info!(
+                    "ai_broker: resolved OpenRouter key from global Plexi secret {api_key_env}"
+                );
+                return Ok(Some(OpenRouterKey {
+                    value: key.to_string(),
+                    source: KeySource::GlobalSecret(api_key_env.into()),
+                }));
             }
         }
     }
@@ -1922,20 +1917,31 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn openrouter_key_falls_back_to_legacy_global_secret() {
-        use crate::workspace::secrets::{InMemoryKeychain, SecretStore};
+    fn a_key_stored_only_under_the_old_name_is_missing_and_kept() {
+        use crate::workspace::secrets::{InMemoryKeychain, NonDestructiveStore, SecretStore};
 
-        let store = InMemoryKeychain::new();
-        store
-            .set("plexi:user:openrouter-api-key", "sk-legacy")
-            .unwrap();
+        // Clean cut (stint 2133): the old spelling is neither read nor deleted.
+        let old = "plexi:user:openrouter-api-key";
+        let backing = InMemoryKeychain::new();
+        backing.set(old, "sk-old-name").unwrap();
+        let store = CountingStore::new(&backing);
+        let ws = tempfile::tempdir().unwrap();
+        let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
 
-        let resolved =
-            resolve_openrouter_api_key_from_store("OPENROUTER_API_KEY", None, None, &store)
-                .expect("global lookup")
-                .expect("legacy global key");
-
-        assert_eq!(resolved, "sk-legacy");
+        let error = resolve_pi_key_from_store(&monitor, ws.path(), &store).unwrap_err();
+        let ApiKeyError::Missing(message) = &error else {
+            panic!("an old-name key must read as missing: {error:?}");
+        };
+        assert!(message.starts_with("api_key_missing:"), "{message}");
+        assert!(
+            message.contains("plexi secret set OPENROUTER_API_KEY --global"),
+            "{message}"
+        );
+        assert_eq!(store.get_calls(old), 0);
+        assert_eq!(
+            backing.get(old).unwrap().as_deref().map(String::as_str),
+            Some("sk-old-name")
+        );
     }
 
     /// Wraps a [`crate::workspace::secrets::NonDestructiveStore`] and counts
@@ -1983,22 +1989,6 @@ mod tests {
             self.inner.get(account)
         }
 
-        fn add_new(
-            &self,
-            account: &str,
-            value: &str,
-        ) -> Result<(), crate::workspace::secrets::SecretError> {
-            self.inner.add_new(account, value)
-        }
-
-        fn delete_if_value(
-            &self,
-            account: &str,
-            expected: &str,
-        ) -> Result<(), crate::workspace::secrets::SecretError> {
-            self.inner.delete_if_value(account, expected)
-        }
-
         fn list_with_prefix(&self, prefix: &str) -> Vec<String> {
             self.inner.list_with_prefix(prefix)
         }
@@ -2041,18 +2031,15 @@ mod tests {
     }
 
     /// A refused item is a stored key this binary may not read: it must stop
-    /// resolution with its own error, read no other name, and never become
+    /// resolution with its own error and never become
     /// `api_key_missing` (which tells the person to set a key they already set).
     #[cfg(target_os = "macos")]
     #[test]
     fn a_refused_openrouter_key_is_unreadable_not_missing() {
-        use crate::workspace::secrets::{InMemoryKeychain, SecretStore};
+        use crate::workspace::secrets::InMemoryKeychain;
 
         let refused = "plexi:user:OPENROUTER_API_KEY";
         let backing = InMemoryKeychain::refusing(refused);
-        backing
-            .set("plexi:user:openrouter-api-key", "sk-other-name")
-            .unwrap();
         let store = CountingStore::new(&backing);
         let error = resolve_typed("OPENROUTER_API_KEY", None, None, &store).unwrap_err();
         let ApiKeyError::Unreadable(message) = &error else {
@@ -2062,7 +2049,6 @@ mod tests {
         assert!(message.contains(refused), "{message}");
         assert!(message.contains("/test/login.keychain-db"), "{message}");
         assert!(!message.contains("api_key_missing"), "{message}");
-        assert_eq!(store.get_calls("plexi:user:openrouter-api-key"), 0);
 
         let ws = tempfile::tempdir().unwrap();
         write_secret_workspace(ws.path(), "ws-refused");

@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use zeroize::Zeroizing;
 
-use super::reconcile::canonical_friendly;
 use super::store::{NonDestructiveStore, SecretError};
 use super::{keychain_user_name, keychain_workspace_name, BoundWorkspace, FolderAccess, HeldFolder};
 use crate::broker::gate::PermissionMonitor;
@@ -234,24 +233,6 @@ fn resolve_using<E>(
                 source: ResolvedSecretSource::WorkspaceRoute,
             }));
         }
-        // The route value is a persisted friendly name that reconcile cannot
-        // rewrite (secrets.toml lives per-workspace; reconcile is
-        // workspace-blind). If it is a legacy spelling whose keychain account
-        // was renamed to canonical, honor the route through the same alias
-        // table that renamed it — loudly, until the file is fixed.
-        if let Some(canonical) = canonical_friendly(friendly) {
-            if let Some(value) = read_workspace(canonical)? {
-                log::warn!(
-                    "workspace_secrets: route for '{canonical_name}' (plugin '{plugin_id}') points at \
-                     legacy spelling '{friendly}' but the keychain account is now '{canonical}' — \
-                     resolving anyway; update the route value in .plexi/secrets.toml to '{canonical}'"
-                );
-                return Ok(ResolveWithSourceOutcome::Found(ResolvedSecret {
-                    value,
-                    source: ResolvedSecretSource::WorkspaceRoute,
-                }));
-            }
-        }
         // Route declared but Keychain is empty — prompt the user (don't
         // silently fall through to user-scope; the route was explicit).
         return Ok(ResolveWithSourceOutcome::PromptUser);
@@ -355,8 +336,7 @@ fn terminal_env(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::secrets::reconcile::reconcile;
-    use crate::workspace::secrets::{accounts, InMemoryKeychain, SecretStore};
+    use crate::workspace::secrets::{InMemoryKeychain, SecretStore};
 
     /// The terminal environment of a folder the person approved.
     fn resolve_terminal_env(
@@ -401,42 +381,6 @@ mod tests {
             "fallback = true\n\n[terminal.env]\ninject = [\"OPENROUTER_API_KEY\"]\n",
         )
         .unwrap();
-    }
-
-    #[test]
-    fn routed_workspace_still_resolves_after_reconcile_renames_the_account() {
-        // `secret set --alias openrouter-api-key` writes a route whose value
-        // is the legacy friendly name. Reconcile renames the keychain account
-        // to canonical but cannot rewrite per-workspace secrets.toml — the
-        // resolver must honor the routed legacy spelling through the alias
-        // table, or the secret silently vanishes from PTY env injection,
-        // PGAP, and `plexi run` (found live by tester-6 on PR 2503).
-        let store = InMemoryKeychain::new();
-        store
-            .set("plexi:ws-1:openrouter-api-key", "sk-routed")
-            .unwrap();
-        let scanned = accounts(&["plexi:ws-1:openrouter-api-key"]);
-        let report = reconcile(&scanned, &[], &store);
-        assert_eq!(report.renamed.len(), 1, "{report:?}");
-        assert!(
-            store
-                .get("plexi:ws-1:openrouter-api-key")
-                .unwrap()
-                .is_none(),
-            "precondition: the legacy account was renamed"
-        );
-
-        let router =
-            router("fallback = false\n\n[default]\nOPENROUTER_API_KEY = \"openrouter-api-key\"\n");
-        let outcome =
-            resolve_with_source("ws-1", "terminal", "OPENROUTER_API_KEY", &router, &store);
-        match outcome {
-            ResolveWithSourceOutcome::Found(found) => {
-                assert_eq!(found.value.to_string(), "sk-routed");
-                assert!(matches!(found.source, ResolvedSecretSource::WorkspaceRoute));
-            }
-            other => panic!("routed secret must survive the rename, got {other:?}"),
-        }
     }
 
     #[test]

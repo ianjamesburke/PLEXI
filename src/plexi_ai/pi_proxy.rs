@@ -658,7 +658,7 @@ mod tests {
         CredentialScope, GrantRequest, GrantSource, LivePaneAuthority, PaneAuthority,
     };
     use crate::plexi_ai::broker::{resolve_pi_key_from_store, ApiKeyError, OpenRouterKey};
-    use crate::workspace::secrets::{keychain_user_name, InMemoryKeychain, NonDestructiveStore};
+    use crate::workspace::secrets::{keychain_user_name, InMemoryKeychain, SecretStore};
 
     const FAKE_KEY: &str = "provider-fixture-2107";
 
@@ -850,7 +850,7 @@ mod tests {
         let credential = monitor.issue_pane_credential_for(&pane, ASSISTANT_AI_LEDGER_ID);
         let store = InMemoryKeychain::new();
         store
-            .add_new(&keychain_user_name("OPENROUTER_API_KEY"), FAKE_KEY)
+            .set(&keychain_user_name("OPENROUTER_API_KEY"), FAKE_KEY)
             .unwrap();
         let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let url = format!(
@@ -939,7 +939,7 @@ mod tests {
         );
         let credential = monitor.issue_pane_credential_for(&pane, ASSISTANT_AI_LEDGER_ID);
         let store = InMemoryKeychain::new();
-        let account = keychain_user_name("openrouter-api-key");
+        let account = keychain_user_name("OPENROUTER_API_KEY");
         let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let url = format!(
             "http://{}/v1/chat/completions",
@@ -958,12 +958,12 @@ mod tests {
         let (status, body) = post(Some(&credential));
         assert_eq!(status, 503);
         assert!(body.contains("api_key_missing"));
-        assert!(body.contains("plexi secret set openrouter-api-key --global"));
+        assert!(body.contains("plexi secret set OPENROUTER_API_KEY --global"));
         assert_eq!(
             std::fs::read(super::super::ledger::ledger_path()).unwrap(),
             b""
         );
-        store.add_new(&account, FAKE_KEY).unwrap();
+        store.set(&account, FAKE_KEY).unwrap();
 
         upstream.set_nonblocking(true).unwrap();
         assert_eq!(

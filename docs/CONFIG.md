@@ -90,7 +90,7 @@ Plexi's own AI (the Assistant and plugin AI) runs on a Pi entry in the
 OpenRouter is the default cloud backend. Store the key in the global Plexi secret store:
 
 ```
-plexi secret set openrouter-api-key --global
+plexi secret set OPENROUTER_API_KEY --global
 ```
 
 The broker also reads `OPENROUTER_API_KEY` from the host process environment:

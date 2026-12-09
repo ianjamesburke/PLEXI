@@ -191,29 +191,6 @@ pub(super) fn remove<N: Native>(native: &N, account: &str) -> Result<Removal, Se
     delete_selected(native, &domain, &item, account)
 }
 
-/// Migration's value-guarded delete: read, compare and delete the same
-/// selected item. A cross-process write between the read and the delete is
-/// not closed; macOS has no compare-and-delete.
-pub(super) fn remove_if_value<N: Native>(
-    native: &N,
-    account: &str,
-    expected: &str,
-) -> Result<Removal, SecretError> {
-    suppress_ui(native)?;
-    let domain = native.open_domain()?;
-    let Some(item) = select(native, &domain, account)? else {
-        return Ok(Removal {
-            outcome: DeleteOutcome::NoMatchReported,
-            survivor: None,
-        });
-    };
-    let current = item_text(native, &item, account)?;
-    if current.as_str() != expected {
-        return Err(SecretError::ValueChanged(account.to_string()));
-    }
-    delete_selected(native, &domain, &item, account)
-}
-
 /// A refused read names the item's keychain, because the fix happens there.
 fn item_text<N: Native>(
     native: &N,
@@ -1183,23 +1160,6 @@ mod tests {
     }
 
     #[test]
-    fn guarded_delete_reads_and_deletes_one_selection() {
-        let fake = Fake::new(&[1], 1).holding(1, ACCOUNT, "copied");
-        assert!(matches!(
-            remove_if_value(&fake, ACCOUNT, "other"),
-            Err(SecretError::ValueChanged(_))
-        ));
-        assert_eq!(fake.in_keychain(1, ACCOUNT).as_deref(), Some("copied"));
-        let removal = remove_if_value(&fake, ACCOUNT, "copied").unwrap();
-        assert_eq!(removal.outcome, DeleteOutcome::Deleted);
-        assert_eq!(
-            remove_if_value(&fake, ACCOUNT, "copied").unwrap().outcome,
-            DeleteOutcome::NoMatchReported
-        );
-        assert!(!fake.calls().contains(&Call::Interaction(true)));
-    }
-
-    #[test]
     fn scan_turns_ui_off_before_enumerating_the_captured_domain() {
         let fake =
             Fake::new(&[1], 1)
@@ -1236,7 +1196,6 @@ mod tests {
         let fake = Fake::new(&[2, 1], 1).holding(2, ACCOUNT, "v");
         read(&fake, ACCOUNT, false).unwrap();
         read(&fake, ACCOUNT, true).unwrap();
-        remove_if_value(&fake, "plexi:user:ABSENT", "x").unwrap();
         write(&fake, ACCOUNT, "label", "updated", false).unwrap();
         scan(&fake).unwrap();
         remove(&fake, ACCOUNT).unwrap();
