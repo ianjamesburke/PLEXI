@@ -1,3 +1,4 @@
+use super::agent_config::AgentConfig;
 use super::reply::OutputMode;
 use std::path::{Path, PathBuf};
 
@@ -199,7 +200,13 @@ fn claude_projects_dir() -> Option<PathBuf> {
     {
         return Some(override_dir);
     }
-    dirs::home_dir().map(|h| h.join(".claude").join("projects"))
+    match AgentConfig::Claude.root() {
+        Ok(root) => Some(root.join("projects")),
+        Err(error) => {
+            log::warn!("agent_restore: cannot locate Claude projects: {error}");
+            None
+        }
+    }
 }
 
 /// Return true when Claude Code has persisted a transcript for `session_id`.
@@ -4183,7 +4190,13 @@ pub(crate) fn with_resume_hooks(
 }
 
 fn install_claude_code_hooks(script_str: &str) -> i32 {
-    let settings_path = claude_settings_path();
+    let settings_path = match claude_settings_path() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    };
     let code = install_json_agent_hooks(
         &settings_path,
         CLAUDE_CODE_HOOK_EVENTS,
@@ -4202,7 +4215,13 @@ fn install_claude_code_hooks(script_str: &str) -> i32 {
 }
 
 fn install_codex_hooks(script_str: &str) -> i32 {
-    let hooks_path = codex_hooks_path();
+    let hooks_path = match codex_hooks_path() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    };
     let command = format!("PLEXI_AGENT_NAME=codex {script_str}");
     let code = install_json_agent_hooks(
         &hooks_path,
@@ -4339,7 +4358,13 @@ fn register_json_hook(
 }
 
 fn install_pi_extension() -> i32 {
-    let extension_path = pi_extension_path();
+    let extension_path = match pi_extension_path() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    };
     install_pi_extension_at(&extension_path)
 }
 
@@ -4390,13 +4415,25 @@ pub(crate) fn install_pi_extension_at(extension_path: &Path) -> i32 {
 }
 
 fn uninstall_claude_code_hooks() -> i32 {
-    let settings_path = claude_settings_path();
+    let settings_path = match claude_settings_path() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    };
     let events = [CLAUDE_CODE_HOOK_EVENTS, CLAUDE_QUESTION_EVENTS].concat();
     uninstall_json_hooks(&settings_path, &events, "Claude Code")
 }
 
 fn uninstall_codex_hooks() -> i32 {
-    let hooks_path = codex_hooks_path();
+    let hooks_path = match codex_hooks_path() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    };
     uninstall_json_hooks(&hooks_path, CODEX_HOOK_EVENTS, "Codex")
 }
 
@@ -4449,7 +4486,13 @@ fn uninstall_json_hooks(path: &Path, events: &[&str], label: &str) -> i32 {
 }
 
 fn uninstall_pi_extension() -> i32 {
-    let extension_path = pi_extension_path();
+    let extension_path = match pi_extension_path() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    };
     uninstall_pi_extension_at(&extension_path)
 }
 
@@ -4525,7 +4568,13 @@ fn is_legacy_state_hook_command(command: &str) -> bool {
 }
 
 pub(crate) fn claude_hook_registration_notice() -> Option<String> {
-    let path = claude_settings_path();
+    let path = match claude_settings_path() {
+        Ok(path) => path,
+        Err(error) => {
+            log::warn!("agent_hook: could not check Claude registrations: {error}");
+            return None;
+        }
+    };
     match claude_hook_registration_notice_at(&path) {
         Ok(notice) => notice,
         Err(error) => {
@@ -4567,38 +4616,28 @@ fn claude_hook_registration_notice_at(path: &Path) -> Result<Option<String>, Str
     )))
 }
 
-fn claude_settings_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".claude")
-        .join("settings.json")
+fn claude_settings_path() -> Result<PathBuf, String> {
+    Ok(AgentConfig::Claude.root()?.join("settings.json"))
 }
 
-fn codex_hooks_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".codex")
-        .join("hooks.json")
+fn codex_hooks_path() -> Result<PathBuf, String> {
+    Ok(AgentConfig::Codex.root()?.join("hooks.json"))
 }
 
-fn pi_extension_path() -> PathBuf {
-    // Pi relocates its whole config, extensions included, to `PI_CODING_AGENT_DIR`.
-    crate::host::env::var("PI_CODING_AGENT_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".pi")
-                .join("agent")
-        })
+fn pi_extension_path() -> Result<PathBuf, String> {
+    Ok(AgentConfig::Pi
+        .root()?
         .join("extensions")
-        .join(PLEXI_PI_EXTENSION)
+        .join(PLEXI_PI_EXTENSION))
 }
 
 /// `installed`, `outdated` (an older Plexi file) or `missing`, for `plexi doctor`.
 pub(crate) fn pi_loader_status() -> &'static str {
-    pi_loader_status_at(&pi_extension_path())
+    match pi_extension_path() {
+        Ok(path) => pi_loader_status_at(&path),
+        // `agent hook install --pi`, which doctor suggests, then names the bad variable.
+        Err(_) => "missing",
+    }
 }
 
 fn pi_loader_status_at(path: &Path) -> &'static str {
@@ -5605,7 +5644,24 @@ exit 0
     }
 
     fn hook_install_in_temp_home(test: &str, home: &std::path::Path) -> std::process::Output {
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
+        hook_install_in_temp_home_with(test, home, &[])
+    }
+
+    /// Run `test` in a child whose HOME is `home`, with no inherited agent
+    /// config relocation and only the `relocations` given.
+    fn hook_install_in_temp_home_with(
+        test: &str,
+        home: &std::path::Path,
+        relocations: &[(&str, &std::path::Path)],
+    ) -> std::process::Output {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        // An inherited relocation would send the install out of the temp home.
+        use super::AgentConfig;
+        for config in [AgentConfig::Claude, AgentConfig::Codex, AgentConfig::Pi] {
+            command.env_remove(config.variable());
+        }
+        command.envs(relocations.iter().copied());
+        let child = command
             .args([
                 "--exact",
                 &format!("cli::agent::agent_tests::{test}"),
@@ -5613,8 +5669,6 @@ exit 0
             ])
             .env("PLEXI_TEST_HOOK_INSTALL_HOME", home)
             .env("HOME", home)
-            // An inherited relocation would send the install out of the temp home.
-            .env_remove("PI_CODING_AGENT_DIR")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -5636,7 +5690,7 @@ exit 0
             std::env::var_os("PLEXI_TEST_HOOK_INSTALL_HOME").map(std::path::PathBuf::from)
         {
             assert_eq!(
-                super::claude_settings_path(),
+                super::claude_settings_path().unwrap(),
                 home.join(".claude/settings.json")
             );
             let _guard = crate::config::set_test_shared_dir(home.join("shared"));
@@ -5703,11 +5757,59 @@ exit 0
     }
 
     #[test]
+    fn hook_install_writes_under_claude_config_dir_and_codex_home() {
+        if let Some(home) =
+            std::env::var_os("PLEXI_TEST_HOOK_INSTALL_HOME").map(std::path::PathBuf::from)
+        {
+            let _guard = crate::config::set_test_shared_dir(home.join("shared"));
+            assert_eq!(super::agent_hook_install_cli(true, true, false), 0);
+            return;
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let claude = home.path().join(".claude-ce");
+        let codex = home.path().join("codex-home");
+        hook_install_in_temp_home_with(
+            "hook_install_writes_under_claude_config_dir_and_codex_home",
+            home.path(),
+            &[
+                ("CLAUDE_CONFIG_DIR", claude.as_path()),
+                ("CODEX_HOME", codex.as_path()),
+            ],
+        );
+        assert!(claude.join("settings.json").is_file());
+        assert!(codex.join("hooks.json").is_file());
+        assert!(!home.path().join(".claude").exists());
+        assert!(!home.path().join(".codex").exists());
+    }
+
+    #[test]
+    fn claude_session_lookup_finds_a_session_under_claude_config_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let ce = home.path().join(".claude-ce");
+        let project = ce.join("projects/-Users-me-repo");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("sid-1.jsonl"), "{}\n").unwrap();
+        let root = super::AgentConfig::Claude
+            .resolve(ce.to_str(), home.path())
+            .unwrap();
+        assert!(super::claude_session_exists_in(
+            "sid-1",
+            Some(&root.join("projects"))
+        ));
+        let default = super::AgentConfig::Claude.resolve(None, home.path()).unwrap();
+        assert!(!super::claude_session_exists_in(
+            "sid-1",
+            Some(&default.join("projects"))
+        ));
+    }
+
+    #[test]
     fn hook_install_pi_alone_never_touches_the_shared_script() {
         if let Some(home) =
             std::env::var_os("PLEXI_TEST_HOOK_INSTALL_HOME").map(std::path::PathBuf::from)
         {
-            assert!(super::pi_extension_path().starts_with(&home));
+            assert!(super::pi_extension_path().unwrap().starts_with(&home));
             let _guard = crate::config::set_test_shared_dir(home.join("shared"));
             assert_eq!(super::agent_hook_install_cli(false, false, true), 0);
             return;
@@ -5737,7 +5839,7 @@ exit 0
         if let Some(home) =
             std::env::var_os("PLEXI_TEST_HOOK_INSTALL_HOME").map(std::path::PathBuf::from)
         {
-            assert!(super::codex_hooks_path().starts_with(&home));
+            assert!(super::codex_hooks_path().unwrap().starts_with(&home));
             let _guard = crate::config::set_test_shared_dir(home.join("shared"));
             assert_eq!(super::agent_hook_install_cli(false, true, false), 1);
             return;

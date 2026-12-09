@@ -1042,6 +1042,10 @@ pub enum SkillCmd {
         out: Option<std::path::PathBuf>,
     },
     /// Write this binary's skill for one agent CLI, or all supported agents.
+    ///
+    /// Each agent's config root honors its own variable: CLAUDE_CONFIG_DIR
+    /// (else ~/.claude), CODEX_HOME (else ~/.codex), PI_CODING_AGENT_DIR
+    /// (else ~/.pi/agent).
     Install {
         /// Which agent CLI loads the skill: claude, codex, pi, or all.
         #[arg(long, value_parser = ["claude", "codex", "pi", "all"])]
@@ -3615,6 +3619,10 @@ pub enum AgentFleetCmd {
 #[derive(Subcommand)]
 pub enum HookAction {
     /// Install PLEXI agent-state hook integrations.
+    ///
+    /// Each agent's config root honors its own variable: CLAUDE_CONFIG_DIR
+    /// (else ~/.claude), CODEX_HOME (else ~/.codex), PI_CODING_AGENT_DIR
+    /// (else ~/.pi/agent).
     Install {
         /// Install Claude Code hooks (PreToolUse, PostToolUse, SessionStart, UserPromptSubmit, PermissionRequest, Stop, StopFailure, SessionEnd)
         #[arg(long = "claude-code")]

@@ -7,8 +7,9 @@
 //! on). Each channel installs to its own directory so alpha and stable never
 //! overwrite each other.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use crate::cli::agent_config::AgentConfig;
 use crate::release::ReleaseFeature;
 
 const EMBEDDED_SKILL: &str = include_str!("../../skills/plexi-cli/SKILL.md");
@@ -16,12 +17,16 @@ const EMBEDDED_SKILL: &str = include_str!("../../skills/plexi-cli/SKILL.md");
 const EXPERIMENT_OPEN: &str = "<!-- experiment:";
 const EXPERIMENT_CLOSE: &str = "<!-- /experiment -->";
 
-fn agent_roots(agent: &str) -> Result<Vec<&'static str>, String> {
+fn agent_configs(agent: &str) -> Result<Vec<AgentConfig>, String> {
     match agent {
-        "claude" => Ok(vec![".claude"]),
-        "codex" => Ok(vec![".codex"]),
-        "pi" => Ok(vec![".pi/agent"]),
-        "all" => Ok(vec![".claude", ".codex", ".pi/agent"]),
+        "claude" => Ok(vec![AgentConfig::Claude]),
+        "codex" => Ok(vec![AgentConfig::Codex]),
+        "pi" => Ok(vec![AgentConfig::Pi]),
+        "all" => Ok(vec![
+            AgentConfig::Claude,
+            AgentConfig::Codex,
+            AgentConfig::Pi,
+        ]),
         other => Err(format!(
             "unknown agent '{other}' — use claude, codex, pi, or all"
         )),
@@ -114,17 +119,17 @@ fn stamp_channel(skill: &str, channel: Option<&str>) -> String {
         )
 }
 
-/// Write the embedded skill under `home` for `agent` (`claude`, `codex`, `pi`, or
+/// Write the embedded skill under each config root `root_of` gives for `agent` (`claude`, `codex`, `pi`, or
 /// `all`), stripped of every experiment `enabled` reports off. Each channel
 /// installs to its own directory (`plexi-cli` for stable, `plexi-cli-<channel>`
 /// otherwise) and refuses to overwrite a file another channel wrote.
 pub fn install_embedded_skill(
-    home: &Path,
+    root_of: impl Fn(AgentConfig) -> Result<PathBuf, String>,
     agent: &str,
     channel: Option<&str>,
     enabled: impl Fn(ReleaseFeature) -> bool,
 ) -> Result<Vec<PathBuf>, String> {
-    let roots = agent_roots(agent)?;
+    let configs = agent_configs(agent)?;
     let channel = skill_channel(channel);
     let dir_name = match channel {
         Some(channel) => format!("plexi-cli-{channel}"),
@@ -132,9 +137,8 @@ pub fn install_embedded_skill(
     };
     let text = stamp_channel(&render_skill(EMBEDDED_SKILL, enabled)?, channel);
     let mut written = Vec::new();
-    for root in roots {
-        let path = home
-            .join(root)
+    for config in configs {
+        let path = root_of(config)?
             .join("skills")
             .join(&dir_name)
             .join("SKILL.md");
@@ -176,16 +180,8 @@ pub fn install_embedded_skill(
 
 /// `plexi skill install --agent claude|codex|pi|all`
 pub fn skill_install_cli(agent: &str) -> i32 {
-    let home = match std::env::var_os("HOME").filter(|value| !value.is_empty()) {
-        Some(home) => PathBuf::from(home),
-        None => {
-            log::error!("skill_install: HOME is unset");
-            eprintln!("error: HOME is unset");
-            return 1;
-        }
-    };
     match install_embedded_skill(
-        &home,
+        AgentConfig::root,
         agent,
         crate::config::build_channel().as_deref(),
         crate::release::feature_enabled,
@@ -206,15 +202,54 @@ pub fn skill_install_cli(agent: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn none(_: ReleaseFeature) -> bool {
         false
     }
 
+    /// Roots under `home` with no relocation variable set.
+    fn at(home: &Path) -> impl Fn(AgentConfig) -> Result<PathBuf, String> + '_ {
+        |config| config.resolve(None, home)
+    }
+
+    #[test]
+    fn claude_config_dir_receives_the_skill_and_home_claude_stays_untouched() {
+        let home = tempfile::tempdir().unwrap();
+        let ce = home.path().join(".claude-ce");
+        let codex = home.path().join("codex-home");
+        let value = |config: AgentConfig| match config {
+            AgentConfig::Claude => Some(ce.to_str().unwrap()),
+            AgentConfig::Codex => Some(codex.to_str().unwrap()),
+            AgentConfig::Pi => None,
+        };
+        let root_of = |config: AgentConfig| config.resolve(value(config), home.path());
+        let paths = install_embedded_skill(root_of, "all", None, none).unwrap();
+        assert_eq!(
+            paths,
+            vec![
+                ce.join("skills/plexi-cli/SKILL.md"),
+                codex.join("skills/plexi-cli/SKILL.md"),
+                home.path().join(".pi/agent/skills/plexi-cli/SKILL.md"),
+            ]
+        );
+        assert!(!home.path().join(".claude").exists());
+        assert!(!home.path().join(".codex").exists());
+    }
+
+    #[test]
+    fn a_relative_config_dir_fails_naming_the_variable_and_writes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let root_of = |config: AgentConfig| config.resolve(Some("rel/dir"), home.path());
+        let error = install_embedded_skill(root_of, "claude", None, none).unwrap_err();
+        assert!(error.contains("CLAUDE_CONFIG_DIR"), "{error}");
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    }
+
     #[test]
     fn pi_install_uses_its_agent_skills_directory_and_valid_yaml() {
         let home = tempfile::tempdir().unwrap();
-        let paths = install_embedded_skill(home.path(), "pi", Some("alpha"), none).unwrap();
+        let paths = install_embedded_skill(at(home.path()), "pi", Some("alpha"), none).unwrap();
         assert_eq!(
             paths,
             vec![home
@@ -230,7 +265,7 @@ mod tests {
     #[test]
     fn install_writes_the_default_skill_for_all_agents() {
         let home = tempfile::tempdir().unwrap();
-        let paths = install_embedded_skill(home.path(), "all", None, none).unwrap();
+        let paths = install_embedded_skill(at(home.path()), "all", None, none).unwrap();
         assert_eq!(paths.len(), 3);
         let expected = stamp_channel(&render_skill(EMBEDDED_SKILL, none).unwrap(), None);
         for path in &paths {
@@ -249,8 +284,8 @@ mod tests {
     #[test]
     fn alpha_and_stable_install_to_distinct_paths_with_distinct_names() {
         let home = tempfile::tempdir().unwrap();
-        let stable = install_embedded_skill(home.path(), "claude", None, none).unwrap();
-        let alpha = install_embedded_skill(home.path(), "claude", Some("alpha"), none).unwrap();
+        let stable = install_embedded_skill(at(home.path()), "claude", None, none).unwrap();
+        let alpha = install_embedded_skill(at(home.path()), "claude", Some("alpha"), none).unwrap();
         assert_ne!(stable, alpha);
         assert!(alpha[0].ends_with(".claude/skills/plexi-cli-alpha/SKILL.md"));
         let stable_text = std::fs::read_to_string(&stable[0]).unwrap();
@@ -259,7 +294,7 @@ mod tests {
         assert!(alpha_text.contains("\nname: plexi-cli-alpha\n"));
         assert!(alpha_text.contains("\nchannel: alpha\n"));
         // rc and main are stable tier.
-        let rc = install_embedded_skill(home.path(), "claude", Some("rc-010"), none).unwrap();
+        let rc = install_embedded_skill(at(home.path()), "claude", Some("rc-010"), none).unwrap();
         assert_eq!(rc, stable);
     }
 
@@ -273,7 +308,7 @@ mod tests {
             "---\nname: plexi-cli\nchannel: alpha\n---\nalpha skill\n",
         )
         .unwrap();
-        let err = install_embedded_skill(home.path(), "claude", None, none).unwrap_err();
+        let err = install_embedded_skill(at(home.path()), "claude", None, none).unwrap_err();
         assert!(err.contains("belongs to the alpha channel"), "{err}");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap().lines().last(),
@@ -287,7 +322,8 @@ mod tests {
         let path = home.path().join(".claude/skills/plexi-cli/SKILL.md");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, EMBEDDED_SKILL).unwrap();
-        install_embedded_skill(home.path(), "claude", None, none).expect("stable may refresh it");
+        install_embedded_skill(at(home.path()), "claude", None, none)
+            .expect("stable may refresh it");
     }
 
     #[test]

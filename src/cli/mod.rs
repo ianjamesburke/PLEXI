@@ -695,6 +695,7 @@ pub mod registry;
 pub mod setup;
 pub mod skill_draft;
 pub mod skill_install;
+pub mod agent_config;
 #[cfg(test)]
 mod skill_surface;
 #[cfg(test)]

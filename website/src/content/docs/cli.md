@@ -1046,7 +1046,9 @@ Example: plexi agent hook install --claude-code Example: plexi agent hook instal
 
 #### `plexi agent hook install`
 
-Install PLEXI agent-state hook integrations
+Install PLEXI agent-state hook integrations.
+
+Each agent's config root honors its own variable: CLAUDE_CONFIG_DIR (else ~/.claude), CODEX_HOME (else ~/.codex), PI_CODING_AGENT_DIR (else ~/.pi/agent).
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
@@ -2448,7 +2450,9 @@ Prints for review; installs nothing (never edits `<repo>/.plexi-<channel>/comman
 
 ### `plexi skill install`
 
-Write this binary's skill for one agent CLI, or all supported agents
+Write this binary's skill for one agent CLI, or all supported agents.
+
+Each agent's config root honors its own variable: CLAUDE_CONFIG_DIR (else ~/.claude), CODEX_HOME (else ~/.codex), PI_CODING_AGENT_DIR (else ~/.pi/agent).
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
