@@ -10,8 +10,14 @@
 //! share a day. [`archive_date`] is the one parser for that scheme, so pruning
 //! and rotation cannot drift apart.
 //!
-//! The writer never rolls mid-line, so a line is never split across segments
-//! even when the underlying sink (fern) emits it in several `write` calls.
+//! The sink (fern) emits one record in several `write` calls. The writer holds
+//! the partial line and hands the file only whole lines, one `write_all` per
+//! batch: a line is never split across segments, and with `O_APPEND` it is not
+//! split by another process appending to the same file either.
+//!
+//! Rotation is not coordinated across processes: two processes that roll in the
+//! same instant can each rename the live file, so the second archive may hold
+//! only a few lines. Lines are not torn, but one can land in an archive.
 
 use chrono::NaiveDate;
 use std::fs::{File, OpenOptions};
@@ -125,7 +131,8 @@ pub struct RollingFile {
     max_bytes: u64,
     len: u64,
     segment_day: NaiveDate,
-    at_line_start: bool,
+    /// Bytes of the line still being assembled; never written until its `\n`.
+    pending: Vec<u8>,
     lines_since_check: u32,
     today: fn() -> NaiveDate,
     trace_rolls: bool,
@@ -159,7 +166,7 @@ impl RollingFile {
             max_bytes,
             len: meta.len(),
             segment_day,
-            at_line_start: true,
+            pending: Vec::new(),
             lines_since_check: 0,
             today,
             trace_rolls: true,
@@ -189,7 +196,11 @@ impl RollingFile {
             self.len = 0;
             return;
         }
-        match OpenOptions::new().create(true).append(true).open(&self.path) {
+        match OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
             Ok(file) => {
                 self.file = Some(file);
                 self.len = 0;
@@ -204,7 +215,10 @@ impl RollingFile {
                 }
             }
             Err(e) => {
-                eprintln!("[plexi::rolling] could not reopen {}: {e}", self.path.display());
+                eprintln!(
+                    "[plexi::rolling] could not reopen {}: {e}",
+                    self.path.display()
+                );
                 self.file = None;
             }
         }
@@ -219,14 +233,21 @@ impl RollingFile {
         if !replaced {
             return;
         }
-        match OpenOptions::new().create(true).append(true).open(&self.path) {
+        match OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
             Ok(file) => {
                 self.len = file.metadata().map(|m| m.len()).unwrap_or(0);
                 self.segment_day = (self.today)();
                 self.file = Some(file);
             }
             Err(e) => {
-                eprintln!("[plexi::rolling] could not reopen {}: {e}", self.path.display());
+                eprintln!(
+                    "[plexi::rolling] could not reopen {}: {e}",
+                    self.path.display()
+                );
                 self.file = None;
             }
         }
@@ -254,22 +275,23 @@ impl RollingFile {
 
 impl Write for RollingFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.at_line_start {
-            self.maybe_roll();
-        }
+        self.pending.extend_from_slice(buf);
+        let Some(end) = self.pending.iter().rposition(|&b| b == b'\n') else {
+            return Ok(buf.len());
+        };
+        self.maybe_roll();
         let Some(file) = self.file.as_mut() else {
+            self.pending.clear();
             return Err(io::Error::other(format!(
                 "{} is not open",
                 self.path.display()
             )));
         };
-        let n = file.write(buf)?;
-        self.len += n as u64;
-        self.at_line_start = buf[..n].last() == Some(&b'\n');
-        Ok(n)
+        // One call so O_APPEND keeps the batch contiguous against other processes.
+        let result = file.write_all(&self.pending[..=end]);
+        self.len += (end + 1) as u64;
+        self.pending.drain(..=end);
+        result.map(|()| buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -291,7 +313,8 @@ mod tests {
     }
 
     fn fake_today() -> NaiveDate {
-        NaiveDate::from_ymd_opt(2026, 3, 1).unwrap() + chrono::Duration::days(DAY_OFFSET.with(|d| d.get()))
+        NaiveDate::from_ymd_opt(2026, 3, 1).unwrap()
+            + chrono::Duration::days(DAY_OFFSET.with(|d| d.get()))
     }
 
     fn names(dir: &Path) -> Vec<String> {
@@ -307,10 +330,19 @@ mod tests {
     #[test]
     fn archive_date_parses_plain_and_numbered_archives() {
         let day = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
-        assert_eq!(archive_date("events-2026-03-01.jsonl", "events", "jsonl"), Some(day));
-        assert_eq!(archive_date("events-2026-03-01.2.jsonl", "events", "jsonl"), Some(day));
+        assert_eq!(
+            archive_date("events-2026-03-01.jsonl", "events", "jsonl"),
+            Some(day)
+        );
+        assert_eq!(
+            archive_date("events-2026-03-01.2.jsonl", "events", "jsonl"),
+            Some(day)
+        );
         assert_eq!(archive_date("events.jsonl", "events", "jsonl"), None);
-        assert_eq!(archive_date("effects-2026-03-01.jsonl", "events", "jsonl"), None);
+        assert_eq!(
+            archive_date("effects-2026-03-01.jsonl", "events", "jsonl"),
+            None
+        );
     }
 
     #[test]
@@ -363,5 +395,45 @@ mod tests {
                 "effects.jsonl"
             ]
         );
+    }
+
+    #[test]
+    fn concurrent_handles_on_one_path_never_split_a_line() {
+        // Separate handles model separate CLI processes; each emits a line the
+        // way fern does: body, then separator, in distinct write calls.
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("plexi.log");
+        let (writers, lines) = (6usize, 400usize);
+        let threads: Vec<_> = (0..writers)
+            .map(|w| {
+                let live = live.clone();
+                std::thread::spawn(move || {
+                    let mut f = RollingFile::open(&live).unwrap();
+                    for n in 0..lines {
+                        let body = format!("w{w} n{n} {}", "x".repeat(200));
+                        f.write_all(body[..100].as_bytes()).unwrap();
+                        f.write_all(body[100..].as_bytes()).unwrap();
+                        f.write_all(b"\n").unwrap();
+                        f.flush().unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let text = std::fs::read_to_string(&live).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for line in text.lines() {
+            let mut parts = line.split(' ');
+            let (w, n, pad) = (parts.next(), parts.next(), parts.next());
+            assert!(
+                matches!((w, n, pad), (Some(w), Some(n), Some(p))
+                    if w.starts_with('w') && n.starts_with('n') && p == "x".repeat(200)),
+                "split line: {line:?}"
+            );
+            assert!(seen.insert((w, n)), "duplicate line: {line:?}");
+        }
+        assert_eq!(seen.len(), writers * lines);
     }
 }
