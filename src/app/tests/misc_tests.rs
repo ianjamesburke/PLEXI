@@ -1846,11 +1846,38 @@ fn host_acks_fire_and_forget_requests_that_consume_peer_identity() {
     let mut acked = Vec::new();
     handle_socket_line_in(profile.path(), &fire_and_forget_set_agent_state(), &mailbox, None, &mut acked);
     assert_eq!(acked, PEER_IDENTITY_ACK);
-    // Every request is admitted by its caller, so every fire-and-forget
-    // client waits for the witness (stint 1285).
+    // A verb whose caller does not matter is not waited on, so it gets no
+    // ack to fail on a closed connection (stint 2138).
     let mut wake_ack = Vec::new();
     handle_socket_line_in(profile.path(), r#"{"type":"wake"}"#, &mailbox, None, &mut wake_ack);
-    assert_eq!(wake_ack, PEER_IDENTITY_ACK);
+    assert!(wake_ack.is_empty());
+}
+
+/// Stint 2138: `plexi pane focus` does not wait for an identity ack (its
+/// caller does not matter), so it may be gone before the host reads its
+/// line. The host queues the request and logs neither pane_ipc warning.
+#[cfg(unix)]
+#[test]
+fn early_closing_fire_and_forget_client_draws_no_peer_identity_warning() {
+    let wake = std::sync::Arc::new(crate::app::ui_mailbox::EguiWake::new(
+        egui::Context::default(),
+    ));
+    let (mailbox, rx) = crate::app::ui_mailbox::UiMailbox::channel(wake, "test");
+    let profile = tempfile::tempdir().unwrap();
+    let (mut server, mut client) = std::os::unix::net::UnixStream::pair().unwrap();
+    let line = r#"{"type":"focus_pane","pane_id":3}"#;
+    std::io::Write::write_all(&mut client, format!("{line}\n").as_bytes()).unwrap();
+    crate::cli::await_peer_identity_ack(&mut client, line);
+    drop(client);
+    let logs = crate::testing::test_log::capture();
+    handle_socket_line_in(profile.path(), line, &mailbox, None, &mut server);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(crate::app::socket_caller::PaneIpcMessage::Request { request, .. })
+            if matches!(*request, plexi_protocol::HostRequest::FocusPane { pane_id: 3 })
+    ));
+    let warnings: Vec<_> = logs.lines().into_iter().filter(|l| l.contains("pane_ipc:")).collect();
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 /// The client holds the connection until the host acks, so the accept loop
