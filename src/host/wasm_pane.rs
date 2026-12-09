@@ -4806,7 +4806,7 @@ mod tests {
         )));
         p.exec(request_capability("clipboard.read"), 0);
         assert!(gate_log_contains(&format!(
-            "admission: principal=plugin/{plugin_id}#4242 effect=clipboard.read resource_class=capability decision=deny mechanism=wasm_session_set"
+            "admission: principal=plugin/{plugin_id}#4242 effect=clipboard.read resource_class=capability decision=deny mechanism=wasm_session"
         )));
     }
 

@@ -2461,11 +2461,18 @@ fn wasm_mixdown(
             .into_iter()
             .find(|line| line.starts_with("admission:") && line.contains(&effect))
             .map(|line| {
-                if line.contains("decision=allow mechanism=wasm_session_set") {
+                // The live decision names its source: `grant_store` or
+                // `wasm_session` (stint 1238 slice 5).
+                let live = |decision: &str| {
+                    [" mechanism=grant_store", " mechanism=wasm_session"]
+                        .iter()
+                        .any(|mech| line.contains(&format!("decision={decision}{mech}")))
+                };
+                if live("allow") {
                     Reached::Completed
                 } else if line.contains("decision=ask mechanism=wasm_queue") {
                     Reached::Ask
-                } else if line.contains("decision=deny mechanism=wasm_session_set") {
+                } else if live("deny") {
                     Reached::Deny
                 } else {
                     panic!("unexpected trace for {call}: {line}")
