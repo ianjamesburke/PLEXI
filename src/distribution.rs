@@ -60,11 +60,51 @@ pub fn build_tag() -> String {
         tag.into()
     }
 }
+/// This build's package resources, resolved once and held open for the
+/// process lifetime: the receipt stops naming a build two installs later, and
+/// the installer's prune keeps a generation a live process holds (stint 2049).
+static OWN_RESOURCES: std::sync::OnceLock<Option<(PathBuf, std::fs::File)>> =
+    std::sync::OnceLock::new();
+
 pub fn resources() -> Result<Option<PathBuf>, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("resolve executable: {e}"))?;
-    plexi_distribution::transaction::package_for_executable(&exe, env!("PLEXI_BUILD_ID"))
-        .and_then(|p| p.map(|p| p.resources()).transpose())
-        .map_err(|e| e.to_string())
+    held_resources(&OWN_RESOURCES, || {
+        let exe = std::env::current_exe().map_err(|e| format!("resolve executable: {e}"))?;
+        plexi_distribution::transaction::package_for_executable(&exe, env!("PLEXI_BUILD_ID"))
+            .and_then(|p| p.map(|p| p.resources()).transpose())
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// The first successful resolution wins and its directory stays open; a
+/// failure is logged and retried on the next call.
+fn held_resources(
+    held: &std::sync::OnceLock<Option<(PathBuf, std::fs::File)>>,
+    resolve: impl FnOnce() -> Result<Option<PathBuf>, String>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(own) = held.get() {
+        return Ok(own.as_ref().map(|(path, _)| path.clone()));
+    }
+    let opened = resolve()
+        .and_then(|resources| {
+            resources
+                .map(|path| {
+                    std::fs::File::open(&path)
+                        .map(|dir| (path.clone(), dir))
+                        .map_err(|e| format!("hold package resources {}: {e}", path.display()))
+                })
+                .transpose()
+        })
+        .inspect_err(|error| {
+            log::warn!(
+                "distribution: build {} cannot use its own package: {error}",
+                env!("PLEXI_BUILD_ID")
+            )
+        })?;
+    let own = held.get_or_init(|| opened);
+    if let Some((path, _)) = own {
+        log::info!("distribution: holding package resources {}", path.display());
+    }
+    Ok(own.as_ref().map(|(path, _)| path.clone()))
 }
 pub fn installed() -> Result<Option<plexi_distribution::transaction::Receipt>, String> {
     let exe = std::env::current_exe().map_err(|e| format!("resolve executable: {e}"))?;
@@ -186,6 +226,36 @@ fn seed_profile_from(resources: &std::path::Path, profile: &std::path::Path) -> 
 
 #[cfg(test)]
 mod tests {
+    /// Stint 2049: a host whose build the receipt stopped naming lost its own
+    /// package. Resolved once, it keeps it, and holds it where the installer's
+    /// prune sees it.
+    #[test]
+    fn own_resources_outlive_the_receipt_naming_the_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let resources = tmp.path().canonicalize().unwrap().join("Resources");
+        std::fs::create_dir(&resources).unwrap();
+        let held = std::sync::OnceLock::new();
+        let gone = || Err("build old is no longer installed".to_string());
+
+        assert!(super::held_resources(&held, gone).is_err());
+        assert!(held.get().is_none(), "a failure is retried, not cached");
+        assert_eq!(
+            super::held_resources(&held, || Ok(Some(resources.clone()))).unwrap(),
+            Some(resources.clone())
+        );
+        assert_eq!(
+            super::held_resources(&held, gone).unwrap(),
+            Some(resources.clone())
+        );
+        assert!(
+            plexi_distribution::transaction::paths_in_use()
+                .unwrap()
+                .iter()
+                .any(|p| p.canonicalize().is_ok_and(|p| p == resources)),
+            "the prune must see this process holding its package"
+        );
+    }
+
     fn receipt(tag: &str, build_id: &str) -> plexi_distribution::transaction::Receipt {
         let generation = plexi_distribution::transaction::Generation {
             path: "/home/u/.local/share/plexi/beta/generations/abc".into(),

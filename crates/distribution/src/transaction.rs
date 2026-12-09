@@ -269,14 +269,28 @@ fn managed_bundle_receipt(exe: &Path) -> Result<Option<Receipt>> {
 /// The package a managed Applications bundle copy was made from, selected by
 /// the running build id among the receipt's retained generations.
 pub fn managed_bundle_package(exe: &Path, build_id: &str) -> Result<Option<Package>> {
-    let Some(receipt) = managed_bundle_receipt(exe)? else {
-        return Ok(None);
-    };
-    std::iter::once(&receipt.active)
+    match managed_bundle_receipt(exe)? {
+        Some(receipt) => receipt_package(&receipt, build_id).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The retained generation of `build_id`. A build the receipt no longer names
+/// is refused, never answered with no package: the caller would fall back to
+/// another build's SDK (stint 2049).
+fn receipt_package(receipt: &Receipt, build_id: &str) -> Result<Package> {
+    let generation = std::iter::once(&receipt.active)
         .chain(receipt.previous.iter())
         .find(|g| g.build_id == build_id)
-        .map(|g| Package::load(&g.path))
-        .transpose()
+        .ok_or_else(|| {
+            Error::Invalid(format!(
+                "build {build_id} is no longer installed: the {} receipt names active {} and previous {}; restart Plexi to run the installed build",
+                receipt.channel,
+                receipt.active.build_id,
+                receipt.previous.as_ref().map_or("none", |p| p.build_id.as_str())
+            ))
+        })?;
+    Package::load(&generation.path)
 }
 
 /// The package `exe` runs from: its own package layout, else the generation
@@ -2912,11 +2926,25 @@ mod tests {
                 .build_id,
             "abc"
         );
-        assert!(
-            managed_bundle_package(&copy, "other-build")
-                .unwrap()
-                .is_none()
-        );
+        assert!(managed_bundle_package(&copy, "other-build").is_err());
+    }
+
+    /// Stint 2049: a host two installs behind got no package and silently
+    /// loaded the fallback SDK; it now gets an error naming all three builds.
+    #[test]
+    fn a_build_the_receipt_no_longer_names_is_refused_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut receipt = fixture_receipt(tmp.path());
+        receipt.previous = Some(Generation {
+            path: tmp.path().join("generations/mid"),
+            build_id: "mid".into(),
+            tag: "v0.9.0".into(),
+            executable: "plexi".into(),
+        });
+        let error = receipt_package(&receipt, "old").unwrap_err().to_string();
+        for id in ["build old", "active new", "previous mid"] {
+            assert!(error.contains(id), "{error} lacks {id}");
+        }
     }
 
     /// A generation whose executable is a shell script that appends each
