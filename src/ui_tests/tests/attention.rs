@@ -1320,14 +1320,32 @@ fn screenshot_attention_queue_agent_not_loaded() {
     h.with_app_mut(|app| {
         app.surface_retired_data_notices();
         app.sync_attention_queue();
-        app.attention_queue.open = true;
-        app.sync_attention_queue_layer();
+        app.open_attention_queue_list();
     });
+    for theme in ["plexi-dusk", "plexi-dawn"] {
+        h.with_app_mut(|app| {
+            let cfg = crate::ui::theme::preset_colors(theme).unwrap();
+            app.colors = crate::ui::theme::Colors::from_config(&cfg);
+            app.theme = crate::ui::theme::terminal_theme(
+                &cfg,
+                crate::config::DEFAULT_TERMINAL_MINIMUM_CONTRAST,
+            );
+            crate::ui::theme::setup_style(&app.ctx, &app.colors);
+        });
+        h.run_steps(4);
+        let texts = painted_texts(&mut h);
+        painted_rect(&texts, "Agent not loaded");
+        painted_rect(&texts, "Host: agent definitions");
+        h.save_screenshot(&evidence_png!(&format!("_{theme}")))
+            .expect("render attention queue screenshot");
+    }
+    // Enter opens the whole fix, with Acknowledge.
+    h.harness().key_press(egui::Key::Enter);
     h.run_steps(4);
     let texts = painted_texts(&mut h);
-    painted_rect(&texts, "Agent not loaded");
-    h.save_screenshot(&evidence_png!())
-        .expect("render attention queue screenshot");
+    painted_rect(&texts, "Acknowledge");
+    h.save_screenshot(&evidence_png!("_overlay"))
+        .expect("render acknowledge overlay screenshot");
 }
 
 /// Stint 2182: a queue longer than the window scrolls to the selected row.
