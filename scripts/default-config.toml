@@ -122,6 +122,15 @@ thinking = "low"               # off | minimal | low | medium | high | xhigh
 # model = "openai/gpt-6-astra"
 # thinking = "high"
 
+# A keyless OpenAI-compatible server (Ollama, LM Studio, vLLM, a gateway).
+# Key-bearing endpoints (api_key_secret) are not accepted yet.
+# [agents.local]
+# harness = "pi"
+# provider = "openai-compatible"
+# base_url = "http://localhost:11434/v1"
+# model = "qwen2.5-coder:7b"
+# thinking = "off"
+
 [cli]
 tips = true
 

@@ -191,6 +191,8 @@ command = "claude"
 | `provider` | string | — | Pi entries: model registry provider, e.g. `openrouter`. Required. |
 | `model` | string | — | Pi entries: provider model identifier. Required. |
 | `thinking` | string | — | Pi entries: `off`, `minimal`, `low`, `medium`, `high`, or `xhigh`. Required. |
+| `base_url` | string | — | `provider = "openai-compatible"` entries: the API root that serves `chat/completions`, e.g. `http://localhost:11434/v1`. Required for that provider, refused for any other. |
+| `api_key_secret` | string | — | `provider = "openai-compatible"` entries: name of the Plexi secret holding the endpoint's key. Not accepted yet: a key goes only to an endpoint confirmed in sealed policy (stint 1288), so omit it for a keyless endpoint. |
 | `command` | string | — | Command entries: the shell command that launches the agent CLI. Required. |
 
 ### Keybindings (`[keybindings]`)
@@ -492,6 +494,15 @@ thinking = "low"               # off | minimal | low | medium | high | xhigh
 # provider = "openrouter"
 # model = "openai/gpt-6-astra"
 # thinking = "high"
+
+# A keyless OpenAI-compatible server (Ollama, LM Studio, vLLM, a gateway).
+# Key-bearing endpoints (api_key_secret) are not accepted yet.
+# [agents.local]
+# harness = "pi"
+# provider = "openai-compatible"
+# base_url = "http://localhost:11434/v1"
+# model = "qwen2.5-coder:7b"
+# thinking = "off"
 
 [cli]
 tips = true

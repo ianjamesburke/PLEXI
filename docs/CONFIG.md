@@ -219,7 +219,7 @@ thinking = "low"
 command = "claude"
 ```
 
-Each `[agents.<name>]` table is a named agent. A Pi entry (`harness = "pi"`) names the provider, model and thinking level Plexi routes through its proxy and secret store. Any other entry is a launch command only; Plexi keeps no model id for it. The Assistant, plugin AI and `plexi pane new --agent` use `default` unless a name is given (`/model <name>` in the Assistant, `--agent <name>`). Field rules are in the [generated configuration reference](../website/src/content/docs/config.md).
+Each `[agents.<name>]` table is a named agent. A Pi entry (`harness = "pi"`) names the provider, model and thinking level Plexi routes through its proxy and secret store. Any other entry is a launch command only; Plexi keeps no model id for it. The Assistant and plugin AI route two providers: `openrouter`, with the host's OpenRouter key, and `openai-compatible`, which sends requests to the entry's `base_url` (the API root that serves `chat/completions`, e.g. `http://localhost:11434/v1` for Ollama, `http://localhost:1234/v1` for LM Studio). An `openai-compatible` entry is keyless for now: `api_key_secret` is refused until a key can be bound to a confirmed endpoint (stint 1288). The Assistant sends no thinking level to an `openai-compatible` endpoint. Any other provider is launched by Pi itself in a terminal pane and cannot run the Assistant or plugin AI. The Assistant, plugin AI and `plexi pane new --agent` use `default` unless a name is given (`/model <name>` in the Assistant, `--agent <name>`). Field rules are in the [generated configuration reference](../website/src/content/docs/config.md).
 
 `restore_mode` controls how persisted agent sessions (`SavedAgentSession` in `workspace.toml`) are restored on host startup:
 

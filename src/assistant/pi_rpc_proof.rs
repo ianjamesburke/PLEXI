@@ -1343,6 +1343,7 @@ fn installed_pi_rpc_completes_assistant_turn_through_openrouter_proxy() {
                 provider: "openrouter".into(),
                 model: "openai/gpt-4o-mini".into(),
                 thinking: "off".into(),
+                base_url: None,
             },
         )
     })
@@ -1383,6 +1384,176 @@ fn installed_pi_rpc_completes_assistant_turn_through_openrouter_proxy() {
     assert_eq!(row["input_tokens"], 7);
     assert_eq!(row["output_tokens"], 3);
     assert_eq!(row["cost_usd"], 0.02);
+}
+
+/// Stint 2119: an Assistant turn on a keyless `openai-compatible` entry
+/// goes Pi -> the host proxy -> the entry's `base_url` and streams text; the
+/// upstream sees no `Authorization` header and no secret is resolved.
+#[test]
+#[ignore = "requires installed Pi 1.7 on PATH; uses a loopback fake OpenAI-compatible server"]
+fn installed_pi_rpc_completes_assistant_turn_through_proxy_to_openai_compatible_base_url() {
+    use super::pi_events::{Event, TurnResult};
+    use super::pi_runtime::PiProcess;
+    use crate::broker::gate::PermissionMonitor;
+    use crate::broker::pane_authority::CredentialScope;
+    use crate::host::env::{set_test_env, HostEnv};
+    use crate::plexi_ai::{ledger, pi_proxy};
+    use std::io::{ErrorKind, Read};
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+
+    const PROMPT: &str = "Say hello from the local endpoint fixture.";
+    const REPLY: &str = "Hello from a local OpenAI-compatible server.";
+    const MODEL: &str = "qwen2.5-coder:7b";
+    let profile = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let _profile = crate::config::set_test_profile_dir(profile.path().to_owned());
+    let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let installed = installed_pi(&path);
+    let wrapper = profile.path().join("pi");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport PI_OFFLINE=1 PLEXI_CLI_BIN=/usr/bin/false\nexec {} \"$@\"\n",
+            crate::host::shell::shell_quote(installed.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(profile.path().to_owned()).chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
+    let _env = set_test_env(HostEnv::resolve(
+        [("HOME".into(), profile.path().as_os_str().into())],
+        Some(path.into_string().unwrap()),
+        None,
+    ));
+
+    let proxy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = proxy.local_addr().unwrap().port();
+    let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let base_url = format!("http://{}/local/v1", upstream.local_addr().unwrap());
+    let timeout = crate::testing::load_aware_timeout(Duration::from_secs(15));
+    let deadline = Instant::now() + timeout;
+    let accept = move |listener: TcpListener, name: &str| {
+        listener.set_nonblocking(true).unwrap();
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    break stream;
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("waiting for the {name} request: {err}"),
+            }
+        }
+    };
+    let provider = std::thread::spawn(move || {
+        let mut stream = accept(upstream, "fake OpenAI-compatible server");
+        let mut reader = BufReader::new(&mut stream);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).unwrap();
+        let mut bytes = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            let lower = line.to_ascii_lowercase();
+            assert!(!lower.starts_with("authorization:"), "{line}");
+            if let Some(value) = lower.strip_prefix("content-length:") {
+                bytes = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; bytes];
+        reader.read_exact(&mut body).unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "user"
+                && message["content"].to_string().contains(PROMPT)));
+        let chunk = json!({
+            "id": "local-fixture", "object": "chat.completion.chunk", "created": 0,
+            "model": body["model"],
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": REPLY},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 6, "completion_tokens": 4}
+        });
+        let reply = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{reply}",
+            reply.len()
+        )
+        .unwrap();
+        (request_line, body["model"].as_str().unwrap().to_owned())
+    });
+    let relay_profile = profile.path().to_owned();
+    let relay_monitor = monitor.clone();
+    let relay = std::thread::spawn(move || {
+        let _profile = crate::config::set_test_profile_dir(relay_profile);
+        let stream = accept(proxy, "Plexi proxy");
+        // No OpenRouter endpoint or key: the credential's route names the URL.
+        pi_proxy::relay_test_request(stream, &relay_monitor, "", "").unwrap();
+    });
+    let pi = pi_proxy::with_test_port(port, || {
+        PiProcess::start(
+            profile.path(),
+            CredentialScope {
+                context_id: 1,
+                workspace_root: workspace.path().to_owned(),
+            },
+            42,
+            &uuid::Uuid::new_v4().to_string(),
+            monitor,
+            None,
+            &crate::config::PiTarget {
+                provider: "openai-compatible".into(),
+                model: MODEL.into(),
+                thinking: "off".into(),
+                base_url: Some(base_url),
+            },
+        )
+    })
+    .unwrap();
+    pi.send_prompt("assistant-compatible-fixture", PROMPT.into())
+        .unwrap();
+    let mut text = String::new();
+    loop {
+        match pi
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("wait for Assistant Pi events")
+        {
+            Event::TextDelta(delta) => text.push_str(&delta),
+            Event::TurnResult(result) => {
+                assert_eq!(result, TurnResult::Completed);
+                break;
+            }
+            Event::Error(error) => panic!("Assistant Pi rejected the prompt: {error}"),
+            Event::Exited => panic!("Assistant Pi exited before completing the prompt"),
+            _ => {}
+        }
+    }
+    assert_eq!(text, REPLY);
+    relay.join().unwrap();
+    let (request_line, model) = provider.join().unwrap();
+    assert!(
+        request_line.starts_with("POST /local/v1/chat/completions "),
+        "{request_line}"
+    );
+    assert_eq!(model, MODEL);
+    let rows = std::fs::read_to_string(ledger::ledger_path()).unwrap();
+    let row: Value = serde_json::from_str(rows.trim()).unwrap();
+    assert_eq!(row["backend"], "openai-compatible");
+    assert_eq!(row["model"], MODEL);
 }
 
 #[test]

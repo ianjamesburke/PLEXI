@@ -9,6 +9,8 @@ struct DoctorReport {
     llm_servers: Vec<LlmServerReport>,
     openrouter: OpenRouterReport,
     pi_loader: &'static str,
+    /// `[agents.<name>]` entries the loader refuses, each naming the field to fix.
+    agent_entries: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -47,6 +49,28 @@ fn check_openrouter() -> OpenRouterReport {
         .into(),
         missing: configured == Some(false),
     }
+}
+
+/// The `[agents.<name>]` errors in the global and workspace config, e.g. an
+/// `api_key_secret` on an `openai-compatible` entry. Reads config files only,
+/// never a secret store.
+fn agent_entry_errors(workspace: Option<&std::path::Path>) -> Vec<String> {
+    use crate::config::ConfigDiagnostic;
+    let global = crate::config::config_path();
+    let mut diags = crate::config::validate_from_path(&global);
+    if let Some(root) = workspace {
+        let path = crate::config::workspace_config_path(root);
+        diags.extend(crate::config::validate_workspace_from_path(&global, &path));
+    }
+    let errors: Vec<String> = diags
+        .iter()
+        .filter(|diag| {
+            matches!(diag, ConfigDiagnostic::InvalidValue { key, .. } if key.starts_with("agents."))
+        })
+        .map(ToString::to_string)
+        .collect();
+    log::info!("cli:doctor: agent entry errors={}", errors.len());
+    errors
 }
 
 /// Probe a single LLM server endpoint.
@@ -151,9 +175,10 @@ pub fn doctor_cli(json: bool) -> i32 {
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     let registry = crate::app::registry::PluginRegistry::load(&cwd);
-    let config = crate::config::PlexiConfig::load_with_workspace(
-        crate::config::active_workspace_root().as_deref(),
-    );
+    let workspace = crate::config::active_workspace_root();
+    let config = crate::config::PlexiConfig::load_with_workspace(workspace.as_deref());
+    let agent_entries = check("agent entries", || agent_entry_errors(workspace.as_deref()));
+    let installation_healthy = installation_healthy && agent_entries.is_empty();
 
     // Probe for local LLM servers and OpenRouter before the plugin audit.
     let llm_servers = check("local LLM servers", discover_llm_servers);
@@ -170,6 +195,7 @@ pub fn doctor_cli(json: bool) -> i32 {
                 llm_servers,
                 openrouter,
                 pi_loader,
+                agent_entries,
             };
             match serde_json::to_string_pretty(&report) {
                 Ok(s) => println!("{s}"),
@@ -184,6 +210,7 @@ pub fn doctor_cli(json: bool) -> i32 {
             print_llm_section(&llm_servers);
             print_openrouter_section(&openrouter);
             print_pi_section(pi_loader);
+            print_agent_entries_section(&agent_entries);
         }
         return if installation_healthy { 0 } else { 1 };
     }
@@ -213,6 +240,7 @@ pub fn doctor_cli(json: bool) -> i32 {
             llm_servers,
             openrouter,
             pi_loader,
+            agent_entries,
         };
         match serde_json::to_string_pretty(&report) {
             Ok(s) => println!("{s}"),
@@ -256,6 +284,7 @@ pub fn doctor_cli(json: bool) -> i32 {
         print_llm_section(&llm_servers);
         print_openrouter_section(&openrouter);
         print_pi_section(pi_loader);
+        print_agent_entries_section(&agent_entries);
     }
 
     log::info!(
@@ -276,6 +305,17 @@ fn print_openrouter_section(report: &OpenRouterReport) {
     if report.missing {
         println!("  --> run: plexi secret set OPENROUTER_API_KEY --global");
     }
+}
+
+fn print_agent_entries_section(errors: &[String]) {
+    if errors.is_empty() {
+        return;
+    }
+    println!("\nAgent entries:");
+    for error in errors {
+        println!("  {error}");
+    }
+    println!("  --> run: plexi config edit");
 }
 
 fn print_pi_section(loader: &str) {
@@ -415,6 +455,30 @@ mod tests {
             assert_eq!(report.status, status);
             assert_eq!(report.missing, missing);
         }
+    }
+
+    /// Stint 2119: doctor names the `api_key_secret` of an `openai-compatible`
+    /// entry, which waits on sealed destination policy (stint 1288), from the
+    /// config alone: a throwaway profile, no secret store read.
+    #[test]
+    fn doctor_names_a_refused_api_key_secret_without_reading_a_store() {
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().to_owned());
+        std::fs::write(
+            crate::config::config_path(),
+            "[agents.local]\nharness = \"pi\"\nprovider = \"openai-compatible\"\nmodel = \"m\"\nthinking = \"off\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_secret = \"my-endpoint-key\"\n\
+             [agents.keyless]\nharness = \"pi\"\nprovider = \"openai-compatible\"\nmodel = \"m\"\nthinking = \"off\"\nbase_url = \"http://localhost:1234/v1\"\n",
+        )
+        .unwrap();
+        take_test_store_calls();
+        let errors = agent_entry_errors(None);
+        assert_eq!(take_test_store_calls(), 0);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("agents.local.api_key_secret"),
+            "{errors:?}"
+        );
+        assert!(errors[0].contains("stint 1288"), "{errors:?}");
     }
 
     /// The 2143 hang: a host that never answers. Doctor gives up and says so.

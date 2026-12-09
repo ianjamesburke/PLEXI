@@ -206,7 +206,6 @@ fn broker_error_category(error: &str) -> &'static str {
         ("ledger_unavailable", "ledger_unavailable"),
         ("accounting_failed", "accounting_failed"),
         ("api_key_missing", "api_key_missing"),
-        ("unsupported_model_provider", "unsupported_model_provider"),
         ("backend error", "backend_error"),
         ("stream error", "stream_error"),
         ("stream closed", "stream_closed"),
