@@ -27,10 +27,45 @@ impl PlexiApp {
             .collect();
         for child in stale {
             let parent = self.conjoined_contexts.remove(&child);
-            log::info!(
-                "conjoined: unlinked context={child} from parent pane {parent:?}; the parent left its context"
-            );
+            let cause = if self.router.iter().any(|c| c.context_id == child) {
+                "the parent left its context"
+            } else {
+                "the child context closed with its last child"
+            };
+            log::info!("conjoined: unlinked context={child} from parent pane {parent:?}; {cause}");
         }
+    }
+
+    /// `parent` is leaving window `win_idx` (closing or moving). Each child
+    /// context it owns becomes an ordinary subcontext with a portal beside
+    /// `beside`, so its running children stay reachable. Call before the
+    /// parent leaves when `beside` is the parent itself, so the portal takes
+    /// its place.
+    pub(crate) fn rehome_agent_children(&mut self, parent: u64, win_idx: usize, beside: u64) {
+        let mut children: Vec<u64> = self
+            .conjoined_contexts
+            .iter()
+            .filter(|(_, p)| **p == parent)
+            .map(|(child, _)| *child)
+            .collect();
+        if children.is_empty() {
+            return;
+        }
+        children.sort_unstable();
+        for child in children {
+            self.conjoined_contexts.remove(&child);
+            match self.link_portal_beside(win_idx, Some(beside), child) {
+                Ok(portal) => log::info!(
+                    "conjoined: re-homed context={child} parent pane={parent} portal={portal}"
+                ),
+                Err(error) => log::error!(
+                    "conjoined: re-homing context={child} parent pane={parent} failed: {error}"
+                ),
+            }
+        }
+        let context_id = self.windows[win_idx].context_id;
+        self.ensure_authoritative_strip(context_id);
+        self.mark_workspace_dirty();
     }
 
     /// Lineage for the displayed tiles, resolved before the renderer borrows its window.

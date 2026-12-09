@@ -892,6 +892,11 @@ impl PlexiApp {
         // Resolved up front: the unlink takes a mutable borrow of the window
         // that a `&self` router lookup at the emit site would conflict with.
         let context_root = self.context_root_for(self.windows[ctx_idx].context_id);
+        self.rehome_agent_children(closing, ctx_idx, closing);
+        // Re-homing settles the layout, which can re-id the closing tile.
+        let Some(tile_id) = self.windows[ctx_idx].tree.tiles.find_pane(&closing) else {
+            return;
+        };
         let Some(Unlinked {
             pane_id: unlinked_id,
             pane: mut removed_pane,
