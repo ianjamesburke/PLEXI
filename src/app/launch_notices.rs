@@ -284,18 +284,16 @@ fn agent_load_failures_notice() -> Option<String> {
     (!failures.is_empty()).then(|| {
         failures
             .iter()
-            // The agent name and reason lead: the queue row shows only the first line.
+            // The agent name and reason lead: the queue row shows only the first
+            // lines. The folder follows the whole fix so it never splits it.
             .map(|failure| {
                 let name = failure.path.file_name().unwrap_or_default();
-                let text = failure.issue.describe();
-                let (reason, fix) = text.split_once('\n').unwrap_or((&text, ""));
                 format!(
-                    "{}: {reason}\n{}\n{fix}",
+                    "{}: {}\n\nAgent folder: {}",
                     name.to_string_lossy(),
+                    failure.issue.describe().trim_end(),
                     failure.path.display()
                 )
-                .trim_end()
-                .to_string()
             })
             .collect::<Vec<_>>()
             .join("\n\n")

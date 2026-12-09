@@ -864,6 +864,7 @@ fn enqueue_notification_only_interrupts_for_decisions() {
 
     let mut choice = cue_test_notification("decision");
     choice.kind = plexi_protocol::NotifyKind::Choice;
+    choice.response_file = Some("/dev/null/not-a-response".into());
     choice.options.push(plexi_protocol::NotifyOption {
         label: "Continue".into(),
         value: "continue".into(),
@@ -1990,7 +1991,7 @@ fn an_agent_definition_that_fails_to_load_notifies_at_launch() {
         notice.body
     );
     assert!(
-        notice.body.contains("agent = \"default\""),
+        notice.body.contains("line with:\nagent = \"default\""),
         "{}",
         notice.body
     );

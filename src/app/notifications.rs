@@ -94,6 +94,18 @@ impl PendingNotification {
         }
     }
 
+    /// What the queue row calls a host notice, which has no pane to name.
+    pub(crate) fn host_source_label(&self) -> &'static str {
+        match self.notify_id.strip_prefix("host-condition:") {
+            Some("agent-load-failures") => "Host: agent definitions",
+            Some("workspace-load") => "Host: workspace",
+            Some("retired-notes") => "Host: notes",
+            Some("retired-ledger") => "Host: AI ledger",
+            Some("claude-hook-registration") => "Host: Claude Code hooks",
+            _ => "Host",
+        }
+    }
+
     pub(crate) fn agent_source_pane(&self) -> u64 {
         if self.sender_pane_id != 0 {
             self.sender_pane_id

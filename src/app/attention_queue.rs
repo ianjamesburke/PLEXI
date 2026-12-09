@@ -1136,17 +1136,12 @@ impl PlexiApp {
             }
             let explicit_pane = (src_pane != 0).then_some(src_pane);
             let explicit_ctx = (notif.source_context_id != 0).then_some(notif.source_context_id);
-            let (context_id, mut pane_id, pane_name, context_path) =
+            let (context_id, mut pane_id, mut pane_name, context_path) =
                 self.resolve_queue_item_origin(explicit_pane, explicit_ctx);
             let is_ask = notif.required
                 || !notif.options.is_empty()
                 || notif.input_prompt.is_some()
                 || !matches!(notif.kind, plexi_protocol::NotifyKind::Message);
-            let category = if is_ask {
-                QueueCategory::Ask
-            } else {
-                QueueCategory::Result
-            };
             let plugin_receiver = !notif.tombstoned
                 && self
                     .windows
@@ -1191,9 +1186,21 @@ impl PlexiApp {
             } else {
                 Vec::new()
             };
-            if is_ask && options.is_empty() && explicit_pane.is_none() {
+            // A row is an ask only while the person has a route to answer it:
+            // a live choice, or a pane to open. Anything else can be dismissed.
+            let live_pane =
+                explicit_pane.is_some_and(|id| self.find_pane_in_any_window(id).is_some());
+            if is_ask && options.is_empty() && !live_pane {
                 pane_id = 0;
             }
+            let (category, options) = if notif.host_integrity {
+                pane_name = notif.host_source_label().to_string();
+                (QueueCategory::Notice, acknowledge_options())
+            } else if is_ask && (!options.is_empty() || live_pane) {
+                (QueueCategory::Ask, options)
+            } else {
+                (QueueCategory::Result, options)
+            };
             let summary = if notif.body.is_empty() {
                 notif.title.clone()
             } else {
@@ -1461,6 +1468,24 @@ impl PlexiApp {
     /// Acknowledge every open integrity record sharing the notice's resource,
     /// so a restart loop cannot leave duplicates behind.
     fn acknowledge_notice(&mut self, notice_id: &str) {
+        let notification = self
+            .attention_queue
+            .items
+            .iter()
+            .find(|b| b.id == notice_id)
+            .and_then(|b| match &b.source {
+                QueueSource::Notification { notify_id, .. } => Some(notify_id.clone()),
+                _ => None,
+            });
+        if let Some(notify_id) = notification {
+            self.remove_notification(&notify_id);
+            self.attention_queue
+                .dismissed_ids
+                .insert(notice_id.to_string());
+            self.attention_queue.seen_notice_ids.remove(notice_id);
+            log::info!("attention_queue: acknowledged notice {notice_id}");
+            return;
+        }
         let resource = self
             .attention_queue
             .items
@@ -1502,6 +1527,12 @@ impl PlexiApp {
         }
         self.attention_queue.seen_notice_ids.remove(notice_id);
         log::info!("attention_queue: acknowledged notice {notice_id}");
+    }
+
+    fn remove_notification(&mut self, notify_id: &str) {
+        self.pending_notifications
+            .retain(|n| n.notify_id != notify_id);
+        self.save_notifications();
     }
 
     /// Notices that were shown and are no longer on screen are acknowledged.
@@ -2264,6 +2295,13 @@ impl PlexiApp {
                     }
                 }
             }
+            // The host's own notice has no producer to answer: its one option
+            // is the queue's Acknowledge, which no `option_indices` entry backs.
+            QueueSource::Notification { option_indices, .. }
+                if option_indices.is_empty() && option.key == "acknowledge" =>
+            {
+                self.acknowledge_notice(&overlay.ask_id);
+            }
             QueueSource::Notification {
                 notify_id,
                 option_indices,
@@ -2706,11 +2744,7 @@ impl PlexiApp {
             .synthetic_items
             .retain(|b| b.id != bar.id);
         match &bar.source {
-            QueueSource::Notification { notify_id, .. } => {
-                self.pending_notifications
-                    .retain(|n| &n.notify_id != notify_id);
-                self.save_notifications();
-            }
+            QueueSource::Notification { notify_id, .. } => self.remove_notification(notify_id),
             QueueSource::NeedsYou { request_id, .. } => {
                 match PermissionMonitor::for_profile(&crate::config::config_dir()) {
                     Ok(monitor) => {
@@ -7685,6 +7719,79 @@ mod tests {
         let next = h.app.attention_queue.items[1].id.clone();
         press_queue_key(&mut h, Key::X);
         assert_eq!(h.app.attention_queue.selected_bar_id, Some(next));
+    }
+
+    #[test]
+    fn host_integrity_notice_is_acknowledged_by_x_overlay_or_having_been_seen() {
+        use crate::app::notifications::{condition_notify_id, NotifySource, PendingNotification};
+        let id = "notify-host-condition:agent-load-failures";
+        for route in ["x", "acknowledge", "seen"] {
+            let mut h = HostHarness::new();
+            h.app.enqueue_notification(
+                NotifySource::HostIntegrity,
+                PendingNotification {
+                    notify_id: condition_notify_id("agent-load-failures"),
+                    title: "Agent not loaded".into(),
+                    body: "broken".into(),
+                    scope: plexi_protocol::NotifyScope::Global,
+                    required: true,
+                    ..Default::default()
+                },
+            );
+            h.app.sync_attention_queue();
+            let bar = h.app.attention_queue.items[0].clone();
+            assert_eq!(bar.id, id);
+            assert_eq!(bar.category, QueueCategory::Notice);
+            assert_eq!(bar.options, acknowledge_options());
+            assert_eq!(bar.pane_name, "Host: agent definitions");
+            assert_eq!(h.app.attention_queue.ask_count(), 0);
+            match route {
+                "x" => press_x(&mut h, id),
+                "acknowledge" => {
+                    assert!(h.app.open_decision_overlay_for_ask(id));
+                    assert!(h.app.pick_decision_overlay_option(0));
+                }
+                _ => {
+                    h.app.toggle_attention_queue_list();
+                    h.app.toggle_attention_queue_list();
+                }
+            }
+            assert!(h.app.pending_notifications.is_empty(), "{route}");
+            assert!(h.app.attention_queue.items.is_empty(), "{route}");
+        }
+    }
+
+    #[test]
+    fn required_notification_with_no_answer_route_is_dismissible() {
+        use crate::app::notifications::{
+            load_pending_notifications_from, save_pending_notifications_to, PendingNotification,
+        };
+        let notice = |sender_pane_id| PendingNotification {
+            notify_id: "orphan".into(),
+            sender_pane_id,
+            title: "Old request".into(),
+            required: true,
+            tombstoned: true,
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("notifications.json");
+        save_pending_notifications_to(&[notice(7)], &saved);
+        // Restored after a restart, and left by a pane that closed this session.
+        for pending in [
+            load_pending_notifications_from(&saved),
+            vec![notice(u64::MAX)],
+        ] {
+            let mut h = HostHarness::new();
+            h.app.pending_notifications = pending;
+            h.app.sync_attention_queue();
+            let bar = &h.app.attention_queue.items[0];
+            assert_eq!(bar.category, QueueCategory::Result);
+            assert_eq!(bar.pane_id, 0);
+            press_x(&mut h, "notify-orphan");
+            assert!(h.app.pending_notifications.is_empty());
+            assert!(h.app.attention_queue.items.is_empty());
+        }
     }
 
     fn press_x(h: &mut HostHarness, id: &str) {
