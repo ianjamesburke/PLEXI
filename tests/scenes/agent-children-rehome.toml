@@ -1,0 +1,24 @@
+# Stint 2146: when the parent of two agent children closes, its child context
+# is re-homed behind a portal where the parent stood, and the children keep
+# running. The Agents app stands beside the parent so its context keeps a pane
+# of its own; a context left with only the portal unpacks the child instead.
+size = [1280.0, 800.0]
+experiments = ["agent_mesh", "agent_children"]
+
+[[steps]]
+open = { kind = "builtin", id = "agents", as = "agents" }
+
+[[steps]]
+agent_children = "spawn"
+
+[[steps]]
+assert = { context_count = 2, portal_count = 0 }
+
+[[steps]]
+close = "lead"
+
+[[steps]]
+assert = { context_count = 2, portal_count = 1 }
+
+[[steps]]
+shot = "agent-children-rehome-portal.png"
