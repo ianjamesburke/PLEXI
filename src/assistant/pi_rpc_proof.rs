@@ -630,7 +630,10 @@ fn assistant_pi_approval_answers_by_key_and_never_by_synthetic_input() {
                     ..Default::default()
                 });
             harness.run_frames(1);
-            assert!(harness.app.synthetic_input_frame, "{key:?} frame not synthetic");
+            assert!(
+                harness.app.synthetic_input_frame,
+                "{key:?} frame not synthetic"
+            );
         }
         harness.press_key(egui::Key::Escape, egui::Modifiers::NONE);
         assert_eq!(
