@@ -63,6 +63,7 @@ pub(crate) mod render;
 pub(crate) mod screenshot;
 mod sdk_spawn;
 mod secret_get;
+mod pane_read_wall;
 pub(crate) mod socket_caller;
 pub(crate) mod socket_policy;
 pub mod secrets_view;
