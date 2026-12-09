@@ -1,8 +1,9 @@
 //! Experiment flags for everything that is not part of the stable v1 surface.
 //!
 //! Every [`ReleaseFeature`] is an experiment: off by default on every channel,
-//! including alpha, and turned on one at a time through the `[experiments]`
-//! table of the global `config.toml` (`plexi experiments enable <name>`).
+//! including alpha, and turned on one at a time in the host-sealed policy
+//! (`broker::host_policy`): `plexi experiments enable <name>` files a request
+//! that a person approves in the Plexi window.
 //! Channels decide update cadence and profile directory, never features.
 //!
 //! One table drives everything. [`ReleaseFeature::owned_paths`] lists the clap
@@ -21,9 +22,9 @@
 //! that command into a different fallback behavior. Core plugin I/O must run with
 //! every experiment off, including during hidden-window logic passes.
 //!
-//! The enabled set is read from the *global* config only. A workspace config
-//! must not be able to turn an experiment on, or a cloned repository could
-//! enable an experiment by shipping a `.plexi/config.toml`.
+//! No config file turns an experiment on (stint 1288). The host reads its own
+//! sealed policy; any other process asks the running host and treats every
+//! experiment as off when no host answers.
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -52,8 +53,6 @@ pub fn parse_experiments(
     Ok(enabled)
 }
 
-static EXPERIMENTS: OnceLock<Result<BTreeSet<ReleaseFeature>, String>> = OnceLock::new();
-
 #[cfg(test)]
 thread_local! {
     static TEST_EXPERIMENTS: std::cell::RefCell<Option<BTreeSet<ReleaseFeature>>> =
@@ -79,51 +78,39 @@ pub fn set_test_experiments(enabled: &[ReleaseFeature]) -> TestExperimentsGuard 
     TestExperimentsGuard
 }
 
-/// The enabled set from the global config, cached for the life of the process.
-/// A missing config means nothing is enabled.
-pub fn load_experiments() -> &'static Result<BTreeSet<ReleaseFeature>, String> {
-    EXPERIMENTS.get_or_init(crate::config::load_global_experiments)
-}
-
-/// An experiment-config error to surface before running a command, if any.
-pub fn experiments_error() -> Option<&'static str> {
-    load_experiments().as_ref().err().map(String::as_str)
-}
-
 pub fn feature_enabled(feature: ReleaseFeature) -> bool {
     #[cfg(test)]
     if let Some(set) = TEST_EXPERIMENTS.with(|c| c.borrow().clone()) {
         return set.contains(&feature);
     }
-    // Tests never touch the process-wide cache or a real profile: an isolated
-    // profile dir is read fresh, anything else means everything is off.
-    #[cfg(test)]
-    {
-        return crate::config::test_profile_dir_override().is_some()
-            && feature_enabled_with_startup(feature, || {
-                crate::config::load_global_experiments().is_ok_and(|s| s.contains(&feature))
-            });
+    match crate::broker::custody::host_process() {
+        Ok(_) => host_profile_enabled(feature),
+        Err(_) => host_reply().as_ref().is_ok_and(|set| set.contains(&feature)),
     }
-    #[cfg(not(test))]
-    feature_enabled_with_startup(feature, || {
-        load_experiments()
-            .as_ref()
-            .is_ok_and(|set| set.contains(&feature))
-    })
 }
 
-// Keep startup-only and live gates on the same decision path in production and tests.
-fn feature_enabled_with_startup(feature: ReleaseFeature, startup: impl FnOnce() -> bool) -> bool {
-    if feature == ReleaseFeature::AgentMesh {
-        return match crate::config::load_global_experiments() {
-            Ok(enabled) => enabled.contains(&feature),
-            Err(error) => {
-                log::warn!("release_gate: could not read current experiments: {error}");
-                false
-            }
-        };
+/// The host reads its own sealed policy, live, so an approval applies at once.
+fn host_profile_enabled(feature: ReleaseFeature) -> bool {
+    // Tests never read a real profile: without an isolated one, all are off.
+    #[cfg(test)]
+    if crate::config::test_profile_dir_override().is_none() {
+        return false;
     }
-    startup()
+    crate::broker::host_policy::enabled(&crate::config::config_dir(), feature)
+}
+
+/// A process that is not the host asks the running host once. No host, or
+/// no answer in time, means every experiment is off.
+fn host_reply() -> &'static Result<BTreeSet<ReleaseFeature>, String> {
+    static REPLY: OnceLock<Result<BTreeSet<ReleaseFeature>, String>> = OnceLock::new();
+    REPLY.get_or_init(|| {
+        #[cfg(test)]
+        return Err("tests have no running host".to_string());
+        #[cfg(not(test))]
+        crate::cli::experiments::host_experiments().inspect_err(|error| {
+            log::info!("release_gate: experiments unavailable, all off ({error})");
+        })
+    })
 }
 
 pub fn log_feature_blocked(feature: ReleaseFeature) {
@@ -141,8 +128,16 @@ pub fn feature_unavailable_message(feature: ReleaseFeature) -> String {
 /// The user-facing unavailable text without the block-log side effect,
 /// naming the CLI of the running channel.
 pub fn feature_unavailable_text(feature: ReleaseFeature) -> String {
-    experiment_text(feature, &crate::cli::setup::cli_name())
+    let text = experiment_text(feature, &crate::cli::setup::cli_name());
+    match crate::broker::custody::host_process() {
+        Err(_) if host_reply().is_err() => format!("{text} {HOST_DOWN}"),
+        _ => text,
+    }
 }
+
+/// The one-line notice when a command cannot reach the host for experiments.
+pub const HOST_DOWN: &str =
+    "Experiments are held by the running Plexi host; start Plexi to use one.";
 
 /// How to turn `feature` on with the binary `bin`. States no profile's
 /// current setting, so profile-independent help can show it.
@@ -184,20 +179,6 @@ mod tests {
     ];
 
     #[test]
-    fn agent_mesh_gate_ignores_stale_startup_config() {
-        let profile = tempfile::tempdir().unwrap();
-        let _profile = crate::config::set_test_profile_dir(profile.path().to_path_buf());
-        let path = profile.path().join("config.toml");
-        for (enabled, startup_enabled) in [(false, true), (true, false), (false, true)] {
-            std::fs::write(&path, format!("[experiments]\nagent_mesh = {enabled}\n")).unwrap();
-            assert_eq!(
-                feature_enabled_with_startup(ReleaseFeature::AgentMesh, || startup_enabled),
-                enabled
-            );
-        }
-    }
-
-    #[test]
     fn every_experiment_is_off_by_default_on_every_channel() {
         let profile = tempfile::tempdir().unwrap();
         let _profile = crate::config::set_test_profile_dir(profile.path().to_path_buf());
@@ -213,8 +194,9 @@ mod tests {
         }
     }
 
+    /// Stint 1288: a config line is not a switch on any channel.
     #[test]
-    fn config_enable_turns_a_feature_on_for_any_channel() {
+    fn config_line_does_not_turn_a_feature_on() {
         let profile = tempfile::tempdir().unwrap();
         let _profile = crate::config::set_test_profile_dir(profile.path().to_path_buf());
         std::fs::write(
@@ -224,8 +206,7 @@ mod tests {
         .unwrap();
         for channel in CHANNELS {
             let _channel = channel.map(crate::config::set_test_channel);
-            assert!(feature_enabled(ReleaseFeature::Assistant), "{channel:?}");
-            assert!(!feature_enabled(ReleaseFeature::Ledger), "{channel:?}");
+            assert!(!feature_enabled(ReleaseFeature::Assistant), "{channel:?}");
         }
     }
 

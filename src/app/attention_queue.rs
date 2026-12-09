@@ -1053,6 +1053,7 @@ impl PlexiApp {
                 item.kind,
                 NeedsYouKind::ApprovalClick
                     | NeedsYouKind::PermissionChange
+                    | NeedsYouKind::PolicyChange
                     | NeedsYouKind::PermissionRequest
                     | NeedsYouKind::Keychain
             ) {

@@ -1264,7 +1264,7 @@ mod tests {
             report.contains("relay.toml") && report.contains("was removed"),
             "{report}"
         );
-        let enabled = crate::config::load_global_experiments().unwrap();
+        let enabled = crate::config::experiments_from_path(&crate::config::config_path()).unwrap();
         assert!(enabled.contains(&crate::release::ReleaseFeature::Ledger));
     }
 

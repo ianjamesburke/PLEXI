@@ -68,6 +68,25 @@ impl PermissionsOp {
     }
 }
 
+/// `plexi experiments <op>` (stint 1288).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExperimentsOp {
+    List,
+    Enable,
+    Disable,
+}
+
+impl ExperimentsOp {
+    pub(crate) fn parse(op: &str) -> Option<Self> {
+        Some(match op {
+            "list" => Self::List,
+            "enable" => Self::Enable,
+            "disable" => Self::Disable,
+            _ => return None,
+        })
+    }
+}
+
 /// `needs_you_api` operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NeedsYouOp {
@@ -360,6 +379,12 @@ pub(crate) fn socket_policy(request: &HostRequest) -> Result<VerbPolicy, Refusal
             Some(PermissionsOp::List | PermissionsOp::Revoke) => Protected,
             Some(PermissionsOp::Allow | PermissionsOp::Reset) => Widening,
             None => return Err(invalid_op("permissions", op)),
+        },
+        HostRequest::Experiments { op, .. } => match ExperimentsOp::parse(op) {
+            Some(ExperimentsOp::List) => Open,
+            Some(ExperimentsOp::Disable) => Protected,
+            Some(ExperimentsOp::Enable) => Widening,
+            None => return Err(invalid_op("experiments", op)),
         },
         HostRequest::NeedsYouApi { op, .. } => match NeedsYouOp::parse(op) {
             Some(

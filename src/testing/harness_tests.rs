@@ -27580,7 +27580,7 @@ fn agent_mesh_gate_palette_launch_routes() {
 }
 
 #[test]
-fn agent_mesh_gate_config_enable_without_restart_starts_agent() {
+fn agent_mesh_gate_sealed_enable_without_restart_starts_agent() {
     let mut h = HostHarness::new();
     let fx = AgentFocusFixture::new();
     drop(crate::release::set_test_experiments(&[]));
@@ -27592,17 +27592,12 @@ fn agent_mesh_gate_config_enable_without_restart_starts_agent() {
         crate::testing::reply::json(&response)["ok"].clone()
     };
     assert_eq!(spawn(&mut h), false);
-    std::fs::write(
-        fx.profile_dir.join("config.toml"),
-        "[experiments]\nagent_mesh = true\n",
-    )
-    .unwrap();
+    crate::broker::host_policy::enable_for_test(
+        &fx.profile_dir,
+        &[crate::release::ReleaseFeature::AgentMesh],
+    );
     assert_eq!(spawn(&mut h), true);
-    std::fs::write(
-        fx.profile_dir.join("config.toml"),
-        "[experiments]\nagent_mesh = false\n",
-    )
-    .unwrap();
+    crate::broker::host_policy::disable_for_test(&fx.profile_dir);
     assert_eq!(spawn(&mut h), false);
 }
 

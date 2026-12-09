@@ -1589,6 +1589,13 @@ impl PlexiApp {
                     response_file,
                 );
             }
+            plexi_protocol::HostRequest::Experiments {
+                op,
+                name,
+                response_file,
+            } => {
+                self.experiments_cli_request(&origin, op, name.as_deref(), response_file);
+            }
             plexi_protocol::HostRequest::CallerContext {
                 workspace_cwd,
                 response_file,

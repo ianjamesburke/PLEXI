@@ -2387,15 +2387,15 @@ List, enable or disable experiments
 
 List, enable, or disable experiments (features outside the stable v1 surface).
 
-Every experiment is off by default on every channel. Switches live in the `[experiments]` table of the global config.toml.
+Every experiment is off by default on every channel. The running host holds the switches in its sealed policy; config.toml does not turn one on. `enable` files a request and exits 2 until you approve it in the Plexi window.
 
 Example: plexi experiments list Example: plexi experiments enable assistant
 
 | Subcommand | Description |
 |---|---|
 | `list` | Show every experiment: name, on/off, whether a host restart is needed |
-| `enable` | Turn an experiment on in the global config.toml |
-| `disable` | Turn an experiment off by removing its switch from the global config.toml |
+| `enable` | Ask to turn an experiment on. Approve the request in the Plexi window |
+| `disable` | Turn an experiment off. Applies at once |
 
 ### `plexi experiments list`
 
@@ -2403,7 +2403,7 @@ Show every experiment: name, on/off, whether a host restart is needed
 
 ### `plexi experiments enable`
 
-Turn an experiment on in the global config.toml
+Ask to turn an experiment on. Approve the request in the Plexi window
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
@@ -2411,7 +2411,7 @@ Turn an experiment on in the global config.toml
 
 ### `plexi experiments disable`
 
-Turn an experiment off by removing its switch from the global config.toml
+Turn an experiment off. Applies at once
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|

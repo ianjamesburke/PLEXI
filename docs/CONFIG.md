@@ -41,14 +41,9 @@ Plugin packages and user documents stay on disk.
 
 Features outside the stable v1 surface are experiments. Every experiment is off by default on every channel, including alpha. Channels decide update cadence and profile directory, never features.
 
-```toml
-[experiments]
-assistant = true
-```
+The running host holds the enabled set in its sealed policy (`broker::host_policy`), not in config.toml. `plexi experiments list` asks the host; with no host running, every experiment is off. `plexi experiments enable <name>` files a request ("Request filed. Approve it in the Plexi window.") and exits 2; a click in the Needs you queue turns it on. `disable` applies at once. When the host reads an experiment only at startup, enabling it prints `restart required: run `plexi host restart``.
 
-Manage the table with `plexi experiments list`, `plexi experiments enable <name>`, and `plexi experiments disable <name>`. Those edit config.toml in place and keep your comments and other keys. When the host reads an experiment at runtime, enabling it prints `restart required: run `plexi host restart``. An unknown name is a config error that lists the valid names; `plexi experiments`, `plexi config`, and `--help` still run so you can fix it.
-
-Experiments are read from the global config only. A workspace `.plexi` config that sets `[experiments]` has no effect, so a cloned repository can never switch on the cloud or agent surfaces for you.
+An `[experiments]` table in config.toml turns nothing on. At host start, names it lists that the sealed policy lacks are filed as one Needs you request, so you can approve them with one click.
 
 `plexi skill install` and `plexi completions` snapshot the enabled set when they run; rerun them after changing an experiment.
 

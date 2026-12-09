@@ -961,7 +961,7 @@ fn pane_state_serves_an_explorer_to_a_pane_of_another_context() {
 // ── SOCKET_OPERATIONS: one row per socket operation ──────────────────────
 
 use crate::app::socket_policy::{
-    AgentsOp, DashboardOp, NeedsYouOp, PermissionsOp, StreamFrame, VerbPolicy, ASSISTANT_TOOLS,
+    AgentsOp, DashboardOp, ExperimentsOp, NeedsYouOp, PermissionsOp, StreamFrame, VerbPolicy, ASSISTANT_TOOLS,
 };
 
 /// Where a row's operation lives on the request: a whole `HostRequest`
@@ -1065,6 +1065,9 @@ const SOCKET_OPERATIONS: &[(Op, VerbPolicy)] = {
         (Request("list_permissions"), Protected),
         (Request("list_permission_requests"), Protected),
         (Request("show_permission_request"), Protected),
+        (Sub("experiments", "op", "list"), Open),
+        (Sub("experiments", "op", "disable"), Protected),
+        (Sub("experiments", "op", "enable"), Widening),
         (Sub("permissions", "op", "list"), Protected),
         (Sub("permissions", "op", "revoke"), Protected),
         (Sub("permissions", "op", "allow"), Widening),
@@ -1243,6 +1246,14 @@ fn suboperations() -> Vec<(&'static str, &'static str)> {
         DashboardOp::List => "list",
     };
     let mut all = Vec::new();
+    for (op, name) in [
+        (ExperimentsOp::List, "list"),
+        (ExperimentsOp::Enable, "enable"),
+        (ExperimentsOp::Disable, "disable"),
+    ] {
+        assert_eq!(ExperimentsOp::parse(name), Some(op));
+        all.push(("experiments", name));
+    }
     for op in [PermissionsOp::List, PermissionsOp::Revoke, PermissionsOp::Allow, PermissionsOp::Reset] {
         assert_eq!(PermissionsOp::parse(permissions(op)), Some(op));
         all.push(("permissions", permissions(op)));
@@ -1454,6 +1465,7 @@ fn every_socket_operation_is_classified() {
 
     // An unknown suboperation is refused, never dispatched.
     for (tag, field) in [
+        ("experiments", "op"),
         ("permissions", "op"),
         ("needs_you_api", "op"),
         ("agents_api", "op"),

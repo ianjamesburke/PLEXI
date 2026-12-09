@@ -14,6 +14,7 @@ pub mod gate;
 pub(crate) mod caller;
 pub(crate) mod consent;
 pub(crate) mod host_key;
+pub(crate) mod host_policy;
 pub mod integrity;
 mod needs_you_store;
 pub(crate) mod pane_authority;

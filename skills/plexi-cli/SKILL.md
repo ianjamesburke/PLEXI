@@ -596,8 +596,8 @@ Outside a pane, context state uses the nearest `.plexi` ancestor of cwd.
 - `plexi debug session show`: Show one session as a single chronological timeline
 - `plexi experiments`: List, enable or disable experiments
 - `plexi experiments list`: Show every experiment: name, on/off, whether a host restart is needed
-- `plexi experiments enable`: Turn an experiment on in the global config.toml
-- `plexi experiments disable`: Turn an experiment off by removing its switch from the global config.toml
+- `plexi experiments enable`: Ask to turn an experiment on
+- `plexi experiments disable`: Turn an experiment off
 - `plexi skill`: Install the agent skill compiled into this binary
 - `plexi skill draft`: Draft a reusable skill or commands.toml snippet from captured CLI calls
 - `plexi skill install`: Write this binary's skill for one agent CLI, or all supported agents

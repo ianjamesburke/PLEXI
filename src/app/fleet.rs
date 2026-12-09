@@ -416,6 +416,7 @@ impl PlexiApp {
                         n.kind,
                         crate::broker::gate::NeedsYouKind::ApprovalClick
                             | crate::broker::gate::NeedsYouKind::PermissionChange
+                            | crate::broker::gate::NeedsYouKind::PolicyChange
                             | crate::broker::gate::NeedsYouKind::PermissionRequest
                     ) {
                         Some(BlockedOn::Permission {

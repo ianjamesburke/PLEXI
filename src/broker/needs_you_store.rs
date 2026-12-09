@@ -365,6 +365,7 @@ fn validate(items: &[DiskItem]) -> Result<Vec<RestoredItem>, String> {
             NeedsYouKind::Question
             | NeedsYouKind::BlockedRun
             | NeedsYouKind::PermissionChange
+            | NeedsYouKind::PolicyChange
             | NeedsYouKind::PermissionRequest
             | NeedsYouKind::Integrity
             | NeedsYouKind::Keychain

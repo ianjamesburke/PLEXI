@@ -2272,15 +2272,9 @@ fn assert_test_profile_is_isolated(dir: &str) {
     );
 }
 
-/// The enabled experiments from the global config, read-only (never writes the
-/// default template). A missing file means nothing is enabled; an unknown
-/// experiment name or a non-boolean value is an error.
-pub fn load_global_experiments(
-) -> Result<std::collections::BTreeSet<crate::release::ReleaseFeature>, String> {
-    let path = config_path();
-    experiments_from_path(&path)
-}
-
+/// The `[experiments]` table of a config file, read-only. It turns nothing on
+/// (stint 1288): the host files a request for names the sealed policy lacks.
+/// A missing file means none; an unknown name or a non-boolean value is an error.
 pub fn experiments_from_path(
     path: &Path,
 ) -> Result<std::collections::BTreeSet<crate::release::ReleaseFeature>, String> {
