@@ -268,21 +268,32 @@ fn assistant_pi_fix_permission_list_only_reports_local_panes() {
         let request = json!({"type":"list_permission_requests"});
         let outside = PeerWitness::for_live_pids(&[std::process::id()]);
         let all = send(harness, request.clone(), Some(outside));
-        assert!(all["panes"]
-            .as_array()
-            .unwrap()
+        let ids = |reply: &serde_json::Value| -> Vec<u64> {
+            let rows = reply["panes"].as_array().unwrap();
+            rows.iter().map(|row| row["id"].as_u64().unwrap()).collect()
+        };
+        let window = harness
+            .app
+            .windows
             .iter()
-            .any(|row| row["id"] == pane));
-        assert!(all["panes"]
-            .as_array()
-            .unwrap()
+            .find(|window| window.panes.contains_key(&pane))
+            .unwrap();
+        let context_id = window.context_id;
+        let local: Vec<u64> = harness
+            .app
+            .windows
             .iter()
-            .any(|row| row["id"] != pane));
+            .filter(|window| window.context_id == context_id)
+            .flat_map(|window| window.panes.keys().copied())
+            .collect();
+        assert!(
+            ids(&all).iter().any(|id| !local.contains(id)),
+            "needs a foreign pane to filter: {all}"
+        );
 
         let reply = send(harness, request, Some(PeerWitness::for_live_pids(&[pid])));
-        let panes = reply["panes"].as_array().unwrap();
-        assert_eq!(panes.len(), 1, "{reply}");
-        assert_eq!(panes[0]["id"], pane);
+        assert!(ids(&reply).contains(&pane), "{reply}");
+        assert!(ids(&reply).iter().all(|id| local.contains(id)), "{reply}");
     });
 }
 
