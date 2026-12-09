@@ -53,6 +53,14 @@ A stored secret is not added to terminal environments. To give one to the
 terminals you open in this workspace, turn on terminal injection for it in
 Secrets (Cmd+Shift+S). Injection applies to human terminal panes opened from the desktop.
 
+The toggle is the only switch. Plexi keeps the list of injected names for each
+approved folder in its own sealed settings. Editing `[terminal.env] inject`,
+a route or `fallback` in `secrets.toml` can turn a name off but never on: a
+name the file adds stays out of terminals, and Plexi asks about it once in
+**Needs you** at its next start. A toggle turned on by a script or injected
+input files the same request instead of applying. A moved or copied folder
+needs its own toggles after you approve it.
+
 Terminal workspace secrets come from the pane's own context. A nested context
 with no `workspace.toml` of its own receives nothing from a parent, and starting a
 terminal in a folder outside its context does not change that.
