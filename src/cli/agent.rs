@@ -3930,8 +3930,31 @@ pub fn agent_hook_event_cli(agent: Option<&str>) -> i32 {
         None,
         super::CliDiagnostics::LogOnly,
     );
+    // Claude Code and Codex add SessionStart stdout to the model's context. Pi
+    // ignores this stdout; pi-plexi injects its own `plexi_container` section.
+    let pane = std::env::var("PLEXI_PANE_ID").ok();
+    if report.event == "SessionStart" && pane.as_deref().is_some_and(|id| id.parse::<u64>().is_ok())
+    {
+        let binary = crate::config::workspace_channel_dir()
+            .strip_prefix(".plexi-")
+            .map_or_else(|| "plexi".to_string(), |channel| format!("plexi-{channel}"));
+        print!("{}", SESSION_PRIMER.replace("{plexi}", &binary));
+        log::info!(
+            "agent_hook: session primer sent harness={agent} pane={} binary={binary}",
+            pane.unwrap_or_default()
+        );
+    }
     0
 }
+
+/// What every agent session started in a pane is told. Kept to a few lines:
+/// the full workflows are one `skill show` away.
+const SESSION_PRIMER: &str = "\
+You are running inside a Plexi pane. Plexi's CLI here is `{plexi}`. Reach for a Plexi surface before the OS:
+- Open a file with `{plexi} open <path>`, never the OS `open`.
+- Notes: `{plexi} note \"<text>\"` or `{plexi} note list`, then `{plexi} open` on the path it prints. Never another notes app; a file outside a notes tier is not a note.
+- `{plexi} skill show` prints the full Plexi workflows.
+";
 
 fn claude_question_hook_cli(input: serde_json::Value) {
     use crate::app::claude_question::HOOK_TIMEOUT_SECS;

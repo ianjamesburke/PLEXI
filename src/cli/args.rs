@@ -1052,6 +1052,10 @@ pub enum SkillCmd {
         #[arg(long, value_parser = ["claude", "codex", "pi", "all"])]
         agent: String,
     },
+    /// Print this binary's skill: the full Plexi workflows for an agent.
+    ///
+    /// The same text `skill install` writes for this channel. Needs no running host.
+    Show,
 }
 
 #[derive(Subcommand)]

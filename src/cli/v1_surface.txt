@@ -141,10 +141,12 @@ experiments
 experiments disable
 experiments enable
 experiments list
-# skill: `skill install` writes the embedded skill, the skill's first workflow
+# skill: `skill install` writes the embedded skill, the skill's first workflow;
+# `skill show` prints it and is named by the pane session primer (stint 2046)
 skill
 skill draft
 skill install
+skill show
 # cli: `cli setup` installs the launcher; `doctor` tells users to run it
 cli
 cli setup

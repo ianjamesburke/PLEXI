@@ -119,6 +119,18 @@ fn stamp_channel(skill: &str, channel: Option<&str>) -> String {
         )
 }
 
+/// The skill text this binary installs for `channel`, stripped of every
+/// experiment `enabled` reports off. `skill install` writes it; `skill show` prints it.
+pub fn embedded_skill(
+    channel: Option<&str>,
+    enabled: impl Fn(ReleaseFeature) -> bool,
+) -> Result<String, String> {
+    Ok(stamp_channel(
+        &render_skill(EMBEDDED_SKILL, enabled)?,
+        skill_channel(channel),
+    ))
+}
+
 /// Write the embedded skill under each config root `root_of` gives for `agent` (`claude`, `codex`, `pi`, or
 /// `all`), stripped of every experiment `enabled` reports off. Each channel
 /// installs to its own directory (`plexi-cli` for stable, `plexi-cli-<channel>`
@@ -135,7 +147,7 @@ pub fn install_embedded_skill(
         Some(channel) => format!("plexi-cli-{channel}"),
         None => "plexi-cli".to_string(),
     };
-    let text = stamp_channel(&render_skill(EMBEDDED_SKILL, enabled)?, channel);
+    let text = embedded_skill(channel, enabled)?;
     let mut written = Vec::new();
     for config in configs {
         let path = root_of(config)?
@@ -193,6 +205,26 @@ pub fn skill_install_cli(agent: &str) -> i32 {
             0
         }
         Err(error) => {
+            eprintln!("error: {error}");
+            1
+        }
+    }
+}
+
+/// `plexi skill show`: print the skill `skill install` would write. No host needed.
+pub fn skill_show_cli() -> i32 {
+    let channel = crate::config::build_channel();
+    match embedded_skill(channel.as_deref(), crate::release::feature_enabled) {
+        Ok(text) => {
+            log::info!(
+                "skill_show: channel={}",
+                channel.as_deref().unwrap_or("stable")
+            );
+            print!("{text}");
+            0
+        }
+        Err(error) => {
+            log::error!("skill_show: render failed: {error}");
             eprintln!("error: {error}");
             1
         }
@@ -279,6 +311,19 @@ mod tests {
         assert!(paths[0].ends_with(".claude/skills/plexi-cli/SKILL.md"));
         assert!(paths[1].ends_with(".codex/skills/plexi-cli/SKILL.md"));
         assert!(paths[2].ends_with(".pi/agent/skills/plexi-cli/SKILL.md"));
+    }
+
+    #[test]
+    fn show_prints_the_bytes_install_writes_for_the_same_channel_and_experiments() {
+        let ledger = |f: ReleaseFeature| f == ReleaseFeature::Ledger;
+        for channel in [None, Some("alpha")] {
+            let home = tempfile::tempdir().unwrap();
+            let paths = install_embedded_skill(at(home.path()), "claude", channel, ledger).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&paths[0]).unwrap(),
+                embedded_skill(channel, ledger).unwrap()
+            );
+        }
     }
 
     #[test]
