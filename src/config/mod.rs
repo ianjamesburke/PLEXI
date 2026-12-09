@@ -1276,7 +1276,7 @@ impl AgentEntries {
 #[cfg_attr(test, derive(Serialize))]
 #[derive(Deserialize, Default, Clone)]
 pub struct ViewConfig {
-    /// Where the view opens: `overlay`, `split_h`, `split_right`, `split_v`, `split_below`, `split_left`, `split_above`, `tab` or `new_window`. Default: `overlay`; the Assistant opens as a `tab`, and the scratchpad (Cmd+Shift+Space, a `text-editor`) as `split_right`.
+    /// Where the view opens: `overlay`, `split_h`, `split_right`, `split_v`, `split_below`, `split_left`, `split_above`, `tab` or `new_window`. Default: `overlay`; the Assistant and the scratchpad (Cmd+Shift+Space, a `text-editor`) open as `split_right`. The Assistant also treats `overlay` as `split_right`.
     #[serde(default, deserialize_with = "deserialize_placement")]
     pub placement: Option<String>,
 }

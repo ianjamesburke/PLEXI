@@ -728,7 +728,7 @@ pub struct AssistantView {
     /// connector-tool reachability from this, never from `workspace_root`
     /// path-equality or ambient focus state. Set from the host-observed
     /// window `context_id` the caller passed to `new`/`new_with_timeline`
-    /// (see `restore_assistant_pane`/`open_assistant_pane_with_hint`), not
+    /// (see `restore_assistant_pane`/`open_assistant_pane_at`), not
     /// re-derived later.
     context_id: u64,
     /// Source of the open-pane snapshot. The host's process-global snapshot
