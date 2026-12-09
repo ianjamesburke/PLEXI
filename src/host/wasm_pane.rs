@@ -1609,8 +1609,10 @@ impl WasmPane {
     }
 
     /// Admit one use of `capability_id`, tracing the live decision. Each
-    /// refusal is traced at info; an undecided one also asks again, so a
-    /// person can restore what a revoke or reset took from an open pane.
+    /// refusal is traced at info. An undecided id the pane already knows
+    /// (declared or requested) asks again, so a person can restore what a
+    /// revoke or reset took from an open pane; an id never asked for is
+    /// refused without a prompt, as before.
     fn admit_use(&mut self, capability_id: &str) -> bool {
         let (decision, mechanism) = self.live_decision(capability_id);
         let granted = decision == Some(Decision::Allow);
@@ -1621,7 +1623,7 @@ impl WasmPane {
                 self.app.plugin_id(),
                 guest_text::shown(capability_id)
             );
-            if decision.is_none() {
+            if decision.is_none() && self.capability_ids.contains(capability_id) {
                 self.request_capability(capability_id.to_string());
             }
         }
