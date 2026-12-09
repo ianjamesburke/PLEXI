@@ -436,12 +436,6 @@ mod tests {
             Ok(value)
         }
 
-        fn add_new(&self, _: &str, _: &str) -> Result<(), SecretError> {
-            unreachable!()
-        }
-        fn delete_if_value(&self, _: &str, _: &str) -> Result<(), SecretError> {
-            unreachable!()
-        }
         fn list_with_prefix(&self, _: &str) -> Vec<String> {
             unreachable!()
         }

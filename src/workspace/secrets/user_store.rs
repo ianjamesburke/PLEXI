@@ -215,32 +215,6 @@ impl NonDestructiveStore for EncryptedFileStore {
         })
     }
 
-    fn add_new(&self, account: &str, value: &str) -> Result<(), SecretError> {
-        let _guard = Self::lock();
-        let mut blob = self.load()?;
-        if blob.entries.contains_key(account) {
-            return Err(SecretError::AlreadyExists(account.to_string()));
-        }
-        let cipher = self.encrypt(account, value)?;
-        blob.label = ENCRYPTED_FILE_LABEL.to_string();
-        blob.entries.insert(account.to_string(), cipher);
-        self.save(&blob)
-    }
-
-    fn delete_if_value(&self, account: &str, expected: &str) -> Result<(), SecretError> {
-        let _guard = Self::lock();
-        let mut blob = self.load()?;
-        let Some(encoded) = blob.entries.get(account).cloned() else {
-            return Ok(());
-        };
-        let current = self.decrypt(account, &encoded)?;
-        if current.as_str() != expected {
-            return Err(SecretError::ValueChanged(account.to_string()));
-        }
-        blob.entries.remove(account);
-        self.save(&blob)
-    }
-
     fn list_with_prefix(&self, prefix: &str) -> Vec<String> {
         let _guard = Self::lock();
         self.load()
@@ -618,25 +592,6 @@ impl NonDestructiveStore for LinuxUserStore {
         match linux_kind() {
             LinuxBackend::SecretService => service_lookup(account),
             LinuxBackend::EncryptedFile => EncryptedFileStore::profile().get_interactive(account),
-        }
-    }
-
-    /// The existence check keeps lookup errors: an inconclusive lookup must
-    /// never let a create overwrite a stored value.
-    fn add_new(&self, account: &str, value: &str) -> Result<(), SecretError> {
-        if self.get_interactive(account)?.is_some() {
-            return Err(SecretError::AlreadyExists(account.to_string()));
-        }
-        self_set(self, account, value)
-    }
-
-    fn delete_if_value(&self, account: &str, expected: &str) -> Result<(), SecretError> {
-        match self.get_interactive(account)? {
-            None => Ok(()),
-            Some(current) if current.as_str() == expected => {
-                SecretStore::delete(self, account).map(|_| ())
-            }
-            Some(_) => Err(SecretError::ValueChanged(account.to_string())),
         }
     }
 

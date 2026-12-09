@@ -548,14 +548,6 @@ impl NonDestructiveStore for LiveStore<'_> {
         self.inner.get_interactive_while(account, &|| self.check_client())
     }
 
-    fn add_new(&self, account: &str, value: &str) -> Result<(), SecretError> {
-        self.inner.add_new(account, value)
-    }
-
-    fn delete_if_value(&self, account: &str, expected: &str) -> Result<(), SecretError> {
-        self.inner.delete_if_value(account, expected)
-    }
-
     fn list_with_prefix(&self, prefix: &str) -> Vec<String> {
         self.inner.list_with_prefix(prefix)
     }
@@ -1019,10 +1011,10 @@ mod list_tests {
     }
 
     #[test]
-    fn openrouter_secret_status_scans_legacy_accounts_without_reading_values() {
+    fn openrouter_secret_status_scans_accounts_without_reading_values() {
         let mut h = HostHarness::new();
         let peer = PeerWitness::for_live_pids(&[std::process::id()]);
-        crate::cli::workspace::secret_set_tests::with_stored_account("openrouter-api-key", || {
+        crate::cli::workspace::secret_set_tests::with_stored_account("OPENROUTER_API_KEY", || {
             secrets::take_test_store_calls();
             let reply = send(
                 &mut h,
@@ -1044,7 +1036,7 @@ mod list_tests {
             assert!(secrets::system_store(crate::broker::custody::TEST_HOST)
                 .scan_accounts()
                 .unwrap()
-                .contains(&secrets::keychain_user_name("openrouter-api-key")));
+                .contains(&secrets::keychain_user_name("OPENROUTER_API_KEY")));
             let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
             assert!(monitor.host_records().open().is_empty());
         });
@@ -2307,12 +2299,6 @@ mod release_tests {
                 }
             }
             self.inner.get(account)
-        }
-        fn add_new(&self, account: &str, value: &str) -> Result<(), SecretError> {
-            self.inner.add_new(account, value)
-        }
-        fn delete_if_value(&self, account: &str, expected: &str) -> Result<(), SecretError> {
-            self.inner.delete_if_value(account, expected)
         }
         fn list_with_prefix(&self, prefix: &str) -> Vec<String> {
             self.inner.list_with_prefix(prefix)

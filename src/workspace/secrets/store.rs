@@ -13,10 +13,9 @@ use zeroize::Zeroizing;
 #[cfg(test)]
 use std::collections::HashMap;
 
-/// The non-destructive storage surface — the **only** trait migration and
-/// reconciliation code takes. Invariant: no method on this trait can overwrite
-/// or unconditionally destroy a value the caller did not write, so a
-/// destructive op in a migration is a compile error, not a review catch.
+/// The non-destructive storage surface: reads and listings. Invariant: no
+/// method on this trait can write or destroy a value, so code that takes it
+/// cannot change a stored secret.
 /// `account` is the full namespaced key (e.g. `plexi:abc-123:openai_prod`).
 pub trait NonDestructiveStore: Send + Sync {
     /// Background read (no authentication UI). `Ok(None)` means no item; a
@@ -39,16 +38,6 @@ pub trait NonDestructiveStore: Send + Sync {
         }
         self.get_interactive(account)
     }
-    /// Create-only write: stores `value` **only** if `account` does not
-    /// already exist, and returns [`SecretError::AlreadyExists`] if it does.
-    /// Never updates — the backend itself refuses the duplicate, so the check
-    /// and the write cannot race.
-    fn add_new(&self, account: &str, value: &str) -> Result<(), SecretError>;
-    /// Value-guarded delete: removes `account` only while it still holds
-    /// exactly `expected`. Any other stored value returns
-    /// [`SecretError::ValueChanged`] and leaves the item untouched; an
-    /// already-missing item is success. See each impl for its atomicity.
-    fn delete_if_value(&self, account: &str, expected: &str) -> Result<(), SecretError>;
     /// Best-effort listing of accounts with a given prefix. Used by the host
     /// to enumerate `plexi:<workspace-id>:*` entries for the missing-secret
     /// modal. macOS Keychain has no clean prefix-list — production impl
@@ -108,10 +97,6 @@ pub enum SecretError {
     /// must treat the existing value as authoritative and never overwrite it.
     #[error("keychain account already exists: {0}")]
     AlreadyExists(String),
-    /// A value-guarded delete refused: the account no longer holds the value
-    /// the caller copied. Callers must keep the item and report a conflict.
-    #[error("keychain account value changed since it was read: {0}")]
-    ValueChanged(String),
     /// The keychain holds the item but refused its value to this binary.
     #[cfg(any(test, target_os = "macos"))]
     #[error("{}", item_refused_message(account, keychain, *status))]
@@ -356,30 +341,6 @@ impl NonDestructiveStore for MacKeychain {
             })
     }
 
-    fn add_new(&self, account: &str, value: &str) -> Result<(), SecretError> {
-        let _lock = keychain_call_lock();
-        super::mac_keychain::write(
-            &super::mac_keychain::SecurityFramework,
-            account,
-            &human_secret_label(account),
-            value,
-            true,
-        )?;
-        super::index::index_add(account);
-        Ok(())
-    }
-
-    fn delete_if_value(&self, account: &str, expected: &str) -> Result<(), SecretError> {
-        let _lock = keychain_call_lock();
-        let removal = super::mac_keychain::remove_if_value(
-            &super::mac_keychain::SecurityFramework,
-            account,
-            expected,
-        )?;
-        refresh_index_after(account, &removal);
-        Ok(())
-    }
-
     fn list_with_prefix(&self, prefix: &str) -> Vec<String> {
         super::index::index_read()
             .into_iter()
@@ -515,17 +476,9 @@ fn note_test_store_call() {
 #[cfg(test)]
 pub struct InMemoryKeychain {
     store: std::sync::Mutex<HashMap<String, String>>,
-    /// Models a Keychain that serves reads and writes but refuses removal.
-    delete_fails: bool,
-    /// Account whose reads always miss, however it was written.
-    unreadable: Option<String>,
     /// Account the keychain refuses to this binary, as macOS does for an item
     /// another channel created.
     refused: Option<String>,
-    /// `(account, stale_value)` — the FIRST read of `account` returns
-    /// `stale_value` instead of the stored value. Models a cross-process
-    /// write landing between a caller's read and its later guarded delete.
-    stale_read: std::sync::Mutex<Option<(String, String)>>,
 }
 
 #[cfg(test)]
@@ -533,36 +486,7 @@ impl InMemoryKeychain {
     pub fn new() -> Self {
         Self {
             store: std::sync::Mutex::new(HashMap::new()),
-            delete_fails: false,
-            unreadable: None,
             refused: None,
-            stale_read: std::sync::Mutex::new(None),
-        }
-    }
-
-    /// Models a concurrent writer: the first read of `account` returns
-    /// `stale_value`; the store's real contents are what later reads (and the
-    /// guarded delete) see.
-    pub fn with_stale_read(account: &str, stale_value: &str) -> Self {
-        Self {
-            stale_read: std::sync::Mutex::new(Some((account.to_string(), stale_value.to_string()))),
-            ..Self::new()
-        }
-    }
-
-    pub fn with_failing_delete() -> Self {
-        Self {
-            delete_fails: true,
-            ..Self::new()
-        }
-    }
-
-    /// Models a Keychain whose write appears to succeed but whose read-back of
-    /// `account` does not return the value that was written.
-    pub fn with_unreadable_account(account: &str) -> Self {
-        Self {
-            unreadable: Some(account.to_string()),
-            ..Self::new()
         }
     }
 
@@ -594,56 +518,11 @@ impl NonDestructiveStore for InMemoryKeychain {
                 status: -25293,
             });
         }
-        if self.unreadable.as_deref() == Some(account) {
-            return Ok(None);
-        }
-        if let Ok(mut hook) = self.stale_read.lock() {
-            if hook.as_ref().is_some_and(|(a, _)| a == account) {
-                let (_, stale) = hook.take().expect("checked above");
-                return Ok(Some(Zeroizing::new(stale)));
-            }
-        }
         let store = self
             .store
             .lock()
             .map_err(|e| SecretError::Backend(format!("mutex poisoned: {e}")))?;
         Ok(store.get(account).cloned().map(Zeroizing::new))
-    }
-
-    fn add_new(&self, account: &str, value: &str) -> Result<(), SecretError> {
-        note_test_store_call();
-        let mut g = self
-            .store
-            .lock()
-            .map_err(|e| SecretError::Backend(format!("mutex poisoned: {e}")))?;
-        if g.contains_key(account) {
-            return Err(SecretError::AlreadyExists(account.to_string()));
-        }
-        g.insert(account.to_string(), value.to_string());
-        Ok(())
-    }
-
-    fn delete_if_value(&self, account: &str, expected: &str) -> Result<(), SecretError> {
-        note_test_store_call();
-        if self.delete_fails {
-            return Err(SecretError::Backend(
-                "delete refused by test store".to_string(),
-            ));
-        }
-        // Genuinely atomic under the store lock — unlike MacKeychain's
-        // read-compare-delete, no window exists here.
-        let mut g = self
-            .store
-            .lock()
-            .map_err(|e| SecretError::Backend(format!("mutex poisoned: {e}")))?;
-        match g.get(account) {
-            None => Ok(()),
-            Some(current) if current == expected => {
-                g.remove(account);
-                Ok(())
-            }
-            Some(_) => Err(SecretError::ValueChanged(account.to_string())),
-        }
     }
 
     fn list_with_prefix(&self, prefix: &str) -> Vec<String> {
@@ -694,11 +573,6 @@ impl SecretStore for InMemoryKeychain {
 
     fn delete(&self, account: &str) -> Result<DeleteOutcome, SecretError> {
         note_test_store_call();
-        if self.delete_fails {
-            return Err(SecretError::Backend(
-                "delete refused by test store".to_string(),
-            ));
-        }
         let mut g = self
             .store
             .lock()
@@ -740,12 +614,6 @@ impl NonDestructiveStore for DeleteOnlyStore {
     }
     fn get_interactive(&self, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
         panic!("removal must not read {account}")
-    }
-    fn add_new(&self, account: &str, _: &str) -> Result<(), SecretError> {
-        panic!("removal must not write {account}")
-    }
-    fn delete_if_value(&self, account: &str, _: &str) -> Result<(), SecretError> {
-        panic!("removal must not guard-delete {account}")
     }
     fn list_with_prefix(&self, prefix: &str) -> Vec<String> {
         panic!("removal must not list {prefix}")
@@ -862,50 +730,6 @@ mod tests {
         assert!(message.contains("open the keychain"), "{message}");
     }
 
-    #[test]
-    fn add_new_refuses_an_existing_account_and_leaves_its_value_alone() {
-        let store = InMemoryKeychain::new();
-        store.add_new("plexi:user:AGE", "first").expect("first add");
-
-        let err = store
-            .add_new("plexi:user:AGE", "second")
-            .expect_err("a second add of the same account must fail");
-
-        assert!(
-            matches!(err, SecretError::AlreadyExists(ref a) if a == "plexi:user:AGE"),
-            "expected AlreadyExists, got {err:?}"
-        );
-        assert_eq!(
-            store.get("plexi:user:AGE").unwrap().map(|v| v.to_string()),
-            Some("first".to_string()),
-            "a refused add must not change the stored value"
-        );
-    }
-
-    #[test]
-    fn delete_if_value_refuses_when_the_stored_value_changed() {
-        let store = InMemoryKeychain::new();
-        store.set("plexi:user:X", "current").unwrap();
-
-        let refused = store.delete_if_value("plexi:user:X", "what-i-read-earlier");
-        assert!(
-            matches!(refused, Err(SecretError::ValueChanged(_))),
-            "{refused:?}"
-        );
-        assert_eq!(
-            store.get("plexi:user:X").unwrap().map(|v| v.to_string()),
-            Some("current".to_string()),
-            "a refused guarded delete must leave the value untouched"
-        );
-
-        store.delete_if_value("plexi:user:X", "current").unwrap();
-        assert!(
-            store.get("plexi:user:X").unwrap().is_none(),
-            "matching value deletes"
-        );
-        // Already gone — success, nothing to lose.
-        store.delete_if_value("plexi:user:X", "anything").unwrap();
-    }
 }
 
 /// Windows Credential Manager backend.
@@ -1105,29 +929,6 @@ impl NonDestructiveStore for CredentialManager {
         // SAFETY: frees the block CredReadW allocated; `value` owns its bytes.
         unsafe { CredFree(credential as *const core::ffi::c_void) };
         Ok(Some(Zeroizing::new(value)))
-    }
-
-    fn add_new(&self, account: &str, value: &str) -> Result<(), SecretError> {
-        // Read-then-write. `CredWriteW` has no create-only flag — the closest,
-        // `CRED_PRESERVE_CREDENTIAL_BLOB`, still updates the entry and only
-        // keeps the old blob — so unlike macOS's `SecItemAdd` the duplicate
-        // check cannot be pushed into the backend. A concurrent writer landing
-        // between this read and the write below still wins. The window is
-        // irreducible here; do not document it as closed.
-        if self.get(account)?.is_some() {
-            return Err(SecretError::AlreadyExists(account.to_string()));
-        }
-        Self::write(account, value)
-    }
-
-    fn delete_if_value(&self, account: &str, expected: &str) -> Result<(), SecretError> {
-        // Read-compare-delete, with the same irreducible gap as `add_new` and
-        // as the macOS path above.
-        match self.get(account)? {
-            None => Ok(()), // already gone — nothing to lose
-            Some(current) if current.as_str() == expected => Self::remove(account).map(|_| ()),
-            Some(_) => Err(SecretError::ValueChanged(account.to_string())),
-        }
     }
 
     fn list_with_prefix(&self, prefix: &str) -> Vec<String> {
