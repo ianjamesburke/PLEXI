@@ -77,7 +77,9 @@ pub use pane_read::read_pane_secret;
 #[cfg(test)]
 pub use pane_read::SECRET_GET_TOOL;
 pub use pane_read::{read_pane_secret_with, ReadResult, ReadTarget, SecretActor, SecretScope};
-pub(crate) use resolver::resolve_interactive;
+pub(crate) use resolver::{injection_terms, resolve_interactive, unsealed_injections};
+#[cfg(test)]
+pub(crate) use resolver::seal_terminal_env_for_test;
 pub use resolver::{
     resolve_terminal_env, resolve_with_source, ResolveOutcome, ResolveWithSourceOutcome,
     ResolvedSecretSource, TerminalEnv, WorkspaceConfig, WorkspaceSecrets,

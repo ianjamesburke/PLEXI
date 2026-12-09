@@ -11,6 +11,7 @@ use super::reconcile::canonical_friendly;
 use super::store::{NonDestructiveStore, SecretError};
 use super::{keychain_user_name, keychain_workspace_name, BoundWorkspace, FolderAccess, HeldFolder};
 use crate::broker::gate::PermissionMonitor;
+use crate::broker::host_policy::{Injection, Sealed};
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct WorkspaceConfig {
@@ -313,7 +314,7 @@ pub fn resolve_terminal_env(
     }
     match super::bind_workspace(monitor, store, &cfg.id, workspace_root, 0)? {
         FolderAccess::Bound(workspace) => {
-            Ok(TerminalEnv::Resolved(terminal_env(&workspace, &router, store)))
+            Ok(TerminalEnv::Resolved(terminal_env(monitor, &workspace, &router, store)))
         }
         FolderAccess::Held(held) => Ok(TerminalEnv::Held(held)),
         // The allowlist was emptied between the two reads of it.
@@ -321,13 +322,88 @@ pub fn resolve_terminal_env(
     }
 }
 
+/// The terms `router` gives `name` in terminals of the folder approved for
+/// `workspace_id`: the injection a desktop click on its toggle seals.
+pub(crate) fn injection_terms(
+    router: &WorkspaceSecrets,
+    workspace_id: &str,
+    folder: &Path,
+    name: &str,
+) -> Injection {
+    Injection {
+        workspace_id: workspace_id.to_string(),
+        folder: folder.to_path_buf(),
+        name: name.to_string(),
+        route: router.route_for("terminal", name).map(str::to_string),
+        fallback: router.fallback,
+    }
+}
+
+/// Names the `secrets.toml` of an approved folder injects that the sealed
+/// policy does not hold, on the terms the file gives them. A folder whose
+/// `workspace.toml` names another id is not bound, so it lists nothing.
+pub(crate) fn unsealed_injections(
+    folder: &Path,
+    workspace_id: &str,
+    sealed: &Sealed,
+) -> Vec<Injection> {
+    match WorkspaceConfig::load(folder) {
+        Ok(Some(cfg)) if cfg.id == workspace_id => {}
+        _ => return Vec::new(),
+    }
+    let Ok(Some(router)) = WorkspaceSecrets::load(folder) else {
+        return Vec::new();
+    };
+    router
+        .terminal
+        .env
+        .inject
+        .iter()
+        .filter(|name| sealed.injection(workspace_id, folder, name).is_none())
+        .map(|name| injection_terms(&router, workspace_id, folder, name))
+        .collect()
+}
+
+/// The allowlist is the sealed policy (stint 1288). `secrets.toml` narrows
+/// it: a name it drops is not injected, but a name, route or global
+/// fallback it adds is refused.
 fn terminal_env(
+    monitor: &PermissionMonitor,
     workspace: &BoundWorkspace,
     router: &WorkspaceSecrets,
     store: &dyn NonDestructiveStore,
 ) -> HashMap<String, Zeroizing<String>> {
     let mut env = HashMap::new();
+    let sealed = monitor.sealed_policy();
     for canonical_name in &router.terminal.env.inject {
+        let Some(terms) = sealed.injection(workspace.id(), workspace.root(), canonical_name) else {
+            log::info!(
+                "workspace_secrets: terminal env refused {canonical_name}: not in the sealed allowlist for {}",
+                workspace.root().display()
+            );
+            continue;
+        };
+        let route = router.route_for("terminal", canonical_name);
+        if route != terms.route.as_deref() {
+            log::info!(
+                "workspace_secrets: terminal env refused {canonical_name}: secrets.toml route {route:?} is not the approved {:?}",
+                terms.route
+            );
+            continue;
+        }
+        let narrowed;
+        let router = if router.fallback && !terms.fallback {
+            log::info!(
+                "workspace_secrets: terminal env {canonical_name} refused the global fallback secrets.toml adds"
+            );
+            narrowed = WorkspaceSecrets {
+                fallback: false,
+                ..router.clone()
+            };
+            &narrowed
+        } else {
+            router
+        };
         match resolve_with_source(Some(workspace), "terminal", canonical_name, router, store) {
             Err(error) => {
                 log::warn!("workspace_secrets: terminal env skipped {canonical_name}: {error}");
@@ -352,6 +428,28 @@ fn terminal_env(
     env
 }
 
+/// Seal every name `root`'s `secrets.toml` injects, on the file's terms, as
+/// desktop clicks on its toggles would.
+#[cfg(test)]
+pub(crate) fn seal_terminal_env_for_test(monitor: &PermissionMonitor, root: &Path) {
+    use crate::broker::gate::{PolicyRequest, ResolveSurface};
+    let cfg = WorkspaceConfig::load(root)
+        .unwrap()
+        .expect("workspace.toml");
+    let router = WorkspaceSecrets::load(root).unwrap().expect("secrets.toml");
+    let folder = crate::platform::path::canonical_or_self(root);
+    for name in &router.terminal.env.inject {
+        let row = injection_terms(&router, &cfg.id, &folder, name);
+        let outcome = monitor.request_injection(
+            row,
+            true,
+            ResolveSurface::Desktop,
+            crate::broker::principal::RecordOwner::Host("test".into()),
+        );
+        assert_eq!(outcome, PolicyRequest::Applied);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,10 +461,20 @@ mod tests {
         root: &Path,
         store: &dyn NonDestructiveStore,
     ) -> Result<HashMap<String, Zeroizing<String>>, String> {
-        let monitor = PermissionMonitor::ephemeral();
+        let profile = tempfile::tempdir().unwrap();
+        let monitor = PermissionMonitor::open_profile(profile.path()).unwrap();
         let cfg = WorkspaceConfig::load(root)?.expect("workspace.toml");
         monitor.allow_secret_folder_for_test(root, &cfg.id);
-        match super::resolve_terminal_env(&monitor, root, store)? {
+        seal_terminal_env_for_test(&monitor, root);
+        resolved(&monitor, root, store)
+    }
+
+    fn resolved(
+        monitor: &PermissionMonitor,
+        root: &Path,
+        store: &dyn NonDestructiveStore,
+    ) -> Result<HashMap<String, Zeroizing<String>>, String> {
+        match super::resolve_terminal_env(monitor, root, store)? {
             TerminalEnv::Resolved(env) => Ok(env),
             TerminalEnv::Held(held) => panic!("approved folder held: {held:?}"),
         }
@@ -734,5 +842,135 @@ mod tests {
             ResolveOutcome::Found(v) => assert_eq!(v.as_str(), "per-app-val"),
             other => panic!("{other:?}"),
         }
+    }
+
+    fn write_workspace(root: &Path, id: &str, secrets: &str) {
+        let dir = root.join(crate::config::workspace_channel_dir());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("workspace.toml"), format!("id = \"{id}\"\n")).unwrap();
+        std::fs::write(dir.join("secrets.toml"), secrets).unwrap();
+    }
+
+    /// Stint 1288: the sealed policy is the allowlist. A name written into
+    /// `[terminal.env] inject` by hand is not injected.
+    #[test]
+    fn a_hand_added_inject_name_is_not_injected() {
+        let profile = tempfile::tempdir().unwrap();
+        let monitor = PermissionMonitor::open_profile(profile.path()).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_workspace(
+            root.path(),
+            "ws-hand",
+            "fallback = false\n[terminal.env]\ninject = [\"SEALED\"]\n",
+        );
+        monitor.allow_secret_folder_for_test(root.path(), "ws-hand");
+        seal_terminal_env_for_test(&monitor, root.path());
+        let store = InMemoryKeychain::new();
+        store.set("plexi:ws-hand:SEALED", "sealed-value").unwrap();
+        store.set("plexi:ws-hand:BY_HAND", "hand-value").unwrap();
+        crate::workspace::secrets::write_terminal_env_inject(root.path(), "BY_HAND", true).unwrap();
+
+        let env = resolved(&monitor, root.path(), &store).unwrap();
+        assert_eq!(env.get("SEALED").map(|v| v.as_str()), Some("sealed-value"));
+        assert!(
+            !env.contains_key("BY_HAND"),
+            "a hand-written inject line widened the allowlist"
+        );
+    }
+
+    /// Stint 1288: `secrets.toml` may narrow a sealed name but cannot give it
+    /// a global fallback or route it to another account.
+    #[test]
+    fn a_secrets_toml_route_or_fallback_cannot_widen_a_sealed_name() {
+        let profile = tempfile::tempdir().unwrap();
+        let monitor = PermissionMonitor::open_profile(profile.path()).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let sealed_file = "fallback = false\n[terminal.env]\ninject = [\"TOKEN\"]\n";
+        write_workspace(root.path(), "ws-route", sealed_file);
+        monitor.allow_secret_folder_for_test(root.path(), "ws-route");
+        seal_terminal_env_for_test(&monitor, root.path());
+        let store = InMemoryKeychain::new();
+        store.set("plexi:user:TOKEN", "global-value").unwrap();
+        store
+            .set("plexi:ws-route:PROD_DB", "other-account")
+            .unwrap();
+
+        write_workspace(
+            root.path(),
+            "ws-route",
+            &sealed_file.replace("false", "true"),
+        );
+        let env = resolved(&monitor, root.path(), &store).unwrap();
+        assert!(
+            env.is_empty(),
+            "a hand-set fallback reached the global value: {:?}",
+            env.keys()
+        );
+
+        write_workspace(
+            root.path(),
+            "ws-route",
+            &format!("{sealed_file}[default]\nTOKEN = \"PROD_DB\"\n"),
+        );
+        let env = resolved(&monitor, root.path(), &store).unwrap();
+        assert!(
+            env.is_empty(),
+            "a hand-written route reached another account: {:?}",
+            env.keys()
+        );
+
+        // Narrowing applies: the name dropped from the file is not injected.
+        store
+            .set("plexi:ws-route:TOKEN", "workspace-value")
+            .unwrap();
+        write_workspace(root.path(), "ws-route", sealed_file);
+        assert!(resolved(&monitor, root.path(), &store)
+            .unwrap()
+            .contains_key("TOKEN"));
+        write_workspace(root.path(), "ws-route", "fallback = false\n");
+        assert!(resolved(&monitor, root.path(), &store).unwrap().is_empty());
+    }
+
+    /// Stint 1288: the allowlist is keyed by the approved folder and id, so
+    /// editing a folder's id to another workspace's id does not reach that
+    /// workspace's account, even where the folder was approved for both.
+    #[test]
+    fn a_workspace_id_change_does_not_reach_another_workspaces_account() {
+        let profile = tempfile::tempdir().unwrap();
+        let monitor = PermissionMonitor::open_profile(profile.path()).unwrap();
+        let file = "fallback = false\n[terminal.env]\ninject = [\"API_KEY\"]\n";
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        write_workspace(a.path(), "ws-a", file);
+        write_workspace(b.path(), "ws-b", file);
+        monitor.allow_secret_folder_for_test(a.path(), "ws-a");
+        monitor.allow_secret_folder_for_test(b.path(), "ws-b");
+        monitor.allow_secret_folder_for_test(a.path(), "ws-b");
+        seal_terminal_env_for_test(&monitor, a.path());
+        seal_terminal_env_for_test(&monitor, b.path());
+        let store = InMemoryKeychain::new();
+        store.set("plexi:ws-a:API_KEY", "value-a").unwrap();
+        store.set("plexi:ws-b:API_KEY", "value-b").unwrap();
+        assert_eq!(
+            resolved(&monitor, a.path(), &store)
+                .unwrap()
+                .get("API_KEY")
+                .map(|v| v.as_str()),
+            Some("value-a")
+        );
+
+        write_workspace(a.path(), "ws-b", file);
+        let env = resolved(&monitor, a.path(), &store).unwrap();
+        assert!(
+            env.values().all(|value| value.as_str() != "value-b"),
+            "an edited id reached the other workspace's account"
+        );
+        assert_eq!(
+            resolved(&monitor, b.path(), &store)
+                .unwrap()
+                .get("API_KEY")
+                .map(|v| v.as_str()),
+            Some("value-b")
+        );
     }
 }

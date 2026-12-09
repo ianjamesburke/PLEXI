@@ -26,6 +26,11 @@ impl BoundWorkspace {
         &self.id
     }
 
+    /// The approved folder's real path.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Whether the folder is still approved.
     pub(crate) fn is_current(&self, monitor: &PermissionMonitor) -> bool {
         monitor.secret_folder_decision(&self.root, &self.id) == Decision::Allow
@@ -232,7 +237,7 @@ impl HeldFolder {
 }
 
 /// Approve `root` for its own workspace id in the current test profile, as a
-/// click does.
+/// click does, and seal the terminal secrets its `secrets.toml` lists.
 #[cfg(test)]
 pub(crate) fn approve_workspace_for_test(root: &Path) -> BoundWorkspace {
     let cfg = super::WorkspaceConfig::load(root)
@@ -241,6 +246,10 @@ pub(crate) fn approve_workspace_for_test(root: &Path) -> BoundWorkspace {
     let monitor = PermissionMonitor::for_profile(&crate::config::config_dir())
         .expect("tests run as the host");
     monitor.allow_secret_folder_for_test(root, &cfg.id);
+    // The toggles of names the fixture already injects, clicked on the desktop.
+    if matches!(WorkspaceSecrets::load(root), Ok(Some(_))) {
+        super::seal_terminal_env_for_test(&monitor, root);
+    }
     BoundWorkspace::for_test(&cfg.id, &crate::platform::path::canonical_or_self(root))
 }
 

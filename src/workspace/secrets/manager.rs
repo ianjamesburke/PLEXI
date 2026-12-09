@@ -30,24 +30,12 @@ impl SecretTarget {
         }
     }
 
+    /// The key reads and changes are granted and audited under: the
+    /// keychain account (stint 1288), whatever folder the request came from.
     pub fn resource(&self, name: &str) -> String {
-        let scope = match self {
-            Self::Global => "global".into(),
-            Self::Workspace { root, .. } => crate::platform::path::canonical_or_self(root)
-                .display()
-                .to_string(),
-        };
-        format!("{name}@{scope}")
-    }
-
-    /// The key reads are granted and audited under. Inventory uses the
-    /// captured workspace root.
-    fn read_resource(&self, name: &str) -> String {
         match self {
-            Self::Workspace { root, .. } => {
-                format!("{name}@{}", root.display())
-            }
-            Self::Global => self.resource(name),
+            Self::Workspace { id, .. } => super::workspace_account(id, name),
+            Self::Global => super::keychain_user_name(name),
         }
     }
 
@@ -280,7 +268,7 @@ fn inventory_for_scope(
             }
         };
     let mut add = |name: String, target: SecretTarget| {
-        let resource = target.read_resource(&name);
+        let resource = target.resource(&name);
         let grant = permissions
             .iter()
             .filter(|row| {
@@ -874,7 +862,7 @@ mod inventory_tests {
 
     #[cfg(unix)]
     #[test]
-    fn workspace_inventory_usage_stays_on_the_resolved_root() {
+    fn workspace_inventory_usage_follows_the_account_not_the_folder() {
         let fixture = tempfile::tempdir().unwrap();
         let parent = fixture.path().canonicalize().unwrap();
         let root = parent.join("workspace");
@@ -887,8 +875,8 @@ mod inventory_tests {
         std::fs::rename(&root, &moved).unwrap();
         std::os::unix::fs::symlink(&moved, &root).unwrap();
         assert_eq!(
-            target.read_resource("FIXTURE_TOKEN"),
-            format!("FIXTURE_TOKEN@{}", root.display())
+            target.resource("FIXTURE_TOKEN"),
+            "plexi:workspace-fixture:FIXTURE_TOKEN"
         );
     }
 
