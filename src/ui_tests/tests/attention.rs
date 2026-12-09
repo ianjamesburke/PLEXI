@@ -1329,3 +1329,64 @@ fn screenshot_attention_queue_agent_not_loaded() {
     h.save_screenshot(&evidence_png!())
         .expect("render attention queue screenshot");
 }
+
+/// Stint 2182: a queue longer than the window scrolls to the selected row.
+#[test]
+fn screenshot_attention_queue_long_list_scrolled() {
+    use crate::app::attention_queue::{QueueBar, QueueCategory, QueueSource};
+    let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
+    h.with_app_mut(|app| {
+        app.attention_queue.synthetic_items = (0..40)
+            .map(|i| QueueBar {
+                id: format!("fixture-{i}"),
+                category: QueueCategory::Done,
+                pane_id: 0,
+                pane_name: format!("worker {}", i + 1),
+                context_id: 0,
+                context_path: "workspace / agent".into(),
+                summary: "Finished: review the result".into(),
+                command_text: String::new(),
+                options: vec![],
+                created_at_ms: i as u64,
+                locked: false,
+                source: QueueSource::Synthetic {
+                    id: format!("fixture-{i}"),
+                },
+            })
+            .collect();
+        app.toggle_attention_queue_list();
+    });
+    h.run_steps(4);
+    for _ in 0..29 {
+        h.harness().key_press(egui::Key::J);
+        h.run_steps(2);
+    }
+    h.with_app(|app| {
+        assert_eq!(
+            app.attention_queue.selected_bar_id.as_deref(),
+            Some("fixture-29")
+        );
+        let row = app
+            .ctx
+            .read_response(egui::Id::new((
+                "queue_bar_activate",
+                &"fixture-29".to_string(),
+            )))
+            .expect("selected row laid out");
+        assert!(row.interact_rect.height() >= row.rect.height() - 0.5);
+    });
+    for theme in ["plexi-dusk", "plexi-dawn"] {
+        h.with_app_mut(|app| {
+            let cfg = crate::ui::theme::preset_colors(theme).unwrap();
+            app.colors = crate::ui::theme::Colors::from_config(&cfg);
+            app.theme = crate::ui::theme::terminal_theme(
+                &cfg,
+                crate::config::DEFAULT_TERMINAL_MINIMUM_CONTRAST,
+            );
+            crate::ui::theme::setup_style(&app.ctx, &app.colors);
+        });
+        h.run_steps(4);
+        h.save_screenshot(&evidence_png!(&format!("_{theme}")))
+            .unwrap();
+    }
+}

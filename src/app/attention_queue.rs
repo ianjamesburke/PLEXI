@@ -384,8 +384,12 @@ pub struct AttentionQueueState {
     /// True when the queue bar list (`Cmd+I`) is expanded.
     pub open: bool,
     /// Keep the selected ID even when its row disappears. Only an explicit
-    /// selection or a fresh opening can move selection to a different row.
+    /// selection, a dismiss or a fresh opening can move selection to a
+    /// different row.
     pub selected_bar_id: Option<String>,
+    /// The next list paint scrolls the selected row into view. Set only when
+    /// the host moves the selection, so wheel scrolling is never snapped back.
+    scroll_to_selected: bool,
     /// Transient feedback for an action on a queue row.
     list_hint: Option<(String, Instant)>,
     /// Computed ordered list of bars (index 0 is locked when focused pane has an unresolved ask).
@@ -1588,6 +1592,7 @@ impl PlexiApp {
         self.attention_queue.open = true;
         self.attention_queue.selected_bar_id =
             self.attention_queue.items.first().map(|bar| bar.id.clone());
+        self.attention_queue.scroll_to_selected = true;
         self.attention_queue.list_hint = None;
         self.sync_attention_queue_layer();
         self.mark_notices_seen();
@@ -2625,6 +2630,7 @@ impl PlexiApp {
             };
             if let Some(bar) = next {
                 queue.selected_bar_id = Some(bar.id.clone());
+                queue.scroll_to_selected = true;
                 queue.list_hint = None;
             } else {
                 let direction = if move_delta > 0 {
@@ -2667,11 +2673,15 @@ impl PlexiApp {
             ..
         } = &bar.source
         {
+            let index = self.queue_row_index(&bar.id);
             if let Err(error) = self.dismiss_typed_question(request_id) {
                 log::info!("attention: dismiss {request_id} not applied: {error}");
                 self.attention_queue.list_hint = Some((error, Instant::now()));
+                self.sync_attention_queue();
+            } else {
+                self.sync_attention_queue();
+                self.select_row_after_dismiss(&bar.id, index);
             }
-            self.sync_attention_queue();
         } else if bar.category == QueueCategory::Ask {
             // `x` never dismisses an ask the person can decide (R37).
             self.record_edge_bump(crate::host::keys::Direction::Right);
@@ -2690,6 +2700,7 @@ impl PlexiApp {
         if bar.category == QueueCategory::Ask {
             return false;
         }
+        let index = self.queue_row_index(&bar.id);
         self.attention_queue.dismissed_ids.insert(bar.id.clone());
         self.attention_queue
             .synthetic_items
@@ -2717,7 +2728,33 @@ impl PlexiApp {
             | QueueSource::Synthetic { .. } => {}
         }
         self.sync_attention_queue();
+        self.select_row_after_dismiss(&bar.id, index);
         true
+    }
+
+    fn queue_row_index(&self, bar_id: &str) -> Option<usize> {
+        self.attention_queue
+            .items
+            .iter()
+            .position(|bar| bar.id == bar_id)
+    }
+
+    /// Both dismiss paths end here, after the queue has re-synced: select the
+    /// row now at the dismissed row's `index`, else the one before it. An open
+    /// list with nothing left closes.
+    fn select_row_after_dismiss(&mut self, dismissed_id: &str, index: Option<usize>) {
+        let items = &self.attention_queue.items;
+        let next = index
+            .and_then(|index| items.get(index).or_else(|| items.last()))
+            .map(|bar| bar.id.clone());
+        log::info!("attention_queue: dismissed id={dismissed_id} selected={next:?}");
+        self.attention_queue.selected_bar_id = next;
+        self.attention_queue.scroll_to_selected = true;
+        if self.attention_queue.open && self.attention_queue.items.is_empty() {
+            self.attention_queue.open = false;
+            self.sync_attention_queue_layer();
+            log::info!("attention_queue: closed emptied list");
+        }
     }
 
     /// Draw the pulled-up Attention Queue list (`Cmd+I`) and/or the Decision Overlay.
@@ -2847,97 +2884,118 @@ impl PlexiApp {
                             return;
                         }
 
-                        for bar in &self.attention_queue.items {
-                            let is_selected =
-                                self.attention_queue.selected_bar_id.as_ref() == Some(&bar.id);
-                            let state = match bar.category {
-                                QueueCategory::Ask => CardState::NeedsYou,
-                                QueueCategory::Failed => CardState::Failed,
-                                QueueCategory::Result | QueueCategory::Done => CardState::Done,
-                                QueueCategory::Notice => CardState::Idle,
-                            };
-                            let is_ask = bar.category == QueueCategory::Ask;
-                            let subtitle = if bar.locked {
-                                format!("LOCKED · {}", bar.context_path)
-                            } else {
-                                bar.context_path.clone()
-                            };
-                            let spec = CardSpec {
-                                state,
-                                title: &bar.pane_name,
-                                subtitle: &subtitle,
-                                detail: &bar.summary,
-                                badge: Some(if is_ask {
-                                    (
-                                        format!(
-                                            "{} ▸ {}{}",
-                                            crate::ui::shortcuts::key_text(&["Enter"]),
-                                            if bar.options.is_empty() {
-                                                if self
-                                                    .find_pane_in_any_window(bar.pane_id)
-                                                    .is_some()
-                                                {
-                                                    "Open pane"
-                                                } else {
-                                                    "Pane unavailable"
-                                                }
-                                            } else {
-                                                "Decide"
-                                            },
-                                            if matches!(
-                                                bar.source,
-                                                QueueSource::NeedsYou {
-                                                    dismissible: true,
-                                                    ..
-                                                }
-                                            ) {
+                        let scroll_to_selected =
+                            std::mem::take(&mut self.attention_queue.scroll_to_selected);
+                        // Everything below the rows: frame margin, then a gap to the edge.
+                        let max_h =
+                            (screen.max.y - ui.cursor().top() - 12.0 - style::SPACE_MD).max(0.0);
+                        let row_width = crate::ui::list::scroll_content_width(ui);
+                        egui::ScrollArea::vertical()
+                            .id_salt("attention_queue_scroll")
+                            .max_height(max_h)
+                            .min_scrolled_height(max_h)
+                            .auto_shrink([false, true])
+                            .animated(false)
+                            .show(ui, |ui| {
+                                ui.set_width(row_width);
+                                for bar in &self.attention_queue.items {
+                                    let is_selected = self.attention_queue.selected_bar_id.as_ref()
+                                        == Some(&bar.id);
+                                    let state = match bar.category {
+                                        QueueCategory::Ask => CardState::NeedsYou,
+                                        QueueCategory::Failed => CardState::Failed,
+                                        QueueCategory::Result | QueueCategory::Done => {
+                                            CardState::Done
+                                        }
+                                        QueueCategory::Notice => CardState::Idle,
+                                    };
+                                    let is_ask = bar.category == QueueCategory::Ask;
+                                    let subtitle = if bar.locked {
+                                        format!("LOCKED · {}", bar.context_path)
+                                    } else {
+                                        bar.context_path.clone()
+                                    };
+                                    let spec = CardSpec {
+                                        state,
+                                        title: &bar.pane_name,
+                                        subtitle: &subtitle,
+                                        detail: &bar.summary,
+                                        badge: Some(if is_ask {
+                                            (
                                                 format!(
-                                                    " · {} ▸ Dismiss",
-                                                    crate::ui::shortcuts::key_text(&["x"])
-                                                )
-                                            } else {
-                                                String::new()
-                                            }
-                                        ),
-                                        colors.zoom_needs,
-                                    )
-                                } else {
-                                    ("✕".to_string(), colors.text_dim)
-                                }),
-                            };
-                            let row_w = ui.available_width();
-                            let layout = layout_card(ctx, CardForm::Bar, &spec, row_w);
-                            let (_, row_rect) = ui.allocate_space(Vec2::new(row_w, layout.height));
-                            let clicked = |rect, action| {
-                                let hit = ui.interact(
-                                    rect,
-                                    egui::Id::new((action, &bar.id)),
-                                    Sense::click(),
-                                );
-                                hit.clicked()
-                            };
-                            if clicked(row_rect, "queue_bar_activate") {
-                                clicked_id = Some(bar.id.clone());
-                            }
-                            let badge_rect = paint_card(
-                                &ui.painter_at(row_rect),
-                                row_rect,
-                                &layout,
-                                &spec,
-                                &colors,
-                                colors.tile_bg,
-                                is_selected,
-                            );
-                            if !is_ask
-                                && clicked(
-                                    badge_rect.expand2(Vec2::new(4.0, 6.0)),
-                                    "queue_bar_dismiss",
-                                )
-                            {
-                                dismiss_id = Some(bar.id.clone());
-                            }
-                            ui.add_space(style::SPACE_XS);
-                        }
+                                                    "{} ▸ {}{}",
+                                                    crate::ui::shortcuts::key_text(&["Enter"]),
+                                                    if bar.options.is_empty() {
+                                                        if self
+                                                            .find_pane_in_any_window(bar.pane_id)
+                                                            .is_some()
+                                                        {
+                                                            "Open pane"
+                                                        } else {
+                                                            "Pane unavailable"
+                                                        }
+                                                    } else {
+                                                        "Decide"
+                                                    },
+                                                    if matches!(
+                                                        bar.source,
+                                                        QueueSource::NeedsYou {
+                                                            dismissible: true,
+                                                            ..
+                                                        }
+                                                    ) {
+                                                        format!(
+                                                            " · {} ▸ Dismiss",
+                                                            crate::ui::shortcuts::key_text(&["x"])
+                                                        )
+                                                    } else {
+                                                        String::new()
+                                                    }
+                                                ),
+                                                colors.zoom_needs,
+                                            )
+                                        } else {
+                                            ("✕".to_string(), colors.text_dim)
+                                        }),
+                                    };
+                                    let row_w = ui.available_width();
+                                    let layout = layout_card(ctx, CardForm::Bar, &spec, row_w);
+                                    let (_, row_rect) =
+                                        ui.allocate_space(Vec2::new(row_w, layout.height));
+                                    if is_selected && scroll_to_selected {
+                                        ui.scroll_to_rect(row_rect, None);
+                                    }
+                                    let clicked = |rect, action| {
+                                        let hit = ui.interact(
+                                            rect,
+                                            egui::Id::new((action, &bar.id)),
+                                            Sense::click(),
+                                        );
+                                        hit.clicked()
+                                    };
+                                    if clicked(row_rect, "queue_bar_activate") {
+                                        clicked_id = Some(bar.id.clone());
+                                    }
+                                    let badge_rect = paint_card(
+                                        &ui.painter_at(row_rect),
+                                        row_rect,
+                                        &layout,
+                                        &spec,
+                                        &colors,
+                                        colors.tile_bg,
+                                        is_selected,
+                                    );
+                                    if !is_ask
+                                        && clicked(
+                                            badge_rect.expand2(Vec2::new(4.0, 6.0)),
+                                            "queue_bar_dismiss",
+                                        )
+                                    {
+                                        dismiss_id = Some(bar.id.clone());
+                                    }
+                                    ui.add_space(style::SPACE_XS);
+                                }
+                            });
                     });
             });
 
@@ -7456,6 +7514,177 @@ mod tests {
             h.app.handle_attention_queue_list_input(&mut input),
             KeyDisposition::Consumed
         ));
+    }
+
+    fn queue_with_results(count: usize) -> HostHarness {
+        let mut h = HostHarness::new();
+        h.app.attention_queue.synthetic_items = (0..count)
+            .map(|i| QueueBar {
+                id: format!("row-{i}"),
+                category: QueueCategory::Done,
+                pane_id: 0,
+                pane_name: format!("worker {i}"),
+                context_id: 0,
+                context_path: "workspace".into(),
+                summary: "finished".into(),
+                command_text: String::new(),
+                options: vec![],
+                created_at_ms: i as u64,
+                locked: false,
+                source: QueueSource::Synthetic {
+                    id: format!("row-{i}"),
+                },
+            })
+            .collect();
+        h.app.toggle_attention_queue_list();
+        queue_frames(&mut h, Vec::new());
+        h
+    }
+
+    fn queue_screen() -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))
+    }
+
+    /// Deliver `events`, then settle: a scroll request shows on the next pass.
+    fn queue_frames(h: &mut HostHarness, events: Vec<egui::Event>) {
+        for events in [events, Vec::new(), Vec::new()] {
+            h.frame(egui::RawInput {
+                screen_rect: Some(queue_screen()),
+                events,
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Press and release: a key left down reads as a repeat, which `x` ignores.
+    fn queue_key_tap(key: Key) -> Vec<egui::Event> {
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .into()
+    }
+
+    fn assert_row_visible(h: &HostHarness, id: &str) {
+        let row = h
+            .app
+            .ctx
+            .read_response(egui::Id::new(("queue_bar_activate", &id.to_string())))
+            .unwrap_or_else(|| panic!("{id} not laid out"));
+        assert!(
+            queue_screen().contains_rect(row.rect)
+                && row.interact_rect.height() >= row.rect.height() - 0.5,
+            "{id} clipped: row {:?}, visible {:?}",
+            row.rect,
+            row.interact_rect
+        );
+    }
+
+    #[test]
+    fn long_queue_list_fits_the_window_and_follows_the_selection() {
+        let mut h = queue_with_results(40);
+        let panel = h
+            .app
+            .ctx
+            .memory(|m| m.area_rect(egui::Id::new("attention_queue_panel")))
+            .expect("queue panel");
+        assert!(queue_screen().contains_rect(panel), "{panel:?}");
+        for (key, ids) in [(Key::J, 1..40), (Key::ArrowUp, 0..39)] {
+            let mut ids: Vec<usize> = ids.collect();
+            if key == Key::ArrowUp {
+                ids.reverse();
+            }
+            for i in ids {
+                queue_frames(&mut h, queue_key_tap(key));
+                let id = format!("row-{i}");
+                assert_eq!(h.app.attention_queue.selected_bar_id.as_ref(), Some(&id));
+                assert_row_visible(&h, &id);
+            }
+        }
+
+        // The wheel reaches the last row, and the selection does not snap it back.
+        queue_frames(
+            &mut h,
+            vec![
+                egui::Event::PointerMoved(panel.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -10_000.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                },
+            ],
+        );
+        for _ in 0..20 {
+            queue_frames(&mut h, Vec::new());
+        }
+        assert_row_visible(&h, "row-39");
+    }
+
+    fn dismiss_by_key(h: &mut HostHarness) {
+        queue_frames(h, queue_key_tap(Key::X));
+    }
+
+    fn dismiss_by_click(h: &mut HostHarness) {
+        let id = h
+            .app
+            .attention_queue
+            .selected_bar_id
+            .clone()
+            .expect("selection");
+        let pos = h
+            .app
+            .ctx
+            .read_response(egui::Id::new(("queue_bar_dismiss", &id)))
+            .expect("dismiss badge")
+            .rect
+            .center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        queue_frames(h, vec![egui::Event::PointerMoved(pos)]);
+        queue_frames(h, vec![button(true)]);
+        queue_frames(h, vec![button(false)]);
+    }
+
+    #[test]
+    fn dismiss_selects_the_next_row_then_the_previous_then_closes() {
+        for dismiss in [dismiss_by_key, dismiss_by_click] {
+            let mut h = queue_with_results(3);
+            queue_frames(&mut h, queue_key_tap(Key::J));
+            for expected in ["row-2", "row-0"] {
+                dismiss(&mut h);
+                assert!(h.app.attention_queue.open);
+                assert_eq!(
+                    h.app.attention_queue.selected_bar_id.as_deref(),
+                    Some(expected)
+                );
+            }
+            dismiss(&mut h);
+            assert!(h.app.attention_queue.items.is_empty());
+            assert!(!h.app.attention_queue.open, "an emptied list closes");
+        }
+    }
+
+    #[test]
+    fn dismissing_a_typed_question_selects_the_next_row() {
+        let mut h = HostHarness::new();
+        let panes = [h.add_focused_terminal(), h.add_focused_terminal()];
+        for pane in panes {
+            file_ask(&mut h, pane, &[]);
+        }
+        h.app.windows[0].focused_pane = None;
+        h.app.toggle_attention_queue_list();
+        let next = h.app.attention_queue.items[1].id.clone();
+        press_queue_key(&mut h, Key::X);
+        assert_eq!(h.app.attention_queue.selected_bar_id, Some(next));
     }
 
     fn press_x(h: &mut HostHarness, id: &str) {
