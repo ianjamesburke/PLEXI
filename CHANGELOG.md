@@ -1,6 +1,48 @@
 # Changelog
 
 Newest releases appear first.
+## [0.6.13] — 2026-12-09
+
+### Changes
+- fix(assistant): code blocks and the input box read cleanly in light themes (#3580)
+- Palette rows for an off experiment show the CLI's enable command (#3577)
+- fix(input): host key replies once a UI pass takes it; expired keys never run late (#3576)
+- fix(agents): Plexi's own unmodified seeded default agent is replaced with the current seed (#3575)
+- fix(agents): agent definitions that fail to load are shown with the fix (#3573)
+- fix(theme): code_bg follows the theme's terminal surface so the permission ask body is readable in light themes (#3571)
+- feat(plugins): a plugin pane waiting on an approval says so, and pane state reports the request (#3565)
+- plexi config edit from a pane opens config.toml in Plexi's text editor (#3559)
+- Search fields and QuickNote keep keys typed in the frame they gain focus (#3558)
+- Assistant bubble sizes to rendered markdown, not its source, so code replies stop wrapping per character (#3557)
+- The Pi Assistant stays in its own context; crossing asks visibly and can be revoked (#3545)
+- fix(secrets): each channel keeps its own Keychain service; store reads return Result (#3552)
+- fix(agent): Pi agent with no model launches on its [agents.<name>] entry (#3572)
+- fix(doctor): check the OpenRouter key names-only through the host status, so doctor files no Needs-you approval (#3569)
+- fix(views): closing a split or tab view logs one view_closed (#3568)
+- fix(doctor): bounded OpenRouter key wait, per-check progress (#3567)
+- fix(install): bundled plugin extract leaves out a checkout's venv, so its interpreter no longer lands 0644 and fails with EACCES (#3562)
+- Plugin install and check say when a capability's experiment is off; gate hints name the invoking CLI (#3561)
+- fix(agents): launched Claude state hooks run the global install's shared script (#3560)
+- fix(build): pi_proxy imports KeySource only where the test helper uses it
+- fix(input): a hidden window runs ui while injected input is queued, so agents can drive a covered host (#3556)
+- agent_children experiment: agents spawned from a pane become its children (#3554)
+- A key OpenRouter refuses names the stored secret, not api_key_missing (#3555)
+- Unknown --agent name gets a paste-ready [agents.<name>] entry (#3553)
+- Retire plexi note open: notes are files, open them with plexi open (#3551)
+- fix(secrets): keychain refusal is its own non-retryable error, never api_key_missing (#3550)
+- feat(scratchpad): Cmd+Shift+Space opens a split right of the focused pane; built-in views get [views.<id>] placement (#3548)
+- One [agents] table of named entries plus default (#3549)
+- Any Pi in a Plexi pane loads pi-plexi through a global loader (#3546)
+- feat(cli): plexi pane move into an existing direct child context (#3547)
+- fix(focus): editor keeps keys typed in the frame it gains focus (#3543)
+- Assistant runs on Pi over RPC (first slice) (#3537)
+- security(seal): audit revokes first, never give a revoke back on reload (#3544)
+- fix(agent): create and spawn take the workspace from the calling pane's context (#3542)
+- fix(plugins): taken-id refusals say how to run a checkout under a dev id (#3540)
+- security(seal): drop folder seed, retry sync, reconcile commit, audit revoke (#3539)
+- security(seal): bind permission files to profile record (#3538)
+- security(seal): refuse standing profiles from Cargo output (#3536)
+- security(plugins): refuse conflicting IDs at live admission (#3534)
 ## [0.6.12] — 2026-12-06
 
 ### Changes
