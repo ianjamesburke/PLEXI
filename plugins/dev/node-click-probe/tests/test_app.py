@@ -44,3 +44,38 @@ def test_snapshot(tmp_path):
             h.save_snapshot(tmp_path / "snapshot.png")
         except RuntimeError as exc:
             pytest.skip(f"plexi binary not available for rendering: {exc}")
+
+
+def _texts(h):
+    return {n["data"]["text"] for n in h._reconstructor._last_tree["nodes"] if n["data"].get("type") == "text"}
+
+
+def test_keyed_outline_selection_and_folds_deliver_the_host_events():
+    """Stint 2029: the outline the host test
+    `outline_selection_inside_a_fold_moves_to_the_visible_ancestor_once_in_both_runtimes`
+    drives, driven here by key through the harness, with the same events."""
+    with PluginHarness(str(APP), args=["keyed-list", "outline"]) as h:
+        h.run(1)
+        assert {"Selection: a", "Changes: 0"} <= _texts(h), "initial_selection delivers nothing"
+        h.select_list_item("grants", "a")
+        h.run(1)
+        assert "Changes: 0" in _texts(h), "reselecting the selected row delivers nothing"
+        h.select_list_item("grants", "a1x")
+        h.run(1)
+        assert {"Selection: a1x", "Changes: 1"} <= _texts(h)
+
+        h.fold_list_row("grants", "a")
+        h.run(1)
+        assert {"Selection: a", "Changes: 2"} <= _texts(h), "one change, to the visible ancestor"
+        with pytest.raises(ValueError):
+            h.select_list_item("grants", "a1")
+        h.fold_list_row("grants", "a", folded=False)
+        h.run(1)
+        assert {"Selection: a", "Changes: 2"} <= _texts(h), "unfolding moves nothing"
+
+        h.select_list_item("grants", "d")
+        h.fold_list_row("grants", "next")
+        h.run(1)
+        assert {"Selection: ", "Changes: 4"} <= _texts(h), "a folded group clears the selection once"
+        with pytest.raises(KeyError):
+            h.fold_list_row("grants", "a1x")

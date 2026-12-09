@@ -1286,6 +1286,11 @@ fn outline_selection_inside_a_fold_moves_to_the_visible_ancestor_once_in_both_ru
         let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
         let pane = keyed_list_fixture(&mut h, native, "outline");
         wait_for_keyed_list_label(&mut h, pane, "Selection: a");
+        h.run_steps(3);
+        assert!(
+            h.pane_has_label(pane, "Changes: 0"),
+            "initial_selection delivers nothing, native={native}"
+        );
         press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: a1");
         press_outline_key(&mut h, pane, egui::Key::ArrowDown, "Selection: a1x");
         wait_for_keyed_list_label(&mut h, pane, "Changes: 2");

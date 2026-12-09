@@ -1856,6 +1856,7 @@ PluginHarness(
     height: int = 600,
     timeout: float = 5.0,
     host_log_path: 'str | Path | None' = None,
+    args: 'list[str] | None' = None,
 )
 ```
 

@@ -337,7 +337,8 @@ class PluginHarness:
     """
 
     def __init__(self, plugin_path: "str | Path", width: int = 800, height: int = 600,
-                 timeout: float = 5.0, host_log_path: "str | Path | None" = None) -> None:
+                 timeout: float = 5.0, host_log_path: "str | Path | None" = None,
+                 args: "list[str] | None" = None) -> None:
         self._width = width
         self._height = height
         self._timeout = timeout
@@ -350,6 +351,10 @@ class PluginHarness:
         self._frame_id = 0
         self._stdout_q: "queue.Queue[str | None]" = queue.Queue()
         self._events_seen: "list[dict]" = []
+        # Host-owned keyed-list state the live host keeps per list key:
+        # the selected item key and fold overrides by ("item"|"group", key).
+        self._list_selected: "dict[str, str | None]" = {}
+        self._list_folds: "dict[str, dict[tuple[str, str], bool]]" = {}
         # Apps emit `tree_delta` after the first frame (stint 0438); reconstruct
         # the full `component_tree` the same way the live host does so callers
         # always see a full tree regardless of the wire framing.
@@ -385,7 +390,8 @@ class PluginHarness:
         # Handshake
         self._send({"type": "init", "protocol": PROTOCOL_VERSION, "plugin_id": "test-harness",
                     "workspace_root": "/tmp", "capabilities": [], "feature_flags": [],
-                    "size": [float(self._width), float(self._height)]})
+                    "size": [float(self._width), float(self._height)],
+                    "args": list(args or [])})
         ev = self._wait_for(lambda e: e.get("type") == "ready")
         if ev is None:
             stderr = self._proc.stderr.read() if self._proc.stderr else ""
@@ -565,6 +571,90 @@ class PluginHarness:
     def ui_action(self, handler_id: str) -> None:
         """Inject a synthetic UI action — a button/tab/node click by handler id."""
         self._send({"type": "ui_action", "handler_id": handler_id})
+
+    def select_list_item(self, list_key: str, item_key: str) -> None:
+        """Select the visible row ``item_key`` of the keyed ``SelectList`` ``list_key``,
+        as a click on the row does, against the last rendered frame.
+
+        Delivers ``UiValueChange(on_selection_change, item_key)`` when the
+        selection moves, exactly as the host does; reselecting the selected row
+        delivers nothing. Call :meth:`run` afterwards to see the new view.
+        """
+        list_node, outline = self._keyed_list(list_key)
+        if item_key not in outline:
+            raise KeyError(f"SelectList {list_key!r} has no item {item_key!r}")
+        if self._hidden(list_key, outline, item_key):
+            raise ValueError(f"SelectList {list_key!r} item {item_key!r} is inside a fold")
+        self._move_selection(list_key, list_node, item_key)
+
+    def fold_list_row(self, list_key: str, key: str, folded: bool = True) -> None:
+        """Fold (or with ``folded=False`` unfold) the parent row or group ``key``
+        of the keyed ``SelectList`` ``list_key``, as a click on its fold mark or
+        group header does, against the last rendered frame.
+
+        When the fold hides the selected row, the selection moves to its nearest
+        visible ancestor, or to nothing under a folded group, and the plugin gets
+        exactly one ``UiValueChange(on_selection_change, key_or_empty)``, as from
+        the host. Call :meth:`run` afterwards to see the new view.
+        """
+        list_node, outline = self._keyed_list(list_key)
+        groups = {group["key"] for group in list_node.get("groups") or []}
+        if key in groups:
+            target = ("group", key)
+        elif any(item["parent"] == key for item in outline.values()):
+            target = ("item", key)
+        else:
+            raise KeyError(f"SelectList {list_key!r} has no parent row or group {key!r}")
+        self._list_folds[list_key][target] = folded
+        selected = self._selected_key(list_key, list_node)
+        if selected not in outline or not self._hidden(list_key, outline, selected):
+            return
+        lifted: "str | None" = selected
+        while lifted is not None and self._hidden(list_key, outline, lifted):
+            lifted = outline[lifted]["parent"]
+        self._move_selection(list_key, list_node, lifted)
+
+    # shortcut: keyed-list state follows only these calls, not refreshes; a
+    # removed selected row is not moved to its neighbour as the host does it.
+    def _keyed_list(self, list_key: str) -> "tuple[dict, dict[str, dict]]":
+        tree = self._reconstructor._last_tree
+        node = next((n for n in (tree or {}).get("nodes", [])
+                     if n.get("key") == list_key and n["data"].get("type") == "select_list"), None)
+        if node is None:
+            raise KeyError(f"no keyed SelectList {list_key!r} in the last frame; call run() first")
+        data = node["data"]
+        outline = {item["key"]: item for item in data.get("items", [])}
+        folds = self._list_folds.setdefault(list_key, {})
+        # The host takes each key's declared fold at first appearance only.
+        for item in outline.values():
+            folds.setdefault(("item", item["key"]), bool(item.get("folded")))
+        for group in data.get("groups") or []:
+            folds.setdefault(("group", group["key"]), bool(group.get("folded")))
+        return data, outline
+
+    def _hidden(self, list_key: str, outline: "dict[str, dict]", item_key: str) -> bool:
+        folds = self._list_folds[list_key]
+        item = outline[item_key]
+        if item.get("group") is not None and folds.get(("group", item["group"])):
+            return True
+        parent = item.get("parent")
+        while parent is not None:
+            if folds.get(("item", parent)):
+                return True
+            parent = outline[parent].get("parent")
+        return False
+
+    def _selected_key(self, list_key: str, list_node: dict) -> "str | None":
+        if list_key in self._list_selected:
+            return self._list_selected[list_key]
+        return list_node.get("initial_selection")
+
+    def _move_selection(self, list_key: str, list_node: dict, new_key: "str | None") -> None:
+        old_key = self._selected_key(list_key, list_node)
+        self._list_selected[list_key] = new_key
+        handler = list_node.get("on_selection_change")
+        if handler and old_key != new_key:
+            self.text_change(handler, new_key or "")
 
     def ai_queries(self) -> "list[dict]":
         """Every ``ai_query`` the plugin has sent so far, as wire dicts
