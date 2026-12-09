@@ -56,6 +56,35 @@ fn pi_assistant_approval_uses_action_modal() {
     });
 }
 
+/// Stint 2185: the approval's buttons carry their keys, Deny `X` and Allow once Enter.
+#[test]
+fn screenshot_pi_assistant_approval_key_hints() {
+    let enter = crate::ui::shortcuts::display_tokens(&["Enter"]).concat();
+    for theme in ["plexi-dawn", "plexi-dusk"] {
+        with_pi_approval_fixture(|h| {
+            apply_fixture_theme(h, theme);
+            h.run_steps(2);
+            h.save_screenshot(&evidence_png!(&format!("_{theme}")))
+                .expect("render failed");
+            assert_layout_surface(h, "modal_action");
+            let texts = painted_texts(h);
+            let hinted = |label: &str, hint: &str| {
+                let label = painted_rect(&texts, label);
+                texts.iter().any(|(rect, text)| {
+                    text == hint
+                        && label.y_range().contains(rect.center().y)
+                        && rect.left() > label.right()
+                })
+            };
+            assert!(hinted("Deny", "X"), "Deny has no X hint: {texts:?}");
+            assert!(
+                hinted("Allow once", &enter),
+                "Allow once has no {enter} hint: {texts:?}"
+            );
+        });
+    }
+}
+
 #[test]
 fn screenshot_pi_assistant_waiting_for_approval() {
     let path = evidence_png!();
