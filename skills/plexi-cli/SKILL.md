@@ -1,7 +1,7 @@
 ---
 name: plexi-cli
 description: "Operate a running Plexi host: panes, apps, contexts, notifications, workspace tools, and agent coordination."
-skill_version: "6.1.6"
+skill_version: "6.1.7"
 plexi_version: "0.6.13"
 last_verified: "2026-11-10"
 disable-model-invocation: true
@@ -189,6 +189,10 @@ path and act on what it says. After a note has been addressed, tell the person
 it can likely be deleted and run `plexi note rm <path>` only on their yes —
 `rm` is irreversible. `show` and `rm` refuse any path outside a notes tier
 visible from the current directory, so pass exactly the paths `list` printed.
+
+To open a note in a pane, run `plexi open` on the path that `plexi note list`
+or `plexi note "text"` prints. A file outside a notes tier is not a note, so
+never write one by hand to stand in for it.
 
 ## Inspect the host and manage capacity
 
@@ -601,6 +605,7 @@ Outside a pane, context state uses the nearest `.plexi` ancestor of cwd.
 - `plexi skill`: Install the agent skill compiled into this binary
 - `plexi skill draft`: Draft a reusable skill or commands.toml snippet from captured CLI calls
 - `plexi skill install`: Write this binary's skill for one agent CLI, or all supported agents
+- `plexi skill show`: Print this binary's skill: the full Plexi workflows for an agent
 - `plexi completions`: Print a shell completion script to stdout
 - `plexi cli`: Install the CLI launcher, completions and PATH entry
 - `plexi cli setup`: Install the `~/.local/bin` launcher, drop-in completions, and shell PATH registration

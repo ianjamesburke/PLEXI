@@ -646,6 +646,7 @@ fn main() -> eframe::Result {
                         SkillCmd::Install { agent } => {
                             cli::trace::exit(cli::skill_install::skill_install_cli(&agent))
                         }
+                        SkillCmd::Show => cli::trace::exit(cli::skill_install::skill_show_cli()),
                     },
                     Commands::Permissions { cmd } => match cmd {
                         PermissionsCmd::List => {

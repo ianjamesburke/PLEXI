@@ -179,6 +179,10 @@ it can likely be deleted and run `plexi note rm <path>` only on their yes —
 `rm` is irreversible. `show` and `rm` refuse any path outside a notes tier
 visible from the current directory, so pass exactly the paths `list` printed.
 
+To open a note in a pane, run `plexi open` on the path that `plexi note list`
+or `plexi note "text"` prints. A file outside a notes tier is not a note, so
+never write one by hand to stand in for it.
+
 ## Inspect the host and manage capacity
 
 Use `host status --json` to check readiness after a startup timeout before

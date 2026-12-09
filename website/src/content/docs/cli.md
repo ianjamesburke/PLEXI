@@ -2431,6 +2431,7 @@ Example: plexi skill install --agent claude
 |---|---|
 | `draft` | Draft a reusable skill or commands.toml snippet from captured CLI calls |
 | `install` | Write this binary's skill for one agent CLI, or all supported agents |
+| `show` | Print this binary's skill: the full Plexi workflows for an agent |
 
 ### `plexi skill draft`
 
@@ -2457,6 +2458,12 @@ Each agent's config root honors its own variable: CLAUDE_CONFIG_DIR (else ~/.cla
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|
 | `--agent` | string | yes | Which agent CLI loads the skill: claude, codex, pi, or all |
+
+### `plexi skill show`
+
+Print this binary's skill: the full Plexi workflows for an agent.
+
+The same text `skill install` writes for this channel. Needs no running host.
 
 ## `plexi completions`
 

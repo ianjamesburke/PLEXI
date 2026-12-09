@@ -198,3 +198,28 @@ fn cli_agent_hook_delivers_state_report() {
     );
     assert!(!channel_log(home.path()).contains("peer identity ack not received"));
 }
+
+#[test]
+fn cli_agent_hook_primes_only_a_session_start_inside_a_pane() {
+    const START: &[u8] =
+        br#"{"hook_event_name":"SessionStart","session_id":"s","source":"startup"}"#;
+    let stdout = |input: &[u8], in_pane: bool| {
+        let home = isolated_home();
+        let mut command = agent_command(home.path(), "hook-event");
+        command.stdout(Stdio::piped());
+        if !in_pane {
+            command.env_remove("PLEXI_PANE_ID");
+        }
+        let output = run(&mut command, input);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let primer = stdout(START, true);
+    assert!(
+        primer.contains("plexi-test-agent-hook skill show"),
+        "{primer}"
+    );
+    assert!(primer.contains("plexi-test-agent-hook note"), "{primer}");
+    assert_eq!(stdout(START, false), "");
+    assert_eq!(stdout(HOOK, true), "");
+}
