@@ -10,8 +10,9 @@ use crate::host::guest_text::escape_untrusted;
 
 use super::button::ButtonKind;
 use super::dialog::{ActionModal, DialogAction, DialogShortcut, Leading};
+use super::hints::{HintBar, HintGroup};
 use super::segmented::Segmented;
-use super::{shortcuts, style, theme::Colors, typography};
+use super::{style, theme::Colors, typography};
 
 /// Who is asking, all host-derived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,19 +285,11 @@ impl<'a> PermissionModal<'a> {
                 );
                 ui.add_space(style::SPACE_SM);
             }
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                if many {
-                    shortcuts::key_combo_list_inline(
-                        ui,
-                        &[&["H"], &["L"]],
-                        Some("how long"),
-                        colors,
-                    );
-                    ui.add_space(style::SPACE_MD);
-                }
-                shortcuts::key_combo_list_inline(ui, &[&["Esc"]], Some("later"), colors);
-            });
+            let hints = [
+                HintGroup::new(&["H", "L"], "how long"),
+                HintGroup::new(&["Esc"], "later"),
+            ];
+            HintBar::new(if many { &hints } else { &hints[1..] }).show(ui, colors);
         };
         let measure = |ui: &egui::Ui| segmented.natural_width(ui, colors);
         let mut draw_picker = |ui: &mut egui::Ui| {
