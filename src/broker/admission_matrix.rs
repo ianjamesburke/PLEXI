@@ -216,8 +216,9 @@ pub(crate) enum Mech {
     SubscriptionAdmission,
     /// `AgentHost::attach` admits stream members without a session id or posture.
     AgentAttachment,
-    /// `WasmPane` enforces file paths against the scope retained by the pane.
-    WasmAccessPolicy,
+    /// `WasmPane` decides each use from the live monitor; a use left
+    /// undecided (revoked in the open pane) is refused and asks again.
+    WasmLive,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -361,9 +362,9 @@ const SKIP_EVENT: Cell = Cell {
 
 // An open Python pane's next file read after a revoke asks the live broker.
 const PYTHON_OPEN_AFTER_REVOKE: Cell = ask(ADMIT);
-// CUTOVER: the open pane keeps using its launch-time authority today.
-const WASM_OPEN_AFTER_REVOKE: Cell =
-    admit(Mech::WasmAccessPolicy).cut("ask through live broker admission (slice 5)");
+// An open WASM pane's next file write after a revoke is refused and asks
+// again (stint 1238 slice 5).
+const WASM_OPEN_AFTER_REVOKE: Cell = ask(Mech::WasmLive);
 
 const fn line(
     runtime: Runtime,
@@ -1558,7 +1559,6 @@ def view():
 
 #[test]
 fn wasm_file_write_admission_matrix() -> wasmtime::Result<()> {
-    use crate::app::permissions::PermissionStore;
     use crate::host::wasm_pane::{SysinfoStats, WasmHostEffect, WasmPane};
     use crate::host::wasm_view::bindings::plexi::platform::types::ToolCallEvent;
     use crate::host::wasm_state::StateStore;
@@ -1574,18 +1574,23 @@ fn wasm_file_write_admission_matrix() -> wasmtime::Result<()> {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wasm-fixtures/daw-engine.wasm");
     let capability = format!("fs:write:{}", ws.display());
     let monitor = PermissionMonitor::ephemeral();
-    let launch = |monitor: &PermissionMonitor| -> wasmtime::Result<WasmPane> {
-        let (mut granted, blocked) = monitor.materialize_wasm_sets(
+    let launch = |monitor: &std::sync::Arc<PermissionMonitor>| -> wasmtime::Result<WasmPane> {
+        let declared = std::collections::HashSet::from([capability.clone()]);
+        // The launch's link-time check, as `open_wasm_view_pane` runs it.
+        let (granted, blocked) = monitor.materialize_wasm_sets(
             &super::principal::PluginInstance::new(PLUGIN, None),
             &ws,
-            &std::collections::HashSet::from([capability.clone()]),
+            &declared,
         );
         // The DAW requests its unrelated picker capability during init.
-        granted.insert("fs.pick".into());
+        seed_plugin_capability(monitor, PLUGIN, &ws, "fs.pick", GrantState::Remembered);
         let mut state = StateStore::ephemeral();
         let app = WasmView::load_ephemeral_run(PLUGIN, &component, StateStore::ephemeral())?;
-        let mut pane = WasmPane::new(app, Box::new(SysinfoStats::new()))
-            .with_remembered_capabilities(ws.clone(), PermissionStore::default(), granted, blocked);
+        let mut pane = WasmPane::new(app, Box::new(SysinfoStats::new())).with_broker(
+            ws.clone(),
+            Some(monitor.clone()),
+            declared.into_iter().chain(granted).chain(blocked),
+        );
         pane.init(&state.snapshot(), (480.0, 360.0), 0, &[])?;
         pane.take_host_effects();
         Ok(pane)
@@ -1633,7 +1638,7 @@ fn wasm_file_write_admission_matrix() -> wasmtime::Result<()> {
         WASM_CONSENT[remembered].outcome
     );
     assert!(monitor.revoke_grant_id(&grant_id).expect("revoke saved"));
-    // CUTOVER (slice 5): the open pane should ask on the next write.
+    // The open pane refuses the next write and asks again (slice 5).
     assert_eq!(
         mixdown(&mut pane, "after-revoke", 2)?,
         WASM_OPEN_AFTER_REVOKE.outcome
@@ -1742,7 +1747,6 @@ fn cutover_cells_are_enumerated() {
         ("Wasm/Panes/open-pane, spawn.plugin", WASM_STATES),
         ("Wasm/Notify/notify", WASM_STATES),
         ("Wasm/Panes/open-pane, spawn.plugin", &["InstallYes"]),
-        ("Wasm/FsWrite/fs:write:<ws>", &["OpenPaneAfterRevoke"]),
     ]
     .into_iter()
     .flat_map(|(row, states)| states.iter().map(move |state| format!("{row}/{state}")))
@@ -2457,11 +2461,18 @@ fn wasm_mixdown(
             .into_iter()
             .find(|line| line.starts_with("admission:") && line.contains(&effect))
             .map(|line| {
-                if line.contains("decision=allow mechanism=wasm_session_set") {
+                // The live decision names its source: `grant_store` or
+                // `wasm_session` (stint 1238 slice 5).
+                let live = |decision: &str| {
+                    [" mechanism=grant_store", " mechanism=wasm_session"]
+                        .iter()
+                        .any(|mech| line.contains(&format!("decision={decision}{mech}")))
+                };
+                if live("allow") {
                     Reached::Completed
                 } else if line.contains("decision=ask mechanism=wasm_queue") {
                     Reached::Ask
-                } else if line.contains("decision=deny mechanism=wasm_session_set") {
+                } else if live("deny") {
                     Reached::Deny
                 } else {
                     panic!("unexpected trace for {call}: {line}")

@@ -688,10 +688,8 @@ fn raw_set_permission_socket_line_writes_no_grant() {
         );
         acks.push(ack);
     }
-    let stored = crate::app::permissions::PermissionStore::load_or_default(&profile).unwrap();
-    assert_eq!(
-        stored.iter_entries().count(),
-        0,
+    assert!(
+        !profile.join("permissions.toml").exists(),
         "permissions.toml was written"
     );
     assert_eq!(

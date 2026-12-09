@@ -6365,12 +6365,49 @@ impl PermissionMonitor {
         workspace_root: &Path,
         capability_id: &str,
     ) -> bool {
-        let ws = crate::platform::path::canonical_or_self(workspace_root);
-        let now = self.now_secs();
         matches!(
-            stored_capability_decision(self.store().records(), plugin_id, &ws, capability_id, now),
+            self.capability_decision(plugin_id, workspace_root, capability_id),
             Some(Decision::Deny | Decision::Ask)
         )
+    }
+
+    /// The standing decision on `capability_id` for a plugin in its
+    /// workspace, read from the live store at the moment of use: the launch
+    /// rule, so a revoke or reset reaches an open pane (stint 1238 slice 5).
+    pub(crate) fn capability_decision(
+        &self,
+        plugin_id: &str,
+        workspace_root: &Path,
+        capability_id: &str,
+    ) -> Option<Decision> {
+        let ws = crate::platform::path::canonical_or_self(workspace_root);
+        let now = self.now_secs();
+        stored_capability_decision(self.store().records(), plugin_id, &ws, capability_id, now)
+    }
+
+    /// Every standing plugin capability row as `(plugin_id, workspace,
+    /// capability_id, decision)`: the rows [`Self::capability_decision`]
+    /// reads. For the `ListPermissions` inventory.
+    pub(crate) fn standing_capability_rows(&self) -> Vec<(String, String, String, Decision)> {
+        let now = self.now_secs();
+        self.store()
+            .records()
+            .iter()
+            .filter(|record| {
+                record.actor.kind() == ActorType::Plugin
+                    && record.target_type == TargetType::Capability
+                    && record.expires_at.is_none_or(|expires| now < expires)
+                    && (record.binding_schema < 1 || record.decision == Decision::Deny)
+            })
+            .filter_map(|record| {
+                Some((
+                    record.actor.id().to_string(),
+                    record.workspace_root.as_ref()?.display().to_string(),
+                    record.target_id.clone(),
+                    record.decision,
+                ))
+            })
+            .collect()
     }
 
     /// Write the rows `mint` planned: each capability still undecided is
@@ -11679,20 +11716,20 @@ mod tests {
         assert_grants_quarantined(profile, &reopened);
     }
 
+    /// An unsigned `permissions.toml` is never adopted (stint 1288); since
+    /// stint 1238 slice 5 no `permissions.toml` is read at all, and it is
+    /// moved to an inert name.
     #[test]
-    fn anchors_unsigned_permissions_are_quarantined_on_first_load() {
-        use crate::app::permissions::{Capability, PermissionStore};
+    fn anchors_unsigned_permissions_are_retired_unread_on_first_load() {
         with_first_load_profiles(|dir| {
             write_legacy_permissions(dir, dir);
-            let store = PermissionStore::load_or_default(dir).unwrap();
-            assert_eq!(store.get("sample", dir, Capability::FsWrite), None);
-            assert_eq!(store.integrity_fault().unwrap().reason, "missing mac");
+            let monitor = PermissionMonitor::open_profile(dir).unwrap();
+            assert!(monitor.store().records().is_empty());
+            assert_eq!(monitor.capability_decision("sample", dir, "fs.write"), None);
             assert!(!dir.join("permissions.toml").exists());
             assert!(dir_names(dir)
                 .iter()
-                .any(|name| name.starts_with("permissions.toml.untrusted-")));
-            let monitor = PermissionMonitor::open_profile(dir).unwrap();
-            assert!(integrity_resources(&monitor).contains(&"permissions.toml".to_owned()));
+                .any(|name| name.starts_with("permissions.toml.retired-")));
         });
     }
 

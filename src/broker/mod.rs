@@ -24,7 +24,8 @@ pub(crate) mod seal;
 pub(crate) mod secret_folder;
 mod staged;
 
-use crate::app::permissions::{Capability, PermissionState, PermissionStore};
+#[cfg(test)]
+use crate::app::permissions::Capability;
 use crate::platform::toml_store::TomlStore;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -128,15 +129,6 @@ impl Decision {
             Self::Allow => "allow",
             Self::Ask => "ask",
             Self::Deny => "deny",
-        }
-    }
-
-    /// Map a legacy Green/Yellow/Red state to a broker decision.
-    pub fn from_permission_state(state: PermissionState) -> Self {
-        match state {
-            PermissionState::Green => Self::Allow,
-            PermissionState::Yellow => Self::Ask,
-            PermissionState::Red => Self::Deny,
         }
     }
 }
@@ -459,8 +451,9 @@ pub struct GrantRecord {
 }
 
 impl GrantRecord {
-    /// Build the record a plugin capability decision produces — the migrated
-    /// shape from the spec's migration table.
+    /// A plugin capability row in the shape the retired legacy import
+    /// produced. Test fixtures only.
+    #[cfg(test)]
     pub fn plugin_capability(
         plugin_id: &str,
         workspace_root: &Path,
@@ -1167,8 +1160,8 @@ mod durable_snapshot {
 }
 
 /// Loads, evaluates, and persists generalized grants in
-/// `<config_dir>/grants.toml`. A still-present `permissions.toml` is imported
-/// once into this file and then retired. Enforcement reads this store only.
+/// `<config_dir>/grants.toml`. A still-present `permissions.toml` is moved
+/// aside unread. Enforcement reads this store only.
 ///
 /// Only authenticated records are imported or loaded.
 #[derive(Debug)]
@@ -1199,22 +1192,6 @@ impl Default for GrantStore {
     }
 }
 
-/// Load the legacy `permissions.toml` store. Host only (stint 1291).
-pub fn load_permission_store(
-    config_dir: &Path,
-) -> Result<PermissionStore, custody::NotHostProcess> {
-    let host = custody::host_process()?;
-    let store = PermissionStore::load_sealed(&host, config_dir);
-    if store.integrity_fault().is_some() {
-        if let Some(monitor) = gate::PermissionMonitor::loaded(config_dir) {
-            for fault in seal::take_integrity_faults(config_dir) {
-                monitor.raise_integrity(&fault);
-            }
-        }
-    }
-    Ok(store)
-}
-
 impl GrantStore {
     /// Load `grants.toml` from the channel config dir. A missing file is an
     /// empty store. A missing or bad MAC, after the key was read, quarantines
@@ -1224,8 +1201,9 @@ impl GrantStore {
     /// rotation still needs a keychain prompt, the files stay put and this
     /// returns an empty store with no integrity fault. A signed file that
     /// does not parse is backed up and
-    /// also returns empty. A trusted or absent grants file imports
-    /// `permissions.toml` once, seals the result, and retires the legacy file.
+    /// also returns empty. A legacy `permissions.toml` is never read: it is
+    /// moved to an inert name, so no build imports it again (stint 1238
+    /// slice 5).
     ///
     /// Host only: a process that never ran host start gets [`custody::NotHostProcess`].
     ///
@@ -1260,7 +1238,6 @@ impl GrantStore {
             log::error!("grant_store: mac key recovery failed: {error}");
         }
         let path = config_dir.join("grants.toml");
-        let existed = path.is_file();
         let loaded = seal::load_toml::<GrantStoreData>(host, &path);
         if loaded.trusted {
             log::info!(
@@ -1269,7 +1246,6 @@ impl GrantStore {
                 path.display()
             );
         }
-        let rejected = loaded.fault.is_some() || (existed && !loaded.trusted);
         let mut data = loaded.data;
         data.records.retain(|row| !row.has_pane_owner());
         fill_capability_grant_ids(&mut data.records);
@@ -1283,108 +1259,20 @@ impl GrantStore {
             seal::note_integrity_fault(config_dir, fault.clone());
             untrusted.push(fault);
         }
-        let mut store = Self {
+        retire_legacy_permissions(config_dir);
+        Self {
             file: TomlStore::at(path, STORE_LABEL, data),
             untrusted,
             retired_panes: Default::default(),
             unsaved: false,
             unloaded: false,
             custody: Some(*host),
-        };
-        store.import_and_retire_legacy(host, config_dir, rejected);
-        store
-    }
-
-    fn import_and_retire_legacy(
-        &mut self,
-        host: &custody::HostProcess,
-        config_dir: &Path,
-        grants_rejected: bool,
-    ) {
-        let legacy_path = config_dir.join("permissions.toml");
-        let legacy = PermissionStore::load_sealed(host, config_dir);
-        if let Some(fault) = legacy.integrity_fault().cloned() {
-            log::info!(
-                "grant_store: skipped legacy migration; permissions.toml failed integrity ({})",
-                fault.reason
-            );
-            seal::note_integrity_fault(config_dir, fault.clone());
-            self.untrusted.push(fault);
-            return;
-        }
-        if grants_rejected || !legacy_path.is_file() {
-            return;
-        }
-        let baseline = self.records().to_vec();
-        let migrated = self.migrate_legacy(&legacy);
-        if migrated > 0 {
-            log::info!(
-                "grant_store: migrated {migrated} legacy permissions.toml entries into {}",
-                self.file.path.display()
-            );
-        }
-        match self.seal_authority(self.records(), true) {
-            Ok(()) => {
-                self.note_sealed("import");
-                retire_legacy_permissions(config_dir);
-            }
-            Err(error) => {
-                self.file.data.records = baseline;
-                log::error!("grant_store: kept permissions.toml because grants.toml could not be sealed: {error}");
-            }
         }
     }
 
     /// Files the host refused while loading. Empty when the store is trusted.
     pub fn integrity_faults(&self) -> &[seal::IntegrityFault] {
         &self.untrusted
-    }
-
-    /// Import legacy `plugin_id::workspace::capability → state` entries as
-    /// generalized records. Loss-free (every parseable entry maps) and
-    /// idempotent (entries already represented are skipped). Returns the
-    /// number of records added. The legacy store is never mutated.
-    fn migrate_legacy(&mut self, legacy: &PermissionStore) -> usize {
-        let mut added = 0;
-        for (plugin_id, workspace, cap, state) in legacy.iter_entries() {
-            let record = GrantRecord::plugin_capability(
-                plugin_id,
-                Path::new(workspace),
-                cap,
-                Decision::from_permission_state(state),
-            );
-            let exists = self.file.data.records.iter().any(|r| {
-                r.actor == record.actor
-                    && r.target_type == record.target_type
-                    && r.target_id == record.target_id
-                    && r.workspace_root == record.workspace_root
-            });
-            if !exists {
-                self.file.data.records.push(record);
-                added += 1;
-            }
-        }
-        for (plugin_id, workspace, capability_id, state) in legacy.iter_wasm_entries() {
-            let decision = Decision::from_permission_state(state);
-            let record = GrantRecord::capability_id(
-                plugin_id,
-                Path::new(workspace),
-                capability_id,
-                decision,
-                GrantSource::User,
-            );
-            let exists = self.file.data.records.iter().any(|existing| {
-                existing.actor == record.actor
-                    && existing.target_type == record.target_type
-                    && existing.target_id == record.target_id
-                    && existing.workspace_root == record.workspace_root
-            });
-            if !exists {
-                self.file.data.records.push(record);
-                added += 1;
-            }
-        }
-        added
     }
 
     /// Take the verified disk state after a Keychain prompt or a reset. A
@@ -1860,16 +1748,19 @@ fn drop_once_grants(records: &mut Vec<GrantRecord>) {
     }
 }
 
+/// Move a legacy `permissions.toml` aside unread. Its rows grant nothing:
+/// every decision it held was also written to `grants.toml`, and a row only
+/// it still holds is one the broker revoked (stint 1238 slice 5).
 fn retire_legacy_permissions(config_dir: &Path) {
     let legacy = config_dir.join("permissions.toml");
     if !legacy.is_file() {
         return;
     }
     let stamp = crate::platform::clock::now_secs();
-    let mut dest = config_dir.join(format!("permissions.toml.imported-{stamp}"));
+    let mut dest = config_dir.join(format!("permissions.toml.retired-{stamp}"));
     if dest.exists() {
         let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
-        dest = config_dir.join(format!("permissions.toml.imported-{stamp}-{suffix}"));
+        dest = config_dir.join(format!("permissions.toml.retired-{stamp}-{suffix}"));
     }
     match std::fs::rename(&legacy, &dest) {
         Ok(()) => log::info!(
@@ -2703,134 +2594,35 @@ mod tests {
         );
     }
 
+    /// Stint 1238 slice 5: a legacy `permissions.toml`, whatever it holds,
+    /// is moved aside unread and admits nothing, so a row the broker revoked
+    /// cannot come back from it on any later start.
     #[test]
-    fn legacy_migration_is_loss_free_and_idempotent() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-
-        // Seed a legacy permissions.toml with all three states.
-        let mut legacy = PermissionStore::load_or_default(tmp.path()).unwrap();
-        legacy.set(
-            "my-app",
-            ws.path(),
-            Capability::FsWrite,
-            PermissionState::Green,
-        );
-        legacy.set(
-            "my-app",
-            ws.path(),
-            Capability::NetHttp,
-            PermissionState::Red,
-        );
-        legacy.set(
-            "my-app",
-            ws.path(),
-            Capability::AiQuery,
-            PermissionState::Yellow,
-        );
-        legacy.save();
-
-        // First load migrates all three, mapped per the spec table.
-        let store = GrantStore::load_or_default(tmp.path()).unwrap();
-        assert_eq!(store.records().len(), 3, "migration must be loss-free");
-        let ws_canon = ws.path().canonicalize().unwrap();
-        for (cap, expected) in [
-            (Capability::FsWrite, Decision::Allow),
-            (Capability::NetHttp, Decision::Deny),
-            (Capability::AiQuery, Decision::Ask),
-        ] {
-            let r = store
-                .records()
-                .iter()
-                .find(|r| r.target_id == cap.as_str())
-                .unwrap_or_else(|| panic!("missing migrated record for {cap}"));
-            assert_eq!(r.decision, expected);
-            assert_eq!(r.actor.kind(), ActorType::Plugin);
-            assert_eq!(r.actor.id(), "my-app");
-            assert_eq!(r.target_type, TargetType::Capability);
-            assert_eq!(r.resource_scope, ResourceScope::Workspace);
-            assert_eq!(r.workspace_root.as_deref(), Some(ws_canon.as_path()));
-        }
-
-        assert!(store
-            .records()
-            .iter()
-            .all(|record| !record.grant_id.is_empty()));
-        assert!(
-            !tmp.path().join("permissions.toml").exists(),
-            "a successful import retires permissions.toml"
-        );
-
-        // Second load must not duplicate. The retired file is not enforcement.
-        let store2 = GrantStore::load_or_default(tmp.path()).unwrap();
-        assert_eq!(store2.records().len(), 3, "migration must be idempotent");
-        std::fs::remove_file(tmp.path().join("grants.toml")).unwrap();
-        // Re-seed happens only from a live permissions.toml. With both gone,
-        // a fresh load is empty — the retired copy is not read back.
-        let retired = std::fs::read_dir(tmp.path()).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("permissions.toml.imported-")
-        });
-        assert!(retired, "import leaves a retired copy");
-
-        // Migrated records evaluate correctly.
-        let req = PermissionRequest::plugin_capability("my-app", ws.path(), Capability::FsWrite);
-        assert_eq!(store2.evaluate(&req, None), Decision::Allow);
-        let req = PermissionRequest::plugin_capability("my-app", ws.path(), Capability::NetHttp);
-        assert_eq!(store2.evaluate(&req, None), Decision::Deny);
-    }
-
-    #[test]
-    fn rejected_grants_do_not_import_legacy_permissions() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        let mut legacy = PermissionStore::load_or_default(tmp.path()).unwrap();
-        legacy.set(
-            "my-app",
-            ws.path(),
-            Capability::FsRead,
-            PermissionState::Green,
-        );
-        legacy.save();
-        std::fs::write(
-            tmp.path().join("grants.toml"),
-            b"[[records]]\nactor_id = \"forged\"\n# plexi-mac:00\n",
-        )
-        .unwrap();
-        let store = GrantStore::load_or_default(tmp.path()).unwrap();
-        assert!(store.records().is_empty());
-        assert!(tmp.path().join("permissions.toml").is_file());
-        assert!(!store.integrity_faults().is_empty());
-    }
-
-    #[test]
-    fn restored_retired_permissions_cannot_reinstate_a_revoked_grant() {
+    fn a_legacy_permissions_file_is_retired_unread() {
         let profile = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let mut legacy = PermissionStore::load_or_default(profile.path()).unwrap();
-        legacy.set(
-            "my-app",
-            workspace.path(),
-            Capability::FsRead,
-            PermissionState::Green,
-        );
-        legacy.save();
         let path = profile.path().join("permissions.toml");
-        let copy = std::fs::read(&path).unwrap();
+        let body = "[wasm]\n\"my-app::/ws::clipboard.read\" = \"green\"\n";
+        std::fs::write(&path, body).unwrap();
+
         let monitor = gate::PermissionMonitor::open_profile(profile.path()).unwrap();
-        let id = monitor.store().records()[0].grant_id.clone();
-        assert!(monitor.revoke_grant_id(&id).unwrap());
-        std::fs::write(&path, copy).unwrap();
+        assert!(monitor.store().records().is_empty());
+        assert!(monitor.store().integrity_faults().is_empty());
+        assert!(!path.exists());
+        let retired: Vec<_> = std::fs::read_dir(profile.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("permissions.toml.retired-")
+            })
+            .collect();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(std::fs::read_to_string(retired[0].path()).unwrap(), body);
 
         let reopened = gate::PermissionMonitor::open_profile(profile.path()).unwrap();
         assert!(reopened.store().records().is_empty());
-        assert!(reopened.store().integrity_faults().iter().any(|fault| {
-            fault.file == "permissions.toml"
-        }));
-        assert!(!path.exists());
     }
 
     #[test]

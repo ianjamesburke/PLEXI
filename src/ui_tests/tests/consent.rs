@@ -121,12 +121,12 @@ fn raw_wasm_review_tab_then_space_allows_nothing() {
         1,
         "Tab then Space allowed the raw WASM review"
     );
-    let store =
-        crate::app::permissions::PermissionStore::load_or_default(&crate::config::config_dir())
-            .expect("profile permission store");
+    let monitor =
+        crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
+            .expect("profile permission monitor");
     for cap in &caps {
         assert_eq!(
-            store.get_wasm(&plugin, &root, cap),
+            monitor.capability_decision(&plugin, &root, cap),
             None,
             "a grant was written for {cap}"
         );
@@ -547,17 +547,20 @@ fn wasm_path_launch_opens_wasm_pane_after_review() {
     let workspace_root = fixture.parent().expect("fixture parent");
     let grants = crate::host::wasm_view::WasmView::inspect_required_grants(&fixture)
         .expect("inspect fixture grants");
-    let mut store =
-        crate::app::permissions::PermissionStore::load_or_default(config_dir.path()).unwrap();
+    let monitor = crate::broker::gate::PermissionMonitor::for_profile(config_dir.path()).unwrap();
     for capability_id in grants.capability_ids() {
-        store.set_wasm(
-            plugin_id,
-            workspace_root,
-            &capability_id,
-            crate::app::permissions::PermissionState::Green,
-        );
+        monitor
+            .grant_capability_id(
+                crate::broker::consent::DecisionEvidence::for_test("test", "grant")
+                    .admit("test", "grant")
+                    .expect("the fixture evidence covers itself"),
+                plugin_id,
+                workspace_root,
+                &capability_id,
+                crate::broker::Decision::Allow,
+            )
+            .unwrap();
     }
-    store.save();
 
     let mut h = PlexiUiHarness::new_sized(900.0, 620.0);
     h.with_app_mut(|app| {

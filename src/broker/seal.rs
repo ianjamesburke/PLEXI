@@ -133,8 +133,6 @@ pub struct LoadedToml<T> {
     pub fault: Option<IntegrityFault>,
     /// True when a signed file parsed. Absent and rejected files are false.
     pub trusted: bool,
-    /// The MAC key could not be read. The file was not moved.
-    pub key_unreadable: bool,
 }
 
 fn profile_dir_for_path(path: &Path) -> PathBuf {
@@ -219,7 +217,6 @@ pub fn load_toml<T: DeserializeOwned + Default>(host: &HostProcess, path: &Path)
             data: T::default(),
             fault: None,
             trusted: false,
-            key_unreadable: false,
         },
         SealStatus::KeyUnreadable(reason) => {
             log::info!("permission_seal: key unreadable; left {file_name} in place ({reason})");
@@ -227,7 +224,6 @@ pub fn load_toml<T: DeserializeOwned + Default>(host: &HostProcess, path: &Path)
                 data: T::default(),
                 fault: None,
                 trusted: false,
-                key_unreadable: true,
             }
         }
         SealStatus::Trusted { body, .. } => {
@@ -242,7 +238,6 @@ pub fn load_toml<T: DeserializeOwned + Default>(host: &HostProcess, path: &Path)
                                 data: T::default(),
                                 fault: None,
                                 trusted: false,
-                                key_unreadable: true,
                             };
                         }
                         SealStateStatus::Untrusted(reason) => {
@@ -255,7 +250,6 @@ pub fn load_toml<T: DeserializeOwned + Default>(host: &HostProcess, path: &Path)
                                     reason,
                                 }),
                                 trusted: false,
-                                key_unreadable: false,
                             };
                         }
                         SealStateStatus::Trusted(_) | SealStateStatus::Absent => {
@@ -274,7 +268,6 @@ pub fn load_toml<T: DeserializeOwned + Default>(host: &HostProcess, path: &Path)
                     data,
                     fault: None,
                     trusted: true,
-                    key_unreadable: false,
                 },
                 Err(error) => {
                     backup_corrupt(path, &error.to_string());
@@ -282,7 +275,6 @@ pub fn load_toml<T: DeserializeOwned + Default>(host: &HostProcess, path: &Path)
                         data: T::default(),
                         fault: None,
                         trusted: false,
-                        key_unreadable: false,
                     }
                 }
             }
@@ -297,31 +289,9 @@ pub fn load_toml<T: DeserializeOwned + Default>(host: &HostProcess, path: &Path)
                     reason,
                 }),
                 trusted: false,
-                key_unreadable: false,
             }
         }
     }
-}
-
-/// Seal the legacy `permissions.toml`, the one sealed TOML file host code
-/// writes itself. The general writers stay inside the broker, so nothing
-/// outside it can write `grants.toml` (stint 1716).
-pub(crate) fn write_permissions_toml<T: Serialize>(
-    host: &HostProcess,
-    path: &Path,
-    label: &str,
-    data: &T,
-) -> Result<(), String> {
-    if path
-        .file_name()
-        .is_some_and(|name| name != "permissions.toml")
-    {
-        return Err(format!(
-            "refused to seal {}: host code writes only permissions.toml",
-            path.display()
-        ));
-    }
-    write_toml(host, path, label, data)
 }
 
 pub(super) fn write_toml<T: Serialize>(

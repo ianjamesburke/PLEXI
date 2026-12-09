@@ -292,11 +292,8 @@ struct BuiltinPlacement<'a> {
 struct LoadedWasm {
     app: crate::host::wasm_view::WasmView,
     permissions: crate::app::permissions::PluginPermissions,
-    remembered: (
-        crate::app::permissions::PermissionStore,
-        HashSet<String>,
-        HashSet<String>,
-    ),
+    /// The ids the launch checked; the pane decides each live at use.
+    capability_ids: HashSet<String>,
 }
 
 struct WasmViewInstanceSpec<'a> {
@@ -306,11 +303,8 @@ struct WasmViewInstanceSpec<'a> {
     snapshot: crate::host::wasm_view::StateSnapshot,
     workspace_root: PathBuf,
     permissions: crate::app::permissions::PluginPermissions,
-    remembered: Option<(
-        crate::app::permissions::PermissionStore,
-        HashSet<String>,
-        HashSet<String>,
-    )>,
+    /// `Some` binds the pane to the profile's broker with these ids.
+    capability_ids: Option<HashSet<String>>,
     layout: Option<&'a str>,
     launch_args: Vec<String>,
 }
@@ -685,8 +679,8 @@ fn check_saved_owner(
     Err(message)
 }
 
-/// Record the imports a person allowed in the raw-WASM review dialog, in both
-/// stores. Called only once an admitted component has instantiated, while its
+/// Record the imports a person allowed in the raw-WASM review dialog in the
+/// broker. Called only once an admitted component has instantiated, while its
 /// start still holds the admission lock (stints 1398, 1733).
 fn record_reviewed_wasm_imports(
     decision: crate::broker::consent::CoveredDecision<'_>,
@@ -694,20 +688,8 @@ fn record_reviewed_wasm_imports(
     workspace_root: &Path,
     imports: &[String],
 ) -> Result<(), String> {
-    let profile = crate::config::config_dir();
-    let mut store = crate::app::permissions::PermissionStore::load_or_default(&profile)
+    let monitor = crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
         .map_err(|error| format!("raw_wasm_review: approval not recorded: {error}"))?;
-    let monitor = crate::broker::gate::PermissionMonitor::for_profile(&profile)
-        .map_err(|error| format!("raw_wasm_review: approval not recorded: {error}"))?;
-    for capability in imports {
-        store.set_wasm(
-            plugin_id,
-            workspace_root,
-            capability,
-            crate::app::permissions::PermissionState::Green,
-        );
-    }
-    store.save();
     for capability in imports {
         if let Err(error) = monitor.grant_capability_id(
             decision,
@@ -903,9 +885,6 @@ pub(crate) fn restore_view_pane_in_profile(
                     );
                 }
             }
-            let permission_store =
-                crate::app::permissions::PermissionStore::load_or_default(profile_dir)
-                    .map_err(|error| error.to_string())?;
             let required_grants = WasmView::inspect_required_grants(wasm_path)
                 .map_err(|e| format!("inspect {}: {e}", wasm_path.display()))?;
             let required_caps = required_grants.capability_ids();
@@ -948,11 +927,10 @@ pub(crate) fn restore_view_pane_in_profile(
                 },
             )?;
             let pane = WasmPane::new(app, Box::new(SysinfoStats::new()))
-                .with_remembered_capabilities(
+                .with_broker(
                     workspace_root.clone(),
-                    permission_store,
-                    remembered_grants,
-                    remembered_blocks,
+                    wasm_pane_monitor(profile_dir),
+                    declared.into_iter().chain(remembered_grants).chain(remembered_blocks),
                 );
             let mut live = LiveWasmPane::new(pane, manifest_id, snapshot, args.clone());
             live.set_pane_id(pane_id);
@@ -1307,7 +1285,7 @@ impl PlexiApp {
             snapshot,
             workspace_root,
             permissions: loaded.permissions,
-            remembered: Some(loaded.remembered),
+            capability_ids: Some(loaded.capability_ids),
             layout: None,
             launch_args,
         })
@@ -1341,9 +1319,6 @@ impl PlexiApp {
                 crate::host::guest_text::shown(plugin_id)
             ));
         }
-        let permission_store =
-            crate::app::permissions::PermissionStore::load_or_default(&crate::config::config_dir())
-                .map_err(|error| error.to_string())?;
         let required_grants = WasmView::inspect_required_grants(wasm_path)
             .map_err(|e| format!("inspect {}: {e}", wasm_path.display()))?;
         let required_caps = required_grants.capability_ids();
@@ -1381,21 +1356,14 @@ impl PlexiApp {
                 .map_err(|e| format!("load {}: {e}", wasm_path.display()))
             },
         )?;
-        let (permission_store, remembered_grants, remembered_blocks) =
-            if reviewed_imports.is_empty() {
-                (permission_store, remembered_grants, remembered_blocks)
-            } else {
-                let (granted, blocked) = gate_wasm_sets(plugin_id, workspace_root, &declared);
-                let store = crate::app::permissions::PermissionStore::load_or_default(
-                    &crate::config::config_dir(),
-                )
-                .map_err(|error| error.to_string())?;
-                (store, granted, blocked)
-            };
         Ok(LoadedWasm {
             app,
             permissions: Default::default(),
-            remembered: (permission_store, remembered_grants, remembered_blocks),
+            capability_ids: declared
+                .into_iter()
+                .chain(remembered_grants)
+                .chain(remembered_blocks)
+                .collect(),
         })
     }
 
@@ -1568,14 +1536,18 @@ impl PlexiApp {
             snapshot,
             workspace_root,
             permissions,
-            remembered,
+            capability_ids,
             layout,
             launch_args,
         } = spec;
 
         let pane = WasmPane::new(app, Box::new(SysinfoStats::new()));
-        let pane = if let Some((store, granted, blocked)) = remembered {
-            pane.with_remembered_capabilities(workspace_root.clone(), store, granted, blocked)
+        let pane = if let Some(ids) = capability_ids {
+            pane.with_broker(
+                workspace_root.clone(),
+                wasm_pane_monitor(&crate::config::config_dir()),
+                ids,
+            )
         } else {
             pane
         };
@@ -1657,7 +1629,7 @@ impl PlexiApp {
             snapshot,
             workspace_root,
             permissions: loaded.permissions,
-            remembered: Some(loaded.remembered),
+            capability_ids: Some(loaded.capability_ids),
             layout,
             launch_args,
         })
@@ -1668,7 +1640,7 @@ impl PlexiApp {
         workspace_root: &std::path::Path,
         state: impl FnOnce() -> Result<crate::host::wasm_state::StateStore, String>,
     ) -> Result<(LoadedWasm, crate::host::wasm_view::StateSnapshot), String> {
-        use crate::app::permissions::{Capability, PermissionStore};
+        use crate::app::permissions::Capability;
         use crate::host::wasm_view::{Grants, WasmView};
 
         let plugin_id = installed.manifest.id.clone();
@@ -1707,7 +1679,7 @@ impl PlexiApp {
         // Capability rows are planned inside the admitted start and written
         // only once the component starts, so a refused or failed start keeps
         // none (stint 1733).
-        let (app, snapshot, permissions, remembered_grants, remembered_blocks) =
+        let (app, snapshot, permissions, remembered_grants, remembered_blocks, wasm_declared) =
             crate::host::plugin_admission::PluginAdmission::current().start_live_plugin(
                 &resolved,
                 workspace_root,
@@ -1758,12 +1730,10 @@ impl PlexiApp {
                         permissions,
                         remembered_grants,
                         remembered_blocks,
+                        wasm_declared,
                     ))
                 },
             )?;
-        let permission_store =
-            PermissionStore::load_or_default(&config_dir).map_err(|error| error.to_string())?;
-
         log::info!(
             "wasm::{plugin_id}: manifest-backed launch entry={} remembered_grants={} remembered_blocks={}",
             installed.bin_path.display(),
@@ -1774,7 +1744,11 @@ impl PlexiApp {
             LoadedWasm {
                 app,
                 permissions,
-                remembered: (permission_store, remembered_grants, remembered_blocks),
+                capability_ids: wasm_declared
+                    .into_iter()
+                    .chain(remembered_grants)
+                    .chain(remembered_blocks)
+                    .collect(),
             },
             snapshot,
         ))
@@ -1888,9 +1862,11 @@ impl PlexiApp {
                 Self::load_raw_wasm(origin.owner(), &resolved.entry, workspace_root, None, state)?;
             (loaded, snapshot)
         };
-        let (store, granted, blocked) = loaded.remembered;
-        let pane = WasmPane::new(loaded.app, Box::new(SysinfoStats::new()))
-            .with_remembered_capabilities(workspace_root.to_path_buf(), store, granted, blocked);
+        let pane = WasmPane::new(loaded.app, Box::new(SysinfoStats::new())).with_broker(
+            workspace_root.to_path_buf(),
+            wasm_pane_monitor(&crate::config::config_dir()),
+            loaded.capability_ids,
+        );
         let live = LiveWasmPane::new(
             pane,
             origin.owner(),
@@ -5062,6 +5038,18 @@ fn apply_media_release_gate(
     }
 }
 
+/// The profile's broker a WASM pane asks at each use. Without one the pane
+/// holds only its session answers, so nothing stored can admit a use.
+fn wasm_pane_monitor(
+    profile_dir: &std::path::Path,
+) -> Option<std::sync::Arc<crate::broker::gate::PermissionMonitor>> {
+    crate::broker::gate::PermissionMonitor::for_profile(profile_dir)
+        .map_err(|error| {
+            log::error!("wasm capability: pane has no permission monitor: {error}");
+        })
+        .ok()
+}
+
 fn gate_wasm_sets(
     plugin_id: &str,
     workspace_root: &std::path::Path,
@@ -5805,7 +5793,7 @@ default = true
                 snapshot,
                 workspace_root: std::env::temp_dir(),
                 permissions: PluginPermissions::default(),
-                remembered: None,
+                capability_ids: None,
                 layout: Some("overlay"),
                 launch_args: Vec::new(),
             })
@@ -5850,7 +5838,7 @@ default = true
                 snapshot,
                 workspace_root: std::env::temp_dir(),
                 permissions: PluginPermissions::default(),
-                remembered: None,
+                capability_ids: None,
                 layout: Some("overlay"),
                 launch_args: Vec::new(),
             })

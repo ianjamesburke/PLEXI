@@ -7,7 +7,7 @@
 //! What it guarantees, exactly:
 //! - Every primitive that reads the seal key or reads or writes sealed state
 //!   (`host_key::get`/`add_new`, `seal::*` key, read and write paths,
-//!   `GrantStore`/`PermissionStore` load and save, `PermissionMonitor::open`)
+//!   `GrantStore` load and save, `PermissionMonitor::open`)
 //!   takes a [`HostProcess`].
 //! - Only the broker and the host start path can obtain one. The constructor
 //!   is private to this module. [`install_for_host_start`] mints the only
@@ -127,8 +127,8 @@ impl HostProcess {
 #[cfg(test)]
 mod tests {
     /// Stint 1291 pin: a process that never ran host start cannot open,
-    /// read, migrate or seal permission state, and says why. A leftover legacy
-    /// `permissions.toml` is not imported (that import seals).
+    /// read or seal permission state, and says why. A leftover legacy
+    /// `permissions.toml` is left untouched.
     #[test]
     fn cli_process_cannot_seal() {
         let profile = tempfile::tempdir().unwrap();
@@ -139,10 +139,6 @@ mod tests {
             assert_eq!(monitor.err(), Some(super::NotHostProcess));
             assert_eq!(
                 crate::broker::GrantStore::load_or_default(profile.path()).err(),
-                Some(super::NotHostProcess)
-            );
-            assert_eq!(
-                crate::app::permissions::PermissionStore::load_or_default(profile.path()).err(),
                 Some(super::NotHostProcess)
             );
             assert!(super::NotHostProcess

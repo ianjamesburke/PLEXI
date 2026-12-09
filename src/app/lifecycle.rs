@@ -6459,7 +6459,7 @@ impl PlexiApp {
 
     /// `ListPermissions` host handler (stint 0017). Writes the permission
     /// inventory JSON documented on the `HostRequest::ListPermissions` variant:
-    /// one row per stored `permissions.toml` entry (`stored: true`) plus one
+    /// one row per standing broker capability row (`stored: true`) plus one
     /// row per live granted/blocked capability of a running plugin that has no
     /// stored entry (`stored: false`), and the list of running plugin ids.
     fn handle_list_permissions(
@@ -6467,7 +6467,7 @@ impl PlexiApp {
         origin: &crate::broker::caller::RequestOrigin,
         response_file: &str,
     ) {
-        use crate::app::permissions::PermissionStore;
+        use crate::app::permissions::Capability;
         use crate::host::pane::Pane;
 
         // These rows belong to plugins. A socket caller is no plugin, so it
@@ -6481,25 +6481,37 @@ impl PlexiApp {
             return;
         }
 
-        let store = match PermissionStore::load_or_default(&self.permission_store_dir) {
-            Ok(store) => store,
-            Err(error) => {
-                write_json_response(
-                    response_file,
-                    serde_json::json!({"error": error.to_string()}),
-                );
-                return;
-            }
-        };
+        let monitor =
+            match crate::broker::gate::PermissionMonitor::for_profile(&self.permission_store_dir) {
+                Ok(monitor) => monitor,
+                Err(error) => {
+                    log::error!("permissions: inventory unavailable: {error}");
+                    write_json_response(
+                        response_file,
+                        serde_json::json!({"error": error.to_string()}),
+                    );
+                    return;
+                }
+            };
         let mut rows: Vec<serde_json::Value> = Vec::new();
         let mut stored_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (plugin_id, workspace, cap, state) in store.iter_entries() {
+        for (plugin_id, workspace, capability, decision) in monitor.standing_capability_rows() {
+            // Raw WASM import ids are not manifest capabilities; the
+            // inventory lists only the latter, as it always has.
+            let Ok(cap) = Capability::try_from(capability.as_str()) else {
+                continue;
+            };
             stored_keys.insert(format!("{plugin_id}::{workspace}::{}", cap.as_str()));
+            let state = match decision {
+                crate::broker::Decision::Allow => "green",
+                crate::broker::Decision::Ask => "yellow",
+                crate::broker::Decision::Deny => "red",
+            };
             rows.push(serde_json::json!({
                 "plugin_id": plugin_id,
                 "workspace": workspace,
                 "capability": cap.as_str(),
-                "state": state.as_str(),
+                "state": state,
                 "stored": true,
                 "sensitive": cap.is_sensitive(),
                 "description": cap.description(),

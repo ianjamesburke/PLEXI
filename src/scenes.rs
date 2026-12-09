@@ -2974,7 +2974,6 @@ fn preapprove_wasm_scene_grants(wasm_path: &Path) -> Result<(), String> {
     let grants = crate::host::wasm_view::WasmView::inspect_required_grants(wasm_path)
         .map_err(|e| format!("inspect {}: {e}", wasm_path.display()))?;
     let config_dir = crate::config::config_dir();
-    let mut store = crate::app::permissions::PermissionStore::load_or_default(&config_dir).unwrap();
     let monitor = crate::broker::gate::PermissionMonitor::for_profile(&config_dir).unwrap();
     // Link-time host-interface grants (state/pipes/gpu/audio) come from the
     // component's imports. `fs.pick` is not an import — it gates the picker
@@ -2988,12 +2987,6 @@ fn preapprove_wasm_scene_grants(wasm_path: &Path) -> Result<(), String> {
         .into_iter()
         .chain(std::iter::once("fs.pick".to_string()))
     {
-        store.set_wasm(
-            plugin_id,
-            &workspace_root,
-            &capability_id,
-            crate::app::permissions::PermissionState::Green,
-        );
         monitor.grant_capability_id(
             crate::broker::consent::DecisionEvidence::for_test("scene", "grant")
                 .admit("scene", "grant")
@@ -3004,7 +2997,6 @@ fn preapprove_wasm_scene_grants(wasm_path: &Path) -> Result<(), String> {
             crate::broker::Decision::Allow,
         )?;
     }
-    store.save();
     log::info!(
         "scene: preapproved raw wasm grants plugin={} path={} workspace={}",
         plugin_id,

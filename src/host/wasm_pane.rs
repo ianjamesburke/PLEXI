@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use crossbeam_queue::ArrayQueue;
 use url::Url;
 
-use crate::app::permissions::{PermissionState, PermissionStore};
+use crate::broker::gate::PermissionMonitor;
+use crate::broker::Decision;
 use crate::app::view_trait::KeyDisposition;
 use crate::host::plugin_timeline::{EmittedEvent, PluginTimeline};
 use crate::host::services::{
@@ -206,7 +207,7 @@ enum FsAccess {
     Write,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WasmAccessPolicy {
     fs_read_roots: Vec<PathBuf>,
     fs_write_roots: Vec<PathBuf>,
@@ -256,6 +257,13 @@ impl WasmAccessPolicy {
             self.fs_write_dirs.push(resolved.clone());
         }
         Ok(resolved)
+    }
+
+    fn extend(&mut self, other: &Self) {
+        self.fs_read_roots.extend(other.fs_read_roots.iter().cloned());
+        self.fs_write_roots.extend(other.fs_write_roots.iter().cloned());
+        self.fs_write_dirs.extend(other.fs_write_dirs.iter().cloned());
+        self.net_hosts.extend(other.net_hosts.iter().cloned());
     }
 
     fn first_root(&self, access: FsAccess) -> Option<&Path> {
@@ -482,11 +490,20 @@ pub struct WasmPane {
     pending_status: Option<String>,
     audio: Option<AudioOut>,
     surface: Option<SurfaceState>,
+    /// Scopes granted outside the broker (test fixtures only in the host).
     access: WasmAccessPolicy,
+    /// Picked paths; usable only while `fs.pick` is allowed at the use.
+    picked: WasmAccessPolicy,
+    /// Every capability id this pane has known: link-time imports and
+    /// requests. Candidates only; each is decided live at use.
+    capability_ids: HashSet<String>,
+    /// Session-only answers from this pane's prompt. A standing broker
+    /// denial still wins over them, and a remembered answer never lands
+    /// here, so a revoke reaches the open pane (stint 1238 slice 5).
     session_grants: HashSet<String>,
     session_blocks: HashSet<String>,
     pending_capability_prompts: VecDeque<WasmCapabilityPrompt>,
-    permission_store: Option<PermissionStore>,
+    monitor: Option<Arc<PermissionMonitor>>,
     permission_workspace_root: PathBuf,
     deferred_ai_queries: VecDeque<AiQueryEffect>,
     net: Arc<dyn NetService>,
@@ -528,10 +545,12 @@ impl WasmPane {
             audio: None,
             surface: None,
             access: WasmAccessPolicy::default(),
+            picked: WasmAccessPolicy::default(),
+            capability_ids: HashSet::new(),
             session_grants: HashSet::new(),
             session_blocks: HashSet::new(),
             pending_capability_prompts: VecDeque::new(),
-            permission_store: None,
+            monitor: None,
             permission_workspace_root: PathBuf::new(),
             deferred_ai_queries: VecDeque::new(),
             net: Arc::new(UreqNetService::new()),
@@ -665,20 +684,18 @@ impl WasmPane {
         self.app.send_binary_for_test(handle, frame)
     }
 
-    pub fn with_remembered_capabilities(
+    /// Bind the pane to the broker that decides each capability at use.
+    /// `capability_ids` are the ids the launch checked (its link-time
+    /// validation); they grant nothing by themselves.
+    pub fn with_broker(
         mut self,
         workspace_root: PathBuf,
-        permission_store: PermissionStore,
-        granted: HashSet<String>,
-        blocked: HashSet<String>,
+        monitor: Option<Arc<PermissionMonitor>>,
+        capability_ids: impl IntoIterator<Item = String>,
     ) -> Self {
-        for capability_id in granted {
-            self.session_grants.insert(capability_id.clone());
-            self.apply_capability_grant(&capability_id);
-        }
-        self.session_blocks.extend(blocked);
+        self.capability_ids.extend(capability_ids);
         self.permission_workspace_root = workspace_root;
-        self.permission_store = Some(permission_store);
+        self.monitor = monitor;
         self
     }
 
@@ -801,75 +818,28 @@ impl WasmPane {
                 "wasm_prompt_session"
             },
         );
+        self.capability_ids.insert(capability_id.clone());
+        self.session_blocks.remove(&capability_id);
+        self.session_grants.remove(&capability_id);
+        let stored = remember && self.remember_decision(&capability_id, granted, evidence.as_ref());
+        if !stored {
+            if granted {
+                self.session_grants.insert(capability_id.clone());
+            } else {
+                self.session_blocks.insert(capability_id.clone());
+            }
+        }
         if granted {
-            self.session_blocks.remove(&capability_id);
-            self.session_grants.insert(capability_id.clone());
-            self.apply_capability_grant(&capability_id);
             self.queue
                 .push_back(InputEvent::CapabilityGranted(capability_id.clone()));
             if capability_id == "ai.query" {
                 self.dispatch_deferred_ai_queries();
             }
         } else {
-            self.session_grants.remove(&capability_id);
-            self.session_blocks.insert(capability_id.clone());
             self.queue
                 .push_back(InputEvent::CapabilityDenied(capability_id.clone()));
             if capability_id == "ai.query" {
                 self.deny_deferred_ai_queries();
-            }
-        }
-        if remember {
-            if let Some(store) = &mut self.permission_store {
-                store.set_wasm(
-                    self.app.plugin_id(),
-                    &self.permission_workspace_root,
-                    &capability_id,
-                    if granted {
-                        PermissionState::Green
-                    } else {
-                        PermissionState::Red
-                    },
-                );
-                store.save();
-                log::info!(
-                    "wasm capability: remembered plugin_id={} capability={} granted={}",
-                    self.app.plugin_id(),
-                    guest_text::shown(&capability_id),
-                    granted
-                );
-            }
-            let decision = if granted {
-                crate::broker::Decision::Allow
-            } else {
-                crate::broker::Decision::Deny
-            };
-            match crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
-            {
-                Ok(monitor) => {
-                    let choice = if granted { "grant_always" } else { "deny_always" };
-                    if let Some(covered) = evidence
-                        .as_ref()
-                        .and_then(|e| e.admit(&capability_id, choice).ok())
-                    {
-                        if let Err(error) = monitor.grant_capability_id(
-                            covered,
-                            self.app.plugin_id(),
-                            &self.permission_workspace_root,
-                            &capability_id,
-                            decision,
-                        ) {
-                            log::error!(
-                                "wasm capability: {} for {}: {error}",
-                                guest_text::shown(&capability_id),
-                                self.app.plugin_id()
-                            );
-                        }
-                    }
-                }
-                Err(error) => {
-                    log::error!("wasm capability: decision not remembered: {error}")
-                }
             }
         }
         log::info!(
@@ -879,7 +849,7 @@ impl WasmPane {
             granted
         );
         // `permission_workspace_root` is the plugin's own workspace root — set at
-        // launch via `Self::with_remembered_capabilities` — so it doubles as
+        // launch via `Self::with_broker` — so it doubles as
         // this event's context root with no new lookup. Empty (the
         // pre-launch default) means "not yet known": route global-only.
         let context_root = (!self.permission_workspace_root.as_os_str().is_empty())
@@ -893,6 +863,59 @@ impl WasmPane {
             },
             context_root,
         );
+    }
+
+    /// Store a remembered answer as the broker's standing row, its only
+    /// home. False when nothing was stored; the caller keeps the answer for
+    /// this pane's session only.
+    fn remember_decision(
+        &self,
+        capability_id: &str,
+        granted: bool,
+        evidence: Option<&crate::broker::consent::DecisionEvidence>,
+    ) -> bool {
+        let Some(monitor) = &self.monitor else {
+            log::error!(
+                "wasm capability: {} for {} not remembered: no permission monitor; kept for this pane only",
+                guest_text::shown(capability_id),
+                self.app.plugin_id()
+            );
+            return false;
+        };
+        let choice = if granted { "grant_always" } else { "deny_always" };
+        let Some(covered) = evidence.and_then(|e| e.admit(capability_id, choice).ok()) else {
+            log::error!(
+                "wasm capability: {} for {} not remembered: the prompt's evidence does not cover {choice}; kept for this pane only",
+                guest_text::shown(capability_id),
+                self.app.plugin_id()
+            );
+            return false;
+        };
+        let decision = if granted { Decision::Allow } else { Decision::Deny };
+        match monitor.grant_capability_id(
+            covered,
+            self.app.plugin_id(),
+            &self.permission_workspace_root,
+            capability_id,
+            decision,
+        ) {
+            Ok(()) => {
+                log::info!(
+                    "wasm capability: remembered plugin_id={} capability={} granted={granted}",
+                    self.app.plugin_id(),
+                    guest_text::shown(capability_id)
+                );
+                true
+            }
+            Err(error) => {
+                log::error!(
+                    "wasm capability: {} for {}: {error}; kept for this pane only",
+                    guest_text::shown(capability_id),
+                    self.app.plugin_id()
+                );
+                false
+            }
+        }
     }
 
     /// Fire any due timers and drain the input queue. `now_ms` is monotonic
@@ -1246,7 +1269,7 @@ impl WasmPane {
                 let stats = self.stats.read();
                 self.queue.push_back(InputEvent::SystemStatsResult(stats));
             }
-            Effect::SetTimer(_) | Effect::CancelTimer(_) if !self.has_session_grant("timer") => {
+            Effect::SetTimer(_) | Effect::CancelTimer(_) if !self.admit_use("timer") => {
                 let name = if matches!(effect, Effect::SetTimer(_)) {
                     "set_timer"
                 } else {
@@ -1295,11 +1318,17 @@ impl WasmPane {
             Effect::FileRead(req) => {
                 log::info!("wasm fs: file-read {}", guest_text::shown(&req.path));
                 let result = self.read_file(req);
+                if result.is_err() {
+                    self.reask_scopes("fs:read:");
+                }
                 self.queue.push_back(InputEvent::FileReadResult(result));
             }
             Effect::FileWrite(req) => {
                 log::info!("wasm fs: file-write {}", guest_text::shown(&req.path));
                 let result = self.write_file(req);
+                if result.is_err() {
+                    self.reask_scopes("fs:write:");
+                }
                 self.queue.push_back(InputEvent::FileWriteResult(result));
             }
             Effect::HttpFetch(req) => {
@@ -1385,13 +1414,7 @@ impl WasmPane {
     /// pane through `picker_rx` in `collect_picker_results`, where the picked
     /// paths become fs grants before `file-picked` reaches the guest.
     fn open_file_picker(&mut self, req: OpenFilePickerEffect) {
-        let granted = self.has_session_grant("fs.pick");
-        self.trace_capability(
-            "fs.pick",
-            if granted { "allow" } else { "deny" },
-            "wasm_session_set",
-        );
-        if !granted {
+        if !self.admit_use("fs.pick") {
             log::info!(
                 "wasm picker: request {} denied: missing capability fs.pick",
                 guest_text::shown(&req.request_id)
@@ -1427,7 +1450,7 @@ impl WasmPane {
                 FilePickOutcome::Picked(paths) => {
                     let mut granted = Vec::new();
                     for path in paths {
-                        match self.access.grant_picked_path(&path, is_folder) {
+                        match self.picked.grant_picked_path(&path, is_folder) {
                             Ok(resolved) => {
                                 log::info!(
                                     "wasm picker: fs grant registered for picked path {}",
@@ -1475,12 +1498,7 @@ impl WasmPane {
         effect: WasmHostEffect,
         denied: impl FnOnce(String) -> InputEvent,
     ) {
-        let granted = self.has_session_grant(capability_id);
-        self.trace_capability(
-            capability_id,
-            if granted { "allow" } else { "deny" },
-            "wasm_session_set",
-        );
+        let granted = self.admit_use(capability_id);
         if granted {
             log::info!(
                 "wasm effect: plugin_id={} capability={} queued",
@@ -1505,17 +1523,21 @@ impl WasmPane {
             self.app.plugin_id(),
             guest_text::shown(&capability_id)
         );
-        if self.session_grants.contains(&capability_id) {
-            self.trace_capability(&capability_id, "allow", "wasm_session_set");
-            self.queue
-                .push_back(InputEvent::CapabilityGranted(capability_id));
-            return;
-        }
-        if self.session_blocks.contains(&capability_id) {
-            self.trace_capability(&capability_id, "deny", "wasm_session_set");
-            self.queue
-                .push_back(InputEvent::CapabilityDenied(capability_id));
-            return;
+        self.capability_ids.insert(capability_id.clone());
+        match self.live_decision(&capability_id) {
+            (Some(Decision::Allow), mechanism) => {
+                self.trace_capability(&capability_id, "allow", mechanism);
+                self.queue
+                    .push_back(InputEvent::CapabilityGranted(capability_id));
+                return;
+            }
+            (Some(Decision::Deny), mechanism) => {
+                self.trace_capability(&capability_id, "deny", mechanism);
+                self.queue
+                    .push_back(InputEvent::CapabilityDenied(capability_id));
+                return;
+            }
+            _ => {}
         }
         self.trace_capability(&capability_id, "ask", "wasm_queue");
         if self
@@ -1532,25 +1554,95 @@ impl WasmPane {
             });
     }
 
-    fn apply_capability_grant(&mut self, capability_id: &str) {
-        if let Some(path) = capability_id.strip_prefix("fs:read:") {
-            self.access.grant_fs_read_root(PathBuf::from(path));
-        } else if let Some(path) = capability_id.strip_prefix("fs:write:") {
-            self.access.grant_fs_write_root(PathBuf::from(path));
-        } else if let Some(host) = capability_id.strip_prefix("net:fetch:") {
-            self.access.grant_net_host(host);
-        } else if matches!(
-            capability_id,
-            "clipboard.read" | "clipboard.write" | "notify" | "spawn.plugin"
-        ) {
-            log::info!(
-                "wasm capability: session grant enabled {capability_id}",
-                capability_id = guest_text::shown(capability_id)
-            );
+    /// The file and network scopes allowed at this moment: each scoped id
+    /// the pane knows is decided live, and picked paths count only while
+    /// `fs.pick` is allowed.
+    fn live_access(&self) -> WasmAccessPolicy {
+        let mut access = self.access.clone();
+        if self.allows("fs.pick") {
+            access.extend(&self.picked);
+        }
+        for capability_id in &self.capability_ids {
+            let scoped = capability_id.starts_with("fs:read:")
+                || capability_id.starts_with("fs:write:")
+                || capability_id.starts_with("net:fetch:");
+            if !scoped || !self.allows(capability_id) {
+                continue;
+            }
+            if let Some(path) = capability_id.strip_prefix("fs:read:") {
+                access.grant_fs_read_root(PathBuf::from(path));
+            } else if let Some(path) = capability_id.strip_prefix("fs:write:") {
+                access.grant_fs_write_root(PathBuf::from(path));
+            } else if let Some(host) = capability_id.strip_prefix("net:fetch:") {
+                access.grant_net_host(host);
+            }
+        }
+        access
+    }
+
+    /// The decision on `capability_id` at this use, and where it came from.
+    /// A standing broker denial wins; then this pane's session-only answer;
+    /// then a standing broker allow. A stored ask, or nothing, is undecided.
+    fn live_decision(&self, capability_id: &str) -> (Option<Decision>, &'static str) {
+        let stored = self.monitor.as_ref().and_then(|monitor| {
+            monitor.capability_decision(
+                self.app.plugin_id(),
+                &self.permission_workspace_root,
+                capability_id,
+            )
+        });
+        if stored == Some(Decision::Deny) {
+            (Some(Decision::Deny), "grant_store")
+        } else if self.session_blocks.contains(capability_id) {
+            (Some(Decision::Deny), "wasm_session")
+        } else if self.session_grants.contains(capability_id) {
+            (Some(Decision::Allow), "wasm_session")
+        } else if stored == Some(Decision::Allow) {
+            (Some(Decision::Allow), "grant_store")
         } else {
+            (None, "wasm_undecided")
+        }
+    }
+
+    fn allows(&self, capability_id: &str) -> bool {
+        self.live_decision(capability_id).0 == Some(Decision::Allow)
+    }
+
+    /// Admit one use of `capability_id`, tracing the live decision. Each
+    /// refusal is traced at info. An undecided id the pane already knows
+    /// (declared or requested) asks again, so a person can restore what a
+    /// revoke or reset took from an open pane; an id never asked for is
+    /// refused without a prompt, as before.
+    fn admit_use(&mut self, capability_id: &str) -> bool {
+        let (decision, mechanism) = self.live_decision(capability_id);
+        let granted = decision == Some(Decision::Allow);
+        self.trace_capability(capability_id, if granted { "allow" } else { "deny" }, mechanism);
+        if !granted {
             log::info!(
-                "wasm capability: session grant recorded without runtime access for unknown capability '{capability_id}'", capability_id = guest_text::shown(capability_id)
+                "wasm capability: refused plugin_id={} capability={} mechanism={mechanism}",
+                self.app.plugin_id(),
+                guest_text::shown(capability_id)
             );
+            if decision.is_none() && self.capability_ids.contains(capability_id) {
+                self.request_capability(capability_id.to_string());
+            }
+        }
+        granted
+    }
+
+    /// After a refused use of a file or network scope, ask again for each
+    /// known scope id of that kind that is undecided now (revoked or reset
+    /// while the pane was open). The refused use itself is not retried.
+    fn reask_scopes(&mut self, prefix: &str) {
+        let mut undecided: Vec<String> = self
+            .capability_ids
+            .iter()
+            .filter(|id| id.starts_with(prefix) && self.live_decision(id).0.is_none())
+            .cloned()
+            .collect();
+        undecided.sort();
+        for capability_id in undecided {
+            self.request_capability(capability_id);
         }
     }
 
@@ -1573,22 +1665,19 @@ impl WasmPane {
         .emit();
     }
 
-    fn has_session_grant(&self, capability_id: &str) -> bool {
-        self.session_grants.contains(capability_id)
-    }
-
-    fn has_session_block(&self, capability_id: &str) -> bool {
-        self.session_blocks.contains(capability_id)
-    }
-
     fn handle_ai_query(&mut self, req: AiQueryEffect) {
-        if self.has_session_grant("ai.query") {
-            self.trace_capability("ai.query", "allow", "wasm_session_set");
+        let (decision, mechanism) = self.live_decision("ai.query");
+        if decision == Some(Decision::Allow) {
+            self.trace_capability("ai.query", "allow", mechanism);
             self.dispatch_ai_query(req);
             return;
         }
-        if self.has_session_block("ai.query") {
-            self.trace_capability("ai.query", "deny", "wasm_session_set");
+        if decision == Some(Decision::Deny) {
+            self.trace_capability("ai.query", "deny", mechanism);
+            log::info!(
+                "wasm capability: refused plugin_id={} capability=ai.query mechanism={mechanism}",
+                self.app.plugin_id()
+            );
             self.queue_ai_denied(req.request_id, "capability denied: ai.query blocked");
             return;
         }
@@ -1882,11 +1971,11 @@ impl WasmPane {
         {
             return Err(format!("path not allowed: {path}"));
         }
+        let scopes = self.live_access();
         let full = if raw.is_absolute() {
             raw.to_path_buf()
         } else {
-            let root = self
-                .access
+            let root = scopes
                 .first_root(access)
                 .ok_or_else(|| "no filesystem scope granted".to_string())?;
             root.join(raw)
@@ -1896,10 +1985,14 @@ impl WasmPane {
         } else {
             canonicalize_for_create(&full)?
         };
-        if self.access.is_allowed_path(access, &resolved) {
+        if scopes.is_allowed_path(access, &resolved) {
             refuse_host_owned(&resolved, path)?;
             Ok(resolved)
         } else {
+            log::info!(
+                "wasm fs: refused plugin_id={} path outside the scope allowed now",
+                self.app.plugin_id()
+            );
             Err(format!("path outside granted scope: {}", full.display()))
         }
     }
@@ -1934,7 +2027,7 @@ impl WasmPane {
         // a granted write root are created: a save-*file* grant (root == the
         // file) never has its path materialised as a directory tree.
         if let Some(parent) = path.parent() {
-            if self.access.is_within_write_dir(parent) {
+            if self.live_access().is_within_write_dir(parent) {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("write {}: create parent dir: {e}", path.display()))?;
             }
@@ -1943,8 +2036,9 @@ impl WasmPane {
     }
 
     fn fetch_http(&mut self, req: HttpFetchEffect) {
-        if let Err(e) = self.access.allows_host(&req.url) {
+        if let Err(e) = self.live_access().allows_host(&req.url) {
             log::warn!("wasm net: denied {}: {e}", guest_text::shown(&req.url));
+            self.reask_scopes("net:fetch:");
             self.queue_denied_http(e);
             return;
         }
@@ -4714,14 +4808,14 @@ mod tests {
         )));
         p.exec(request_capability("clipboard.read"), 0);
         assert!(gate_log_contains(&format!(
-            "admission: principal=plugin/{plugin_id}#4242 effect=clipboard.read resource_class=capability decision=deny mechanism=wasm_session_set"
+            "admission: principal=plugin/{plugin_id}#4242 effect=clipboard.read resource_class=capability decision=deny mechanism=wasm_session"
         )));
     }
 
     /// Stint 1238 characterisation matrix, native WASM rows (see
     /// `crate::broker::admission_matrix`). Launch goes through
-    /// `PermissionMonitor::materialize_wasm_sets` and
-    /// `with_remembered_capabilities`, as `open_wasm_view_pane` does; the guest
+    /// `PermissionMonitor::materialize_wasm_sets` and `with_broker`, as
+    /// `open_wasm_view_pane` does; the guest
     /// then asks with `request-capability`. One pane is reused with its
     /// capability state cleared between cells, so the fixture compiles once.
     #[test]
@@ -4729,7 +4823,8 @@ mod tests {
         use crate::broker::admission_matrix::{self as matrix, Family, Mech, Outcome, Runtime};
         use crate::broker::gate::PermissionMonitor;
 
-        const PLUGIN: &str = "matrix.wasm";
+        // The fixture pane's own id: each use is decided for the pane's plugin.
+        const PLUGIN: &str = "sysmon-pane";
         let profile = tempfile::tempdir().unwrap();
         let _profile = crate::config::set_test_profile_dir(profile.path().to_path_buf());
         let ws = tempfile::tempdir().unwrap();
@@ -4765,13 +4860,13 @@ mod tests {
             let mut p = reused.take().expect("pane");
             p.session_grants.clear();
             p.session_blocks.clear();
+            p.capability_ids.clear();
             p.pending_capability_prompts.clear();
             p.queue.clear();
-            let mut p = p.with_remembered_capabilities(
+            let mut p = p.with_broker(
                 ws.to_path_buf(),
-                PermissionStore::default(),
-                granted,
-                blocked,
+                Some(monitor.clone()),
+                granted.into_iter().chain(blocked),
             );
             p.exec(request_capability(id.to_string()), 0);
             let observed = if p.has_pending_capability_prompt() {
@@ -4799,7 +4894,8 @@ mod tests {
         use crate::broker::gate::{Admission, AdmitRequest, ApprovalChoice, PermissionMonitor};
         use crate::broker::{ActorScope, TargetType};
 
-        const PLUGIN: &str = "shared.plugin";
+        // The fixture pane's own id, so the WASM check reads the same rows.
+        const PLUGIN: &str = "sysmon-pane";
         let ws = tempfile::tempdir().unwrap();
         let monitor = PermissionMonitor::ephemeral();
         let admit = || {
@@ -4817,20 +4913,19 @@ mod tests {
                     instance_id: 4,
                     target_type: TargetType::Capability,
                 },
-                "shared.plugin requests: ai.query",
+                "sysmon-pane requests: ai.query",
             )
         };
-        let wasm_asks = |monitor: &PermissionMonitor| {
+        let wasm_asks = |monitor: &Arc<PermissionMonitor>| {
             let (granted, blocked) = monitor.materialize_wasm_sets(
                 &crate::broker::principal::PluginInstance::new(PLUGIN, None),
                 ws.path(),
                 &HashSet::from(["ai.query".to_string()]),
             );
-            let mut p = pane(0.0).with_remembered_capabilities(
+            let mut p = pane(0.0).with_broker(
                 ws.path().to_path_buf(),
-                PermissionStore::default(),
-                granted,
-                blocked,
+                Some(monitor.clone()),
+                granted.into_iter().chain(blocked),
             );
             p.exec(request_capability("ai.query"), 0);
             p.has_pending_capability_prompt()
@@ -4864,14 +4959,11 @@ mod tests {
         );
     }
 
-    /// Stint 1238 characterisation: the dual-authority write in
-    /// `decide_next_capability_prompt_inner`. A remembered decision lands in
-    /// three places (the pane's session set, `PermissionStore`, and
-    /// `PermissionMonitor`'s `GrantStore`), so a monitor revocation leaves two
-    /// of them standing.
+    /// Stint 1238 slice 5: a remembered decision lands only in the broker,
+    /// so a revoke reaches the open pane (its next request asks) and a
+    /// restart brings nothing back.
     #[test]
-    fn wasm_remembered_decision_writes_three_authorities() {
-        use crate::app::permissions::PermissionState;
+    fn wasm_remembered_decision_is_revoked_in_the_open_pane_and_after_restart() {
         use crate::broker::gate::PermissionMonitor;
         use crate::broker::Decision;
 
@@ -4883,11 +4975,10 @@ mod tests {
         let grant_id = format!("cap:{plugin}:{cap}");
         // The running host's monitor is open before the pane decides.
         let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
-        let mut p = pane(0.0).with_remembered_capabilities(
+        let mut p = pane(0.0).with_broker(
             ws.path().to_path_buf(),
-            PermissionStore::load_or_default(profile.path()).unwrap(),
-            HashSet::new(),
-            HashSet::new(),
+            Some(monitor.clone()),
+            std::iter::empty(),
         );
         p.exec(request_capability(cap), 0);
         p.decide_next_capability_prompt_remembered(
@@ -4898,53 +4989,48 @@ mod tests {
             pop_event(&mut p),
             InputEvent::CapabilityGranted(_)
         ));
-
-        // 1. The pane's runtime-specific session set.
-        assert!(p.has_session_grant(cap));
-        // 2. The legacy PermissionStore file.
-        assert_eq!(
-            PermissionStore::load_or_default(profile.path())
-                .unwrap()
-                .get_wasm(plugin, ws.path(), cap),
-            Some(PermissionState::Green)
-        );
-        // 3. The monitor's GrantStore.
+        assert!(!p.session_grants.contains(cap), "no pane copy of a remembered answer");
+        assert!(!profile.path().join("permissions.toml").exists());
         assert!(monitor
             .grant_store()
             .records()
             .iter()
             .any(|record| record.grant_id == grant_id && record.decision == Decision::Allow));
+        p.exec(
+            Effect::ClipboardRead,
+            0,
+        );
+        assert!(matches!(
+            p.take_host_effects().as_slice(),
+            [WasmHostEffect::ClipboardRead]
+        ));
 
         assert!(monitor.revoke_grant_id(&grant_id).expect("revoke saved"));
-        // CUTOVER: expected to change to ask. The live pane keeps its session
-        // grant after the monitor revoked it.
-        p.exec(request_capability(cap), 0);
+        // The effect itself is refused in the open pane, and asks again.
+        p.exec(Effect::ClipboardRead, 0);
+        assert!(p.take_host_effects().is_empty(), "a revoked read ran");
         assert!(matches!(
             pop_event(&mut p),
-            InputEvent::CapabilityGranted(_)
+            InputEvent::ClipboardReadResult(Err(_))
         ));
-        // CUTOVER: expected to change to ask. The PermissionStore row survives
-        // the monitor revocation; the next monitor load imports it again.
         assert_eq!(
-            PermissionStore::load_or_default(profile.path())
-                .unwrap()
-                .get_wasm(plugin, ws.path(), cap),
-            Some(PermissionState::Green)
+            p.pending_capability_prompt()
+                .map(WasmCapabilityPrompt::capability_id),
+            Some(cap)
         );
         let restarted = PermissionMonitor::reload_for_test(profile.path());
+        assert_eq!(restarted.capability_decision(plugin, ws.path(), cap), None);
         let (granted, _) = restarted.materialize_wasm_sets(
             &crate::broker::principal::PluginInstance::new(plugin, None),
             ws.path(),
             &HashSet::from([cap.to_string()]),
         );
-        assert!(
-            granted.contains(cap),
-            "today a monitor-revoked WASM grant comes back from permissions.toml on restart"
-        );
+        assert!(!granted.contains(cap), "a revoked grant came back on restart");
     }
 
     /// Without `remember`, the decision lives only in the pane's session set:
-    /// nothing reaches PermissionStore or the monitor.
+    /// nothing reaches the monitor or a legacy file. A standing denial filed
+    /// later still wins over it at the next use.
     #[test]
     fn wasm_session_decision_stays_in_the_pane() {
         use crate::broker::gate::PermissionMonitor;
@@ -4954,26 +5040,31 @@ mod tests {
         let ws = tempfile::tempdir().unwrap();
         let cap = "clipboard.read";
         let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
-        let mut p = pane(0.0).with_remembered_capabilities(
+        let mut p = pane(0.0).with_broker(
             ws.path().to_path_buf(),
-            PermissionStore::load_or_default(profile.path()).unwrap(),
-            HashSet::new(),
-            HashSet::new(),
+            Some(monitor.clone()),
+            std::iter::empty(),
         );
         p.exec(request_capability(cap), 0);
         p.decide_next_capability_prompt(true);
-        assert!(p.has_session_grant(cap));
-        assert_eq!(
-            PermissionStore::load_or_default(profile.path())
-                .unwrap()
-                .get_wasm("sysmon-pane", ws.path(), cap),
-            None
-        );
+        assert!(p.session_grants.contains(cap));
+        assert!(!profile.path().join("permissions.toml").exists());
         assert!(!monitor
             .grant_store()
             .records()
             .iter()
             .any(|record| record.target_id == cap));
+        pop_event(&mut p);
+
+        crate::broker::admission_matrix::seed_plugin_capability(
+            &monitor,
+            "sysmon-pane",
+            ws.path(),
+            cap,
+            crate::broker::admission_matrix::GrantState::Denied,
+        );
+        p.exec(Effect::ClipboardRead, 0);
+        assert!(p.take_host_effects().is_empty(), "a denied read ran");
     }
 
     // ── Host-owned surface pacing (stint 0552) ──────────────────────────────
