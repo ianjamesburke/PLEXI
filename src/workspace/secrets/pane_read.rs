@@ -26,10 +26,12 @@ pub enum SecretScope {
 impl SecretScope {
     /// Arguments covered by a standing grant. The broker binds Once to the call ID.
     pub(crate) fn input(&self, name: &str, outside: Option<&str>) -> serde_json::Value {
-        let mut input = serde_json::json!({"name": name, "scope": self.label()});
-        // A grant for one workspace id never answers for another at the root.
-        if let Self::Workspace { id, .. } = self {
-            input["workspace_id"] = id.as_str().into();
+        // The account names the workspace id, so a grant for one id never
+        // answers for another at the same folder. The folder is for the
+        // person reading the ask.
+        let mut input = serde_json::json!({"name": name, "account": self.account(name)});
+        if let Self::Workspace { root, .. } = self {
+            input["folder"] = root.to_string_lossy().into_owned().into();
         }
         if let Some(caller) = outside {
             input["caller"] = caller.into();
@@ -37,7 +39,17 @@ impl SecretScope {
         input
     }
 
-    /// The resource label in the grant binding.
+    /// The keychain account a read of `name` resolves in this scope, and the
+    /// grant's resource (stint 1288). A workspace read may still fall back to
+    /// the global value under the same grant.
+    pub(crate) fn account(&self, name: &str) -> String {
+        match self {
+            Self::Workspace { id, .. } => super::workspace_account(id, name),
+            Self::Global => super::keychain_user_name(name),
+        }
+    }
+
+    /// Where the read happens, for logs and the release permit.
     pub(crate) fn label(&self) -> String {
         match self {
             Self::Workspace { root, .. } => root.to_string_lossy().into_owned(),
@@ -345,6 +357,43 @@ mod tests {
     use super::*;
     use crate::broker::gate::ApprovalChoice;
     use crate::workspace::secrets::{InMemoryKeychain, ReadResult, SecretStore};
+
+    /// Stint 1288: a read's grant names the keychain account it resolves,
+    /// never the folder path.
+    #[test]
+    fn the_grant_resource_is_the_resolved_account() {
+        let store = InMemoryKeychain::new();
+        let monitor = PermissionMonitor::ephemeral();
+        let actor = SecretActor {
+            kind: crate::broker::ActorType::Pane,
+            id: crate::broker::principal::PanePrincipal::for_test(5)
+                .actor_id()
+                .to_owned(),
+        };
+        let root = tempfile::tempdir().unwrap();
+        monitor.allow_secret_folder_for_test(root.path(), "ws-res");
+        let workspace = SecretScope::Workspace {
+            id: "ws-res".to_string(),
+            root: root.path().to_path_buf(),
+        };
+        for (scope, account) in [
+            (workspace, "plexi:ws-res:RES_1288"),
+            (SecretScope::Global, "plexi:user:RES_1288"),
+        ] {
+            let read = read_pane_secret(&monitor, &store, &actor, "RES_1288", &scope, root.path())
+                .unwrap();
+            assert!(
+                matches!(read, ReadResult::PermissionRequired { .. }),
+                "{read:?}"
+            );
+            let pending = monitor.host_records().pending();
+            assert!(
+                pending.iter().any(|row| row.tool == SECRET_GET_TOOL
+                    && row.resource_id.as_deref() == Some(account)),
+                "{pending:?}"
+            );
+        }
+    }
 
     #[test]
     fn global_fallback_needs_the_same_click() {

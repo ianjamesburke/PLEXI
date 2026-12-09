@@ -217,15 +217,33 @@ impl SecretsView {
             .is_some_and(|monitor| monitor.secret_folders(id).contains(root))
     }
 
+    /// Names this folder's terminals receive: those `secrets.toml` lists on
+    /// the terms the sealed policy holds (stint 1288).
     fn load_terminal_inject(&mut self, target: &SecretTarget) {
-        let SecretTarget::Workspace { root, .. } = target else {
+        let SecretTarget::Workspace { id, root } = target else {
             return;
         };
-        match crate::workspace::secrets::WorkspaceSecrets::load(root) {
-            Ok(Some(router)) => self.terminal_inject = router.terminal.env.inject,
-            Ok(None) => {}
-            Err(error) => self.report_error(error),
-        }
+        let router = match crate::workspace::secrets::WorkspaceSecrets::load(root) {
+            Ok(Some(router)) => router,
+            Ok(None) => return,
+            Err(error) => return self.report_error(error),
+        };
+        let sealed = crate::broker::gate::PermissionMonitor::loaded(&crate::config::config_dir())
+            .map(|monitor| monitor.sealed_policy())
+            .unwrap_or_default();
+        let folder = crate::platform::path::canonical_or_self(root);
+        self.terminal_inject = router
+            .terminal
+            .env
+            .inject
+            .iter()
+            .filter(|name| {
+                sealed.injection(id, &folder, name).is_some_and(|terms| {
+                    terms.route.as_deref() == router.route_for("terminal", name)
+                })
+            })
+            .cloned()
+            .collect();
     }
 
     fn begin_add(&mut self) {
@@ -550,21 +568,75 @@ impl SecretsView {
         .show(ui, colors);
     }
 
-    fn toggle_terminal_env(&mut self, name: &str, root: &Path) {
+    /// A desktop click seals the change. Injected input may turn a name off,
+    /// but turning one on files a request the person approves in the window.
+    fn toggle_terminal_env(&mut self, name: &str, id: &str, root: &Path, synthetic: bool) {
+        use crate::broker::gate::{PermissionMonitor, PolicyRequest, ResolveSurface};
         self.refresh();
         if let Some(notice) = self.held_notice() {
             return self.report_error(notice.into());
         }
+        let monitor = match PermissionMonitor::for_profile(&crate::config::config_dir()) {
+            Ok(monitor) => monitor,
+            Err(error) => return self.report_error(error.to_string()),
+        };
         let enabled = !self.terminal_inject.iter().any(|key| key == name);
-        match crate::workspace::secrets::write_terminal_env_inject(root, name, enabled) {
-            Ok(()) => {
-                self.refresh();
+        let folder = crate::platform::path::canonical_or_self(root);
+        let surface = if synthetic {
+            ResolveSurface::Socket
+        } else {
+            ResolveSurface::Desktop
+        };
+        let actor = crate::broker::principal::RecordOwner::Host("secrets_view".into());
+        let slot = |router: &crate::workspace::secrets::WorkspaceSecrets| {
+            crate::workspace::secrets::injection_terms(router, id, &folder, name)
+        };
+        let outcome = if enabled {
+            // The line only narrows; the sealed policy is what injects.
+            if let Err(error) =
+                crate::workspace::secrets::write_terminal_env_inject(root, name, true)
+            {
+                return self.report_error(error);
+            }
+            let router = match crate::workspace::secrets::WorkspaceSecrets::load(root) {
+                Ok(Some(router)) => router,
+                Ok(None) => {
+                    return self.report_error(format!("{} has no secrets.toml", root.display()))
+                }
+                Err(error) => return self.report_error(error),
+            };
+            monitor.request_injection(slot(&router), true, surface, actor)
+        } else {
+            let row = crate::broker::host_policy::Injection {
+                workspace_id: id.to_string(),
+                folder: folder.clone(),
+                name: name.to_string(),
+                route: None,
+                fallback: false,
+            };
+            let outcome = monitor.request_injection(row, false, surface, actor);
+            if let Err(error) =
+                crate::workspace::secrets::write_terminal_env_inject(root, name, false)
+            {
+                return self.report_error(error);
+            }
+            outcome
+        };
+        log::info!(
+            "secrets_manager: terminal env {name} on={enabled} synthetic={synthetic} outcome={outcome:?}"
+        );
+        self.refresh();
+        match outcome {
+            PolicyRequest::Applied => {
                 self.status_msg = format!(
                     "{name}: export to my terminals {}. Agent panes do not receive injected env secrets.",
                     if enabled { "on" } else { "off" }
                 );
             }
-            Err(error) => self.report_error(error),
+            PolicyRequest::NeedsYou(_) => {
+                self.status_msg = "Request filed. Approve it in the Plexi window.".into();
+            }
+            PolicyRequest::Failed(error) => self.report_error(error),
         }
     }
 }
@@ -771,14 +843,14 @@ impl View for SecretsView {
                         labels::description_label(ui, &format!("Last used: {last}"), colors);
                         let grant = if entry.grant.is_empty() { "No resource-specific grants".into() } else { entry.grant.join("; ") };
                         labels::description_label(ui, &format!("Grants: {grant}"), colors);
-                        if let SecretTarget::Workspace { root, .. } = &entry.target {
+                        if let SecretTarget::Workspace { id, root } = &entry.target {
                             let enabled = self.terminal_inject.contains(&entry.name);
                             let label = if enabled { "Export to my terminals: on" } else { "Export to my terminals: off" };
                             if ui
                                 .add(button::KitButton::new(label, colors).kind(ButtonKind::Secondary).selected(enabled).min_width(180.0))
                                 .clicked()
                             {
-                                toggle = Some((entry.name.clone(), root.clone()));
+                                toggle = Some((entry.name.clone(), id.clone(), root.clone()));
                             }
                             labels::description_label(ui, "Terminals you open get this as an env var. Agent panes do not.", colors);
                         }
@@ -805,7 +877,7 @@ impl View for SecretsView {
                 self.scroll_to_selected = false;
                 if let Some(index) = select { self.selected = index; self.pending_delete = false; }
                 if edit { self.begin_edit(); }
-                if let Some((name, root)) = toggle { self.toggle_terminal_env(&name, &root); }
+                if let Some((name, id, root)) = toggle { self.toggle_terminal_env(&name, &id, &root, ctx.synthetic_input); }
             });
         });
     }
@@ -822,6 +894,61 @@ impl View for SecretsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stint 1288: injected input on the toggle files a request; only a
+    /// desktop approval seals the name, and injected input may turn it off.
+    #[test]
+    fn injected_toggle_files_a_request_and_a_desktop_approval_seals_it() {
+        use crate::broker::gate::{
+            NeedsYouKind, NeedsYouResolveError, PermissionMonitor, ResolveSurface,
+        };
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().into());
+        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let cfg = crate::workspace::secrets::init_workspace(
+            root.path(),
+            &crate::config::workspace_channel_dir(),
+        )
+        .unwrap();
+        monitor.allow_secret_folder_for_test(root.path(), &cfg.id);
+        let mut view = SecretsView::new(root.path().into());
+
+        view.toggle_terminal_env("TOGGLE_1288", &cfg.id, root.path(), true);
+        assert!(
+            view.status_msg.contains("Request filed"),
+            "{}",
+            view.status_msg
+        );
+        assert!(view.terminal_inject.is_empty());
+        let item = monitor
+            .host_records()
+            .open()
+            .into_iter()
+            .find(|row| row.kind == NeedsYouKind::PolicyChange)
+            .expect("a policy request");
+        assert_eq!(
+            monitor.resolve_needs_you_from(&item.id, true, ResolveSurface::Socket),
+            Err(NeedsYouResolveError::Refused)
+        );
+        monitor
+            .resolve_needs_you_from(&item.id, true, ResolveSurface::Desktop)
+            .unwrap();
+        view.refresh();
+        assert_eq!(view.terminal_inject, ["TOGGLE_1288"]);
+
+        view.toggle_terminal_env("TOGGLE_1288", &cfg.id, root.path(), true);
+        assert!(
+            view.terminal_inject.is_empty(),
+            "turning off applies at once"
+        );
+        view.toggle_terminal_env("TOGGLE_1288", &cfg.id, root.path(), false);
+        assert_eq!(
+            view.terminal_inject,
+            ["TOGGLE_1288"],
+            "a desktop click seals at once"
+        );
+    }
 
     /// Stint 1878: a held folder shows one notice, offers no workspace edit,
     /// and recovers when the ask is allowed.
@@ -855,7 +982,7 @@ mod tests {
         view.commit_add();
         assert!(view.status_msg.contains("held back"), "{}", view.status_msg);
         view.close_form();
-        view.toggle_terminal_env("HELD_VIEW_1878", root.path());
+        view.toggle_terminal_env("HELD_VIEW_1878", &cfg.id, root.path(), false);
         assert!(view.terminal_inject.is_empty());
         view.status_msg.clear();
         // Other tests share the process-wide store.

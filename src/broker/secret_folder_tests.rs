@@ -215,6 +215,7 @@ fn a_folder_revoke_with_a_failed_audit_withholds_secrets_from_new_terminals() {
     secrets.set("plexi:ws:TEST_SECRET", "fixture").unwrap();
     let monitor = PermissionMonitor::open_profile(profile.path()).unwrap();
     monitor.allow_secret_folder_for_test(&root, "ws");
+    crate::workspace::secrets::seal_terminal_env_for_test(&monitor, &root);
 
     let resolve =
         |monitor: &PermissionMonitor| resolve_terminal_env(monitor, &root, &secrets).unwrap();

@@ -1369,46 +1369,54 @@ impl PermissionMonitor {
             monitor.raise_integrity(fault);
         }
         monitor.file_integrity_finding(finding);
-        monitor.file_unadopted_experiments(dir);
+        monitor.file_unadopted_policy(dir);
         // A kill skips exit_host, so the next start sees clean_shutdown = false.
         super::integrity::mark_running(dir);
         monitor
     }
 
-    /// Experiments `config.toml` lists that the sealed policy does not: they
-    /// stay off, and one Needs-you item lets a person turn them on.
-    fn file_unadopted_experiments(&self, dir: &Path) {
-        let listed = match crate::config::experiments_from_path(&dir.join("config.toml")) {
-            Ok(listed) => listed,
-            Err(error) => {
-                log::info!("host_policy: config [experiments] not read ({error})");
-                return;
+    /// Widenings the profile's files list that the sealed policy does not:
+    /// experiments in `config.toml`, and terminal secrets in the `secrets.toml`
+    /// of each approved folder. They stay off, and one Needs-you item lets a
+    /// person turn them on.
+    fn file_unadopted_policy(&self, dir: &Path) {
+        let sealed = super::host_policy::sealed(dir);
+        let mut ask = super::host_policy::PolicyAsk::default();
+        match crate::config::experiments_from_path(&dir.join("config.toml")) {
+            Ok(listed) => {
+                ask.experiments = listed.difference(&sealed.experiments).copied().collect();
             }
-        };
-        let sealed = super::host_policy::experiments(dir);
-        let missing: BTreeSet<_> = listed.difference(&sealed).copied().collect();
-        if missing.is_empty() {
+            Err(error) => log::info!("host_policy: config [experiments] not read ({error})"),
+        }
+        for approved in self.approved_secret_folders() {
+            ask.inject
+                .extend(crate::workspace::secrets::unsealed_injections(
+                    &approved.folder,
+                    &approved.id,
+                    &sealed,
+                ));
+        }
+        if ask.is_empty() {
             return;
         }
-        let keys: Vec<&str> = missing.iter().map(|f| f.key()).collect();
-        log::info!("host_policy: refused config experiments {keys:?}; not in the sealed policy");
-        if let Some(id) = self.open_policy_item_covering(&missing) {
-            log::info!("host_policy: config experiments {keys:?} already asked by {id}");
+        let wanted = ask.describe();
+        log::info!("host_policy: refused {wanted}; not in the sealed policy");
+        if let Some(id) = self.open_policy_item_covering(&ask) {
+            log::info!("host_policy: {wanted} already asked by {id}");
             return;
         }
         match self.file_needs_you(NeedsYouFile {
             kind: NeedsYouKind::PolicyChange,
             actor: RecordOwner::Host("host".into()),
-            resource: "experiments".to_string(),
+            resource: "host_policy".to_string(),
             summary: format!(
-                "config.toml turns on experiments {} that you have not approved. They stay off until you approve.",
-                keys.join(", ")
+                "Your settings files turn on {wanted}, which you have not approved. They stay off until you approve."
             ),
             expires_at: None,
-            run_tag: Some(super::host_policy::enable_tag(&missing)),
+            run_tag: Some(ask.tag()),
         }) {
-            Ok(id) => log::info!("host_policy: filed {id} for config experiments {keys:?}"),
-            Err(error) => log::error!("host_policy: could not file config experiments item: {error}"),
+            Ok(id) => log::info!("host_policy: filed {id} for {wanted}"),
+            Err(error) => log::error!("host_policy: could not file settings item: {error}"),
         }
     }
 
@@ -1420,92 +1428,161 @@ impl PermissionMonitor {
         enable: bool,
         actor: RecordOwner,
     ) -> PolicyRequest {
+        if !enable {
+            return self.narrow_policy(
+                &format!("experiment {}", feature.key()),
+                |sealed| {
+                    sealed.experiments.remove(&feature);
+                },
+                |ask| ask.experiments.contains(&feature),
+            );
+        }
+        let Some(dir) = self.profile_dir.as_deref() else {
+            return PolicyRequest::Failed("no permission profile".to_string());
+        };
+        if super::host_policy::enabled(dir, feature) {
+            return PolicyRequest::Applied;
+        }
+        let ask = super::host_policy::PolicyAsk {
+            experiments: BTreeSet::from([feature]),
+            ..Default::default()
+        };
+        self.file_policy_ask(ask, actor)
+    }
+
+    /// Turn a terminal secret on or off for an approved folder. Off narrows
+    /// and is sealed at once. On is sealed at once from a desktop click, and
+    /// from any other surface files a Needs-you item a desktop click approves.
+    pub(crate) fn request_injection(
+        &self,
+        row: super::host_policy::Injection,
+        enable: bool,
+        surface: ResolveSurface,
+        actor: RecordOwner,
+    ) -> PolicyRequest {
+        let what = format!("terminal secret {} for {}", row.name, row.folder.display());
+        if !enable {
+            let slot = row.clone();
+            return self.narrow_policy(
+                &what,
+                |sealed| sealed.drop_injection(&slot.workspace_id, &slot.folder, &slot.name),
+                |ask| {
+                    ask.inject.iter().any(|asked| {
+                        (&asked.workspace_id, &asked.folder, &asked.name)
+                            == (&row.workspace_id, &row.folder, &row.name)
+                    })
+                },
+            );
+        }
         let Some(dir) = self.profile_dir.clone() else {
             return PolicyRequest::Failed("no permission profile".to_string());
         };
-        if !enable {
-            // Under the resolve lock so no approval of a stale item interleaves.
+        if super::host_policy::sealed(&dir).injection(&row.workspace_id, &row.folder, &row.name)
+            == Some(&row)
+        {
+            return PolicyRequest::Applied;
+        }
+        if surface == ResolveSurface::Desktop {
             let _resolve = self.needs_resolve.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(error) = self.custody().and_then(|host| {
-                super::host_policy::apply(&host, &dir, |set| {
-                    set.remove(&feature);
-                })
+            return match self.custody().and_then(|host| {
+                super::host_policy::apply(&host, &dir, |sealed| sealed.allow_injection(row))
             }) {
-                return PolicyRequest::Failed(error);
-            }
-            // A request filed before this disable no longer stands.
-            let stale: Vec<String> = self
-                .open_policy_items()
-                .into_iter()
-                .filter(|(_, named)| named.contains(&feature))
-                .map(|(id, _)| id)
-                .collect();
-            if !stale.is_empty() {
-                log::info!(
-                    "host_policy: disable {} retires requests {stale:?}",
-                    feature.key()
-                );
-                self.retire_approvals_locked(stale, "experiment_disabled");
-            }
-            return PolicyRequest::Applied;
+                Ok(()) => {
+                    log::info!("host_policy: desktop click sealed {what}");
+                    PolicyRequest::Applied
+                }
+                Err(error) => PolicyRequest::Failed(error),
+            };
         }
-        if super::host_policy::enabled(&dir, feature) {
-            return PolicyRequest::Applied;
+        log::info!("host_policy: refused {what} from {actor:?}; needs a desktop approval");
+        let ask = super::host_policy::PolicyAsk {
+            inject: BTreeSet::from([row]),
+            ..Default::default()
+        };
+        self.file_policy_ask(ask, actor)
+    }
+
+    /// Seal a narrowing at once and retire the open requests it overtakes.
+    fn narrow_policy(
+        &self,
+        what: &str,
+        change: impl FnOnce(&mut super::host_policy::Sealed),
+        overtaken: impl Fn(&super::host_policy::PolicyAsk) -> bool,
+    ) -> PolicyRequest {
+        let Some(dir) = self.profile_dir.clone() else {
+            return PolicyRequest::Failed("no permission profile".to_string());
+        };
+        // Under the resolve lock so no approval of a stale item interleaves.
+        let _resolve = self.needs_resolve.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = self
+            .custody()
+            .and_then(|host| super::host_policy::apply(&host, &dir, change))
+        {
+            return PolicyRequest::Failed(error);
         }
-        let wanted = BTreeSet::from([feature]);
-        if let Some(id) = self.open_policy_item_covering(&wanted) {
-            log::info!(
-                "host_policy: enable {} reuses needs_you={id}",
-                feature.key()
-            );
+        // A request filed before this narrowing no longer stands.
+        let stale: Vec<String> = self
+            .open_policy_items()
+            .into_iter()
+            .filter(|(_, ask)| overtaken(ask))
+            .map(|(id, _)| id)
+            .collect();
+        if !stale.is_empty() {
+            log::info!("host_policy: turning off {what} retires requests {stale:?}");
+            self.retire_approvals_locked(stale, "policy_narrowed");
+        }
+        PolicyRequest::Applied
+    }
+
+    /// File `ask` as a Needs-you item, or reuse an open one that covers it.
+    fn file_policy_ask(
+        &self,
+        ask: super::host_policy::PolicyAsk,
+        actor: RecordOwner,
+    ) -> PolicyRequest {
+        let wanted = ask.describe();
+        if let Some(id) = self.open_policy_item_covering(&ask) {
+            log::info!("host_policy: {wanted} reuses needs_you={id}");
             return PolicyRequest::NeedsYou(id);
         }
-        let tag = super::host_policy::enable_tag(&wanted);
         match self.file_needs_you(NeedsYouFile {
             kind: NeedsYouKind::PolicyChange,
             actor: actor.clone(),
-            resource: "experiments".to_string(),
+            resource: "host_policy".to_string(),
             summary: format!(
-                "{} asks to turn on experiment {}. A request cannot turn it on by itself.",
-                actor.label(),
-                feature.key()
+                "{} asks to turn on {wanted}. A request cannot turn it on by itself.",
+                actor.label()
             ),
             expires_at: None,
-            run_tag: Some(tag),
+            run_tag: Some(ask.tag()),
         }) {
             Ok(id) => {
-                log::info!(
-                    "host_policy: enable {} filed needs_you={id} actor={actor:?}",
-                    feature.key()
-                );
+                log::info!("host_policy: {wanted} filed needs_you={id} actor={actor:?}");
                 PolicyRequest::NeedsYou(id)
             }
             Err(error) => PolicyRequest::Failed(error),
         }
     }
 
-    /// Open experiment requests with the names each one carries.
-    fn open_policy_items(&self) -> Vec<(String, BTreeSet<crate::release::ReleaseFeature>)> {
+    /// Open policy requests with what each one asks for.
+    fn open_policy_items(&self) -> Vec<(String, super::host_policy::PolicyAsk)> {
         self.needs_you
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|row| row.resolution.is_none() && row.kind == NeedsYouKind::PolicyChange)
             .filter_map(|row| {
-                let named = super::host_policy::parse_enable_tag(row.run_tag.as_deref()?)?;
-                Some((row.id.clone(), named.into_iter().collect()))
+                let ask = super::host_policy::PolicyAsk::parse_tag(row.run_tag.as_deref()?)?;
+                Some((row.id.clone(), ask))
             })
             .collect()
     }
 
-    /// An open experiment request that already names every one of `wanted`.
-    fn open_policy_item_covering(
-        &self,
-        wanted: &BTreeSet<crate::release::ReleaseFeature>,
-    ) -> Option<String> {
+    /// An open policy request that already asks for all of `wanted`.
+    fn open_policy_item_covering(&self, wanted: &super::host_policy::PolicyAsk) -> Option<String> {
         self.open_policy_items()
             .into_iter()
-            .find(|(_, named)| named.is_superset(wanted))
+            .find(|(_, ask)| ask.covers(wanted))
             .map(|(id, _)| id)
     }
 
@@ -1932,6 +2009,15 @@ impl PermissionMonitor {
     /// Profile directory this monitor persists to; `None` for an ephemeral one.
     pub fn profile_dir(&self) -> Option<&Path> {
         self.profile_dir.as_deref()
+    }
+
+    /// The host-sealed policy of this monitor's profile. An ephemeral monitor
+    /// has none: no experiment is on and nothing is injected.
+    pub(crate) fn sealed_policy(&self) -> super::host_policy::Sealed {
+        self.profile_dir
+            .as_deref()
+            .map(super::host_policy::sealed)
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -4061,18 +4147,18 @@ impl PermissionMonitor {
             }
             NeedsYouKind::PolicyChange => {
                 if approve {
-                    let features = row
+                    let ask = row
                         .run_tag
                         .as_deref()
-                        .and_then(super::host_policy::parse_enable_tag)
-                        .ok_or_else(|| format!("policy change {id} names no experiments"))?;
+                        .and_then(super::host_policy::PolicyAsk::parse_tag)
+                        .ok_or_else(|| format!("policy change {id} names nothing to turn on"))?;
                     let dir = self
                         .profile_dir
                         .clone()
                         .ok_or("no permission profile for a policy change")?;
                     let host = self.custody()?;
                     // Apply first: the item is recorded approved only once sealed.
-                    super::host_policy::apply(&host, &dir, |set| set.extend(features))
+                    super::host_policy::apply(&host, &dir, |sealed| ask.apply_to(sealed))
                         .map_err(|error| format!("policy change {id} was not sealed: {error}"))?;
                     log::info!("needs_you: policy change {id} sealed");
                 }
@@ -7823,6 +7909,13 @@ pub(crate) fn resource_of(tool: &str, input_json: &str) -> (ResourceScope, Optio
             Some(format!("exec@{scope}#{}", bundle_digest(input_json).ok()?))
         });
         return (ResourceScope::Path, resource);
+    }
+    if let Some(account) = parsed
+        .as_ref()
+        .filter(|_| super::command_secret_tool(tool))
+        .and_then(|value| value["account"].as_str())
+    {
+        return (ResourceScope::Path, Some(account.to_string()));
     }
     let place_key = match tool {
         tool if super::command_secret_tool(tool) => Some("scope"),

@@ -1836,10 +1836,10 @@ fn external_secret_set_and_delete_ask_then_apply_once() {
         }
         let (client, ask) = live_secret(&mut h, request.clone(), &peer);
         assert_eq!(ask.tool, format!("secret.{op}"));
-        assert_eq!(ask.resource_id.unwrap(), format!("{name}@global"));
+        assert_eq!(ask.resource_id.unwrap(), format!("plexi:user:{name}"));
         assert_eq!(
             ask.input_summary,
-            format!("Allow a terminal outside Plexi to use secret.{op} once on {name}@global")
+            format!("Allow a terminal outside Plexi to use secret.{op} once on plexi:user:{name}")
         );
         assert_eq!(
             system_store(crate::broker::custody::TEST_HOST)
@@ -2158,7 +2158,7 @@ fn an_empty_workspace_reads_only_the_global_value() {
     let get = serde_json::json!({"type":"secret_get","name":"EMPTY_1878","workspace_root":root});
     let (client, ask) = live_secret(&mut h, get, &peer);
     assert_eq!(ask.tool, "secret.get");
-    assert_eq!(ask.resource_id.as_deref(), Some("EMPTY_1878@global"));
+    assert_eq!(ask.resource_id.as_deref(), Some("plexi:user:EMPTY_1878"));
     PermissionMonitor::for_profile(&crate::config::config_dir())
         .unwrap()
         .approve_pending(&ask.pending_request_id, ApprovalChoice::Once)

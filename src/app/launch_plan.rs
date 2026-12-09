@@ -3181,9 +3181,10 @@ mod tests {
     }
 
     /// A renamed project is at a path nobody approved: withheld, one ask, and
-    /// one Allow brings the same stored value back.
+    /// the Allow plus its own export toggle (stint 1288) bring the same stored
+    /// value back.
     #[test]
-    fn launch_plan_terminal_secrets_follow_a_same_disk_move_after_one_allow() {
+    fn launch_plan_terminal_secrets_follow_a_same_disk_move_after_allow_and_toggle() {
         let mut h = HostHarness::new();
         h.add_test_pane();
         let parent = tempfile::tempdir().unwrap();
@@ -3209,6 +3210,11 @@ mod tests {
                 crate::broker::gate::ApprovalChoice::Always,
             )
             .unwrap();
+        assert!(
+            !launch_observed(&mut h, &launch).env.contains_key(secret),
+            "the moved folder's inject line is not sealed for it"
+        );
+        crate::workspace::secrets::seal_terminal_env_for_test(&monitor_of(&h), &after);
         let moved = launch_observed(&mut h, &launch);
         assert_eq!(
             moved.env.get(secret).map(String::as_str),
@@ -3217,7 +3223,7 @@ mod tests {
     }
 
     /// Stint 1887: a git worktree of an approved checkout is a folder like any
-    /// other. It gets nothing until one Allow.
+    /// other. It gets nothing until its Allow and its own export toggle.
     #[test]
     fn launch_plan_terminal_secrets_are_not_resolved_by_a_git_worktree_without_a_click() {
         let mut h = HostHarness::new();
@@ -3256,6 +3262,11 @@ mod tests {
                 crate::broker::gate::ApprovalChoice::Always,
             )
             .unwrap();
+        assert!(
+            !launch_observed(&mut h, &launch).env.contains_key(secret),
+            "copied inject lines are not sealed for the worktree"
+        );
+        crate::workspace::secrets::seal_terminal_env_for_test(&monitor_of(&h), &worktree);
         assert_eq!(
             launch_observed(&mut h, &launch).env.get(secret).map(String::as_str),
             Some(TERMINAL_SECRET_FIXTURE_VALUE)

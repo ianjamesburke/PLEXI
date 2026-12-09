@@ -2216,8 +2216,9 @@ default = "ask"
             .unwrap();
             let store = crate::workspace::secrets::InMemoryKeychain::new();
             store.set("plexi:audit:SERVICE_TOKEN", SENTINEL).unwrap();
-            let monitor = crate::broker::gate::PermissionMonitor::ephemeral();
+            let monitor = crate::broker::gate::PermissionMonitor::for_profile(&profile).unwrap();
             monitor.allow_secret_folder_for_test(workspace.path(), "audit");
+            crate::workspace::secrets::seal_terminal_env_for_test(&monitor, workspace.path());
             let crate::workspace::secrets::TerminalEnv::Resolved(injected) =
                 crate::workspace::secrets::resolve_terminal_env(
                     &monitor,
