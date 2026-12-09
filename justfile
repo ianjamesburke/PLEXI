@@ -341,14 +341,18 @@ sdk-smoke:
 # removes the previous managed PR installation and profile first. This does not
 # boot it: testers then run `plexi-pr-<N> host start --background`. Resolves the
 # PR head via gh and builds THAT tree, from anywhere inside the repo. Runs no tests.
-#   just pr-install 123 — build and install PR 123's head as plexi-pr-123
-pr-install number:
-    python3 scripts/run_logged.py --tee pr-install-{{number}} -- python3 scripts/build-cache.py pr-{{number}} just _pr-prepare {{number}}
+# The profile starts clean; add `seed` to copy alpha's agents/ and teams/ (no-clobber).
+#   just pr-install 123       — build and install PR 123's head as plexi-pr-123
+#   just pr-install 123 seed  — same, with alpha's agents/ and teams/ copied in
+pr-install number seed="":
+    python3 scripts/run_logged.py --tee pr-install-{{number}} -- python3 scripts/build-cache.py pr-{{number}} just _pr-prepare {{number}} "{{seed}}"
 
 [private]
-_pr-prepare number:
+_pr-prepare number seed="":
     #!/usr/bin/env bash
     set -euo pipefail
+    # Fail before the build, not after it, on a mistyped seed argument.
+    [[ -z "{{seed}}" || "{{seed}}" == "seed" ]] || { echo "Error: unknown pr-install argument '{{seed}}' (only 'seed' is accepted)."; exit 2; }
     # pr-install must never build whatever tree the caller happens to be
     # standing in: a wrong-tree install silently validates the wrong code
     # (stint 0503; false-FAIL incident 2026-07-21). Resolve the PR's head,
@@ -415,7 +419,7 @@ _pr-prepare number:
     echo "pr-install: PR #{{number}} head=${_head_oid:0:8} ref=$_head_ref worktree=$_wt"
     ( cd "$_wt" && bash scripts/pr-clean.sh {{number}} )
     ( cd "$_wt" && bash scripts/install.sh --from-source "pr-{{number}}" )
-    bash "$_driver_root/scripts/pr-install-seed-profile.sh" seed "{{number}}"
+    bash "$_driver_root/scripts/pr-install-seed-profile.sh" profile "{{number}}" "{{seed}}"
 
 # Generic channel install. Auto-detects from branch if no channel given.
 # Errors if branch is not main/alpha/beta — pass channel name explicitly for dev builds.

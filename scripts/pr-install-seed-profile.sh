@@ -2,12 +2,14 @@
 # pr-install-seed-profile.sh — seed an isolated PR profile from alpha.
 #
 # Usage:
-#   pr-install-seed-profile.sh seed <pr-number>
+#   pr-install-seed-profile.sh profile <pr-number> [seed]
 #   pr-install-seed-profile.sh self-test
 #
-# Agent and team definitions are useful test fixtures, but a PR profile must
-# remain isolated. Copy only files alpha already has and never replace a file
-# which was created or customized in the PR profile.
+# A PR profile starts clean. Alpha's agent and team definitions are useful test
+# fixtures but can carry retired fields, so they are copied only when the
+# caller passes `seed` (`just pr-install <N> seed`). Copy only files alpha
+# already has and never replace a file which was created or customized in the
+# PR profile.
 set -euo pipefail
 
 seed() {
@@ -35,6 +37,15 @@ seed() {
     else
         echo "pr-install: seeded PR profile from alpha (no-clobber): ${seeded[*]}"
     fi
+}
+
+profile() {
+    local number="$1" mode="${2:-}"
+    case "$mode" in
+        "") echo "pr-install: PR profile starts clean (add 'seed' to copy alpha agents/teams)" ;;
+        seed) seed "$number" ;;
+        *) echo "pr-install: unknown seed argument '$mode' (only 'seed' is accepted)" >&2; return 2 ;;
+    esac
 }
 
 self_test() {
@@ -65,6 +76,23 @@ self_test() {
     [ "$(<"$home/.plexi-alpha/agents/researcher.toml")" = "alpha researcher" ] \
         || { echo "FAIL alpha profile was modified" >&2; fails=$((fails + 1)); }
 
+    # Default path: nothing is copied from alpha.
+    mkdir -p "$home/.plexi-pr-11"
+    out=$(HOME="$home" profile 11)
+    case "$out" in
+        *"starts clean"*) ;;
+        *) echo "FAIL default path does not report a clean start: $out" >&2; fails=$((fails + 1)) ;;
+    esac
+    [ -z "$(/bin/ls -A "$home/.plexi-pr-11")" ] \
+        || { echo "FAIL default path seeded the PR profile" >&2; fails=$((fails + 1)); }
+    # Explicit flag seeds; a typo fails loudly instead of silently skipping.
+    HOME="$home" profile 11 seed >/dev/null
+    [ "$(<"$home/.plexi-pr-11/agents/researcher.toml")" = "alpha researcher" ] \
+        || { echo "FAIL seed flag did not copy alpha agents" >&2; fails=$((fails + 1)); }
+    if HOME="$home" profile 11 sede >/dev/null 2>&1; then
+        echo "FAIL unknown seed argument was accepted" >&2; fails=$((fails + 1))
+    fi
+
     out=$(HOME="$tmp/missing-home" seed 10)
     case "$out" in
         *"alpha profile is missing; skipped agent/team seed"*) ;;
@@ -81,7 +109,7 @@ self_test() {
 }
 
 case "${1:-}" in
-    seed) shift; seed "${1:?pr number}" ;;
+    profile) shift; profile "${1:?pr number}" "${2:-}" ;;
     self-test) self_test ;;
-    *) echo "usage: $0 {seed|self-test} ..." >&2; exit 2 ;;
+    *) echo "usage: $0 {profile|self-test} ..." >&2; exit 2 ;;
 esac
