@@ -395,7 +395,7 @@ impl PaletteEntry {
             PaletteEntry::Command(entry, chips) => {
                 fields = entry.fields;
                 let description = entry.description;
-                unavailable = entry.unavailable;
+                unavailable = entry.unavailable.map(Into::into);
                 let shortcut = shortcut.or_else(|| entry.chord.map(shortcut_label));
                 let secondary = match shortcut {
                     Some(shortcut) => format!("{description} · {shortcut}"),
@@ -414,7 +414,7 @@ impl PaletteEntry {
                 (name, workspace_name, metadata_chips)
             }
             PaletteEntry::UnavailableContext { name, .. } => {
-                unavailable = Some(PARKED_UNAVAILABLE);
+                unavailable = Some(PARKED_UNAVAILABLE.into());
                 (name, String::new(), vec!["ctx", "parked", "unavailable"])
             }
             PaletteEntry::Note { title, preview, .. } => (title, preview, vec!["text"]),
@@ -816,6 +816,26 @@ fn pane_row_identity(
     }
 }
 
+/// The experiment-off text, the same the CLI prints, for a command whose
+/// view belongs to an experiment that is off.
+fn command_experiment_off(command: &PaletteCommand) -> Option<String> {
+    let view = match command {
+        PaletteCommand::OpenAssistant => "assistant",
+        PaletteCommand::LaunchApp(id, _) => id.as_str(),
+        _ => return None,
+    };
+    let feature = crate::pane_ops::create::release_feature_for_plugin_id(view)?;
+    if crate::release::feature_enabled(feature) {
+        return None;
+    }
+    log::info!(
+        "palette: command={} needs experiment {}, which is off",
+        crate::host::guest_text::shown(&command.command_id()),
+        feature.key()
+    );
+    Some(crate::release::feature_unavailable_short_text(feature))
+}
+
 #[cfg(test)]
 fn palette_host_binding(
     bindings: &crate::host::keys::KeyBindings,
@@ -831,7 +851,10 @@ impl PlexiApp {
             .map(shortcut_label)
     }
 
-    fn registered_command_unavailable(&self, command: &PaletteCommand) -> Option<&'static str> {
+    fn registered_command_unavailable(
+        &self,
+        command: &PaletteCommand,
+    ) -> Option<std::borrow::Cow<'static, str>> {
         self.command_unavailability(
             command,
             self.palette_config_workspace_root.as_deref(),
@@ -845,29 +868,25 @@ impl PlexiApp {
         command: &PaletteCommand,
         config_workspace: Option<&std::path::Path>,
         selection: Option<&plexi_host_model::model::PaneSelection>,
-    ) -> Option<&'static str> {
-        match command.palette_entry()?.requirement {
-            CommandRequirement::Workspace if config_workspace.is_none() => {
-                Some("Open a workspace first")
+    ) -> Option<std::borrow::Cow<'static, str>> {
+        let reason = match command.palette_entry().map(|entry| entry.requirement) {
+            Some(CommandRequirement::Workspace) if config_workspace.is_none() => {
+                "Open a workspace first"
             }
-            CommandRequirement::Selection
+            Some(CommandRequirement::Selection)
                 if selection.is_none_or(|selection| selection.panes.len() < 2) =>
             {
-                Some("Select at least two panes")
+                "Select at least two panes"
             }
-            CommandRequirement::Update if self.update_status.ready().is_none() => {
-                Some("No update is ready to install")
+            Some(CommandRequirement::Update) if self.update_status.ready().is_none() => {
+                "No update is ready to install"
             }
-            CommandRequirement::Assistant if self.config.core_only.unwrap_or(false) => {
-                Some("Assistant is unavailable in core-only mode")
+            Some(CommandRequirement::Assistant) if self.config.core_only.unwrap_or(false) => {
+                "Assistant is unavailable in core-only mode"
             }
-            CommandRequirement::Assistant
-                if !crate::release::feature_enabled(crate::release::ReleaseFeature::Assistant) =>
-            {
-                Some("Enable the Assistant experiment first")
-            }
-            _ => None,
-        }
+            _ => return command_experiment_off(command).map(Into::into),
+        };
+        Some(reason.into())
     }
 
     fn command_focus(&self) -> PaletteFocusTarget {
@@ -5780,13 +5799,46 @@ default = true
             .iter()
             .find(|row| row.title == "Close selected panes")
             .unwrap();
-        assert_eq!(row.unavailable, Some("Select at least two panes"));
+        assert_eq!(
+            row.unavailable.as_deref(),
+            Some("Select at least two panes")
+        );
         h.app
             .apply_palette_command(PickerCommand::Accept(None, Default::default()));
         assert!(
             h.app.command_palette_open(),
             "disabled activation must leave the palette open"
         );
+    }
+
+    /// Stint 2158: every view that belongs to an off experiment gets the
+    /// CLI's experiment text from one check, with an info trace; turning the
+    /// experiment on clears it.
+    #[test]
+    fn experiment_gated_view_commands_share_the_experiment_off_text() {
+        use crate::release::ReleaseFeature;
+        let h = crate::testing::HostHarness::new();
+        let daw = PaletteCommand::LaunchApp(
+            "com.plexi.daw-engine-poc".into(),
+            crate::app::registry::RegistrySource::Global,
+        );
+        for (command, feature) in [
+            (PaletteCommand::OpenAssistant, ReleaseFeature::Assistant),
+            (daw, ReleaseFeature::Daw),
+        ] {
+            let _off = crate::release::set_test_experiments(&[]);
+            let logs = crate::testing::test_log::capture();
+            assert_eq!(
+                h.app
+                    .command_unavailability(&command, None, None)
+                    .as_deref(),
+                Some(crate::release::feature_unavailable_short_text(feature).as_str())
+            );
+            assert!(logs.lines().iter().any(|line| line.starts_with("palette: ")
+                && line.contains(&format!("needs experiment {}, which is off", feature.key()))));
+            let _on = crate::release::set_test_experiments(&[feature]);
+            assert_eq!(h.app.command_unavailability(&command, None, None), None);
+        }
     }
 
     #[test]
@@ -7758,7 +7810,8 @@ default = true
         assert_eq!(h.app.palette_config_workspace_root, None);
         assert_eq!(
             h.app
-                .registered_command_unavailable(&PaletteCommand::OpenWorkspaceCommands),
+                .registered_command_unavailable(&PaletteCommand::OpenWorkspaceCommands)
+                .as_deref(),
             Some("Open a workspace first")
         );
         assert_eq!(

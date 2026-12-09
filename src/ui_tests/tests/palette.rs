@@ -231,7 +231,7 @@ fn config_chooser_disables_repo_row_outside_workspace() {
             .iter()
             .find(|row| row.title == "Open config: this repo")
             .unwrap();
-        assert_eq!(row.unavailable, Some("Open a workspace first"));
+        assert_eq!(row.unavailable.as_deref(), Some("Open a workspace first"));
     });
 }
 
@@ -3160,4 +3160,60 @@ fn screenshot_chord_opens_saved_command_fields() {
         );
     }
     h.save_screenshot(&evidence_png!()).expect("render failed");
+}
+
+/// Stint 2158: with the `assistant` experiment off, the palette's Open
+/// Assistant row says so with the exact enable command the CLI prints, and
+/// Enter on it opens no pane.
+#[test]
+fn screenshot_palette_open_assistant_with_experiment_off() {
+    let _off = crate::release::set_test_experiments(&[]);
+    let mut h = palette_harness();
+    // The row names the running channel's CLI; pin one so the evidence reads as installed.
+    let _channel = crate::config::set_test_channel("alpha");
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
+    h.run_steps(2);
+    type_palette_text(&mut h, "assistant");
+    h.run_steps(2);
+    let expected =
+        crate::release::feature_unavailable_short_text(crate::release::ReleaseFeature::Assistant);
+    assert_eq!(
+        expected,
+        "Experiment off: `plexi-alpha experiments enable assistant`, then restart"
+    );
+    let unavailable = h.with_app(|app| {
+        app.host
+            .picker(plexi_host_model::picker::PickerId::Palette)
+            .expect("palette picker")
+            .rows()
+            .iter()
+            .find(|row| row.title == "Open Assistant")
+            .expect("Open Assistant row")
+            .unavailable
+            .as_deref()
+            .map(str::to_owned)
+    });
+    assert_eq!(unavailable.as_deref(), Some(expected.as_str()));
+    h.save_screenshot(&evidence_png!()).expect("render failed");
+    let panes = h.with_app(|app| app.windows.iter().map(|w| w.panes.len()).sum::<usize>());
+    h.with_app_mut(|app| {
+        let ctx = app.ctx.clone();
+        app.dispatch_host_action(crate::host::keys::Action::OpenAssistant, &ctx);
+    });
+    h.run_steps(2);
+    assert_eq!(
+        h.with_app(|app| app
+            .attention_queue
+            .transient_hint
+            .as_ref()
+            .map(|(hint, _)| hint.to_string())),
+        Some(expected),
+        "activating the row says why"
+    );
+    assert_eq!(
+        h.with_app(|app| app.windows.iter().map(|w| w.panes.len()).sum::<usize>()),
+        panes,
+        "an experiment-off row opens no pane"
+    );
 }

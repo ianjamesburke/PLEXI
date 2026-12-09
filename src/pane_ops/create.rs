@@ -467,8 +467,10 @@ pub(crate) fn is_builtin_view_id(id: &str) -> bool {
     )
 }
 
-fn release_feature_for_plugin_id(id: &str) -> Option<crate::release::ReleaseFeature> {
+/// The experiment a view belongs to, keyed on its plugin id.
+pub(crate) fn release_feature_for_plugin_id(id: &str) -> Option<crate::release::ReleaseFeature> {
     match id {
+        "assistant" => Some(crate::release::ReleaseFeature::Assistant),
         "audio-player" | "video-player" => Some(crate::release::ReleaseFeature::MediaIo),
         "com.plexi.daw-engine-poc" => Some(crate::release::ReleaseFeature::Daw),
         "agents-dashboard" => Some(crate::release::ReleaseFeature::AgentsDashboard),
@@ -3844,18 +3846,18 @@ impl PlexiApp {
             } else {
                 cwd_override
             };
+        if let Some(feature) = release_feature_for_plugin_id(id) {
+            if !crate::release::feature_enabled(feature) {
+                return Err(crate::release::feature_unavailable_message(feature));
+            }
+        }
+
         // The Assistant is a compiled-in plugin whose constructor needs the live
         // broker and channel profile, so it cannot participate in the
         // broker-free `builtin_factory`. Keep it on the same generic plugin-open
         // route as every other builtin so scene and CLI callers do not need an
         // plugin-specific command.
         if id == "assistant" {
-            if !crate::release::feature_enabled(crate::release::ReleaseFeature::Assistant) {
-                crate::release::log_feature_blocked(crate::release::ReleaseFeature::Assistant);
-                return Err(crate::release::feature_unavailable_text(
-                    crate::release::ReleaseFeature::Assistant,
-                ));
-            }
             let layout = layout.unwrap_or_else(|| self.builtin_view_placement(id, "tab"));
             let pane_id = self
                 .open_assistant_pane_with_hint_at(target_win, &layout)
@@ -3864,12 +3866,6 @@ impl PlexiApp {
                 "open_view_by_id_with_layout: 'assistant' resolved as builtin pane_id={pane_id}"
             );
             return Ok(Some(pane_id));
-        }
-
-        if let Some(feature) = release_feature_for_plugin_id(id) {
-            if !crate::release::feature_enabled(feature) {
-                return Err(crate::release::feature_unavailable_message(feature));
-            }
         }
 
         // The caller resolves ownership before entering this launch pipeline.
@@ -5182,6 +5178,25 @@ pub(crate) struct WorkerSpawn<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stint 2158: the Assistant's launch path refuses through the shared
+    /// view-to-experiment table with the CLI's full text, and opens nothing.
+    #[test]
+    fn assistant_launch_with_experiment_off_errors_with_the_cli_text() {
+        let _off = crate::release::set_test_experiments(&[]);
+        let mut h = HostHarness::new();
+        let root = h.app.router.active().root.clone();
+        let panes = h.pane_count();
+        let error = h
+            .app
+            .launch_view_by_id_with_layout("assistant", None, &[], Some(root))
+            .expect_err("assistant must not launch with its experiment off");
+        assert_eq!(
+            error,
+            crate::release::feature_unavailable_text(crate::release::ReleaseFeature::Assistant)
+        );
+        assert_eq!(h.pane_count(), panes);
+    }
 
     #[test]
     fn skipped_plugin_error_truncates_long_id() {

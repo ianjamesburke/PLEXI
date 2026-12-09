@@ -243,7 +243,7 @@ pub struct PickerRow {
     /// Pinned rows lead the list whatever the query.
     pub pinned: bool,
     /// When set the row stays listed, shows the reason and refuses Enter.
-    pub unavailable: Option<&'static str>,
+    pub unavailable: Option<std::borrow::Cow<'static, str>>,
     pub actions: Vec<RowAction>,
     pub attention: Option<AttentionRank>,
     /// How often and how lately this row was picked (`RankingPreset::Usage`).
@@ -1560,7 +1560,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
             log::info!("picker: activation found no row for its key");
             return Vec::new();
         };
-        if let Some(reason) = row.unavailable {
+        if let Some(reason) = &row.unavailable {
             log::info!("picker: refused unavailable row ({reason})");
             return Vec::new();
         }
