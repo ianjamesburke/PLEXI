@@ -680,3 +680,53 @@ fn screenshot_assistant_short_replies_keep_natural_width() {
         );
     }
 }
+
+/// Stint 2161: a reply's code block and the composer read cleanly in a
+/// light and a dark preset.
+#[test]
+fn screenshot_assistant_code_block_and_composer_light_and_dark() {
+    use crate::assistant::model::{Turn, TurnRole};
+
+    let row = |role: TurnRole, text: &str| Turn {
+        role,
+        text: text.to_string(),
+        created_at: "2026-12-08T00:00:00Z".to_string(),
+        status: None,
+        thoughts: None,
+        detail: None,
+        input_summary: None,
+        output_preview: None,
+    };
+    for theme in ["plexi-day", "plexi-night"] {
+        let ws = tempfile::tempdir().unwrap();
+        let mut h = PlexiUiHarness::new_sized(1000.0, 720.0);
+        h.with_app_mut(|app| {
+            let cfg = crate::ui::theme::preset_colors(theme).unwrap();
+            app.colors = crate::ui::theme::Colors::from_config(&cfg);
+            app.theme = crate::ui::theme::terminal_theme(
+                &cfg,
+                crate::config::DEFAULT_TERMINAL_MINIMUM_CONTRAST,
+            );
+            crate::ui::theme::setup_style(&app.ctx, &app.colors);
+        });
+        h.step();
+        let broker: std::sync::Arc<dyn crate::plexi_ai::broker::AiBroker> =
+            std::sync::Arc::new(crate::plexi_ai::broker::LiveAiBroker::new(None));
+        let mut assistant =
+            crate::assistant::AssistantView::new(ws.path().to_path_buf(), broker, ws.path(), 1);
+        assistant.model.turns = vec![
+            row(TurnRole::User, "How do I list the files here?"),
+            row(
+                TurnRole::Assistant,
+                "Run this in the pane:\n\n```sh\nls -la src/\n```\n\nIt also accepts `--color`.",
+            ),
+        ];
+        assistant.model.composer = "Thanks, and hidden files?".to_string();
+        h.open_assistant_built(assistant, ws.path().to_path_buf());
+        h.run_steps(3);
+        let texts = painted_texts(&mut h);
+        painted_rect(&texts, "ls -la src/");
+        h.save_screenshot(&evidence_png!(&format!("_{theme}")))
+            .expect("render failed");
+    }
+}
