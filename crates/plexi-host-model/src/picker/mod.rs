@@ -535,6 +535,11 @@ pub enum PickerEffect<C> {
         field: usize,
         values: Vec<String>,
     },
+    /// Enter reached a row marked unavailable: show `reason` as a notice.
+    /// Nothing runs and the picker stays open.
+    Unavailable {
+        reason: std::borrow::Cow<'static, str>,
+    },
     Closed,
 }
 
@@ -666,6 +671,9 @@ pub struct PickerState<C> {
     /// The preview of the last row selected on a preview stop. It is kept
     /// while a new query loads, so reselecting that row loads nothing.
     preview: Option<(RowKey, PreviewStatus)>,
+    /// Why the last activation was refused, with the selection and query it
+    /// was refused at: shown until either changes or the picker closes.
+    notice: Option<(std::borrow::Cow<'static, str>, Option<RowKey>, String)>,
 }
 
 impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
@@ -694,6 +702,7 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
             pending: None,
             reveal: 0,
             preview: None,
+            notice: None,
         }
     }
 
@@ -807,6 +816,12 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
             .map(|(_, status)| status)
     }
 
+    /// Why the last activation was refused, while the selection and query
+    /// it was refused at stand.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_ref().map(|(reason, _, _)| reason.as_ref())
+    }
+
     pub fn selected(&self) -> Option<&RowKey> {
         match &self.selection {
             Selection::Key(key) => Some(key),
@@ -816,6 +831,11 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
 
     pub fn apply(&mut self, command: PickerCommand<C>) -> Vec<PickerEffect<C>> {
         let mut effects = self.apply_command(command);
+        if self.notice.as_ref().is_some_and(|(_, selected, query)| {
+            !self.open || selected.as_ref() != self.selected() || *query != self.query
+        }) {
+            self.notice = None;
+        }
         // Before `Activate` and `Closed` would be wrong: a closing picker
         // loads nothing, and `sync_preview` sees it closed.
         if let Some(load) = self.sync_preview() {
@@ -1562,7 +1582,11 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
         };
         if let Some(reason) = &row.unavailable {
             log::info!("picker: refused unavailable row ({reason})");
-            return Vec::new();
+            let reason = reason.clone();
+            // A click selects the row it refuses, so the notice names the selected row.
+            self.selection = Selection::Key(key.clone());
+            self.notice = Some((reason.clone(), Some(key.clone()), self.query.clone()));
+            return vec![PickerEffect::Unavailable { reason }];
         }
         let chosen = match action {
             Some(id) => row.actions.iter().find(|action| action.id == id),

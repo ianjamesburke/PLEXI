@@ -1585,6 +1585,12 @@ impl PlexiApp {
                     });
                     self.ctx.request_repaint();
                 }
+                PickerEffect::Unavailable { reason } => {
+                    log::info!("palette: {id:?} notice for unavailable row: {reason}");
+                    self.attention_queue.transient_hint =
+                        Some((reason.into_owned(), std::time::Instant::now()));
+                    self.ctx.request_repaint();
+                }
                 PickerEffect::Closed => {
                     self.palette_input.reset("");
                     self.palette_answer = None;
@@ -2708,7 +2714,7 @@ impl PlexiApp {
                     &["esc"],
                     if showing_actions { "back" } else { "dismiss" },
                 ));
-                HintBar::new(&hints).show(ui, &colors);
+                crate::ui::picker::footer(ui, picker, &hints, &colors);
                 #[cfg(test)]
                 {
                     modal_rect = ui.min_rect().expand2(egui::vec2(
