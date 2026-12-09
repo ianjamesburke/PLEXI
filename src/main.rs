@@ -327,6 +327,9 @@ fn main() -> eframe::Result {
                     (profile_init_lock, instance),
                 ),
             }
+            // Hold this build's package while the receipt still names it
+            // (stint 2049); a failure is already logged at warn.
+            let _ = crate::distribution::resources();
             drop(profile_init_lock);
             (Some(instance), None)
         }
