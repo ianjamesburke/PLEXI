@@ -218,8 +218,8 @@ pub(crate) struct PendingSendApproval {
 
 impl PlexiApp {
     /// Whether a deferred request's origin still names the live caller it
-    /// was admitted for (stint 1285): the same terminal incarnation's
-    /// authority handle, not revoked, at the same scope revision.
+    /// was admitted for (stint 1285): the same terminal incarnation's or
+    /// builtin child's authority handle, not revoked, at the same scope revision.
     pub(crate) fn deferred_origin_is_current(
         &self,
         origin: &crate::broker::caller::RequestOrigin,
@@ -231,9 +231,7 @@ impl PlexiApp {
         else {
             return Ok(());
         };
-        let live = self
-            .terminal_incarnation(pane.terminal_pane)
-            .and_then(|terminal| terminal.authority().cloned());
+        let live = self.pane_authority(pane.terminal_pane);
         if !live.is_some_and(|live| std::sync::Arc::ptr_eq(&live, &pane.authority)) {
             return Err(format!(
                 "pane {} is no longer the incarnation that asked",

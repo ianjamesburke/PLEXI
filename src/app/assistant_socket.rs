@@ -48,6 +48,11 @@ impl PlexiApp {
         let Some(pane) = self.assistant_socket_pane(caller) else {
             return Ok(());
         };
+        log::info!(
+            "assistant_socket: caller=pane:{} peer_pid={}",
+            pane.visible_pane,
+            pane.peer.pid
+        );
         let admitted = pane.admitted_scope();
         let authority = admitted
             .current()

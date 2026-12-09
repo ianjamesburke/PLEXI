@@ -673,6 +673,64 @@ fn choose_ask(harness: &mut crate::testing::HostHarness) {
         .insert(context, crate::config::AssistantToolMode::Ask);
 }
 
+/// Stint 2186: a bare `plexi` in Pi's bash reached the stable launcher, which
+/// ran an old build against this host's socket; that client closed before
+/// the host read its peer, so the call was refused as unidentified. Pi's
+/// children now carry a pane's channel routing, and a send from one is
+/// brokered as the Assistant's pane.
+#[test]
+fn the_assistants_pi_bash_sends_to_a_pane_as_the_assistant() {
+    use crate::broker::caller::PeerWitness;
+    use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+    use crate::testing::socket_policy_tests::{open_request, read_client, send};
+
+    let _channel = crate::config::set_test_channel("alpha");
+    with_assistant_pi_fixture(|harness, pane, root, pi| {
+        let deadline =
+            Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+        let (env, bash) = loop {
+            let env = std::fs::read_to_string(root.join("pi-bash-env")).unwrap_or_default();
+            let pid = std::fs::read_to_string(root.join("pi-bash-pid")).unwrap_or_default();
+            if let (true, Ok(pid)) = (!env.is_empty(), pid.trim().parse::<u32>()) {
+                break (env, pid);
+            }
+            assert!(Instant::now() < deadline, "Pi's child did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // The stable launcher routes a bare `plexi` to this channel only
+        // inside a Plexi pane (`plexi_distribution::transaction::launch`).
+        let lines: Vec<&str> = env.lines().collect();
+        assert!(lines.contains(&"PLEXI_RUNNING=1"), "{env}");
+        assert!(lines.contains(&"PLEXI_CHANNEL=alpha"), "{env}");
+
+        let target = harness.add_focused_terminal();
+        harness.terminal_backend(target).enable_input_tap();
+        let request = json!({"type":"send_to_pane","pane_id":target,"text":"echo hi","submit":false});
+        let unrelated = send(harness, request.clone(), None);
+        assert_eq!(unrelated["error_code"], "permission_denied", "{unrelated}");
+
+        let mut line = request;
+        line["response_file"] = json!(crate::rpc::response_file_in(
+            harness.profile_dir(),
+            "assistant-bash-send",
+            "json"
+        ));
+        let line = line.to_string();
+        let peer = PeerWitness::for_live_pids(&[bash, pi]);
+        let client = open_request(harness, &line, Some(&peer));
+        harness.hidden_frame();
+        let monitor = PermissionMonitor::for_profile(harness.profile_dir()).unwrap();
+        let approval = harness.app.pending_send_approvals[0].pending_request_id.clone();
+        let ask = monitor.host_records().pending_id(&approval).unwrap();
+        assert_eq!(ask.actor_id, format!("pane:{pane}"), "{ask:?}");
+        monitor.approve_pending(&approval, ApprovalChoice::Once).unwrap();
+        harness.hidden_frame();
+        let reply = read_client(client, &line);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(harness.terminal_backend(target).take_input_tap(), b"echo hi");
+    });
+}
+
 fn with_assistant_pi_fixture(test: impl FnOnce(&mut crate::testing::HostHarness, u64, &Path, u32)) {
     use crate::app::view_trait::View;
     use crate::broker::pane_authority::GrantSource;
@@ -694,7 +752,10 @@ fn with_assistant_pi_fixture(test: impl FnOnce(&mut crate::testing::HostHarness,
     let wrapper = fixture.path().join("pi");
     std::fs::write(
         &wrapper,
-        "#!/bin/sh\n/bin/pwd -P > pi-cwd\n/bin/cat > pi-stdin\n",
+        // The background child stands in for a command Pi's bash tool runs.
+        "#!/bin/sh\n/bin/pwd -P > pi-cwd\n\
+         /bin/sh -c '/usr/bin/env > pi-bash-env; echo $$ > pi-bash-pid; exec /bin/sleep 60' &\n\
+         /bin/cat > pi-stdin\n",
     )
     .unwrap();
     std::fs::set_permissions(wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
