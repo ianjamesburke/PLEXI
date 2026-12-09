@@ -499,7 +499,10 @@ fn explorer_rename_button_commits_and_esc_cancels() {
 #[test]
 fn screenshot_explorer_new_file_name_taken() {
     for (width, tag) in [(900.0, "wide"), (360.0, "narrow")] {
-        let (mut h, _dir, file, _pane) = explorer_with_one_file(width, 560.0);
+        // New File refuses outside the context root, so the root is the folder.
+        let (mut h, dir, file, _pane) = explorer_with_one_file(width, 560.0);
+        let root = dir.path().to_path_buf();
+        h.with_app_mut(|app| app.set_context_root(root, None));
         let name = file.file_name().unwrap().to_str().unwrap().to_owned();
         let panes = |h: &mut PlexiUiHarness| {
             h.with_app(|app| app.windows.iter().map(|w| w.panes.len()).sum::<usize>())

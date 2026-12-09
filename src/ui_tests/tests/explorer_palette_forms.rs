@@ -200,6 +200,33 @@ fn new_file_with_a_taken_name_reports_a_collision() {
     }
 }
 
+/// Stint 2151: New File in a folder above the context root is refused in the
+/// form with the root named, creates nothing, and opens nothing. The
+/// screenshot shows the refusal.
+#[test]
+fn new_file_above_the_context_root_is_refused_with_the_root() {
+    let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
+    let (_dir, root, _pane) = explorer_in_tree(&mut h, "");
+    let context = root.join("nested");
+    h.with_app_mut(|app| app.set_context_root(context.clone(), None));
+    h.run_steps(3);
+    open_form(&mut h, "new file", "explorer/new-file");
+    type_text(&mut h, "stray.md");
+    press(&mut h, egui::Key::Enter);
+    assert!(palette_open(&mut h), "the form stays open");
+    assert!(
+        shown(&mut h, "stray.md would be outside this context"),
+        "the refusal is shown in the form"
+    );
+    assert!(
+        shown(&mut h, &context.display().to_string()),
+        "the refusal names the root"
+    );
+    assert!(!root.join("stray.md").exists(), "nothing is created");
+    h.save_screenshot(&evidence_png!("_outside_root_refused"))
+        .expect("render the refusal");
+}
+
 /// Esc in the form steps back to the query; a second Esc closes the
 /// palette. Nothing is created.
 #[test]
