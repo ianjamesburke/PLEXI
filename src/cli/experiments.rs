@@ -19,15 +19,46 @@ fn ask(op: &str, name: Option<&str>) -> Result<super::reply::HostReply, String> 
     )
 }
 
+/// Why the running host's experiment set is unknown.
+#[derive(Debug)]
+pub(crate) enum HostUnavailable {
+    /// No host accepted the request.
+    NotRunning,
+    /// A host took the request but no usable answer came back in time.
+    NoAnswer,
+}
+
+impl HostUnavailable {
+    /// The one line a person reads instead of the experiment's own state.
+    pub(crate) fn notice(&self) -> &'static str {
+        match self {
+            Self::NotRunning => {
+                "Experiments are held by the running Plexi host; start Plexi to use one."
+            }
+            Self::NoAnswer => "Plexi did not answer the experiments check; try again.",
+        }
+    }
+}
+
 /// The enabled set from the running host. Any failure means none are on.
-pub(crate) fn host_experiments() -> Result<BTreeSet<ReleaseFeature>, String> {
-    let body = match ask("list", None)? {
-        super::reply::HostReply::Payload(body) => body,
-        super::reply::HostReply::Refused(refusal) => return Err(refusal.coded_reason()),
-        super::reply::HostReply::Transport(error) => return Err(format!("{error:?}")),
+pub(crate) fn host_experiments() -> Result<BTreeSet<ReleaseFeature>, HostUnavailable> {
+    let reply = ask("list", None).map_err(|error| {
+        log::info!("experiments: no host took the list request ({error})");
+        HostUnavailable::NotRunning
+    })?;
+    let unanswered = |detail: String| {
+        log::info!("experiments: host did not answer the list request ({detail})");
+        HostUnavailable::NoAnswer
     };
-    let value: serde_json::Value =
-        serde_json::from_str(&body).map_err(|error| format!("host reply is not JSON: {error}"))?;
+    let body = match reply {
+        super::reply::HostReply::Payload(body) => body,
+        super::reply::HostReply::Refused(refusal) => {
+            return Err(unanswered(refusal.coded_reason()))
+        }
+        super::reply::HostReply::Transport(error) => return Err(unanswered(error.to_string())),
+    };
+    let value: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|error| unanswered(format!("host reply is not JSON: {error}")))?;
     Ok(parse_enabled(&value))
 }
 
@@ -52,8 +83,8 @@ pub fn experiments_list(json: bool) -> i32 {
     let enabled = match host_experiments() {
         Ok(enabled) => enabled,
         Err(error) => {
-            log::info!("experiments: list unavailable ({error})");
-            eprintln!("error: {}", crate::release::HOST_DOWN);
+            log::info!("experiments: list unavailable ({error:?})");
+            eprintln!("error: {}", error.notice());
             return 1;
         }
     };
@@ -105,7 +136,7 @@ pub fn experiments_set(name: &str, enable: bool) -> i32 {
         Ok(reply) => reply,
         Err(error) => {
             log::info!("experiments: {verb} {name} not sent ({error})");
-            eprintln!("error: {}", crate::release::HOST_DOWN);
+            eprintln!("error: {}", HostUnavailable::NotRunning.notice());
             return 1;
         }
     };
@@ -125,7 +156,11 @@ pub fn experiments_set(name: &str, enable: bool) -> i32 {
         }
         super::reply::HostReply::Refused(refusal) => refusal.report(super::OutputMode::Text),
         super::reply::HostReply::Transport(error) => {
-            eprintln!("error: experiments {verb} {name}: no reply from Plexi ({error:?})");
+            log::info!("experiments: {verb} {name} unanswered ({error})");
+            eprintln!(
+                "error: experiments {verb} {name}: {}",
+                HostUnavailable::NoAnswer.notice()
+            );
             1
         }
     }

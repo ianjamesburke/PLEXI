@@ -341,6 +341,21 @@ fn experiment_admission_follows_the_captured_surface() {
     assert_eq!(help::admission(&host_route.surface, |_| false), None);
 }
 
+/// `enabled` may be a host round trip: a command no experiment owns asks
+/// nothing, and a gated one asks only about its own experiment.
+#[test]
+fn experiment_admission_asks_only_the_owning_feature() {
+    let asked = std::cell::RefCell::new(Vec::new());
+    let probe = |feature| {
+        asked.borrow_mut().push(feature);
+        false
+    };
+    help::admission(&run_of(&["pane", "list"]).surface, probe);
+    assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+    help::admission(&run_of(&["assistant", "permission", "list"]).surface, probe);
+    assert_eq!(*asked.borrow(), [crate::release::ReleaseFeature::Assistant]);
+}
+
 /// Removing `--profile` or a display request never hands a token to another
 /// argument: wherever the selector sits, the outcome is the same, or a usage
 /// error. Round 1's probe and its moved-selector twin.

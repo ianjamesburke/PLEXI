@@ -77,7 +77,7 @@ pub(crate) fn is_keyboard_actionable(kind: crate::broker::gate::NeedsYouKind) ->
     use crate::broker::gate::NeedsYouKind as K;
     matches!(
         kind,
-        K::PermissionRequest | K::PermissionChange | K::Question | K::BlockedRun
+        K::PermissionRequest | K::PermissionChange | K::PolicyChange | K::Question | K::BlockedRun
     )
 }
 
@@ -768,7 +768,8 @@ mod tests {
         h.hidden_frame();
 
         let reply: serde_json::Value =
-            serde_json::from_str(&crate::testing::reply::read_to_string(&done_reply).unwrap()).unwrap();
+            serde_json::from_str(&crate::testing::reply::read_to_string(&done_reply).unwrap())
+                .unwrap();
         assert_eq!(reply["ok"], true);
         let md_path = std::path::PathBuf::from(reply["result_path"].as_str().unwrap());
         let json_path = std::path::PathBuf::from(reply["json_path"].as_str().unwrap());
@@ -983,6 +984,39 @@ mod tests {
             now + ARM_DELAY,
         );
         assert!(!is_open(&monitor, &change));
+    }
+
+    /// Stint 1288: an experiment request is approved from the keyboard like a
+    /// permission change, and a synthetic frame cannot approve it.
+    #[test]
+    fn keyboard_a_approves_policy_change_after_arm() {
+        use crate::release::ReleaseFeature;
+        let mut h = HostHarness::new();
+        let dir = crate::config::config_dir();
+        let monitor = PermissionMonitor::for_profile(&dir).unwrap();
+        let crate::broker::gate::PolicyRequest::NeedsYou(id) = monitor.request_experiment(
+            ReleaseFeature::Ledger,
+            true,
+            crate::broker::principal::RecordOwner::Host("pane-7".into()),
+        ) else {
+            panic!("enable must file a request");
+        };
+        h.app.focus_approval();
+        assert_eq!(h.app.approval_keyboard.id.as_ref(), Some(&id));
+        let now = Instant::now();
+        h.app.approval_keyboard.guard.set_since(now - ARM_DELAY);
+        h.app.synthetic_input_frame = true;
+        h.app
+            .approval_key_at(&mut input(egui::Key::A, egui::Modifiers::NONE), now);
+        assert!(is_open(&monitor, &id), "a synthetic frame cannot approve");
+        h.app.synthetic_input_frame = false;
+        h.app
+            .approval_key_at(&mut input(egui::Key::A, egui::Modifiers::NONE), now);
+        assert!(!is_open(&monitor, &id));
+        assert!(crate::broker::host_policy::enabled(
+            &dir,
+            ReleaseFeature::Ledger
+        ));
     }
 
     #[test]

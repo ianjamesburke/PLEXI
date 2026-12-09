@@ -3064,7 +3064,7 @@ mod install_confirm_tests {
         let off = row(&trust_sheet_lines(&r, TrustLabel::PythonUnreviewed));
         assert!(off[0].ends_with(" [off]"), "{off:?}");
         assert!(
-            off[1].contains("enable it with `plexi-pr-3503 experiments enable cli_operations`, then restart the host"),
+            off[1].contains("request it with `plexi-pr-3503 experiments enable cli_operations` and approve the request in the Plexi window, then restart the host"),
             "{off:?}"
         );
 

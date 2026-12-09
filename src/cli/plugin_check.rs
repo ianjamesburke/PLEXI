@@ -2682,7 +2682,7 @@ mod experiment_warning_tests {
         let _off = set_test_experiments(&[]);
         assert_eq!(
             super::experiment_warnings(&caps, true),
-            ["cli.operations — cli_operations is an experiment: enable it with `plexi-pr-3503 experiments enable cli_operations`, then restart the host."]
+            ["cli.operations — cli_operations is an experiment: request it with `plexi-pr-3503 experiments enable cli_operations` and approve the request in the Plexi window, then restart the host."]
         );
         let _on = set_test_experiments(&[ReleaseFeature::CliOperations]);
         assert!(super::experiment_warnings(&caps, true).is_empty());

@@ -916,6 +916,16 @@ Read or change the permission monitor. `op` is `list`, `reset`, `revoke`, or `al
 | `op` | `string` | yes |
 | `response_file` | `string` | yes |
 
+### `experiments`
+
+Read or change the host-sealed experiment set (stint 1288). `op` is `list`, `enable` or `disable`. `enable` files a N...
+
+| Field | Type | Required |
+|-------|------|----------|
+| `name` | `string?` | no |
+| `op` | `string` | yes |
+| `response_file` | `string` | yes |
+
 ### `caller_context`
 
 Ask the host which pane (if any) the socket peer lives in and that pane's live context authority root. The CLI uses t...

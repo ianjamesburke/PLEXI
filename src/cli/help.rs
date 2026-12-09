@@ -269,8 +269,8 @@ pub fn blocked_feature(
     ReleaseFeature::ALL
         .iter()
         .copied()
-        .filter(|f| !enabled(*f))
-        .find(|f| {
+        // Path first: `enabled` may ask the host, so only the owning feature is asked.
+        .filter(|f| {
             f.owned_paths().iter().any(|path| match *path {
                 GatePath::Sub(p) => surface.path.len() >= p.len() && on_path(p),
                 GatePath::Arg(p, id) => {
@@ -280,6 +280,7 @@ pub fn blocked_feature(
                 }
             })
         })
+        .find(|f| !enabled(*f))
 }
 
 /// Optimal String Alignment (restricted Damerau-Levenshtein) edit distance:

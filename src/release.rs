@@ -29,6 +29,8 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
+use crate::cli::experiments::HostUnavailable;
+
 mod catalog;
 pub use catalog::{GatePath, ReleaseFeature};
 
@@ -85,7 +87,9 @@ pub fn feature_enabled(feature: ReleaseFeature) -> bool {
     }
     match crate::broker::custody::host_process() {
         Ok(_) => host_profile_enabled(feature),
-        Err(_) => host_reply().as_ref().is_ok_and(|set| set.contains(&feature)),
+        Err(_) => host_reply()
+            .as_ref()
+            .is_ok_and(|set| set.contains(&feature)),
     }
 }
 
@@ -101,14 +105,14 @@ fn host_profile_enabled(feature: ReleaseFeature) -> bool {
 
 /// A process that is not the host asks the running host once. No host, or
 /// no answer in time, means every experiment is off.
-fn host_reply() -> &'static Result<BTreeSet<ReleaseFeature>, String> {
-    static REPLY: OnceLock<Result<BTreeSet<ReleaseFeature>, String>> = OnceLock::new();
+fn host_reply() -> &'static Result<BTreeSet<ReleaseFeature>, HostUnavailable> {
+    static REPLY: OnceLock<Result<BTreeSet<ReleaseFeature>, HostUnavailable>> = OnceLock::new();
     REPLY.get_or_init(|| {
         #[cfg(test)]
-        return Err("tests have no running host".to_string());
+        return Err(HostUnavailable::NotRunning);
         #[cfg(not(test))]
         crate::cli::experiments::host_experiments().inspect_err(|error| {
-            log::info!("release_gate: experiments unavailable, all off ({error})");
+            log::info!("release_gate: experiments unavailable, all off ({error:?})");
         })
     })
 }
@@ -128,22 +132,36 @@ pub fn feature_unavailable_message(feature: ReleaseFeature) -> String {
 /// The user-facing unavailable text without the block-log side effect,
 /// naming the CLI of the running channel.
 pub fn feature_unavailable_text(feature: ReleaseFeature) -> String {
-    let text = experiment_text(feature, &crate::cli::setup::cli_name());
-    match crate::broker::custody::host_process() {
-        Err(_) if host_reply().is_err() => format!("{text} {HOST_DOWN}"),
-        _ => text,
-    }
+    let host = match crate::broker::custody::host_process() {
+        Ok(_) => None,
+        Err(_) => host_reply().as_ref().err(),
+    };
+    unavailable_text(feature, &crate::cli::setup::cli_name(), host)
 }
 
-/// The one-line notice when a command cannot reach the host for experiments.
-pub const HOST_DOWN: &str =
-    "Experiments are held by the running Plexi host; start Plexi to use one.";
+/// `host` is why a non-host process could not learn the experiment set.
+fn unavailable_text(feature: ReleaseFeature, bin: &str, host: Option<&HostUnavailable>) -> String {
+    let text = experiment_text(feature, bin);
+    match host {
+        None => text,
+        Some(HostUnavailable::NotRunning) => {
+            format!("{text} {}", HostUnavailable::NotRunning.notice())
+        }
+        // The experiment may well be on: say only that the check failed.
+        Some(unanswered) => format!("{}: {}", feature.key(), unanswered.notice()),
+    }
+}
 
 /// How to turn `feature` on with the binary `bin`. States no profile's
 /// current setting, so profile-independent help can show it.
 pub fn experiment_text(feature: ReleaseFeature, bin: &str) -> String {
+    let restart = if feature.requires_restart() {
+        ", then restart the host"
+    } else {
+        ""
+    };
     format!(
-        "{key} is an experiment: enable it with {command}, then restart the host.",
+        "{key} is an experiment: request it with {command} and approve the request in the Plexi window{restart}.",
         key = feature.key(),
         command = enable_command(feature, bin)
     )
@@ -239,13 +257,39 @@ mod tests {
         let _channel = crate::config::set_test_channel("pr-3503");
         assert_eq!(
             feature_unavailable_text(ReleaseFeature::AgentsDashboard),
-            "command_view is an experiment: enable it with `plexi-pr-3503 experiments enable command_view`, then restart the host."
+            "command_view is an experiment: request it with `plexi-pr-3503 experiments enable command_view` and approve the request in the Plexi window, then restart the host."
         );
         let _channel = crate::config::set_test_channel("stable");
         assert_eq!(
             feature_unavailable_text(ReleaseFeature::AgentsDashboard),
-            "command_view is an experiment: enable it with `plexi experiments enable command_view`, then restart the host."
+            "command_view is an experiment: request it with `plexi experiments enable command_view` and approve the request in the Plexi window, then restart the host."
         );
+        // A live experiment needs no restart.
+        assert_eq!(
+            experiment_text(ReleaseFeature::Ledger, "plexi"),
+            "ledger is an experiment: request it with `plexi experiments enable ledger` and approve the request in the Plexi window."
+        );
+    }
+
+    /// A host that took the request but did not answer is not "experiment
+    /// off" and not "start Plexi".
+    #[test]
+    fn unanswered_host_says_plexi_did_not_answer() {
+        let text = unavailable_text(
+            ReleaseFeature::Ledger,
+            "plexi",
+            Some(&HostUnavailable::NoAnswer),
+        );
+        assert_eq!(
+            text,
+            "ledger: Plexi did not answer the experiments check; try again."
+        );
+        let down = unavailable_text(
+            ReleaseFeature::Ledger,
+            "plexi",
+            Some(&HostUnavailable::NotRunning),
+        );
+        assert!(down.ends_with("start Plexi to use one."), "{down}");
     }
 
     #[test]

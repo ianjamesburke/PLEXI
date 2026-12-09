@@ -1392,6 +1392,10 @@ impl PermissionMonitor {
         }
         let keys: Vec<&str> = missing.iter().map(|f| f.key()).collect();
         log::info!("host_policy: refused config experiments {keys:?}; not in the sealed policy");
+        if let Some(id) = self.open_policy_item_covering(&missing) {
+            log::info!("host_policy: config experiments {keys:?} already asked by {id}");
+            return;
+        }
         match self.file_needs_you(NeedsYouFile {
             kind: NeedsYouKind::PolicyChange,
             actor: RecordOwner::Host("host".into()),
@@ -1420,19 +1424,43 @@ impl PermissionMonitor {
             return PolicyRequest::Failed("no permission profile".to_string());
         };
         if !enable {
-            return match self.custody().and_then(|host| {
+            // Under the resolve lock so no approval of a stale item interleaves.
+            let _resolve = self.needs_resolve.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(error) = self.custody().and_then(|host| {
                 super::host_policy::apply(&host, &dir, |set| {
                     set.remove(&feature);
                 })
             }) {
-                Ok(()) => PolicyRequest::Applied,
-                Err(error) => PolicyRequest::Failed(error),
-            };
+                return PolicyRequest::Failed(error);
+            }
+            // A request filed before this disable no longer stands.
+            let stale: Vec<String> = self
+                .open_policy_items()
+                .into_iter()
+                .filter(|(_, named)| named.contains(&feature))
+                .map(|(id, _)| id)
+                .collect();
+            if !stale.is_empty() {
+                log::info!(
+                    "host_policy: disable {} retires requests {stale:?}",
+                    feature.key()
+                );
+                self.retire_approvals_locked(stale, "experiment_disabled");
+            }
+            return PolicyRequest::Applied;
         }
         if super::host_policy::enabled(&dir, feature) {
             return PolicyRequest::Applied;
         }
-        let tag = super::host_policy::enable_tag(&BTreeSet::from([feature]));
+        let wanted = BTreeSet::from([feature]);
+        if let Some(id) = self.open_policy_item_covering(&wanted) {
+            log::info!(
+                "host_policy: enable {} reuses needs_you={id}",
+                feature.key()
+            );
+            return PolicyRequest::NeedsYou(id);
+        }
+        let tag = super::host_policy::enable_tag(&wanted);
         match self.file_needs_you(NeedsYouFile {
             kind: NeedsYouKind::PolicyChange,
             actor: actor.clone(),
@@ -1454,6 +1482,31 @@ impl PermissionMonitor {
             }
             Err(error) => PolicyRequest::Failed(error),
         }
+    }
+
+    /// Open experiment requests with the names each one carries.
+    fn open_policy_items(&self) -> Vec<(String, BTreeSet<crate::release::ReleaseFeature>)> {
+        self.needs_you
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|row| row.resolution.is_none() && row.kind == NeedsYouKind::PolicyChange)
+            .filter_map(|row| {
+                let named = super::host_policy::parse_enable_tag(row.run_tag.as_deref()?)?;
+                Some((row.id.clone(), named.into_iter().collect()))
+            })
+            .collect()
+    }
+
+    /// An open experiment request that already names every one of `wanted`.
+    fn open_policy_item_covering(
+        &self,
+        wanted: &BTreeSet<crate::release::ReleaseFeature>,
+    ) -> Option<String> {
+        self.open_policy_items()
+            .into_iter()
+            .find(|(_, named)| named.is_superset(wanted))
+            .map(|(id, _)| id)
     }
 
     fn file_integrity_finding(&self, finding: Option<super::integrity::IntegrityFinding>) {

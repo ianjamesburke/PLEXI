@@ -192,6 +192,61 @@ mod tests {
         assert!(enabled(dir, ReleaseFeature::Ledger));
     }
 
+    /// Restarting with the same config line keeps one open item, never a pile.
+    #[test]
+    fn config_item_is_filed_once_across_restarts() {
+        let _keychain = ExclusiveHostKey::acquire();
+        let profile = tempfile::tempdir().unwrap();
+        let dir = profile.path();
+        let _profile = crate::config::set_test_profile_dir(dir.to_path_buf());
+        std::fs::write(dir.join("config.toml"), "[experiments]\nledger = true\n").unwrap();
+        let first = PermissionMonitor::open_profile(dir).unwrap();
+        // A socket request for the same name is already covered too.
+        let PolicyRequest::NeedsYou(again) = first.request_experiment(
+            ReleaseFeature::Ledger,
+            true,
+            RecordOwner::Host("pane-3".into()),
+        ) else {
+            panic!("enable must file or reuse a request");
+        };
+        assert_eq!(open_policy_items(&first).len(), 1);
+        assert_eq!(open_policy_items(&first)[0].id, again);
+        drop(first);
+        for _ in 0..2 {
+            let reopened = PermissionMonitor::open_profile(dir).unwrap();
+            let items = open_policy_items(&reopened);
+            assert_eq!(items.len(), 1, "{items:?}");
+        }
+    }
+
+    /// A request filed before a disable cannot turn the feature back on.
+    #[test]
+    fn stale_request_cannot_undo_a_later_disable() {
+        let _keychain = ExclusiveHostKey::acquire();
+        let profile = tempfile::tempdir().unwrap();
+        let dir = profile.path();
+        let monitor = PermissionMonitor::open_profile(dir).unwrap();
+        let PolicyRequest::NeedsYou(id) = monitor.request_experiment(
+            ReleaseFeature::Ledger,
+            true,
+            RecordOwner::Host("pane-1".into()),
+        ) else {
+            panic!("enable must file a request");
+        };
+        enable_for_test(dir, &[ReleaseFeature::Ledger]);
+        assert_eq!(
+            monitor.request_experiment(
+                ReleaseFeature::Ledger,
+                false,
+                RecordOwner::Host("x".into())
+            ),
+            PolicyRequest::Applied
+        );
+        let _ = monitor.resolve_needs_you_from(&id, true, ResolveSurface::Desktop);
+        assert!(!enabled(dir, ReleaseFeature::Ledger));
+        assert!(open_policy_items(&monitor).is_empty());
+    }
+
     /// A socket caller files a request; only a desktop approval seals it.
     #[test]
     fn socket_enable_needs_a_desktop_approval() {
