@@ -293,7 +293,8 @@ impl PlexiApp {
             let owner_changed = ctx.data(|data| {
                 data.get_temp::<InputOwner>(Id::new(PREVIOUS_OWNER_ID)) != Some(owner)
             });
-            let target = grant_target(&registry, &previous, key, current, owner_changed);
+            let target = grant_target(&registry, &previous, key, current, owner_changed)
+                .filter(|target| !behind_trap(registry.trap_for(key), *target));
             if let Some(target) = target {
                 if current != Some(target) {
                     log::debug!("input_owner: granting egui focus {target:?} to {owner:?}");
@@ -478,6 +479,12 @@ pub(crate) fn pointer_admitted(ctx: &egui::Context) -> bool {
         .unwrap_or(true)
 }
 
+/// A trapping modal shows and `id` is not one of its controls: the modal keeps
+/// focus off the surfaces behind it (stint 2185).
+fn behind_trap(trap: Option<&[Id]>, id: Id) -> bool {
+    trap.is_some_and(|trap| !trap.contains(&id))
+}
+
 /// The one grant rule (stint 2136): the surface of `key`, the owner's key,
 /// that holds egui focus. An explicit claim, else a default that appeared
 /// this frame (a field revealed with `autofocus` takes focus from a focused
@@ -548,7 +555,11 @@ pub(crate) fn grant_on_register(ctx: &egui::Context, key: SurfaceKey, id: Id) {
             .data
             .get_temp::<InputOwner>(Id::new(PREVIOUS_OWNER_ID))
             != owner;
-        if grant_target(&this_frame, &previous, key, current, owner_changed) == Some(id) {
+        // The modal may register its trap after this surface, so last frame's counts.
+        let trap = this_frame.trap_for(key).or_else(|| previous.trap_for(key));
+        if grant_target(&this_frame, &previous, key, current, owner_changed) == Some(id)
+            && !behind_trap(trap, id)
+        {
             log::info!("input_owner: granting egui focus {id:?} at registration to {key:?}");
             memory.request_focus(id);
         }
