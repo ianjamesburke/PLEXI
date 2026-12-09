@@ -1442,8 +1442,8 @@ fn installed_pi_rpc_prompt_stream_abort_resume_terminal_question_reports_needs_y
     }
 }
 
-/// Stint 2123: the Assistant's Pi is default-deny for `config_open`. It is
-/// classified as the Assistant pane, a view, so the host refuses it and
+/// Stint 2123: the Assistant's Pi is default-deny for `config_open`. The
+/// Assistant socket gate (stint 2108) refuses it before the handler runs, so
 /// nothing opens. A stand-in `pi` that only stays alive gives it a pid.
 #[test]
 fn the_assistants_pi_cannot_open_config_through_the_socket() {
@@ -1490,7 +1490,8 @@ fn the_assistants_pi_cannot_open_config_through_the_socket() {
         json!({"type": "config_open", "scope": "global"}),
         Some(peer),
     );
-    assert_eq!(reply["error_code"], "caller_not_terminal", "{reply}");
+    assert_eq!(reply["error_code"], "permission_denied", "{reply}");
+    assert_eq!(reply["status"], "denied", "{reply}");
     assert_eq!(panes(&harness), before, "nothing opened for the Assistant");
     assert!(
         !crate::app::socket_policy::ASSISTANT_TOOLS
