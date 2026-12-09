@@ -363,9 +363,6 @@ tips = true
 # login fails closed. An account is optional: local use never needs one. A
 # session only links this desktop to cloud features.
 # account_backend = "plexi"
-# Accounts service base URL. Unset = the official plexiapp.com service. Override
-# only to point `plexi account login` at a private deployment.
-# account_url     = "https://plexiapp.com"
 # Default email pre-filled by `plexi account login`.
 # account_email   = "you@example.com"
 ```

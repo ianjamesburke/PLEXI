@@ -30,9 +30,9 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-/// Product default for the accounts service. The device-flow client and the
-/// [`PlexiAccountProvider`] talk to this host unless `[marketplace].account_url`
-/// overrides it. Always the product domain — never a placeholder.
+/// The accounts service. The device-flow client and the [`PlexiAccountProvider`]
+/// talk only to this host, so the account token goes nowhere else; only test
+/// builds may point it elsewhere (stint 1288).
 pub const DEFAULT_ACCOUNT_URL: &str = "https://plexiapp.com";
 
 /// Proof of an authenticated marketplace account, stored locally. The `token`

@@ -454,13 +454,12 @@ fn post_upstream(
     key: Option<&OpenRouterKey>,
     body: &Value,
 ) -> Result<ureq::Response, Failure> {
-    let request = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(90))
-        .build()
-        .post(endpoint);
+    let request =
+        super::backend::openrouter::credential_agent(Duration::from_secs(90)).post(endpoint);
     let response = upstream.headers(request).send_string(&body.to_string());
+    if let Ok(response) = &response {
+        super::backend::openrouter::refused_redirect(response.status(), endpoint);
+    }
     let Some(key) = key else {
         return match response {
             Ok(response) if response.status() == 200 => Ok(response),
@@ -469,7 +468,7 @@ fn post_upstream(
                 403,
                 "endpoint_requires_key",
                 format!(
-                    "{endpoint} refused a request without a key (HTTP {status}). Key-bearing custom endpoints wait on stint 1288; use a keyless endpoint or provider = \"openrouter\"."
+                    "{endpoint} refused a request without a key (HTTP {status}). Plexi sends a provider key only to OpenRouter; use a keyless endpoint or provider = \"openrouter\"."
                 ),
             )),
             Ok(response) => Err(Failure::new(
@@ -1119,7 +1118,7 @@ mod tests {
             post_to_routed_proxy(&monitor, "", Some(&credential), "local-model", no_key);
         assert_eq!(status, 403, "{body}");
         assert!(body.contains("endpoint_requires_key"), "{body}");
-        assert!(body.contains("stint 1288"), "{body}");
+        assert!(body.contains("only to OpenRouter"), "{body}");
 
         let (status, body) =
             post_to_routed_proxy(&monitor, "", Some(&credential), "local-model", no_key);

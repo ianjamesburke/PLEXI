@@ -169,8 +169,6 @@ tips = true
 # optional: local use never needs one. A session only links this desktop to
 # cloud features.
 # account_backend = "none"
-# Accounts service host the device-flow login talks to. Defaults to plexiapp.com.
-# account_url     = "https://plexiapp.com"
 # Default email pre-filled by `plexi account login`.
 # account_email   = "you@example.com"
 

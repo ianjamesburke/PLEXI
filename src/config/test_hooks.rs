@@ -23,11 +23,13 @@ pub(crate) const KEYCHAIN_PATH: TestHook = hook!("KEYCHAIN_PATH");
 pub(crate) const KEYCHAIN_PASSWORD: TestHook = hook!("KEYCHAIN_PASSWORD");
 pub(crate) const OPENROUTER_BASE_URL: TestHook = hook!("OPENROUTER_BASE_URL");
 pub(crate) const PICKER_SCRIPT: TestHook = hook!("PICKER_SCRIPT");
-pub(crate) const TEST_HOOKS: [TestHook; 4] = [
+pub(crate) const ACCOUNT_URL: TestHook = hook!("ACCOUNT_URL");
+pub(crate) const TEST_HOOKS: [TestHook; 5] = [
     KEYCHAIN_PATH,
     KEYCHAIN_PASSWORD,
     OPENROUTER_BASE_URL,
     PICKER_SCRIPT,
+    ACCOUNT_URL,
 ];
 
 impl TestHook {

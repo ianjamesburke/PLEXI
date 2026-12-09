@@ -192,7 +192,7 @@ command = "claude"
 | `model` | string | — | Pi entries: provider model identifier. Required. |
 | `thinking` | string | — | Pi entries: `off`, `minimal`, `low`, `medium`, `high`, or `xhigh`. Required. |
 | `base_url` | string | — | `provider = "openai-compatible"` entries: the API root that serves `chat/completions`, e.g. `http://localhost:11434/v1`. Required for that provider, refused for any other. |
-| `api_key_secret` | string | — | `provider = "openai-compatible"` entries: name of the Plexi secret holding the endpoint's key. Not accepted yet: a key goes only to an endpoint confirmed in sealed policy (stint 1288), so omit it for a keyless endpoint. |
+| `api_key_secret` | string | — | `provider = "openai-compatible"` entries: name of the Plexi secret holding the endpoint's key. Not accepted: Plexi sends a provider key only to OpenRouter, so omit it for a keyless endpoint. |
 | `command` | string | — | Command entries: the shell command that launches the agent CLI. Required. |
 
 ### Keybindings (`[keybindings]`)
@@ -363,7 +363,6 @@ Marketplace configuration is beta-gated and is not part of stable v1. Use it onl
 | `cdn_url` | string | official `plexiapp | Override the package CDN base. Default: official `plexiapp.com` CDN. |
 | `submit_url` | string | — | Publisher submission endpoint. Unset = publishing prepared locally but not uploaded (fails closed with a clear message). |
 | `account_backend` | string | — | Account/auth backend selector. `"plexi"` enables plexiapp.com accounts; unset / `"none"` = stub (login fails closed). Selects the provider in `crate::app::account::account_provider()`. |
-| `account_url` | string | `crate::app::account::DEFAULT_ACCOUNT_URL` | Override the accounts service base URL. Default: `crate::app::account::DEFAULT_ACCOUNT_URL` (`plexiapp.com`). |
 | `account_email` | string | — | Default email pre-filled by `plexi account login`. Unset = prompt. |
 
 ## Default config.toml
@@ -542,8 +541,6 @@ tips = true
 # optional: local use never needs one. A session only links this desktop to
 # cloud features.
 # account_backend = "none"
-# Accounts service host the device-flow login talks to. Defaults to plexiapp.com.
-# account_url     = "https://plexiapp.com"
 # Default email pre-filled by `plexi account login`.
 # account_email   = "you@example.com"
 

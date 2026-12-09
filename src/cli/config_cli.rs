@@ -244,11 +244,6 @@ pub const CONFIG_KEYS: &[(&str, &str, &str)] = &[
         "Account/auth backend selector (\"plexi\" to enable)",
     ),
     (
-        "marketplace.account_url",
-        "string",
-        "Accounts service base URL (default plexiapp.com)",
-    ),
-    (
         "marketplace.account_email",
         "string",
         "Default email for plexi account login",
