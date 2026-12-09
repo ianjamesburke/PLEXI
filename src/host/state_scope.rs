@@ -205,7 +205,7 @@ pub fn assert_within_scope(
 /// Fully resolve `path` by canonicalizing its nearest existing ancestor and
 /// re-appending the not-yet-existing tail components literally (they cannot
 /// contain symlinks because they do not exist).
-pub(super) fn resolve_existing_prefix(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn resolve_existing_prefix(path: &Path) -> Result<PathBuf, String> {
     let mut probe = path;
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     while !probe.exists() {
