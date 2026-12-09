@@ -1376,9 +1376,8 @@ fn fetch_generation_metrics(gen_id: &str, api_key: &str) -> Option<GenerationMet
     ))
     .ok()?;
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(30))
-        .build();
+    let agent =
+        crate::plexi_ai::backend::openrouter::credential_agent(std::time::Duration::from_secs(30));
 
     let try_fetch = |attempt: u32| -> Option<GenerationMetrics> {
         let result = agent
@@ -1387,6 +1386,9 @@ fn fetch_generation_metrics(gen_id: &str, api_key: &str) -> Option<GenerationMet
             .call();
 
         let resp = match result {
+            Ok(r) if crate::plexi_ai::backend::openrouter::refused_redirect(r.status(), &url) => {
+                return None
+            }
             Ok(r) => r,
             Err(ureq::Error::Status(status, _)) => {
                 log::debug!(

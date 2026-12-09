@@ -16,6 +16,7 @@ HOOK_NAMES = (
     b"PLEXI_KEYCHAIN_PASSWORD",
     b"PLEXI_OPENROUTER_BASE_URL",
     b"PLEXI_PICKER_SCRIPT",
+    b"PLEXI_ACCOUNT_URL",
 )
 BUILD_HINT = "build a PLEXI_BUILD_TEST_CHANNEL=pr-<N> release build and install it as plexi-pr-<N>"
 

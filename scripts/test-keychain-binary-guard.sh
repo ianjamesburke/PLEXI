@@ -67,7 +67,7 @@ names=()
 while IFS= read -r name; do names+=("$name"); done < <(
   sed -n 's/.*= hook!("\([A-Z_]*\)");/PLEXI_\1/p' "$scripts/../src/config/test_hooks.rs"
 )
-[[ ${#names[@]} == 4 ]]
+[[ ${#names[@]} == 5 ]]
 for missing in "${names[@]}"; do
   printf '\377\0' >"$work/partial"
   for name in "${names[@]}"; do

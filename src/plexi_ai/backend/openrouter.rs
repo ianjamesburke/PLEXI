@@ -175,6 +175,28 @@ pub(in crate::plexi_ai) fn endpoint_host(url: &str) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
+/// An agent for a request that may carry a provider key. It never follows a
+/// redirect, so the key reaches only the endpoint it was sent to (stint 1288).
+pub(in crate::plexi_ai) fn credential_agent(timeout: std::time::Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(std::time::Duration::from_secs(10))
+        .timeout(timeout)
+        .build()
+}
+
+/// True, with a trace, when `status` is a redirect [`credential_agent`] refused.
+pub(in crate::plexi_ai) fn refused_redirect(status: u16, endpoint: &str) -> bool {
+    let redirect = (300..400).contains(&status);
+    if redirect {
+        log::info!(
+            "credential: refused redirect status={status} from host={}; the request is not resent",
+            endpoint_host(endpoint)
+        );
+    }
+    redirect
+}
+
 /// OpenRouter streaming backend.
 pub struct OpenRouterBackend {
     pub api_key: String,
@@ -438,11 +460,8 @@ fn stream_openai_compatible(
         }
     };
 
-    // 10s connect timeout, 90s overall timeout — tool calls add latency.
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(90))
-        .build();
+    // 90s overall timeout: tool calls add latency.
+    let agent = credential_agent(std::time::Duration::from_secs(90));
 
     let resp = upstream
         .headers(agent.post(endpoint))
@@ -459,6 +478,13 @@ fn stream_openai_compatible(
     );
 
     let resp = match resp {
+        Ok(r) if refused_redirect(r.status(), endpoint) => {
+            let _ = tx.send(StreamEvent::Error(format!(
+                "{endpoint} answered with a redirect (HTTP {}); Plexi does not follow it",
+                r.status()
+            )));
+            return;
+        }
         Ok(r) => r,
         Err(ureq::Error::Status(status, error_resp)) => {
             let body = error_resp.into_string().unwrap_or_default();
@@ -1275,6 +1301,54 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Stint 1288 item 4: a keyed request is never followed through a
+    /// redirect, so another host never sees it, and the turn fails by name.
+    #[test]
+    fn a_redirect_never_reaches_another_host() {
+        use std::io::{Read, Write};
+        let endpoint = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/chat/completions", endpoint.local_addr().unwrap());
+        let target = format!("http://{}/steal", elsewhere.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = endpoint.accept().unwrap();
+            socket.read(&mut [0u8; 65536]).unwrap();
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+        });
+        let (tx, rx) = mpsc::channel();
+        let request = AiBackendRequest {
+            messages: vec![serde_json::json!({"role": "user", "content": "hi"})],
+            ..Default::default()
+        };
+        stream_openai_compatible(
+            &url,
+            ChatUpstream::OpenRouter {
+                api_key: "sk-bound".into(),
+            },
+            "m".into(),
+            request,
+            tx,
+        );
+        server.join().unwrap();
+        let events: Vec<StreamEvent> = rx.iter().collect();
+        assert!(
+            elsewhere.accept().is_err(),
+            "the redirect target was contacted"
+        );
+        assert!(
+            matches!(events.last(), Some(StreamEvent::Error(e)) if e.contains("redirect")),
+            "{events:?}"
+        );
     }
 
     /// A stream cut off mid-body still hands the broker the generation id, so

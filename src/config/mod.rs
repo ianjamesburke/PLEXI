@@ -251,9 +251,11 @@ const KNOWN_MARKETPLACE: &[&str] = &[
     "cdn_url",
     "submit_url",
     "account_backend",
-    "account_url",
     "account_email",
 ];
+/// The account token goes only to the compiled-in account host (stint 1288).
+const RETIRED_ACCOUNT_URL_ERROR: &str =
+    "was removed: Plexi sends the account token only to plexiapp.com, so a config line cannot move it. Delete this line.";
 /// Diagnostics for config text about to be written to `path`. Lets `config set`
 /// refuse a value the loader would reject.
 /// The settings `data` gives, as a host load would read them.
@@ -700,7 +702,21 @@ fn key_diagnostics(table: &toml::Table, path: &Path, path_str: &str) -> Vec<Conf
         }
     }
     if let Some(toml::Value::Table(t)) = table.get("marketplace") {
-        check_unknown_keys(t, "marketplace", KNOWN_MARKETPLACE, &path_str, &mut diags);
+        for key in t.keys() {
+            if key == "account_url" {
+                diags.push(ConfigDiagnostic::InvalidValue {
+                    path: path_str.clone(),
+                    key: "marketplace.account_url".into(),
+                    error: RETIRED_ACCOUNT_URL_ERROR.into(),
+                });
+            } else if !KNOWN_MARKETPLACE.contains(&key.as_str()) {
+                diags.push(ConfigDiagnostic::UnknownKey {
+                    path: path_str.clone(),
+                    table: "marketplace".into(),
+                    key: key.clone(),
+                });
+            }
+        }
     }
     if let Some(toml::Value::Table(t)) = table.get("cloud") {
         check_unknown_keys(t, "cloud", KNOWN_CLOUD, &path_str, &mut diags);
@@ -1010,7 +1026,7 @@ pub struct AgentEntryConfig {
     /// `provider = "openai-compatible"` entries: the API root that serves `chat/completions`, e.g. `http://localhost:11434/v1`. Required for that provider, refused for any other.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
-    /// `provider = "openai-compatible"` entries: name of the Plexi secret holding the endpoint's key. Not accepted yet: a key goes only to an endpoint confirmed in sealed policy (stint 1288), so omit it for a keyless endpoint.
+    /// `provider = "openai-compatible"` entries: name of the Plexi secret holding the endpoint's key. Not accepted: Plexi sends a provider key only to OpenRouter, so omit it for a keyless endpoint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_secret: Option<String>,
     /// Command entries: the shell command that launches the agent CLI. Required.
@@ -1147,11 +1163,10 @@ impl AgentEntryConfig {
                     (_, None) => None,
                 };
                 if self.api_key_secret.is_some() {
-                    // Credential destination rule (stint 1288 scope 4): a key goes only
-                    // to an endpoint confirmed in sealed policy, which does not exist yet.
+                    // A provider key goes only to OpenRouter's compiled-in endpoint (stint 1288).
                     return Err((
                         "api_key_secret",
-                        "is not supported yet: a key goes only to an endpoint confirmed in sealed policy, which waits on stint 1288. Remove api_key_secret to use a keyless endpoint, or use provider = \"openrouter\"".into(),
+                        "is not supported: Plexi sends a provider key only to OpenRouter. Remove api_key_secret to use a keyless endpoint, or use provider = \"openrouter\"".into(),
                     ));
                 }
                 Ok(AgentEntry::Pi(PiTarget {
@@ -1323,9 +1338,6 @@ pub struct MarketplaceConfig {
     /// unset / `"none"` = stub (login fails closed). Selects the provider in
     /// `crate::app::account::account_provider()`.
     pub account_backend: Option<String>,
-    /// Override the accounts service base URL. Default:
-    /// `crate::app::account::DEFAULT_ACCOUNT_URL` (`plexiapp.com`).
-    pub account_url: Option<String>,
     /// Default email pre-filled by `plexi account login`. Unset = prompt.
     pub account_email: Option<String>,
 }
@@ -3224,7 +3236,6 @@ impl MarketplaceConfig {
         overlay_field!(cdn_url);
         overlay_field!(submit_url);
         overlay_field!(account_backend);
-        overlay_field!(account_url);
         overlay_field!(account_email);
     }
 }
@@ -3258,11 +3269,12 @@ pub fn marketplace_account_backend() -> Option<String> {
     marketplace_config().account_backend
 }
 
-/// Accounts service base URL, defaulting to the product domain at the call site.
+/// The accounts service the account token goes to: the compiled-in product
+/// host. Only test builds may point it elsewhere (stint 1288).
 pub fn marketplace_account_url() -> String {
-    marketplace_config()
-        .account_url
-        .filter(|u| !u.is_empty())
+    test_hooks::ACCOUNT_URL
+        .value()
+        .and_then(|url| url.into_string().ok())
         .unwrap_or_else(|| crate::app::account::DEFAULT_ACCOUNT_URL.to_string())
 }
 
@@ -3828,7 +3840,7 @@ mod tests {
             ("[agents.default]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"m\"\nthinking = \"off\"\nbase_url = \"http://localhost:1/v1\"\n", "agents.default.base_url", "is only allowed with provider"),
             ("[agents.local]\nharness = \"pi\"\nprovider = \"openai-compatible\"\nmodel = \"m\"\nthinking = \"off\"\nbase_url = \"file:///tmp/x\"\n", "agents.local.base_url", "must be an http"),
             ("[agents.local]\nharness = \"pi\"\nprovider = \"openai-compatible\"\nmodel = \"m\"\nthinking = \"off\"\nbase_url = \"http://user:pw@localhost/v1\"\n", "agents.local.base_url", "must not carry credentials"),
-            ("[agents.local]\nharness = \"pi\"\nprovider = \"openai-compatible\"\nmodel = \"m\"\nthinking = \"off\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_secret = \"my-endpoint-key\"\n", "agents.local.api_key_secret", "waits on stint 1288"),
+            ("[agents.local]\nharness = \"pi\"\nprovider = \"openai-compatible\"\nmodel = \"m\"\nthinking = \"off\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_secret = \"my-endpoint-key\"\n", "agents.local.api_key_secret", "only to OpenRouter"),
             ("[agents.claude]\ncommand = \"claude\"\nbase_url = \"http://localhost:1/v1\"\n", "agents.claude.base_url", "is only allowed"),
             ("[agents.empty]\ncommand = \" \"\n", "agents.empty.command", "must be non-empty"),
         ] {
@@ -3938,12 +3950,36 @@ mod tests {
              cdn_url = \"https://plexiapp.com/registry/v1/packages\"\n\
              submit_url = \"https://plexiapp.com/registry/v1/submit\"\n\
              account_backend = \"plexi\"\n\
-             account_url = \"https://plexiapp.com\"\n\
              account_email = \"publisher@example.com\"\n",
         )
         .unwrap();
         let diags = validate_from_path(&path);
         assert!(diags.is_empty(), "expected no diagnostics, got: {diags:?}");
+    }
+
+    /// Stint 1288 item 4: the account token goes only to the compiled-in
+    /// account host; a config line cannot move it, and the line is reported.
+    #[test]
+    fn anchors_config_account_url_does_not_move_the_account_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let _profile = set_test_profile_dir(dir.path().to_path_buf());
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[marketplace]\naccount_url = \"http://127.0.0.1:9/elsewhere\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            marketplace_account_url(),
+            crate::app::account::DEFAULT_ACCOUNT_URL
+        );
+        let diags = validate_from_path(&path);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.is_error() && d.to_string().contains("account_url")),
+            "{diags:?}"
+        );
     }
 
     #[test]
@@ -4303,7 +4339,6 @@ registry_url = "https://example.com"
 cdn_url = "https://example.com/cdn"
 submit_url = "https://example.com/submit"
 account_backend = "none"
-account_url = "https://example.com/account"
 account_email = "test@example.com"
 [cloud]
 retain_local_history = true

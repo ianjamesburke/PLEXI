@@ -15,11 +15,12 @@ const LIMIT: Duration = Duration::from_secs(60);
 const CARGO_BINARY: &str = env!("CARGO_BIN_EXE_plexi");
 const BUILD_HINT: &str =
     "build a PLEXI_BUILD_TEST_CHANNEL=pr-<N> release build and install it as plexi-pr-<N>";
-const HOOK_NAMES: [&str; 4] = [
+const HOOK_NAMES: [&str; 5] = [
     "PLEXI_KEYCHAIN_PATH",
     "PLEXI_KEYCHAIN_PASSWORD",
     "PLEXI_OPENROUTER_BASE_URL",
     "PLEXI_PICKER_SCRIPT",
+    "PLEXI_ACCOUNT_URL",
 ];
 
 fn check_test_hook_binary(path: &Path) -> Result<(), String> {
