@@ -275,7 +275,7 @@ pub enum SavedPaneKind {
 
 /// Launch context saved alongside a Python/WASM `SavedPane`, sufficient to
 /// relaunch the same plugin through the normal open path on restore. Never
-/// carries granted capabilities — those live in `PermissionStore` and are
+/// carries granted capabilities — those live in the permission broker and are
 /// re-derived at restore time, not persisted into the workspace file.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(tag = "runtime", rename_all = "snake_case")]

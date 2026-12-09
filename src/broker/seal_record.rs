@@ -521,42 +521,6 @@ mod tests {
     }
 
     #[test]
-    fn slice5_wasm_reload_withholds_permissions_during_uncertain_commit() {
-        use crate::app::permissions::{PermissionState, PermissionStore};
-
-        let _keychain = ExclusiveHostKey::acquire();
-        let profile = tempfile::tempdir().unwrap();
-        let dir = profile.path();
-        let path = dir.join("permissions.toml");
-        let lookup = |store: &PermissionStore| store.get_wasm("test", dir, "fs.write");
-        let mut store = PermissionStore::load_or_default(dir).unwrap();
-        store.set_wasm("test", dir, "fs.write", PermissionState::Green);
-        store.save();
-        assert_eq!(
-            lookup(&PermissionStore::load_or_default(dir).unwrap()),
-            Some(PermissionState::Green)
-        );
-        let before = fs::read(&path).unwrap();
-
-        let blocked = BlockingKeychain::add();
-        let error = super::super::write_sealed(TEST_HOST, &path, b"[wasm_entries]\n").unwrap_err();
-        assert!(error.contains(RESTART_TO_RECONCILE), "{error}");
-        drop(blocked);
-
-        let reloaded = PermissionStore::load_or_default(dir).unwrap();
-        assert_eq!(lookup(&reloaded), None, "the previous Allow must not load");
-        assert!(reloaded.integrity_fault().is_none());
-        assert_eq!(fs::read(&path).unwrap(), before);
-        assert!(Kind::Permissions.sidecar(dir).is_file());
-        forget(dir);
-        assert_eq!(
-            lookup(&PermissionStore::load_or_default(dir).unwrap()),
-            None
-        );
-        assert!(!Kind::Permissions.sidecar(dir).exists());
-    }
-
-    #[test]
     fn persistence_higher_slot_refuses_older_file_when_sidecar_is_missing() {
         let _keychain = ExclusiveHostKey::acquire();
         let profile = tempfile::tempdir().unwrap();

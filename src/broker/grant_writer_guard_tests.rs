@@ -178,21 +178,6 @@ fn staged_commits_and_sealed_writers_are_confined_to_the_broker() {
 }
 
 #[test]
-fn host_code_seals_only_the_legacy_permissions_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let grants = dir.path().join("grants.toml");
-    let error = super::seal::write_permissions_toml(
-        &super::custody::HostProcess::for_test(),
-        &grants,
-        "test",
-        &toml::Table::new(),
-    )
-    .unwrap_err();
-    assert!(error.contains("permissions.toml"), "{error}");
-    assert!(!grants.exists());
-}
-
-#[test]
 fn production_grant_writes_go_through_the_monitor() {
     let mut violations = Vec::new();
     for (path, source, test) in crate_sources() {

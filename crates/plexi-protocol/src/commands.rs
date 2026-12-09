@@ -764,7 +764,7 @@ pub enum HostRequest {
     /// }
     /// ```
     ///
-    /// One row per entry persisted in `permissions.toml` (`stored: true`),
+    /// One row per standing capability row in `grants.toml` (`stored: true`),
     /// plus one row per live capability of a currently-running plugin that has
     /// no stored entry (`stored: false` — granted → "green", blocked →
     /// "red"). Live capabilities in the effective yellow state (declared but

@@ -6366,7 +6366,7 @@ impl LivePythonPane {
 
     /// Enough launch context to relaunch this exact plugin through the normal
     /// open path on a workspace restore (stint 0680). Deliberately omits
-    /// granted capabilities — those live in `PermissionStore`, re-derived at
+    /// granted capabilities — those live in the permission broker, read at
     /// restore time from the manifest, never persisted into the workspace.
     pub(crate) fn launch_spec(&self) -> crate::workspace::SavedViewLaunch {
         crate::workspace::SavedViewLaunch::Python {

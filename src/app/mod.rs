@@ -387,7 +387,7 @@ pub struct PlexiApp {
     /// title every frame creates a self-sustaining repaint loop (60fps
     /// visible, uncapped when occluded). Only send on change.
     pub(crate) last_sent_window_title: Option<String>,
-    /// Directory holding `permissions.toml` for the `ListPermissions` handler
+    /// Profile whose permission monitor the `ListPermissions` handler reads
     /// (stint 0017).
     /// `config_dir()` in production; an isolated temp dir in tests so harness
     /// runs never read or write the developer's real permission store.
