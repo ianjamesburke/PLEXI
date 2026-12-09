@@ -55,7 +55,7 @@ do_sync() {
 
 do_compile() (
     local PR="$1" ALPHA_SHA MERGE_SHA LOG PATHNAME SELECTION DIRTY START RC
-    local PATHS=()
+    local PATHS=() NAME CARGO_ARGS
     ALPHA_SHA=$(git rev-parse HEAD) || return 1
     # Ask for the actual squash commit. HEAD can be newer when resuming a merge.
     if ! MERGE_SHA=$(gh pr view "$PR" --json mergeCommit --jq '.mergeCommit.oid // empty') ||
@@ -84,21 +84,27 @@ do_compile() (
     fi
 
     DIRTY=$(git status --porcelain) || return 1
-    echo "==> Compiling alpha test targets for PR #$PR at $ALPHA_SHA"
-    START=$SECONDS
-    if RUSTFLAGS="${RUSTFLAGS:--D warnings}" CARGO_TERM_COLOR=never bash "$SCRIPT_DIR/cargo-with-lease.sh" \
-        python3 "$SCRIPT_DIR/cargo-channel-inputs.py" test --bin plexi --no-run </dev/null > "$LOG" 2>&1; then
-        echo "==> Alpha test targets compiled in $((SECONDS - START))s"
-        return 0
-    else
-        RC=$?
-    fi
-    echo "ERROR: PR #$PR, alpha commit $ALPHA_SHA: alpha does not compile. Fix or revert now." >&2
-    if [ -n "$DIRTY" ]; then
-        echo "WARNING: alpha checkout is dirty; local changes may contribute to the failure." >&2
-    fi
-    awk '/^error(\[[^]]+\])?:/ { print; if (++errors == 8) exit } END { exit !errors }' "$LOG" >&2 || tail -n 12 "$LOG" >&2
-    return "$RC"
+    # The non-test check catches items used only under cfg(test), which the test build accepts.
+    local LABEL DONE
+    for LABEL in "test targets|compiled|test --bin plexi --no-run" "non-test host|checked|check --bin plexi"; do
+        IFS='|' read -r NAME DONE CARGO_ARGS <<< "$LABEL"
+        echo "==> Compiling alpha $NAME for PR #$PR at $ALPHA_SHA"
+        START=$SECONDS
+        # shellcheck disable=SC2086 # CARGO_ARGS is a fixed word list above
+        if RUSTFLAGS="${RUSTFLAGS:--D warnings}" CARGO_TERM_COLOR=never bash "$SCRIPT_DIR/cargo-with-lease.sh" \
+            python3 "$SCRIPT_DIR/cargo-channel-inputs.py" $CARGO_ARGS </dev/null > "$LOG" 2>&1; then
+            echo "==> Alpha $NAME $DONE in $((SECONDS - START))s"
+            continue
+        else
+            RC=$?
+        fi
+        echo "ERROR: PR #$PR, alpha commit $ALPHA_SHA: alpha does not compile ($NAME). Fix or revert now." >&2
+        if [ -n "$DIRTY" ]; then
+            echo "WARNING: alpha checkout is dirty; local changes may contribute to the failure." >&2
+        fi
+        awk '/^error(\[[^]]+\])?:/ { print; if (++errors == 8) exit } END { exit !errors }' "$LOG" >&2 || tail -n 12 "$LOG" >&2
+        return "$RC"
+    done
 )
 
 assert_clean_lane() {
@@ -568,7 +574,7 @@ test_resolve_post_merge_compile() {
     local SCENARIO ACTUAL RC
     local FIXTURE_ALPHA=2222222222222222222222222222222222222222
     local FIXTURE_MERGE=3333333333333333333333333333333333333333
-    for SCENARIO in rust-failure docs-only rust-success; do
+    for SCENARIO in rust-failure nontest-failure docs-only rust-success; do
         set +e
         ACTUAL=$(
             exec 2>&1
@@ -603,11 +609,12 @@ test_resolve_post_merge_compile() {
                 if [ "$1" = "$SCRIPT_DIR/cargo-with-lease.sh" ]; then
                     if [ "$SCENARIO" = docs-only ] || [ "$PWD" != "$ROOT" ] ||
                         [ "$RUSTFLAGS" != '-D warnings' ] ||
-                        [ "$*" != "$SCRIPT_DIR/cargo-with-lease.sh python3 $SCRIPT_DIR/cargo-channel-inputs.py test --bin plexi --no-run" ]; then
+                        { [ "$*" != "$SCRIPT_DIR/cargo-with-lease.sh python3 $SCRIPT_DIR/cargo-channel-inputs.py test --bin plexi --no-run" ] &&
+                            [ "$*" != "$SCRIPT_DIR/cargo-with-lease.sh python3 $SCRIPT_DIR/cargo-channel-inputs.py check --bin plexi" ]; }; then
                         echo "unexpected compile call: $*" >&2
                         return 1
                     fi
-                    if [ "$SCENARIO" = rust-failure ]; then
+                    if [ "$SCENARIO" = rust-failure ] || { [ "$SCENARIO" = nontest-failure ] && [[ "$*" == *' check '* ]]; }; then
                         printf '%s\n' '   Compiling plexi' 'error[E0412]: cannot find type Fixture' 'error: could not compile plexi' >&2
                         return 101
                     fi
@@ -639,13 +646,18 @@ test_resolve_post_merge_compile() {
                     printf 'expected failed compile diagnostics and cleanup, got rc=%s\n%s\n' "$RC" "$ACTUAL" >&2
                     return 1
                 fi ;;
+            nontest-failure)
+                if [ "$RC" -ne 101 ] || ! [[ "$ACTUAL" == *$BEFORE*'Alpha test targets compiled in '*"PR #3202"*"$FIXTURE_ALPHA"*'(non-test host)'*'mock cleanup'* ]]; then
+                    printf 'expected non-test check failure after test compile, got rc=%s\n%s\n' "$RC" "$ACTUAL" >&2
+                    return 1
+                fi ;;
             docs-only)
                 if [ "$RC" -ne 0 ] || ! [[ "$ACTUAL" == *$BEFORE*'Skipping alpha test-target compile'*'mock cleanup'* ]]; then
                     printf 'expected docs-only skip and cleanup, got rc=%s\n%s\n' "$RC" "$ACTUAL" >&2
                     return 1
                 fi ;;
             rust-success)
-                if [ "$RC" -ne 0 ] || ! [[ "$ACTUAL" == *$BEFORE*'Alpha test targets compiled in '*s*'mock cleanup'* ]]; then
+                if [ "$RC" -ne 0 ] || ! [[ "$ACTUAL" == *$BEFORE*'Alpha test targets compiled in '*s*'Alpha non-test host checked in '*s*'mock cleanup'* ]]; then
                     printf 'expected compile timing and cleanup, got rc=%s\n%s\n' "$RC" "$ACTUAL" >&2
                     return 1
                 fi ;;
