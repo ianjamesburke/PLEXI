@@ -2041,3 +2041,82 @@ fn only_a_kept_assistant_choice_waives_prompts() {
         assert!(!bash_prompt_waits(harness, pane, "kept"));
     });
 }
+
+/// Stint 2185 review: a human Enter answers a Pi approval only when the pane
+/// showing it owns input. `focus` picks the pane to focus, given the Assistant.
+fn approval_enter_with_focus(
+    focus: impl FnOnce(&mut crate::testing::HostHarness, u64) -> u64,
+    answers: bool,
+) {
+    use super::pi_events::Event;
+    with_assistant_pi_fixture(|harness, pane, root, _| {
+        harness
+            .assistant_mut(pane)
+            .apply_pi_event(Event::ApprovalNeeded {
+                id: "focus".into(),
+                title: "Allow bash?".into(),
+                message: "rm -rf focus".into(),
+            });
+        assert!(harness.app.pane_navigate(pane));
+        harness.run_frames(2);
+        std::thread::sleep(crate::broker::consent::ARM_DELAY);
+        harness.run_frames(1);
+        let focused = focus(harness, pane);
+        assert!(harness.app.pane_navigate(focused));
+        harness.run_frames(2);
+        harness.press_key(egui::Key::Enter, egui::Modifiers::NONE);
+        harness.run_frames(2);
+        std::thread::sleep(Duration::from_millis(200));
+        let sent = std::fs::read_to_string(root.join("pi-stdin")).unwrap_or_default();
+        let pending = harness
+            .assistant_mut(pane)
+            .pi
+            .as_ref()
+            .unwrap()
+            .dialogs
+            .len();
+        if answers {
+            assert_eq!(pending, 0, "Enter in the owning pane left the ask");
+            assert!(sent.contains(r#""confirmed":true"#), "stdin={sent:?}");
+        } else {
+            assert_eq!(
+                pending, 1,
+                "Enter in pane {focused} answered the ask; stdin={sent:?}"
+            );
+            assert!(!sent.contains("extension_ui_response"), "stdin={sent:?}");
+        }
+    });
+}
+
+#[test]
+fn assistant_pi_approval_ignores_enter_in_the_agents_pane() {
+    approval_enter_with_focus(
+        |h, _| {
+            h.app.open_agents_pane();
+            h.run_frames(2);
+            h.app
+                .find_view_pane_by_type("agents", None)
+                .expect("agents pane")
+                .0
+        },
+        false,
+    );
+}
+
+#[test]
+fn assistant_pi_approval_ignores_enter_in_a_second_assistant() {
+    approval_enter_with_focus(
+        |h, _| {
+            let win = h.app.active_window;
+            let other = h.add_assistant_pane_in_window(win);
+            h.run_frames(2);
+            other
+        },
+        false,
+    );
+}
+
+#[test]
+fn assistant_pi_approval_takes_enter_in_its_own_pane() {
+    approval_enter_with_focus(|_, pane| pane, true);
+}

@@ -570,11 +570,17 @@ pub(crate) fn grant_on_register(ctx: &egui::Context, key: SurfaceKey, id: Id) {
 /// when another owner was published, `None` when nothing was published
 /// (isolated widget renders that are not a host frame).
 pub(crate) fn published_frame_owner_is_pane(ctx: &egui::Context, pane_id: PaneId) -> Option<bool> {
+    published_frame_owner_holds(ctx, SurfaceKey::Pane(pane_id))
+}
+
+/// [`published_frame_owner_is_pane`] for any surface key: whether this
+/// frame's published owner holds `key`'s surfaces.
+pub(crate) fn published_frame_owner_holds(ctx: &egui::Context, key: SurfaceKey) -> Option<bool> {
     ctx.memory(|memory| {
         memory
             .data
             .get_temp::<InputOwner>(Id::new(FRAME_INPUT_OWNER_ID))
-            .map(|owner| matches!(owner, InputOwner::Pane(id) if id == pane_id))
+            .map(|owner| owner.surface_key() == Some(key))
     })
 }
 
