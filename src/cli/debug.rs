@@ -7,6 +7,7 @@
 //! values (`~/.pi/agent/sessions`, `~/.claude/projects`) and interleaves their
 //! prompts and tool calls with the host's permission and plugin events by time.
 
+use crate::cli::agent_config::AgentConfig;
 use crate::host::flight_recorder as recorder;
 use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Value};
@@ -179,10 +180,12 @@ fn agent_roots() -> Vec<PathBuf> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
-    vec![
-        home.join(".pi/agent/sessions"),
-        home.join(".claude/projects"),
-    ]
+    let mut roots = vec![home.join(".pi/agent/sessions")];
+    match AgentConfig::Claude.root() {
+        Ok(root) => roots.push(root.join("projects")),
+        Err(error) => log::warn!("debug_session: skipping Claude transcripts: {error}"),
+    }
+    roots
 }
 
 /// Find the transcript file for an agent session id under `roots` (a file whose
