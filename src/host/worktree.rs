@@ -351,15 +351,8 @@ def main():
         if not os.path.exists(wt_path):
             sys.stderr.write(f"worktree '{wt_path}' does not exist\n")
             sys.exit(1)
+        # Like real `wtp remove`, leave the now-empty parent folders behind.
         shutil.rmtree(wt_path)
-        parent = os.path.dirname(wt_path)
-        worktrees_root = os.path.join(repo_root, "worktrees")
-        while parent.startswith(worktrees_root) and parent != repo_root:
-            try:
-                os.rmdir(parent)
-            except OSError:
-                break
-            parent = os.path.dirname(parent)
         if with_branch:
             br = run_git(repo_root, ["branch", "-D", branch], check=False)
             if br.returncode != 0:
@@ -606,6 +599,7 @@ fn reclaim_or_retain_worktree_with(wt: &ManagedWorktree, tools: &Tools) -> Workt
                 wt.path.display(),
                 wt.created_branch
             );
+            remove_empty_parents(&wt.path);
             WorktreeCloseReport {
                 action: "reclaimed".to_string(),
                 branch: wt.branch.clone(),
@@ -640,6 +634,36 @@ fn reclaim_or_retain_worktree_with(wt: &ManagedWorktree, tools: &Tools) -> Workt
                 reason: Some("remove_failed".to_string()),
             }
         }
+    }
+}
+
+/// Remove the empty folders `wtp remove` leaves between a reclaimed worktree
+/// and the `worktrees/` folder holding it (`worktrees/feature/` after
+/// `feature/x`). Never removes `worktrees/` itself, a non-empty folder, or
+/// anything outside a `worktrees/` ancestor.
+fn remove_empty_parents(removed: &Path) {
+    if !removed
+        .ancestors()
+        .any(|a| a.file_name().is_some_and(|n| n == "worktrees"))
+    {
+        return;
+    }
+    let mut dir = removed.parent();
+    while let Some(d) = dir {
+        if d.file_name().is_some_and(|n| n == "worktrees") {
+            return;
+        }
+        // `remove_dir` refuses a non-empty folder, which ends the walk.
+        match std::fs::remove_dir(d) {
+            Ok(()) => log::info!("pane_worktree: removed empty parent {}", d.display()),
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    log::debug!("pane_worktree: kept parent {}: {err}", d.display());
+                }
+                return;
+            }
+        }
+        dir = d.parent();
     }
 }
 
@@ -972,6 +996,38 @@ mod tests {
             wt.path.is_dir(),
             "worktree with new commits must remain on disk at reported path"
         );
+    }
+
+    #[test]
+    fn reclaiming_a_nested_branch_removes_its_empty_parent_folders() {
+        let (_tmp, repo) = init_temp_git_repo();
+        let tools = Tools::shim();
+        let wt = create_worktree_with(&repo, "feature/deep/x", &tools).expect("create");
+        let report = reclaim_or_retain_worktree_with(&wt, &tools);
+        assert_eq!(report.action, "reclaimed");
+        let root = repo.join("worktrees");
+        assert!(!root.join("feature").exists(), "empty parents must go");
+        assert!(root.is_dir(), "worktrees/ itself must stay");
+    }
+
+    #[test]
+    fn reclaiming_keeps_a_parent_folder_that_still_has_content() {
+        let (_tmp, repo) = init_temp_git_repo();
+        let tools = Tools::shim();
+        let wt = create_worktree_with(&repo, "feature/x", &tools).expect("create");
+        let sibling = repo.join("worktrees/feature/sibling");
+        std::fs::create_dir_all(&sibling).unwrap();
+        reclaim_or_retain_worktree_with(&wt, &tools);
+        assert!(sibling.is_dir(), "a non-empty parent must stay");
+    }
+
+    #[test]
+    fn empty_parent_removal_never_leaves_worktrees_or_its_surroundings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("plain/a/b");
+        std::fs::create_dir_all(&outside).unwrap();
+        remove_empty_parents(&outside.join("gone"));
+        assert!(outside.is_dir(), "no worktrees/ ancestor: touch nothing");
     }
 
     #[test]

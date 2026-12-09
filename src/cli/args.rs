@@ -2241,7 +2241,7 @@ pub enum PaneCmd {
         /// and start the pane inside it. When the pane closes, the host
         /// automatically reclaims the worktree if clean and unmoved, or retains
         /// it and reports its path if dirty or ahead.
-        #[arg(long, value_name = "BRANCH")]
+        #[arg(long, value_name = "BRANCH", allow_hyphen_values = true)]
         worktree: Option<String>,
         /// Declare a JSON Schema (inline JSON object or path to a `.json` file)
         /// that the pane's structured return (`plexi pane result write`) must
@@ -3985,6 +3985,20 @@ mod tests {
             "plexi", "pane", "send", "42", "hello", "--paste", "--submit",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn pane_new_worktree_passes_a_leading_hyphen_branch_to_the_host() {
+        // Clap would refuse `-lead` as a missing value and drop the reason the
+        // host's branch validator gives ("it starts with '-'").
+        let cli = Cli::try_parse_from(["plexi", "pane", "new", "--worktree", "-lead"]).unwrap();
+        let Some(Commands::Pane {
+            cmd: super::PaneCmd::New { worktree, .. },
+        }) = cli.command
+        else {
+            panic!("expected pane new command");
+        };
+        assert_eq!(worktree.as_deref(), Some("-lead"));
     }
 
     #[test]
