@@ -287,7 +287,9 @@ pub fn routine_set_enabled(name: &str, enabled: bool) -> i32 {
 /// file is itself. A symlink is written through, so the link survives, but
 /// only when its fully resolved target is a regular file inside the workspace
 /// `root`: a link a repository plants must not carry a workspace edit into a
-/// file with wider reach. Anything else is refused before a byte is written.
+/// file with wider reach. A plain file is bounded the same way by the folder
+/// that holds it, so a linked channel folder cannot carry the write out either
+/// (stint 2006). Anything else is refused before a byte is written.
 fn write_destination(root: &Path, path: &Path) -> Result<PathBuf, RoutineFileError> {
     let refuse = |target: &dyn std::fmt::Display, message: String| {
         log::info!(
@@ -297,7 +299,7 @@ fn write_destination(root: &Path, path: &Path) -> Result<PathBuf, RoutineFileErr
         RoutineFileError::Io(message)
     };
     let target = match crate::platform::fs::symlink_target(path) {
-        Ok(None) => return Ok(path.to_path_buf()),
+        Ok(None) => return plain_file_destination(root, path),
         Ok(Some(target)) => target,
         Err(e) => {
             return Err(refuse(
@@ -306,12 +308,7 @@ fn write_destination(root: &Path, path: &Path) -> Result<PathBuf, RoutineFileErr
             ))
         }
     };
-    let canonical_root = std::fs::canonicalize(root).map_err(|e| {
-        RoutineFileError::Io(format!(
-            "could not resolve workspace root {}: {e}",
-            root.display()
-        ))
-    })?;
+    let canonical_root = canonical_root(root)?;
     // `Path::starts_with` compares whole components: `/ws/root-evil` is not
     // inside `/ws/root`.
     if !target.starts_with(&canonical_root) {
@@ -352,6 +349,46 @@ fn write_destination(root: &Path, path: &Path) -> Result<PathBuf, RoutineFileErr
         target.display()
     );
     Ok(target)
+}
+
+fn canonical_root(root: &Path) -> Result<PathBuf, RoutineFileError> {
+    std::fs::canonicalize(root).map_err(|e| {
+        RoutineFileError::Io(format!(
+            "could not resolve workspace root {}: {e}",
+            root.display()
+        ))
+    })
+}
+
+/// A plain (or not yet created) routines.toml is written in place, but only
+/// when the folder holding it resolves inside the workspace `root`.
+fn plain_file_destination(root: &Path, path: &Path) -> Result<PathBuf, RoutineFileError> {
+    let folder = path
+        .parent()
+        .ok_or_else(|| RoutineFileError::Io(format!("{} has no parent folder", path.display())))?;
+    let canonical_root = canonical_root(root)?;
+    let resolved = crate::host::state_scope::resolve_existing_prefix(folder).map_err(|e| {
+        RoutineFileError::Io(format!("could not resolve {}: {e}", folder.display()))
+    })?;
+    if !resolved.starts_with(&canonical_root) {
+        log::info!(
+            "cli: routine edit refused folder={} resolved={}",
+            folder.display(),
+            resolved.display()
+        );
+        return Err(RoutineFileError::Io(format!(
+            "{} resolves to {}, outside workspace {}; routine edits only write inside \
+             this workspace. Nothing was written: edit {} directly, or replace the \
+             linked folder with a regular folder.",
+            folder.display(),
+            resolved.display(),
+            canonical_root.display(),
+            resolved
+                .join(path.file_name().unwrap_or_default())
+                .display()
+        )));
+    }
+    Ok(path.to_path_buf())
 }
 
 /// Write `content` to `path` atomically via `platform::fs::atomic_write`:
@@ -889,6 +926,55 @@ mod tests {
         );
         assert_eq!(std::fs::read_link(&link).unwrap(), dir);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    /// A channel folder that links out of the workspace (stint 2006).
+    #[test]
+    fn a_channel_folder_linked_out_of_the_workspace_is_refused_and_nothing_is_written() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = tmp.path().join("dotfiles");
+        let outside_file = outside.join("routines.toml");
+        seed(&outside_file);
+        let channel = root.join("channel");
+        std::os::unix::fs::symlink(&outside, &channel).unwrap();
+        let path = channel.join("routines.toml");
+
+        let err = add_sync(&root, &path)
+            .expect_err("write must be refused")
+            .to_string();
+        assert!(err.contains(&channel.display().to_string()), "{err}");
+        let resolved = std::fs::canonicalize(&outside).unwrap();
+        assert!(err.contains(&resolved.display().to_string()), "{err}");
+        assert!(err.contains("inside this workspace"), "{err}");
+        for verb in [
+            set_routine_enabled_in_file(&root, &path, "sync", false),
+            remove_routine_from_file(&root, &path, "sync"),
+        ] {
+            verb.expect_err("every verb refused");
+        }
+        assert_eq!(std::fs::read_link(&channel).unwrap(), outside);
+        assert_eq!(std::fs::read(&outside_file).unwrap(), SEED.as_bytes());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_channel_folder_linked_inside_the_workspace_is_written_through() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        let shared = root.join("shared");
+        let target = shared.join("routines.toml");
+        seed(&target);
+        let channel = root.join("channel");
+        std::os::unix::fs::symlink(&shared, &channel).unwrap();
+        let path = channel.join("routines.toml");
+
+        add_sync(&root, &path).expect("write through");
+
+        assert_eq!(std::fs::read_link(&channel).unwrap(), shared);
+        assert_has_sync(&target);
+        assert_no_temp_in(&shared);
     }
 
     #[test]
