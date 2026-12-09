@@ -3942,11 +3942,26 @@ impl AssistantView {
                 return;
             }
         };
-        if let Some(process) = self.pi.as_ref().and_then(|pi| pi.process.as_ref()) {
-            if let Err(error) = process.set_model(&target) {
-                let effects = self.model.push_error(error);
-                self.execute_effects(effects);
-                return;
+        let in_flight = self.model.streaming.in_flight;
+        if let Some(pi) = self.pi.as_mut() {
+            match &pi.process {
+                Some(process) if process.switches_in_place(&target) => {
+                    if let Err(error) = process.set_model(&target) {
+                        let effects = self.model.push_error(error);
+                        self.execute_effects(effects);
+                        return;
+                    }
+                }
+                Some(_) if in_flight => {
+                    let effects = self.model.push_error(format!(
+                        "Wait for the current turn to finish before switching to `{entry}`."
+                    ));
+                    self.execute_effects(effects);
+                    return;
+                }
+                // The next turn starts Pi on the new route; the session resumes by id.
+                Some(_) => pi.process = None,
+                None => {}
             }
         }
         self.session_overrides.agent = Some(entry.to_string());

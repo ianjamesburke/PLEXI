@@ -1,4 +1,6 @@
-//! OpenRouter backend for the Plexi AI broker (`ai.query` path, #383).
+//! OpenRouter and keyless OpenAI-compatible backends for the Plexi AI broker
+//! (`ai.query` path, #383). Both share one chat-completions worker; only the
+//! upstream's headers and usage flags differ ([`ChatUpstream`]).
 //!
 //! Routes to any OpenRouter model via SSE streaming using `ureq` (blocking,
 //! no tokio). The host reads `OPENROUTER_API_KEY` from the environment at
@@ -116,13 +118,61 @@ pub(in crate::plexi_ai) fn observe_chunk_usage(
     }
 }
 
-/// Ask the provider to attach usage. `stream_options.include_usage` is the
-/// OpenAI form. `usage.include` is the OpenRouter form.
-pub(in crate::plexi_ai) fn apply_usage_request(body: &mut serde_json::Value) {
-    if body["stream"] == true {
-        body["stream_options"] = serde_json::json!({ "include_usage": true });
+/// Who a chat-completions request goes to, and what it carries.
+#[derive(Clone)]
+pub enum ChatUpstream {
+    /// OpenRouter with the host's key, attribution headers and `usage.include`.
+    OpenRouter { api_key: String },
+    /// A keyless OpenAI-compatible endpoint: no key, no OpenRouter fields.
+    OpenAiCompatible,
+}
+
+impl std::fmt::Debug for ChatUpstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.provider())
     }
-    body["usage"] = serde_json::json!({ "include": true });
+}
+
+impl ChatUpstream {
+    /// The provider name in traces and ledger rows.
+    pub fn provider(&self) -> &'static str {
+        match self {
+            Self::OpenRouter { .. } => "openrouter",
+            Self::OpenAiCompatible => crate::config::OPENAI_COMPATIBLE_PROVIDER,
+        }
+    }
+
+    /// `request` with this upstream's headers. Only OpenRouter gets a key; a
+    /// keyless endpoint never sees an `Authorization` header.
+    pub(in crate::plexi_ai) fn headers(&self, request: ureq::Request) -> ureq::Request {
+        let request = request.set("Content-Type", "application/json");
+        match self {
+            Self::OpenRouter { api_key } => request
+                .set("HTTP-Referer", "https://plexiapp.com")
+                .set("X-Title", "Plexi")
+                .set("Authorization", &authorization_header(api_key)),
+            Self::OpenAiCompatible => request,
+        }
+    }
+
+    /// Ask the provider to attach usage. `stream_options.include_usage` is the
+    /// OpenAI form; `usage.include` is the OpenRouter form, sent only there.
+    pub(in crate::plexi_ai) fn request_usage(&self, body: &mut serde_json::Value) {
+        if body["stream"] == true {
+            body["stream_options"] = serde_json::json!({ "include_usage": true });
+        }
+        if let Self::OpenRouter { .. } = self {
+            body["usage"] = serde_json::json!({ "include": true });
+        }
+    }
+}
+
+/// The host of `url` for traces, never its path or query.
+pub(in crate::plexi_ai) fn endpoint_host(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "-".into())
 }
 
 /// OpenRouter streaming backend.
@@ -152,18 +202,61 @@ impl AiBackend for OpenRouterBackend {
         tx: mpsc::Sender<StreamEvent>,
     ) -> Result<(), AiBackendError> {
         let endpoint = openrouter_endpoint("chat/completions").map_err(AiBackendError::Io)?;
-        let api_key = self.api_key.clone();
+        let upstream = ChatUpstream::OpenRouter {
+            api_key: self.api_key.clone(),
+        };
         let model = self.model.clone();
 
         thread::Builder::new()
             .name("plexi-ai-openrouter".to_string())
             .spawn(move || {
-                stream_openai_compatible(&endpoint, api_key, model, request, tx);
+                stream_openai_compatible(&endpoint, upstream, model, request, tx);
             })
             .map_err(|e| {
                 AiBackendError::Io(format!("failed to spawn OpenRouter stream thread: {e}"))
             })?;
 
+        Ok(())
+    }
+}
+
+/// Streaming backend for a keyless OpenAI-compatible endpoint (Ollama, LM
+/// Studio, vLLM, a gateway) named by an `[agents.<name>]` `base_url`.
+#[derive(Debug)]
+pub struct OpenAiCompatibleBackend {
+    /// The endpoint's `chat/completions` URL.
+    pub chat_url: String,
+    pub model: String,
+}
+
+impl AiBackend for OpenAiCompatibleBackend {
+    fn name(&self) -> &str {
+        crate::config::OPENAI_COMPATIBLE_PROVIDER
+    }
+
+    fn stream_to_channel(
+        &self,
+        request: AiBackendRequest,
+        tx: mpsc::Sender<StreamEvent>,
+    ) -> Result<(), AiBackendError> {
+        let endpoint = self.chat_url.clone();
+        let model = self.model.clone();
+        thread::Builder::new()
+            .name("plexi-ai-openai-compatible".to_string())
+            .spawn(move || {
+                stream_openai_compatible(
+                    &endpoint,
+                    ChatUpstream::OpenAiCompatible,
+                    model,
+                    request,
+                    tx,
+                );
+            })
+            .map_err(|e| {
+                AiBackendError::Io(format!(
+                    "failed to spawn OpenAI-compatible stream thread: {e}"
+                ))
+            })?;
         Ok(())
     }
 }
@@ -281,7 +374,7 @@ pub(in crate::plexi_ai) fn authorization_header(api_key: &str) -> String {
 /// — other endpoints simply omit the header and `Done.generation_id` is None.
 fn stream_openai_compatible(
     endpoint: &str,
-    api_key: String,
+    upstream: ChatUpstream,
     model: String,
     request: AiBackendRequest,
     tx: mpsc::Sender<StreamEvent>,
@@ -309,7 +402,7 @@ fn stream_openai_compatible(
     });
     // Usage is omitted from a stream unless reporting is requested, and then
     // only on the final chunk. Both flag shapes are sent on OpenRouter.
-    apply_usage_request(&mut body);
+    upstream.request_usage(&mut body);
 
     // Inject tools when present.
     if !request.tools.is_empty() {
@@ -330,7 +423,10 @@ fn stream_openai_compatible(
         body["tools"] = serde_json::Value::Array(tools_json);
     }
 
-    apply_reasoning_config(&mut body, request.reasoning_effort);
+    // shortcut: the `reasoning` object is OpenRouter's shape and endpoints disagree on any other, so a keyless endpoint gets no thinking level; upgrade with per-endpoint presets (stint 1248).
+    if let ChatUpstream::OpenRouter { .. } = upstream {
+        apply_reasoning_config(&mut body, request.reasoning_effort);
+    }
 
     let body_str = match serde_json::to_string(&body) {
         Ok(s) => s,
@@ -348,13 +444,19 @@ fn stream_openai_compatible(
         .timeout(std::time::Duration::from_secs(90))
         .build();
 
-    let resp = agent
-        .post(endpoint)
-        .set("Content-Type", "application/json")
-        .set("HTTP-Referer", "https://plexiapp.com")
-        .set("X-Title", "Plexi")
-        .set("Authorization", &authorization_header(&api_key))
+    let resp = upstream
+        .headers(agent.post(endpoint))
         .send_string(&body_str);
+    log::info!(
+        "openai_compat: provider={} host={} model={model} status={}",
+        upstream.provider(),
+        endpoint_host(endpoint),
+        match &resp {
+            Ok(response) => response.status().to_string(),
+            Err(ureq::Error::Status(status, _)) => status.to_string(),
+            Err(ureq::Error::Transport(_)) => "unreachable".into(),
+        }
+    );
 
     let resp = match resp {
         Ok(r) => r,
@@ -1088,12 +1190,19 @@ mod tests {
     #[test]
     fn usage_request_flags_match_the_endpoint() {
         let mut openrouter = serde_json::json!({"model": "xiaomi/mimo-v2.5", "stream": true});
-        apply_usage_request(&mut openrouter);
+        ChatUpstream::OpenRouter {
+            api_key: String::new(),
+        }
+        .request_usage(&mut openrouter);
         assert_eq!(
             openrouter["stream_options"]["include_usage"],
             serde_json::json!(true)
         );
         assert_eq!(openrouter["usage"]["include"], serde_json::json!(true));
+        let mut compatible = serde_json::json!({"model": "qwen2.5-coder:7b", "stream": true});
+        ChatUpstream::OpenAiCompatible.request_usage(&mut compatible);
+        assert_eq!(compatible["stream_options"]["include_usage"], true);
+        assert!(compatible.get("usage").is_none(), "{compatible}");
     }
 
     #[test]
@@ -1197,7 +1306,15 @@ mod tests {
             ..Default::default()
         };
         let client = std::thread::spawn(move || {
-            stream_openai_compatible(&endpoint, "k".into(), "m".into(), request, tx)
+            stream_openai_compatible(
+                &endpoint,
+                ChatUpstream::OpenRouter {
+                    api_key: "k".into(),
+                },
+                "m".into(),
+                request,
+                tx,
+            )
         });
         let mut events = Vec::new();
         for event in rx {

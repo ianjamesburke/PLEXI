@@ -782,7 +782,7 @@ fn legacy_ai_error(data: &str) -> Option<String> {
 }
 
 const LEGACY_AI_ERROR: &str =
-    "is no longer supported; use named [agents.<name>] entries with harness = \"pi\" instead";
+    "is no longer supported; use named [agents.<name>] entries with harness = \"pi\" instead (provider = \"openai-compatible\" with base_url for Ollama, LM Studio or another local server)";
 
 const KNOWN_COMMANDS_TOP_LEVEL: &[&str] = &["commands", "secrets"];
 
@@ -1007,10 +1007,19 @@ pub struct AgentEntryConfig {
     /// Pi entries: `off`, `minimal`, `low`, `medium`, `high`, or `xhigh`. Required.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    /// `provider = "openai-compatible"` entries: the API root that serves `chat/completions`, e.g. `http://localhost:11434/v1`. Required for that provider, refused for any other.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// `provider = "openai-compatible"` entries: name of the Plexi secret holding the endpoint's key. Not accepted yet: a key goes only to an endpoint confirmed in sealed policy (stint 1288), so omit it for a keyless endpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_secret: Option<String>,
     /// Command entries: the shell command that launches the agent CLI. Required.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
 }
+
+/// The provider of a Pi entry that sends requests to a `base_url` it names.
+pub const OPENAI_COMPATIBLE_PROVIDER: &str = "openai-compatible";
 
 /// A Pi model target Plexi owns.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -1018,9 +1027,53 @@ pub struct PiTarget {
     pub provider: String,
     pub model: String,
     pub thinking: String,
+    /// Set exactly when `provider` is [`OPENAI_COMPATIBLE_PROVIDER`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+/// Where Plexi sends a Pi target's model requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelRoute {
+    /// OpenRouter, with the host's OpenRouter key.
+    OpenRouter,
+    /// A keyless OpenAI-compatible endpoint; `chat_url` is its `chat/completions` URL.
+    OpenAiCompatible { chat_url: String },
+}
+
+/// A usable `base_url`: an http(s) URL with a host and no credentials,
+/// query or fragment, since the URL is logged and shown in errors.
+fn validate_base_url(raw: &str) -> Result<String, String> {
+    let url = url::Url::parse(raw).map_err(|error| format!("{raw:?} is not a URL: {error}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(format!(
+            "{raw:?} must be an http:// or https:// URL with a host"
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("must not carry credentials; keys never go in config".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(format!("{raw:?} must not have a query or fragment"));
+    }
+    Ok(raw.trim_end_matches('/').to_string())
 }
 
 impl PiTarget {
+    /// The route the Assistant proxy and plugin AI use for this target, or why
+    /// Plexi cannot route it (a provider only Pi itself can reach).
+    pub fn route(&self) -> Result<ModelRoute, String> {
+        match (self.provider.as_str(), self.base_url.as_deref()) {
+            ("openrouter", None) => Ok(ModelRoute::OpenRouter),
+            (OPENAI_COMPATIBLE_PROVIDER, Some(base_url)) => Ok(ModelRoute::OpenAiCompatible {
+                chat_url: format!("{}/chat/completions", base_url.trim_end_matches('/')),
+            }),
+            (provider, _) => Err(format!(
+                "provider {provider:?} is reached by Pi itself; the Assistant and plugin AI route only \"openrouter\" and \"{OPENAI_COMPATIBLE_PROVIDER}\""
+            )),
+        }
+    }
+
     /// Pi 1.7 launch flags for this target.
     pub fn launch_args(&self) -> [String; 6] {
         [
@@ -1073,10 +1126,39 @@ impl AgentEntryConfig {
                         format!("{thinking:?} is not one of {}", THINKING_LEVELS.join("|")),
                     ));
                 }
+                let base_url = match (provider.as_str(), self.base_url.as_deref()) {
+                    (OPENAI_COMPATIBLE_PROVIDER, None) => {
+                        return Err((
+                            "base_url",
+                            format!("is required for provider = \"{OPENAI_COMPATIBLE_PROVIDER}\""),
+                        ))
+                    }
+                    (OPENAI_COMPATIBLE_PROVIDER, Some(raw)) => {
+                        Some(validate_base_url(raw).map_err(|error| ("base_url", error))?)
+                    }
+                    (_, Some(_)) => {
+                        return Err((
+                            "base_url",
+                            format!(
+                                "is only allowed with provider = \"{OPENAI_COMPATIBLE_PROVIDER}\""
+                            ),
+                        ))
+                    }
+                    (_, None) => None,
+                };
+                if self.api_key_secret.is_some() {
+                    // Credential destination rule (stint 1288 scope 4): a key goes only
+                    // to an endpoint confirmed in sealed policy, which does not exist yet.
+                    return Err((
+                        "api_key_secret",
+                        "is not supported yet: a key goes only to an endpoint confirmed in sealed policy, which waits on stint 1288. Remove api_key_secret to use a keyless endpoint, or use provider = \"openrouter\"".into(),
+                    ));
+                }
                 Ok(AgentEntry::Pi(PiTarget {
                     provider,
                     model,
                     thinking,
+                    base_url,
                 }))
             }
             Some(other) => Err((
@@ -1090,6 +1172,8 @@ impl AgentEntryConfig {
                     ("provider", &self.provider),
                     ("model", &self.model),
                     ("thinking", &self.thinking),
+                    ("base_url", &self.base_url),
+                    ("api_key_secret", &self.api_key_secret),
                 ] {
                     if value.is_some() {
                         return Err((
@@ -3637,6 +3721,7 @@ mod tests {
             provider: "openrouter".into(),
             model: "vendor/fast".into(),
             thinking: "low".into(),
+            base_url: None,
         };
         assert_eq!(entries.resolve(None), Ok(AgentEntry::Pi(pi.clone())));
         assert_eq!(
@@ -3655,6 +3740,33 @@ mod tests {
         assert_eq!(entries.pi_names(), vec!["default".to_string()]);
         let err = entries.pi(Some("claude")).unwrap_err();
         assert!(err.contains("[agents.claude] is a command entry"), "{err}");
+    }
+
+    /// Stint 2119: a keyless OpenAI-compatible entry routes to its own
+    /// `base_url`; OpenRouter keeps its route; other providers are Pi's own.
+    #[test]
+    fn openai_compatible_entry_routes_to_its_base_url() {
+        let entries = AgentEntries::from_toml(&format!(
+            "{PI_DEFAULT}[agents.local]\nharness = \"pi\"\nprovider = \"openai-compatible\"\nmodel = \"qwen2.5-coder:7b\"\nthinking = \"off\"\nbase_url = \"http://localhost:11434/v1/\"\n\
+             [agents.pi-own]\nharness = \"pi\"\nprovider = \"anthropic\"\nmodel = \"big\"\nthinking = \"high\"\n"
+        ));
+        let local = entries.pi(Some("local")).unwrap();
+        assert_eq!(local.base_url.as_deref(), Some("http://localhost:11434/v1"));
+        assert_eq!(
+            local.route(),
+            Ok(ModelRoute::OpenAiCompatible {
+                chat_url: "http://localhost:11434/v1/chat/completions".into()
+            })
+        );
+        assert_eq!(
+            entries.pi(None).unwrap().route(),
+            Ok(ModelRoute::OpenRouter)
+        );
+        let err = entries.pi(Some("pi-own")).unwrap().route().unwrap_err();
+        assert!(
+            err.contains("\"anthropic\" is reached by Pi itself"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -3718,6 +3830,12 @@ mod tests {
             ("[agents.x]\nharness = \"aider\"\ncommand = \"aider\"\n", "agents.x.harness", "is not a known harness"),
             ("[agents.claude]\ncommand = \"claude\"\nmodel = \"claude-sonnet\"\n", "agents.claude.model", "a command entry carries no model"),
             ("[agents.claude]\nthinking = \"low\"\n", "agents.claude.thinking", "is only allowed"),
+            ("[agents.local]\nharness = \"pi\"\nprovider = \"openai-compatible\"\nmodel = \"m\"\nthinking = \"off\"\n", "agents.local.base_url", "is required for provider"),
+            ("[agents.default]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"m\"\nthinking = \"off\"\nbase_url = \"http://localhost:1/v1\"\n", "agents.default.base_url", "is only allowed with provider"),
+            ("[agents.local]\nharness = \"pi\"\nprovider = \"openai-compatible\"\nmodel = \"m\"\nthinking = \"off\"\nbase_url = \"file:///tmp/x\"\n", "agents.local.base_url", "must be an http"),
+            ("[agents.local]\nharness = \"pi\"\nprovider = \"openai-compatible\"\nmodel = \"m\"\nthinking = \"off\"\nbase_url = \"http://user:pw@localhost/v1\"\n", "agents.local.base_url", "must not carry credentials"),
+            ("[agents.local]\nharness = \"pi\"\nprovider = \"openai-compatible\"\nmodel = \"m\"\nthinking = \"off\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_secret = \"my-endpoint-key\"\n", "agents.local.api_key_secret", "waits on stint 1288"),
+            ("[agents.claude]\ncommand = \"claude\"\nbase_url = \"http://localhost:1/v1\"\n", "agents.claude.base_url", "is only allowed"),
             ("[agents.empty]\ncommand = \" \"\n", "agents.empty.command", "must be non-empty"),
         ] {
             let (diags, rendered, path, _dir) = rendered_diagnostics(text);
@@ -4508,6 +4626,7 @@ mod legacy_ai_rejection_tests {
 
     #[test]
     fn removed_ai_keys_fail_check_and_cli_load_and_are_reported_by_host_load() {
+        assert!(LEGACY_AI_ERROR.contains("provider = \"openai-compatible\" with base_url"));
         for key in [
             "backend",
             "openrouter.model_low",

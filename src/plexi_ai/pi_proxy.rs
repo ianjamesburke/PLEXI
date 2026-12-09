@@ -1,21 +1,24 @@
-//! Loopback OpenRouter relay for pane-owned Pi processes.
+//! Loopback model relay for the Assistant's Pi. Each Assistant credential is
+//! bound to the route of the entry its Pi runs on: OpenRouter with the host's
+//! key, or a keyless OpenAI-compatible `base_url`. Pi never picks the
+//! destination and never holds a key.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::broker::gate::{PermissionMonitor, PiProxyAuthError, ASSISTANT_AI_LEDGER_ID};
 use crate::broker::pane_authority::LivePaneAuthority;
-use crate::config::PlexiConfig;
+use crate::config::{ModelRoute, PiTarget, PlexiConfig};
 use crate::mcp_http::{self, JsonPostAuthError, RequestOutcome};
 
 use super::backend::openrouter::{
-    apply_usage_request, authorization_header, observe_chunk_usage, openrouter_endpoint,
+    endpoint_host, observe_chunk_usage, openrouter_endpoint, ChatUpstream,
 };
 use super::backend::BillingModel;
 use super::broker::{resolve_pi_openrouter_key, ApiKeyError, OpenRouterKey};
@@ -24,11 +27,73 @@ use super::spend::{self, Caller};
 
 const PORT_VAR: &str = "PLEXI_AI_PROXY_PORT";
 const ASSISTANT_VAR: &str = "PLEXI_PI_ASSISTANT";
+/// The model pi-plexi registers under the `openai-compatible` provider.
+const COMPATIBLE_MODEL_VAR: &str = "PLEXI_AI_PROXY_MODEL";
 const CHAT_PATH: &str = "/v1/chat/completions";
 const PANE_CREDENTIAL: &str = "X-Plexi-Pane-Credential";
 const ASSISTANT_PANE_REQUIRED: &[u8] = br#"{"error":{"code":"assistant_pane_required","message":"The Plexi OpenRouter proxy is available only to the Assistant pane"}}"#;
 const MAX_CONNECTIONS: usize = spend::MAX_ACTIVE_CALLS * 2;
 static PORT: OnceLock<u16> = OnceLock::new();
+/// Assistant call credential -> the route its Pi's requests take.
+static ROUTES: LazyLock<Mutex<HashMap<String, ModelRoute>>> = LazyLock::new(Default::default);
+
+/// Holds one credential's route; dropping it unbinds the route.
+pub(crate) struct RouteBinding {
+    token: String,
+    route: ModelRoute,
+}
+
+impl RouteBinding {
+    pub(crate) fn route(&self) -> &ModelRoute {
+        &self.route
+    }
+}
+
+impl Drop for RouteBinding {
+    fn drop(&mut self) {
+        ROUTES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.token);
+    }
+}
+
+/// Bind the Assistant credential `token` to `target`'s route, and tell
+/// pi-plexi which model to register for an `openai-compatible` target.
+pub(crate) fn bind_route(
+    env: &mut HashMap<String, String>,
+    token: &str,
+    target: &PiTarget,
+) -> Result<RouteBinding, String> {
+    let route = target
+        .route()
+        .map_err(|error| format!("The Assistant cannot run this entry: {error}"))?;
+    if let ModelRoute::OpenAiCompatible { chat_url } = &route {
+        env.insert(COMPATIBLE_MODEL_VAR.into(), target.model.clone());
+        log::info!(
+            "pi_proxy: route bound provider={} host={} model={}",
+            target.provider,
+            endpoint_host(chat_url),
+            target.model
+        );
+    }
+    ROUTES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(token.to_owned(), route.clone());
+    Ok(RouteBinding {
+        token: token.to_owned(),
+        route,
+    })
+}
+
+fn bound_route(token: &str) -> Option<ModelRoute> {
+    ROUTES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(token)
+        .cloned()
+}
 
 #[cfg(test)]
 thread_local! {
@@ -60,6 +125,7 @@ pub(crate) fn with_test_port<T>(port: u16, run: impl FnOnce() -> T) -> T {
 /// proxy settings for terminal launches.
 pub(crate) fn configure_pane_env(env: &mut HashMap<String, String>, assistant_launch: bool) {
     env.remove(PORT_VAR);
+    env.remove(COMPATIBLE_MODEL_VAR);
     if !assistant_launch {
         env.remove(ASSISTANT_VAR);
         return;
@@ -78,7 +144,8 @@ pub(crate) fn scrub_provider_env(env: &mut HashMap<String, String>) {
     }
 }
 
-/// Start one host-owned relay. The endpoint is fixed by the OpenRouter backend.
+/// Start one host-owned relay. The OpenRouter endpoint is fixed by its
+/// backend; an OpenAI-compatible endpoint comes from the credential's route.
 pub(crate) fn start(monitor: Arc<PermissionMonitor>) -> io::Result<()> {
     let endpoint = openrouter_endpoint("chat/completions").map_err(io::Error::other)?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
@@ -154,13 +221,16 @@ fn connection(
     endpoint: &str,
     resolve_key: impl FnOnce(&std::path::Path) -> Result<OpenRouterKey, ApiKeyError>,
 ) -> io::Result<()> {
-    let RequestOutcome::Json { body, auth: pane } = mcp_http::read_json_post(
+    let RequestOutcome::Json {
+        body,
+        auth: (pane, token),
+    } = mcp_http::read_json_post(
         &stream,
         CHAT_PATH,
         Some(PANE_CREDENTIAL),
         mcp_http::DEFAULT_IO_TIMEOUT,
         |token| match monitor.authenticate_pi_proxy(token) {
-            Ok(pane) => Ok(pane),
+            Ok(pane) => Ok((pane, token.to_owned())),
             Err(PiProxyAuthError::Unauthorized) => Err(JsonPostAuthError::Unauthorized),
             Err(PiProxyAuthError::Forbidden { pane_id }) => {
                 log::info!(
@@ -186,27 +256,40 @@ fn connection(
                     .all(|byte| byte.is_ascii_alphanumeric() || b"/._-:@~".contains(&byte))
         })
         .map(str::to_owned);
-    let (status, bytes) = match model.as_deref() {
-        Some(model) => {
+    let route = bound_route(&token);
+    let (provider, host) = match &route {
+        Some(ModelRoute::OpenRouter) => ("openrouter", endpoint_host(endpoint)),
+        Some(ModelRoute::OpenAiCompatible { chat_url }) => (
+            crate::config::OPENAI_COMPATIBLE_PROVIDER,
+            endpoint_host(chat_url),
+        ),
+        None => ("-", "-".into()),
+    };
+    let (status, bytes) = match (model.as_deref(), route) {
+        (None, _) => Failure::new(400, "invalid_model", "The request needs a model identifier")
+            .write(&mut stream)?,
+        // 403, not 5xx: Pi retries 5xx, and an unbound credential stays unbound.
+        (Some(_), None) => Failure::new(
+            403,
+            "ai_proxy_route_missing",
+            "This Assistant has no model entry bound. Open a new Assistant.",
+        )
+        .write(&mut stream)?,
+        (Some(model), Some(route)) => {
             let request = ProxyRequest {
                 pane: &pane,
                 model,
-                endpoint,
+                route,
+                openrouter_endpoint: endpoint,
             };
             match request.forward(&mut stream, body, resolve_key) {
                 Ok(result) => result,
                 Err(failure) => failure.write(&mut stream)?,
             }
         }
-        None => Failure::new(
-            400,
-            "invalid_model",
-            "OpenRouter requires a model identifier",
-        )
-        .write(&mut stream)?,
     };
     log::info!(
-        "pi_proxy: pane={} model={} status={status} bytes={bytes}",
+        "pi_proxy: pane={} provider={provider} host={host} model={} status={status} bytes={bytes}",
         pane.pane_id(),
         model.as_deref().unwrap_or("-")
     );
@@ -216,7 +299,8 @@ fn connection(
 struct ProxyRequest<'a> {
     pane: &'a LivePaneAuthority,
     model: &'a str,
-    endpoint: &'a str,
+    route: ModelRoute,
+    openrouter_endpoint: &'a str,
 }
 
 impl ProxyRequest<'_> {
@@ -230,12 +314,28 @@ impl ProxyRequest<'_> {
         let config = PlexiConfig::load().ai.unwrap_or_default();
         let reservation = spend::reserve(ASSISTANT_AI_LEDGER_ID, Caller::HostTurn, &config)
             .map_err(|error| Failure::new(429, error.code(), error.to_string()))?;
-        // 403, not 5xx: Pi retries 429 and 5xx, and a refused secret stays
-        // refused until a person changes the keychain item.
-        let key = resolve_key(&scope.workspace_root).map_err(|error| match error {
-            ApiKeyError::Missing(message) => Failure::new(503, "api_key_missing", message),
-            ApiKeyError::Unreadable(message) => Failure::new(403, "secret_unreadable", message),
-        })?;
+        // A keyless route never resolves a secret, so no key can reach a
+        // user-chosen endpoint.
+        let (endpoint, key) = match &self.route {
+            ModelRoute::OpenRouter => {
+                // 403, not 5xx: Pi retries 429 and 5xx, and a refused secret stays
+                // refused until a person changes the keychain item.
+                let key = resolve_key(&scope.workspace_root).map_err(|error| match error {
+                    ApiKeyError::Missing(message) => Failure::new(503, "api_key_missing", message),
+                    ApiKeyError::Unreadable(message) => {
+                        Failure::new(403, "secret_unreadable", message)
+                    }
+                })?;
+                (self.openrouter_endpoint, Some(key))
+            }
+            ModelRoute::OpenAiCompatible { chat_url } => (chat_url.as_str(), None),
+        };
+        let upstream = match &key {
+            Some(key) => ChatUpstream::OpenRouter {
+                api_key: key.value.clone(),
+            },
+            None => ChatUpstream::OpenAiCompatible,
+        };
         if self.pane.is_revoked() {
             return Err(Failure::new(
                 401,
@@ -250,18 +350,19 @@ impl ProxyRequest<'_> {
                 "Plexi's pane scope changed. Retry the turn.",
             ));
         }
-        apply_usage_request(&mut body);
+        upstream.request_usage(&mut body);
         let started = Instant::now();
-        let response = post_upstream(self.endpoint, &key, &body).inspect_err(|failure| {
-            if failure.code == "provider_key_rejected" {
-                log::info!(
-                    "pi_proxy: OpenRouter refused the key pane={} secret={:?} message={}",
-                    self.pane.pane_id(),
-                    key.source,
-                    failure.message
-                );
-            }
-        })?;
+        let response =
+            post_upstream(endpoint, &upstream, key.as_ref(), &body).inspect_err(|failure| {
+                if let (Some(key), "provider_key_rejected") = (&key, failure.code) {
+                    log::info!(
+                        "pi_proxy: OpenRouter refused the key pane={} secret={:?} message={}",
+                        self.pane.pane_id(),
+                        key.source,
+                        failure.message
+                    );
+                }
+            })?;
         let mut usage = Usage::default();
         let generation_id = response.header("X-Generation-Id").map(str::to_owned);
         let sse = response
@@ -273,7 +374,7 @@ impl ProxyRequest<'_> {
             read_json(response, &mut usage).map(Reply::Json)
         };
         let row = LedgerRow::with_attribution(
-            "openrouter",
+            upstream.provider(),
             BillingModel::Metered,
             Some(ASSISTANT_AI_LEDGER_ID.into()),
             Some(self.model.into()),
@@ -287,7 +388,7 @@ impl ProxyRequest<'_> {
         );
         let row_ts = row.ts.clone();
         let recorded = reservation.record(row);
-        if usage.cost.is_none() {
+        if let (None, Some(key)) = (usage.cost, key) {
             if let Some(id) = generation_id.filter(|id| {
                 id.len() <= 160
                     && id.starts_with("gen-")
@@ -325,8 +426,8 @@ impl ProxyRequest<'_> {
                     );
                     Failure::new(
                         502,
-                        "openrouter_response_failed",
-                        "Plexi could not read the full OpenRouter response",
+                        "provider_response_failed",
+                        format!("Plexi could not read the full response from {endpoint}"),
                     )
                 })
             });
@@ -349,20 +450,45 @@ impl ProxyRequest<'_> {
 
 fn post_upstream(
     endpoint: &str,
-    key: &OpenRouterKey,
+    upstream: &ChatUpstream,
+    key: Option<&OpenRouterKey>,
     body: &Value,
 ) -> Result<ureq::Response, Failure> {
-    let response = ureq::AgentBuilder::new()
+    let request = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout_connect(Duration::from_secs(10))
         .timeout(Duration::from_secs(90))
         .build()
-        .post(endpoint)
-        .set("Content-Type", "application/json")
-        .set("HTTP-Referer", "https://plexiapp.com")
-        .set("X-Title", "Plexi")
-        .set("Authorization", &authorization_header(&key.value))
-        .send_string(&body.to_string());
+        .post(endpoint);
+    let response = upstream.headers(request).send_string(&body.to_string());
+    let Some(key) = key else {
+        return match response {
+            Ok(response) if response.status() == 200 => Ok(response),
+            // 403, not 5xx: Pi does not retry it, and only a config change helps.
+            Err(ureq::Error::Status(status @ (401 | 403), _)) => Err(Failure::new(
+                403,
+                "endpoint_requires_key",
+                format!(
+                    "{endpoint} refused a request without a key (HTTP {status}). Key-bearing custom endpoints wait on stint 1288; use a keyless endpoint or provider = \"openrouter\"."
+                ),
+            )),
+            Ok(response) => Err(Failure::new(
+                502,
+                "provider_request_failed",
+                format!("{endpoint} answered HTTP {}", response.status()),
+            )),
+            Err(ureq::Error::Status(status, _)) => Err(Failure::new(
+                502,
+                "provider_request_failed",
+                format!("{endpoint} answered HTTP {status}"),
+            )),
+            Err(ureq::Error::Transport(_)) => Err(Failure::new(
+                502,
+                "ai_proxy_upstream_unreachable",
+                format!("Plexi could not reach {endpoint}; check base_url in the Assistant's [agents] entry"),
+            )),
+        };
+    };
     match response {
         Ok(response) if response.status() == 200 => Ok(response),
         // 403, not 5xx: Pi retries 429 and 5xx, and a refused key stays
@@ -559,7 +685,35 @@ mod tests {
         ))
     }
 
+    fn target(provider: &str, base_url: Option<&str>) -> crate::config::PiTarget {
+        crate::config::PiTarget {
+            provider: provider.into(),
+            model: "fake/model".into(),
+            thinking: "off".into(),
+            base_url: base_url.map(str::to_owned),
+        }
+    }
+
+    /// [`post_to_routed_proxy`] with the credential bound to OpenRouter.
     fn post_to_proxy(
+        monitor: &PermissionMonitor,
+        endpoint: &str,
+        credential: Option<&str>,
+        model: &str,
+        resolve_key: impl FnOnce(&std::path::Path) -> Result<OpenRouterKey, ApiKeyError>,
+    ) -> (u16, String) {
+        let _route = credential.map(|credential| {
+            super::bind_route(
+                &mut Default::default(),
+                credential,
+                &target("openrouter", None),
+            )
+            .unwrap()
+        });
+        post_to_routed_proxy(monitor, endpoint, credential, model, resolve_key)
+    }
+
+    fn post_to_routed_proxy(
         monitor: &PermissionMonitor,
         endpoint: &str,
         credential: Option<&str>,
@@ -886,6 +1040,106 @@ mod tests {
         assert_eq!(post(Some(&replacement_token)).0, 429);
         monitor.revoke_credential(&replacement_token);
         assert_eq!(post(Some(&replacement_token)).0, 401);
+    }
+
+    /// Stint 2119: a credential bound to an `openai-compatible` entry streams
+    /// from that entry's `base_url`. No secret is resolved and no
+    /// `Authorization` header is sent; a 401 names the stint key-bearing
+    /// endpoints wait on; an unbound credential is refused, never sent to
+    /// OpenRouter.
+    #[test]
+    fn pi_proxy_streams_from_a_keyless_openai_compatible_base_url() {
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::config::set_test_profile_dir(profile.path().to_owned());
+        let monitor = PermissionMonitor::for_profile(profile.path()).unwrap();
+        let pane = test_pane(profile.path(), GrantSource::DesktopInput, 4219);
+        pane.mark_live();
+        let credential = monitor.issue_pane_credential_for(&pane, ASSISTANT_AI_LEDGER_ID);
+        let no_key = |_: &std::path::Path| -> Result<OpenRouterKey, ApiKeyError> {
+            panic!("a keyless route must never resolve a secret")
+        };
+
+        let (status, body) =
+            post_to_routed_proxy(&monitor, "", Some(&credential), "local-model", no_key);
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains("ai_proxy_route_missing"), "{body}");
+
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base_url = format!("http://{}/v1", upstream.local_addr().unwrap());
+        let mut env = std::collections::HashMap::new();
+        let route = super::bind_route(
+            &mut env,
+            &credential,
+            &target("openai-compatible", Some(&base_url)),
+        )
+        .unwrap();
+        assert_eq!(
+            env.get("PLEXI_AI_PROXY_MODEL").map(String::as_str),
+            Some("fake/model")
+        );
+        let provider = std::thread::spawn(move || {
+            let mut paths = Vec::new();
+            for reply in [
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_string(),
+                {
+                    let events = "data: {\"choices\":[{\"delta\":{\"content\":\"local hello\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{events}", events.len())
+                },
+            ] {
+                let (mut socket, _) = upstream.accept().unwrap();
+                let mut request = BufReader::new(&mut socket);
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                paths.push(line);
+                let mut bytes = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    assert!(!lower.starts_with("authorization:"), "{line}");
+                    assert!(!lower.starts_with("x-plexi-pane-credential:"), "{line}");
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        bytes = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; bytes];
+                request.read_exact(&mut body).unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["model"], "local-model");
+                assert_eq!(body["stream_options"]["include_usage"], true);
+                assert!(body.get("usage").is_none(), "{body}");
+                socket.write_all(reply.as_bytes()).unwrap();
+            }
+            paths
+        });
+        let (status, body) =
+            post_to_routed_proxy(&monitor, "", Some(&credential), "local-model", no_key);
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains("endpoint_requires_key"), "{body}");
+        assert!(body.contains("stint 1288"), "{body}");
+
+        let (status, body) =
+            post_to_routed_proxy(&monitor, "", Some(&credential), "local-model", no_key);
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("local hello"), "{body}");
+        assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+        for path in provider.join().unwrap() {
+            assert!(path.starts_with("POST /v1/chat/completions "), "{path}");
+        }
+        let rows = std::fs::read_to_string(super::super::ledger::ledger_path()).unwrap();
+        let row: serde_json::Value = serde_json::from_str(rows.trim()).unwrap();
+        assert_eq!(row["backend"], "openai-compatible", "{row}");
+        assert_eq!(row["model"], "local-model");
+        assert_eq!(row["input_tokens"], 5);
+
+        drop(route);
+        let (status, body) =
+            post_to_routed_proxy(&monitor, "", Some(&credential), "local-model", no_key);
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains("ai_proxy_route_missing"), "{body}");
     }
 
     #[test]

@@ -13,6 +13,19 @@ export function registerOpenRouterProxy(pi: any, env: Record<string, string | un
     headers: ready ? { "X-Plexi-Pane-Credential": credential } : {},
   };
   pi.registerProvider("openrouter", proxy);
+  // The host binds this credential to the entry's base_url; Pi only names the model.
+  const compatibleModel = env.PLEXI_AI_PROXY_MODEL;
+  if (compatibleModel) {
+    pi.registerProvider("openai-compatible", {
+      ...proxy,
+      api: "openai-completions",
+      // shortcut: a custom endpoint publishes no limits, so these are conservative defaults; upgrade with per-entry model metadata (stint 1248).
+      models: [{
+        id: compatibleModel, name: compatibleModel, reasoning: false, input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 8192,
+      }],
+    });
+  }
   pi.on("session_start", (_event: unknown, ctx: ExtensionContext) => {
     // Pi's URL override leaves each built-in model's protocol intact.
     // Build the chat-only proxy catalog from Pi's resolved OpenRouter models.

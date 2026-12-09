@@ -77,6 +77,22 @@ test("Assistant Pi redirects OpenRouter without its provider key", () => {
   assert.equal(JSON.stringify(config).includes("fake-provider-key"), false);
 });
 
+test("Assistant Pi on an openai-compatible entry registers only the launch model at the proxy", () => {
+  const { pi, providers } = makeFakePiHarness();
+  createPiPlexiExtension({
+    env: {
+      PLEXI_PI_ASSISTANT: "1", PLEXI_PANE_ID: "42", PLEXI_AI_PROXY_PORT: "41234",
+      PLEXI_CALL_CREDENTIAL: "fake-pane-credential", PLEXI_AI_PROXY_MODEL: "qwen2.5-coder:7b",
+    },
+    runner: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+  })(pi);
+  const config = providers.get("openai-compatible");
+  assert.equal(config?.baseUrl, "http://127.0.0.1:41234/v1");
+  assert.equal(config.api, "openai-completions");
+  assert.equal(config.headers["X-Plexi-Pane-Credential"], "fake-pane-credential");
+  assert.deepEqual(config.models.map((model) => model.id), ["qwen2.5-coder:7b"]);
+});
+
 test("unmarked pane Pi registers no providers with or without a proxy port", () => {
   for (const proxyEnv of [{}, { PLEXI_AI_PROXY_PORT: "41234" }]) {
     const { pi, providers } = makeFakePiHarness();

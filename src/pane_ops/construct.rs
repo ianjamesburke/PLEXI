@@ -221,7 +221,6 @@ impl PaneCredentials {
         self.mcp.as_deref()
     }
 
-    #[cfg(test)]
     pub(crate) fn call_token(&self) -> Option<&str> {
         self.call.as_ref().map(|(_, token)| token.as_str())
     }

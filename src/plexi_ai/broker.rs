@@ -19,10 +19,10 @@
 use crate::broker::gate::TestGrantSeed;
 use std::sync::{Arc, OnceLock, RwLock};
 
-use crate::config::{AgentEntries, AiConfig, PiTarget};
+use crate::config::{AgentEntries, AiConfig, ModelRoute, PiTarget};
 use crate::host::event_log::{self, HostEvent};
 use crate::platform::text;
-use crate::plexi_ai::backend::openrouter::OpenRouterBackend;
+use crate::plexi_ai::backend::openrouter::{OpenAiCompatibleBackend, OpenRouterBackend};
 use crate::plexi_ai::backend::{AiBackend, AiBackendRequest, BillingModel};
 pub use crate::plexi_ai::backend::ReasoningEffort;
 use crate::plexi_ai::ledger::{LedgerRow, RunKind, RunTags};
@@ -158,8 +158,8 @@ pub trait AiBroker: Send + Sync {
     ) -> AiBrokerResponse;
 }
 
-/// Production broker: reads config from `AiConfig`, routes to the configured
-/// backend (OpenRouter, Ollama, or a local OpenAI-compatible server), fetches
+/// Production broker: reads config from `AiConfig`, routes by the entry's
+/// provider (OpenRouter, or a keyless OpenAI-compatible `base_url`), fetches
 /// real per-call cost (OpenRouter only), writes the ledger, and emits
 /// `HostEvent::AgentTurn`.
 ///
@@ -279,11 +279,25 @@ impl AiBroker for LiveAiBroker {
                 on_delta,
             );
         }
-        match configured.provider.as_str() {
-            "openrouter" => {
+        match configured.route() {
+            Ok(ModelRoute::OpenRouter) => {
                 dispatch_openrouter(request, ai_config, &configured, reservation, on_delta)
             }
-            other => AiBrokerResponse::err(format!("unsupported_model_provider: {other}")),
+            Ok(ModelRoute::OpenAiCompatible { chat_url }) => dispatch_openai_compatible(
+                request,
+                ai_config,
+                &configured,
+                chat_url,
+                reservation,
+                on_delta,
+            ),
+            Err(error) => {
+                log::warn!(
+                    "ai_broker[{}]: dispatch failed: agent entry: {error}",
+                    request.plugin_id
+                );
+                AiBrokerResponse::err(format!("agent_entry_invalid: {error}"))
+            }
         }
     }
 }
@@ -351,6 +365,32 @@ fn dispatch_openrouter(
         BillingModel::Metered,
         model_id,
         api_key,
+        reservation,
+        on_delta,
+    )
+}
+
+/// Dispatch to a keyless OpenAI-compatible endpoint. No secret is resolved,
+/// so no key can reach the user-chosen URL.
+fn dispatch_openai_compatible(
+    mut request: AiBrokerRequest,
+    ai_config: &AiConfig,
+    configured: &PiTarget,
+    chat_url: String,
+    reservation: SpendReservation,
+    on_delta: &mut dyn FnMut(turn_loop::TurnDelta<'_>),
+) -> AiBrokerResponse {
+    fill_run_tags(&mut request, ai_config.client.as_deref());
+    let backend = OpenAiCompatibleBackend {
+        chat_url,
+        model: configured.model.clone(),
+    };
+    run_turn_and_respond(
+        request,
+        &backend,
+        BillingModel::Metered,
+        configured.model.clone(),
+        String::new(),
         reservation,
         on_delta,
     )
@@ -1578,6 +1618,85 @@ mod tests {
             )),
             "{missing}"
         );
+    }
+
+    /// Stint 2119: plugin AI on an `openai-compatible` entry reaches its
+    /// `base_url` with no key, and a provider only Pi can reach is refused by
+    /// name instead of falling back to OpenRouter.
+    #[test]
+    fn broker_routes_openai_compatible_entries_to_their_base_url_without_a_key() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let profile = tempfile::tempdir().unwrap();
+        let _guard = crate::config::set_test_profile_dir(profile.path().to_path_buf());
+        let upstream = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base_url = format!("http://{}/gateway/v1", upstream.local_addr().unwrap());
+        let provider = std::thread::spawn(move || {
+            let (mut socket, _) = upstream.accept().unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut bytes = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                assert!(!lower.starts_with("authorization:"), "{line}");
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    bytes = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; bytes];
+            reader.read_exact(&mut body).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let chunk = r#"{"choices":[{"delta":{"content":"local hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#;
+            let reply = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            (request_line, body)
+        });
+        let entries = AgentEntries::from_toml(&format!(
+            "[agents.default]\nharness = \"pi\"\nprovider = \"openai-compatible\"\nmodel = \"qwen2.5-coder:7b\"\nthinking = \"low\"\nbase_url = \"{base_url}\"\n\
+             [agents.pi-own]\nharness = \"pi\"\nprovider = \"anthropic\"\nmodel = \"big\"\nthinking = \"low\"\n"
+        ));
+        let broker = LiveAiBroker::with_agents(Some(AiConfig::default()), entries);
+        let request = |agent: Option<&str>| AiBrokerRequest {
+            messages: vec![AiMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+            }],
+            ..request_for(agent)
+        };
+        let refused = broker.dispatch(request(Some("pi-own")), &mut |_| {});
+        let error = refused.error.unwrap();
+        assert!(
+            error.starts_with("agent_entry_invalid: provider \"anthropic\""),
+            "{error}"
+        );
+
+        let response = broker.dispatch(request(None), &mut |_| {});
+        assert_eq!(response.error, None);
+        assert_eq!(response.content.as_deref(), Some("local hello"));
+        let (request_line, body) = provider.join().unwrap();
+        assert!(
+            request_line.starts_with("POST /gateway/v1/chat/completions "),
+            "{request_line}"
+        );
+        assert_eq!(body["model"], "qwen2.5-coder:7b");
+        assert!(
+            body.get("usage").is_none() && body.get("reasoning").is_none(),
+            "{body}"
+        );
+        let rows = std::fs::read_to_string(super::super::ledger::ledger_path()).unwrap();
+        let row: serde_json::Value = serde_json::from_str(rows.trim()).unwrap();
+        assert_eq!(row["backend"], "openai-compatible", "{row}");
+        assert_eq!(row["model"], "qwen2.5-coder:7b");
     }
 
     #[test]

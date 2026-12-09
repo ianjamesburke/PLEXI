@@ -41,6 +41,7 @@ pub(super) struct PiProcess {
     child: Child,
     start: ProcStart,
     credentials: PaneCredentials,
+    route: pi_proxy::RouteBinding,
     input: mpsc::Sender<(&'static str, Value)>,
     pub(super) events: mpsc::Receiver<Event>,
 }
@@ -94,6 +95,13 @@ impl PiProcess {
             PaneCredentials::issue_assistant_call(authority.clone(), monitor, &mut env);
         pi_proxy::scrub_provider_env(&mut env);
         pi_proxy::configure_pane_env(&mut env, true);
+        let route = pi_proxy::bind_route(
+            &mut env,
+            credentials
+                .call_token()
+                .ok_or("The Assistant has no call credential")?,
+            target,
+        )?;
         let mut command = crate::host::env::command("pi");
         command
             .env_clear()
@@ -189,6 +197,7 @@ impl PiProcess {
             child,
             start,
             credentials,
+            route,
             input,
             events,
         })
@@ -213,6 +222,14 @@ impl PiProcess {
 
     pub(super) fn answer(&self, id: &str, answer: DialogAnswer) -> Result<(), String> {
         self.send("extension_ui_response", dialog_response(id, answer))
+    }
+
+    /// Whether `target` can replace the running model over RPC. Pi's proxy
+    /// route is fixed for the process, and pi-plexi registers only the launch
+    /// model under `openai-compatible`, so any other switch restarts Pi.
+    pub(super) fn switches_in_place(&self, target: &crate::config::PiTarget) -> bool {
+        *self.route.route() == crate::config::ModelRoute::OpenRouter
+            && target.route() == Ok(crate::config::ModelRoute::OpenRouter)
     }
 
     /// Switch the running Pi to `target` (Pi RPC `set_model` and
