@@ -1324,6 +1324,9 @@ mod tests {
                     .as_bytes(),
                 )
                 .unwrap();
+            // Held open until join: closing with request bytes unread resets the
+            // connection, and macOS then fails the client's setsockopt (EINVAL).
+            socket
         });
         let (tx, rx) = mpsc::channel();
         let request = AiBackendRequest {

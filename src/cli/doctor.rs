@@ -457,9 +457,9 @@ mod tests {
         }
     }
 
-    /// Stint 2119: doctor names the `api_key_secret` of an `openai-compatible`
-    /// entry, which waits on sealed destination policy (stint 1288), from the
-    /// config alone: a throwaway profile, no secret store read.
+    /// Stint 2119: doctor names the refused `api_key_secret` of an
+    /// `openai-compatible` entry from the config alone: a throwaway profile, no
+    /// secret store read.
     #[test]
     fn doctor_names_a_refused_api_key_secret_without_reading_a_store() {
         let profile = tempfile::tempdir().unwrap();
@@ -478,7 +478,10 @@ mod tests {
             errors[0].contains("agents.local.api_key_secret"),
             "{errors:?}"
         );
-        assert!(errors[0].contains("stint 1288"), "{errors:?}");
+        assert!(
+            errors[0].contains("sends a provider key only to OpenRouter"),
+            "{errors:?}"
+        );
     }
 
     /// The 2143 hang: a host that never answers. Doctor gives up and says so.
