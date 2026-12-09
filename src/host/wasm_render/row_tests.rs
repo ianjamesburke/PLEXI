@@ -339,6 +339,32 @@ fn an_emptied_list_reports_no_selection() {
     assert_eq!(values, [""]);
 }
 
+/// Stint 2029, the AUTHORING rule: applying `initial_selection` delivers no
+/// change. Only a declared key the host cannot show reports once: a missing
+/// key as an empty value, a key inside a fold as its nearest visible ancestor.
+#[test]
+fn initial_selection_reports_a_change_only_when_the_host_cannot_show_it() {
+    let folded = [
+        ("a", None, true),
+        ("a1", Some("a"), false),
+        ("b", None, false),
+    ];
+    for (tree, expected) in [
+        (keyed_list(&["a", "b"], "b"), &[][..]),
+        (outline_tree(OUTLINE, Some("a1")), &[][..]),
+        (keyed_list(&["a", "b"], "gone"), &[""][..]),
+        (outline_tree(&folded, Some("a1")), &["a"][..]),
+    ] {
+        let ctx = new_ctx();
+        let lists = ListSelections::default();
+        let changes: Vec<_> = (0..3)
+            .flat_map(|_| run_keyed_frame(&ctx, &tree, &lists, Vec::new()).out.selection_changes)
+            .map(|change| change.value)
+            .collect();
+        assert_eq!(changes, expected);
+    }
+}
+
 // Stint 1994: keyed outlines. A row is named by its key, never by where it
 // was drawn, so a refresh or a fold between drawing and activation can only
 // activate the row that was shown, or nothing.
