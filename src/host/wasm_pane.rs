@@ -2447,6 +2447,12 @@ impl LiveWasmPane {
         self.capability_guard.backdate(ago);
     }
 
+    /// Test hook: run one guest effect as the guest's effect loop would.
+    #[cfg(test)]
+    pub(crate) fn exec_effect_for_test(&mut self, effect: Effect) {
+        self.inner.exec(effect, 0);
+    }
+
     pub fn set_pane_id(&mut self, pane_id: u64) {
         self.inner.set_pane_id(pane_id);
     }

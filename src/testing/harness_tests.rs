@@ -20770,6 +20770,64 @@ fn insert_wasm_fixture_pane(h: &mut HostHarness, win_idx: usize, pane_id: u64, f
     let _ = h.app.windows[win_idx].tree.tiles.insert_pane(pane_id);
 }
 
+/// Stint 1238 slice 6: a native WASM view moved into a child context declares
+/// and emits in the child, the context it lives in at the emit, never the
+/// one it launched in.
+#[test]
+fn moved_native_wasm_view_publishes_in_its_current_context() {
+    use crate::host::wasm_view::bindings::plexi::platform::types::{
+        DeclareEventStreamsEffect, EmitEventEffect, EventStreamDecl,
+    };
+    use crate::host::wasm_view::Effect;
+    let stream = "slice6.moved.tick";
+    let mut h = HostHarness::new();
+    let win = h.app.active_window;
+    let parent = h.app.windows[win].context_id;
+    let [a, b] = [h.add_test_pane(), h.add_test_pane()];
+    let wasm = add_wasm_pipe_pane(&mut h, win);
+    h.app.set_context_columns(parent, vec![vec![a], vec![b], vec![wasm]]);
+    h.run_frames(2);
+    assert!(h.app.wrap_panes_to_subcontext(&[a], a, Some("child".into())));
+    let child = h.app.router.active().context_id;
+    let idx = h.app.router.position(|c| c.context_id == parent).unwrap();
+    h.app.switch_workspace(idx);
+    h.app
+        .move_pane_into_child_context(wasm, child)
+        .expect("the WASM view moves into the child");
+
+    let runtime = wasm_runtime(&mut h, wasm);
+    runtime.exec_effect_for_test(Effect::DeclareEventStreams(DeclareEventStreamsEffect {
+        streams: vec![EventStreamDecl {
+            name: stream.to_string(),
+            schema_json: r#"{"type":"object"}"#.to_string(),
+            description: None,
+        }],
+    }));
+    runtime.exec_effect_for_test(Effect::EmitEvent(EmitEventEffect {
+        event: stream.to_string(),
+        actor: "plugin".to_string(),
+        actor_id: None,
+        caused_by: None,
+        summary: "moved".to_string(),
+        resource_id: "r".to_string(),
+        resource_scope: None,
+        revision_after: "1".to_string(),
+        payload_json: None,
+        state_ref: None,
+        revision_before: None,
+        rollback_token: None,
+        changed_resources: Vec::new(),
+        suggested_trigger: None,
+    }));
+    let record = h
+        .wait_for_view_event(stream, None, std::time::Duration::from_secs(5))
+        .expect("the emit is recorded");
+    assert_eq!(
+        record.owner_context_id, child,
+        "the event belongs to the context the view lives in now (parent was {parent})"
+    );
+}
+
 fn wasm_runtime(h: &mut HostHarness, pane_id: u64) -> &mut crate::host::wasm_pane::LiveWasmPane {
     match h
         .app

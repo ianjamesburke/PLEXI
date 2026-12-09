@@ -2377,6 +2377,100 @@ mod tests {
         crate::broker::assert_plugin_only_on_disk(dir.path());
     }
 
+    fn pane_caller(
+        admitted: &crate::host::plugin_timeline::AdmittedScope,
+    ) -> crate::broker::caller::SocketCaller {
+        use crate::broker::caller::{PaneCaller, PeerWitness, SocketCaller};
+        SocketCaller::Pane(PaneCaller {
+            terminal_pane: 7,
+            visible_pane: 7,
+            context_id: CTX,
+            window_id: 1,
+            peer: PeerWitness::capture(std::process::id()),
+            authority: Arc::clone(&admitted.authority),
+            scope_revision: admitted.revision,
+        })
+    }
+
+    fn pane_emit(
+        caller: &crate::broker::caller::SocketCaller,
+    ) -> (
+        HostPublishRequest,
+        std::sync::mpsc::Receiver<HostPublishReply>,
+    ) {
+        let (mut req, rx) = publish_request(
+            "event-probe",
+            PublishAction::Emit(Box::new(probe_event(1))),
+            None,
+        );
+        req.socket_caller = Some(caller.clone());
+        (req, rx)
+    }
+
+    /// Stint 1238 slice 6: a pane that moved after its socket request was
+    /// admitted publishes nothing, as its subscribe would not.
+    #[test]
+    fn publish_from_a_pane_moved_since_admission_is_refused() {
+        let timeline = timeline_with_stream();
+        let admitted = pane_scope(7, &[]);
+        let svc = HostSubscriptionService::new_for_test(
+            [allow_pane(&admitted, "publish:event-probe::probe.tick")],
+            Arc::clone(&timeline),
+        );
+        let caller = pane_caller(&admitted);
+        admitted
+            .authority
+            .publish_move(CTX, PathBuf::from("/tmp/ws"));
+
+        let (req, rx) = pane_emit(&caller);
+        assert!(svc.classify_publish_request(req).is_none());
+        assert!(matches!(rx.recv().unwrap(), HostPublishReply::Err { .. }));
+        assert!(timeline.lock().unwrap().events().is_empty());
+    }
+
+    /// Stint 1238 slice 6: the pane's own ceiling bounds its publish, as it
+    /// bounds its subscribe.
+    #[test]
+    fn publish_under_a_pane_ceiling_deny_is_refused() {
+        let timeline = timeline_with_stream();
+        let admitted = pane_scope(7, &["publish:event-probe::probe.tick"]);
+        let svc = HostSubscriptionService::new_for_test(
+            [allow_pane(&admitted, "publish:event-probe::probe.tick")],
+            Arc::clone(&timeline),
+        );
+        let (req, rx) = pane_emit(&pane_caller(&admitted));
+        assert!(svc.classify_publish_request(req).is_none());
+        assert!(matches!(
+            rx.recv().unwrap(),
+            HostPublishReply::Err { message } if message == "blocked by broker: deny"
+        ));
+        assert!(timeline.lock().unwrap().events().is_empty());
+    }
+
+    /// Stint 1238 slice 6: a once grant admits one publish; the next asks.
+    #[test]
+    fn a_once_publish_grant_admits_exactly_one_emit() {
+        let timeline = timeline_with_stream();
+        let mut once = allow_grant("event-test", "publish:event-probe::probe.tick");
+        once.duration = GrantDuration::Once;
+        let svc = HostSubscriptionService::new_for_test([once], Arc::clone(&timeline));
+        let emit = || {
+            publish_request(
+                "event-probe",
+                PublishAction::Emit(Box::new(probe_event(1))),
+                None,
+            )
+        };
+        let (req, rx) = emit();
+        assert!(svc.classify_publish_request(req).is_none());
+        assert!(matches!(rx.recv().unwrap(), HostPublishReply::Ok { .. }));
+        assert!(
+            svc.classify_publish_request(emit().0).is_some(),
+            "the spent once grant must not admit a second emit"
+        );
+        assert_eq!(timeline.lock().unwrap().events().len(), 1);
+    }
+
     /// A granted emit records the event and host-stamps the emitter identity
     /// (`pane:7`) — never letting `actor_id` default to the plugin-id namespace.
     #[test]
