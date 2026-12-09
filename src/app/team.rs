@@ -33,11 +33,12 @@ mod tests {
 
     fn scripted_fixture() -> (HostHarness, std::path::PathBuf) {
         let mut h = HostHarness::new();
-        std::fs::write(
-            h.profile_dir().join("config.toml"),
-            "[experiments]\nagent_mesh = true\n",
-        )
-        .unwrap();
+        crate::broker::host_policy::enable_for_test(
+            h.profile_dir(),
+            &[crate::release::ReleaseFeature::AgentMesh],
+        );
+        // An installed profile always has a config file (seeded on install).
+        std::fs::write(h.profile_dir().join("config.toml"), "").unwrap();
         h.add_test_pane();
         let workspace = h.workspace_root();
         let dir = workspace
@@ -300,11 +301,10 @@ mod tests {
     #[test]
     fn global_team_run_defaults_output_under_profile_sessions() {
         let mut h = HostHarness::new();
-        std::fs::write(
-            h.profile_dir().join("config.toml"),
-            "[experiments]\nagent_mesh = true\n",
-        )
-        .unwrap();
+        crate::broker::host_policy::enable_for_test(
+            h.profile_dir(),
+            &[crate::release::ReleaseFeature::AgentMesh],
+        );
         h.add_test_pane();
         let profile = h.profile_dir().to_path_buf();
         let global_teams = profile.join("teams");
@@ -338,13 +338,14 @@ mod tests {
     #[test]
     fn team_run_keeps_execution_cwd_separate_from_channel_state() {
         let mut h = HostHarness::new();
+        crate::broker::host_policy::enable_for_test(
+            h.profile_dir(),
+            &[crate::release::ReleaseFeature::AgentMesh],
+        );
         std::fs::write(
             h.profile_dir().join("config.toml"),
             // The built-in team's Pi member runs on [agents.default].
-            format!(
-                "[experiments]\nagent_mesh = true\n{}",
-                crate::config::agent_snippet(crate::config::DEFAULT_AGENT_ENTRY)
-            ),
+            crate::config::agent_snippet(crate::config::DEFAULT_AGENT_ENTRY),
         )
         .unwrap();
         h.add_test_pane();
@@ -367,13 +368,14 @@ mod tests {
     #[test]
     fn human_pane_can_run_global_team_from_live_cwd() {
         let mut h = HostHarness::new();
+        crate::broker::host_policy::enable_for_test(
+            h.profile_dir(),
+            &[crate::release::ReleaseFeature::AgentMesh],
+        );
         std::fs::write(
             h.profile_dir().join("config.toml"),
             // The built-in team's Pi member runs on [agents.default].
-            format!(
-                "[experiments]\nagent_mesh = true\n{}",
-                crate::config::agent_snippet(crate::config::DEFAULT_AGENT_ENTRY)
-            ),
+            crate::config::agent_snippet(crate::config::DEFAULT_AGENT_ENTRY),
         )
         .unwrap();
         h.add_focused_terminal();
@@ -403,11 +405,10 @@ mod tests {
     #[test]
     fn agent_cannot_gain_team_authority_by_changing_directory() {
         let mut h = HostHarness::new();
-        std::fs::write(
-            h.profile_dir().join("config.toml"),
-            "[experiments]\nagent_mesh = true\n",
-        )
-        .unwrap();
+        crate::broker::host_policy::enable_for_test(
+            h.profile_dir(),
+            &[crate::release::ReleaseFeature::AgentMesh],
+        );
         let caller = h.add_focused_terminal();
         h.app.windows[0]
             .panes
@@ -494,11 +495,10 @@ mod tests {
     #[test]
     fn team_run_collects_three_agent_done_results_while_hidden_and_records_trace() {
         let mut h = HostHarness::new();
-        std::fs::write(
-            h.profile_dir().join("config.toml"),
-            "[experiments]\nagent_mesh = true\n",
-        )
-        .unwrap();
+        crate::broker::host_policy::enable_for_test(
+            h.profile_dir(),
+            &[crate::release::ReleaseFeature::AgentMesh],
+        );
         let shell = h.add_focused_terminal();
         let workspace = h.workspace_root();
         let dir = workspace

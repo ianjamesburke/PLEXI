@@ -6,7 +6,7 @@
 //! match. Revoke and commit share one admission lock.
 
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicI64;
@@ -169,6 +169,9 @@ pub enum NeedsYouKind {
     /// A human-started agent finished via `plexi agent done`. Opening or
     /// dismissing the result settles the item and never mints a grant.
     AgentDone,
+    /// A request to turn experiments on in the host-sealed policy (stint
+    /// 1288). Approval seals them; `run_tag` names them.
+    PolicyChange,
 }
 
 impl NeedsYouKind {
@@ -178,7 +181,10 @@ impl NeedsYouKind {
     /// (stint 1624).
     pub(crate) fn mints_authority(self) -> bool {
         match self {
-            Self::ApprovalClick | Self::PermissionChange | Self::PermissionRequest => true,
+            Self::ApprovalClick
+            | Self::PermissionChange
+            | Self::PermissionRequest
+            | Self::PolicyChange => true,
             Self::Question
             | Self::BlockedRun
             | Self::Integrity
@@ -209,6 +215,7 @@ impl NeedsYouKind {
             Self::Integrity => "integrity",
             Self::Keychain => "keychain",
             Self::AgentDone => "agent_done",
+            Self::PolicyChange => "policy_change",
         }
     }
 
@@ -414,6 +421,14 @@ impl AgentQuestionEnd {
             Self::AgentDone | Self::AgentExited | Self::Reply => true,
         }
     }
+}
+
+/// Outcome of [`PermissionMonitor::request_experiment`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyRequest {
+    Applied,
+    NeedsYou(String),
+    Failed(String),
 }
 
 /// A question or a blocked run filed by the host. Approvals are filed by the gate.
@@ -1295,6 +1310,7 @@ impl PermissionMonitor {
         }
         let store = GrantStore::load_sealed(host, dir);
         let mut faults = store.integrity_faults().to_vec();
+        faults.extend(super::host_policy::load(host, dir));
         // The legacy WASM permissions reader may already have quarantined a
         // file. Surface the fault even after the file is gone.
         for fault in super::seal::take_integrity_faults(dir) {
@@ -1353,9 +1369,144 @@ impl PermissionMonitor {
             monitor.raise_integrity(fault);
         }
         monitor.file_integrity_finding(finding);
+        monitor.file_unadopted_experiments(dir);
         // A kill skips exit_host, so the next start sees clean_shutdown = false.
         super::integrity::mark_running(dir);
         monitor
+    }
+
+    /// Experiments `config.toml` lists that the sealed policy does not: they
+    /// stay off, and one Needs-you item lets a person turn them on.
+    fn file_unadopted_experiments(&self, dir: &Path) {
+        let listed = match crate::config::experiments_from_path(&dir.join("config.toml")) {
+            Ok(listed) => listed,
+            Err(error) => {
+                log::info!("host_policy: config [experiments] not read ({error})");
+                return;
+            }
+        };
+        let sealed = super::host_policy::experiments(dir);
+        let missing: BTreeSet<_> = listed.difference(&sealed).copied().collect();
+        if missing.is_empty() {
+            return;
+        }
+        let keys: Vec<&str> = missing.iter().map(|f| f.key()).collect();
+        log::info!("host_policy: refused config experiments {keys:?}; not in the sealed policy");
+        if let Some(id) = self.open_policy_item_covering(&missing) {
+            log::info!("host_policy: config experiments {keys:?} already asked by {id}");
+            return;
+        }
+        match self.file_needs_you(NeedsYouFile {
+            kind: NeedsYouKind::PolicyChange,
+            actor: RecordOwner::Host("host".into()),
+            resource: "experiments".to_string(),
+            summary: format!(
+                "config.toml turns on experiments {} that you have not approved. They stay off until you approve.",
+                keys.join(", ")
+            ),
+            expires_at: None,
+            run_tag: Some(super::host_policy::enable_tag(&missing)),
+        }) {
+            Ok(id) => log::info!("host_policy: filed {id} for config experiments {keys:?}"),
+            Err(error) => log::error!("host_policy: could not file config experiments item: {error}"),
+        }
+    }
+
+    /// Turn an experiment on or off for a socket caller. Off narrows and is
+    /// sealed at once. On files a Needs-you item a desktop click approves.
+    pub fn request_experiment(
+        &self,
+        feature: crate::release::ReleaseFeature,
+        enable: bool,
+        actor: RecordOwner,
+    ) -> PolicyRequest {
+        let Some(dir) = self.profile_dir.clone() else {
+            return PolicyRequest::Failed("no permission profile".to_string());
+        };
+        if !enable {
+            // Under the resolve lock so no approval of a stale item interleaves.
+            let _resolve = self.needs_resolve.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(error) = self.custody().and_then(|host| {
+                super::host_policy::apply(&host, &dir, |set| {
+                    set.remove(&feature);
+                })
+            }) {
+                return PolicyRequest::Failed(error);
+            }
+            // A request filed before this disable no longer stands.
+            let stale: Vec<String> = self
+                .open_policy_items()
+                .into_iter()
+                .filter(|(_, named)| named.contains(&feature))
+                .map(|(id, _)| id)
+                .collect();
+            if !stale.is_empty() {
+                log::info!(
+                    "host_policy: disable {} retires requests {stale:?}",
+                    feature.key()
+                );
+                self.retire_approvals_locked(stale, "experiment_disabled");
+            }
+            return PolicyRequest::Applied;
+        }
+        if super::host_policy::enabled(&dir, feature) {
+            return PolicyRequest::Applied;
+        }
+        let wanted = BTreeSet::from([feature]);
+        if let Some(id) = self.open_policy_item_covering(&wanted) {
+            log::info!(
+                "host_policy: enable {} reuses needs_you={id}",
+                feature.key()
+            );
+            return PolicyRequest::NeedsYou(id);
+        }
+        let tag = super::host_policy::enable_tag(&wanted);
+        match self.file_needs_you(NeedsYouFile {
+            kind: NeedsYouKind::PolicyChange,
+            actor: actor.clone(),
+            resource: "experiments".to_string(),
+            summary: format!(
+                "{} asks to turn on experiment {}. A request cannot turn it on by itself.",
+                actor.label(),
+                feature.key()
+            ),
+            expires_at: None,
+            run_tag: Some(tag),
+        }) {
+            Ok(id) => {
+                log::info!(
+                    "host_policy: enable {} filed needs_you={id} actor={actor:?}",
+                    feature.key()
+                );
+                PolicyRequest::NeedsYou(id)
+            }
+            Err(error) => PolicyRequest::Failed(error),
+        }
+    }
+
+    /// Open experiment requests with the names each one carries.
+    fn open_policy_items(&self) -> Vec<(String, BTreeSet<crate::release::ReleaseFeature>)> {
+        self.needs_you
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|row| row.resolution.is_none() && row.kind == NeedsYouKind::PolicyChange)
+            .filter_map(|row| {
+                let named = super::host_policy::parse_enable_tag(row.run_tag.as_deref()?)?;
+                Some((row.id.clone(), named.into_iter().collect()))
+            })
+            .collect()
+    }
+
+    /// An open experiment request that already names every one of `wanted`.
+    fn open_policy_item_covering(
+        &self,
+        wanted: &BTreeSet<crate::release::ReleaseFeature>,
+    ) -> Option<String> {
+        self.open_policy_items()
+            .into_iter()
+            .find(|(_, named)| named.is_superset(wanted))
+            .map(|(id, _)| id)
     }
 
     fn file_integrity_finding(&self, finding: Option<super::integrity::IntegrityFinding>) {
@@ -1428,6 +1579,7 @@ impl PermissionMonitor {
             self.restore_queue();
             let loaded = GrantStore::load_sealed(&host, &dir);
             let mut faults = loaded.integrity_faults().to_vec();
+            faults.extend(super::host_policy::load(&host, &dir));
             for fault in super::seal::take_integrity_faults(&dir) {
                 if !faults
                     .iter()
@@ -3901,6 +4053,31 @@ impl PermissionMonitor {
                     }
                 }
                 if !self.close_needs_you(id, resolution, decision, &minted_grant_id) {
+                    if let Some(existing) = self.resolved_receipt(id, true) {
+                        return Ok(existing);
+                    }
+                    return Err(format!("needs-you item {id} could not be audited"));
+                }
+            }
+            NeedsYouKind::PolicyChange => {
+                if approve {
+                    let features = row
+                        .run_tag
+                        .as_deref()
+                        .and_then(super::host_policy::parse_enable_tag)
+                        .ok_or_else(|| format!("policy change {id} names no experiments"))?;
+                    let dir = self
+                        .profile_dir
+                        .clone()
+                        .ok_or("no permission profile for a policy change")?;
+                    let host = self.custody()?;
+                    // Apply first: the item is recorded approved only once sealed.
+                    super::host_policy::apply(&host, &dir, |set| set.extend(features))
+                        .map_err(|error| format!("policy change {id} was not sealed: {error}"))?;
+                    log::info!("needs_you: policy change {id} sealed");
+                }
+                let decision = if approve { "approved" } else { "denied" };
+                if !self.close_needs_you(id, final_resolution, decision, "") {
                     if let Some(existing) = self.resolved_receipt(id, true) {
                         return Ok(existing);
                     }

@@ -20,6 +20,7 @@ pub(in crate::broker) const RESTART_TO_RECONCILE: &str =
 pub(super) enum Kind {
     Grants,
     Permissions,
+    Policy,
 }
 
 impl Kind {
@@ -27,6 +28,7 @@ impl Kind {
         match path.file_name()?.to_str()? {
             "grants.toml" => Some(Self::Grants),
             "permissions.toml" => Some(Self::Permissions),
+            super::super::host_policy::FILE => Some(Self::Policy),
             _ => None,
         }
     }
@@ -35,6 +37,7 @@ impl Kind {
         match self {
             Self::Grants => "grants.toml",
             Self::Permissions => "permissions.toml",
+            Self::Policy => super::super::host_policy::FILE,
         }
     }
 
@@ -46,6 +49,7 @@ impl Kind {
         match self {
             Self::Grants => &record.grants,
             Self::Permissions => &record.permissions,
+            Self::Policy => &record.policy,
         }
     }
 
@@ -53,6 +57,7 @@ impl Kind {
         match self {
             Self::Grants => record.grants = Some(mac),
             Self::Permissions => record.permissions = Some(mac),
+            Self::Policy => record.policy = Some(mac),
         }
     }
 }
@@ -62,6 +67,7 @@ struct Record {
     seq: u64,
     grants: Option<String>,
     permissions: Option<String>,
+    policy: Option<String>,
     audit_tip: Option<String>,
     minimum_host_version: Option<String>,
 }
@@ -205,7 +211,8 @@ fn load(host: &HostProcess, dir: &Path) -> Result<Session, String> {
     // never supplies a seal, even when the current record names a missing file.
     let grants = recover(host, dir, Kind::Grants, &session.record);
     let permissions = recover(host, dir, Kind::Permissions, &session.record);
-    if grants && permissions && session.slot.is_some() {
+    let policy = recover(host, dir, Kind::Policy, &session.record);
+    if grants && permissions && policy && session.slot.is_some() {
         session.clean_spare(dir);
     }
     Ok(session)

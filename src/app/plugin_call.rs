@@ -267,6 +267,65 @@ impl PlexiApp {
     /// The caller is the host-classified socket caller; it sees and
     /// revokes only its own principal's rows (stint 1285). The full
     /// inventory lives in the desktop Permissions view.
+    /// `plexi experiments list|enable|disable` from a socket caller. No socket
+    /// caller is human: `enable` files a Needs you item (stint 1288).
+    pub(crate) fn experiments_cli_request(
+        &mut self,
+        origin: &crate::broker::caller::RequestOrigin,
+        op: &str,
+        name: Option<&str>,
+        response_file: &str,
+    ) {
+        use crate::broker::gate::{PermissionMonitor, PolicyRequest};
+        use crate::release::ReleaseFeature;
+        let reply = |body: serde_json::Value| {
+            crate::rpc::write_json_response(response_file, body);
+        };
+        let monitor = match PermissionMonitor::for_profile(&crate::config::config_dir()) {
+            Ok(monitor) => monitor,
+            Err(error) => {
+                return reply(serde_json::json!({"ok": false, "error_code": "not_host",
+                    "error": error.to_string()}))
+            }
+        };
+        if op == "list" {
+            let enabled: Vec<&str> = ReleaseFeature::ALL
+                .iter()
+                .filter(|f| crate::release::feature_enabled(**f))
+                .map(|f| f.key())
+                .collect();
+            log::info!("experiments:cli list enabled={enabled:?}");
+            return reply(serde_json::json!({"ok": true, "enabled": enabled}));
+        }
+        let Some(feature) = name.and_then(ReleaseFeature::from_key) else {
+            return reply(serde_json::json!({"ok": false, "error_code": "invalid_argument",
+                "error": format!("unknown experiment {name:?}")}));
+        };
+        let Some(principal) = origin
+            .socket_caller()
+            .and_then(crate::broker::caller::SocketCaller::principal)
+        else {
+            return reply(serde_json::json!({"ok": false, "error_code": "permission_denied",
+                "error": format!("experiments are not changed by a {} caller", origin.class())}));
+        };
+        let owner = crate::broker::principal::RecordOwner::requester(&principal);
+        let outcome = monitor.request_experiment(feature, op == "enable", owner);
+        log::info!(
+            "experiments:cli op={op} name={} actor={} outcome={outcome:?}",
+            feature.key(),
+            principal.label()
+        );
+        reply(match outcome {
+            PolicyRequest::Applied => serde_json::json!({"ok": true, "status": "applied"}),
+            PolicyRequest::NeedsYou(id) => serde_json::json!({"ok": false,
+                "error_code": "approval_required", "status": "needs_you", "needs_you_id": id,
+                "error": "Request filed. Approve it in the Plexi window."}),
+            PolicyRequest::Failed(error) => {
+                serde_json::json!({"ok": false, "error_code": "failed", "error": error})
+            }
+        })
+    }
+
     pub(crate) fn permissions_cli_request(
         &mut self,
         origin: &crate::broker::caller::RequestOrigin,

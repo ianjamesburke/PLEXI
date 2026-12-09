@@ -3158,6 +3158,34 @@
         },
         {
           "additionalProperties": false,
+          "description": "Read or change the host-sealed experiment set (stint 1288). `op` is\n`list`, `enable` or `disable`. `enable` files a Needs you item that only\na click in the Plexi window applies; `disable` narrows and applies.",
+          "properties": {
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "type": "string"
+            },
+            "response_file": {
+              "type": "string"
+            },
+            "type": {
+              "const": "experiments",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "op",
+            "response_file"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Ask the host which pane (if any) the socket peer lives in and that pane's\nlive context authority root. The CLI uses this instead of the stale\n`PLEXI_CONTEXT_ROOT` / `PLEXI_PANE_ID` environment.",
           "properties": {
             "response_file": {

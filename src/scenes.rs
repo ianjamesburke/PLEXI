@@ -352,7 +352,7 @@ pub struct Scene {
     pub picker_script: Option<Vec<PickerScriptEntry>>,
     /// Experiments (`ReleaseFeature` keys) switched on for this scene. Every
     /// experiment is off by default, so a scene that drives one lists it here.
-    /// Headless-only: a live host reads its own `[experiments]` config.
+    /// Headless-only: a live host reads its own sealed policy.
     #[serde(default)]
     pub experiments: Vec<String>,
     pub steps: Vec<Step>,

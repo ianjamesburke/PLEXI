@@ -202,17 +202,6 @@ fn main() -> eframe::Result {
                 .unwrap_or_else(|error| profile_init_failed(error)),
         ),
     };
-    // A bad [experiments] table fails every command except the ones needed to
-    // fix it, so the user is never locked out of repairing the config.
-    if let Some(error) = crate::release::experiments_error() {
-        let repair = surface_path
-            .first()
-            .is_some_and(|name| matches!(name.as_str(), "experiments" | "config" | "doctor"));
-        if !repair {
-            eprintln!("error: {error}");
-            cli::trace::exit(1);
-        }
-    }
     let launch_profile = match host_lock {
         Some(lock) => LaunchProfile::Host(lock),
         None => LaunchProfile::Cli(
@@ -370,6 +359,10 @@ fn main() -> eframe::Result {
         log::info!("cli: dropped foreign channel identity variables {dropped_identity:?}");
     }
     if !cli_mode {
+        // Opening the profile loads the sealed experiment set before any gate.
+        if let Err(error) = crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir()) {
+            log::error!("experiments: sealed policy not loaded ({error})");
+        }
         let enabled: Vec<&str> = crate::release::ReleaseFeature::ALL
             .iter()
             .filter(|f| crate::release::feature_enabled(**f))
@@ -426,12 +419,13 @@ fn main() -> eframe::Result {
                 owners,
                 ..
             } = *run;
+            // The gate asks the host, so `--socket` must already point at it.
+            if let Some(socket) = cli.socket.clone() {
+                cli::set_command_socket_override(socket);
+            }
             let blocked = cli::help::admission(&surface, crate::release::feature_enabled);
             if let Some(feature) = blocked {
                 exit_if_feature_disabled(feature);
-            }
-            if let Some(socket) = cli.socket {
-                cli::set_command_socket_override(socket);
             }
             if let Some(cmd) = cli.command {
                 let json = cli.json;

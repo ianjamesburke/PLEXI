@@ -612,8 +612,9 @@ pub enum Commands {
     ///
     /// List, enable, or disable experiments (features outside the stable v1 surface).
     ///
-    /// Every experiment is off by default on every channel. Switches live in the
-    /// `[experiments]` table of the global config.toml.
+    /// Every experiment is off by default on every channel. The running host holds
+    /// the switches in its sealed policy; config.toml does not turn one on.
+    /// `enable` files a request and exits 2 until you approve it in the Plexi window.
     ///
     /// Example: plexi experiments list
     /// Example: plexi experiments enable assistant
@@ -998,12 +999,12 @@ pub enum LedgerCmd {
 pub enum ExperimentsCmd {
     /// Show every experiment: name, on/off, whether a host restart is needed.
     List,
-    /// Turn an experiment on in the global config.toml.
+    /// Ask to turn an experiment on. Approve the request in the Plexi window.
     Enable {
         /// Experiment name; see `plexi experiments list`.
         name: String,
     },
-    /// Turn an experiment off by removing its switch from the global config.toml.
+    /// Turn an experiment off. Applies at once.
     Disable {
         /// Experiment name; see `plexi experiments list`.
         name: String,

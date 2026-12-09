@@ -1291,6 +1291,15 @@ pub enum HostRequest {
         duration: Option<String>,
         response_file: String,
     },
+    /// Read or change the host-sealed experiment set (stint 1288). `op` is
+    /// `list`, `enable` or `disable`. `enable` files a Needs you item that only
+    /// a click in the Plexi window applies; `disable` narrows and applies.
+    Experiments {
+        op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        response_file: String,
+    },
     /// Ask the host which pane (if any) the socket peer lives in and that pane's
     /// live context authority root. The CLI uses this instead of the stale
     /// `PLEXI_CONTEXT_ROOT` / `PLEXI_PANE_ID` environment.

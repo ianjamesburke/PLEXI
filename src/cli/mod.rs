@@ -1286,6 +1286,20 @@ pub(super) fn request_reply(
     Ok(poll_reply(&response_file, Some(timeout)))
 }
 
+/// [`request_reply`] that prints nothing when the host cannot be reached, for
+/// a background read whose caller decides what to tell the person.
+pub(crate) fn request_reply_quiet(
+    mut payload: serde_json::Value,
+    prefix: &str,
+    timeout: std::time::Duration,
+) -> Result<reply::HostReply, String> {
+    let response_file = crate::rpc::response_file(prefix, "json");
+    payload["response_file"] = serde_json::Value::String(response_file.clone());
+    let _stream = send_to_socket_connected(payload, CliDiagnostics::LogOnly)
+        .map_err(|_| "no running Plexi host answered".to_string())?;
+    Ok(poll_reply(&response_file, Some(timeout)))
+}
+
 /// Spawn-queue writer gate (stint 0532): outside a Plexi pane, a spawn
 /// request may only be queued when this channel's host is actually accepting
 /// IPC on its notify socket. A file queued into the void fires on some later

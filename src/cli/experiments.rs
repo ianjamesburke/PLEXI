@@ -1,33 +1,98 @@
-//! `plexi experiments list|enable|disable`: the per-feature switches in the
-//! `[experiments]` table of the global config.toml.
+//! `plexi experiments list|enable|disable`: the experiment set the running
+//! host holds in its sealed policy (stint 1288). No command turns one on:
+//! `enable` files a request that a person approves in the Plexi window.
 
-use std::path::Path;
+use std::collections::BTreeSet;
 
 use crate::release::ReleaseFeature;
 
-const TABLE: &str = "experiments";
+/// Exit code for a filed enable awaiting a desktop click.
+const EXIT_WAITING_FOR_APPROVAL: i32 = 2;
+/// A gate check must never hang a command on a slow or absent host.
+const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Rows for `list`: feature plus whether the config has it on.
-fn rows(path: &Path) -> Result<Vec<(ReleaseFeature, bool)>, String> {
-    let enabled = crate::config::experiments_from_path(path)?;
-    Ok(ReleaseFeature::ALL
+fn ask(op: &str, name: Option<&str>) -> Result<super::reply::HostReply, String> {
+    super::request_reply_quiet(
+        serde_json::json!({"type": "experiments", "op": op, "name": name}),
+        "experiments",
+        QUERY_TIMEOUT,
+    )
+}
+
+/// Why the running host's experiment set is unknown.
+#[derive(Debug)]
+pub(crate) enum HostUnavailable {
+    /// No host accepted the request.
+    NotRunning,
+    /// A host took the request but no usable answer came back in time.
+    NoAnswer,
+}
+
+impl HostUnavailable {
+    /// The one line a person reads instead of the experiment's own state.
+    pub(crate) fn notice(&self) -> &'static str {
+        match self {
+            Self::NotRunning => {
+                "Experiments are held by the running Plexi host; start Plexi to use one."
+            }
+            Self::NoAnswer => "Plexi did not answer the experiments check; try again.",
+        }
+    }
+}
+
+/// The enabled set from the running host. Any failure means none are on.
+pub(crate) fn host_experiments() -> Result<BTreeSet<ReleaseFeature>, HostUnavailable> {
+    let reply = ask("list", None).map_err(|error| {
+        log::info!("experiments: no host took the list request ({error})");
+        HostUnavailable::NotRunning
+    })?;
+    let unanswered = |detail: String| {
+        log::info!("experiments: host did not answer the list request ({detail})");
+        HostUnavailable::NoAnswer
+    };
+    let body = match reply {
+        super::reply::HostReply::Payload(body) => body,
+        super::reply::HostReply::Refused(refusal) => {
+            return Err(unanswered(refusal.coded_reason()))
+        }
+        super::reply::HostReply::Transport(error) => return Err(unanswered(error.to_string())),
+    };
+    let value: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|error| unanswered(format!("host reply is not JSON: {error}")))?;
+    Ok(parse_enabled(&value))
+}
+
+fn parse_enabled(value: &serde_json::Value) -> BTreeSet<ReleaseFeature> {
+    value["enabled"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|key| key.as_str().and_then(ReleaseFeature::from_key))
+        .collect()
+}
+
+/// Rows for `list`: feature plus whether the host has it on.
+fn rows(enabled: &BTreeSet<ReleaseFeature>) -> Vec<(ReleaseFeature, bool)> {
+    ReleaseFeature::ALL
         .iter()
         .map(|f| (*f, enabled.contains(f)))
-        .collect())
+        .collect()
 }
 
 pub fn experiments_list(json: bool) -> i32 {
-    list_at(&crate::config::config_path(), json)
-}
-
-fn list_at(path: &Path, json: bool) -> i32 {
-    let rows = match rows(path) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("error: experiments list: {e}");
+    let enabled = match host_experiments() {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            log::info!("experiments: list unavailable ({error:?})");
+            eprintln!("error: {}", error.notice());
             return 1;
         }
     };
+    print_rows(&rows(&enabled), json);
+    0
+}
+
+fn print_rows(rows: &[(ReleaseFeature, bool)], json: bool) {
     if json {
         let items: Vec<serde_json::Value> = rows
             .iter()
@@ -41,7 +106,7 @@ fn list_at(path: &Path, json: bool) -> i32 {
             })
             .collect();
         println!("{}", serde_json::Value::Array(items));
-        return 0;
+        return;
     }
     let width = rows.iter().map(|(f, _)| f.key().len()).max().unwrap_or(0);
     println!("{:<width$}  STATE  RESTART  DESCRIPTION", "NAME");
@@ -49,19 +114,14 @@ fn list_at(path: &Path, json: bool) -> i32 {
         println!(
             "{:<width$}  {:<5}  {:<7}  {}",
             f.key(),
-            if on { "on" } else { "off" },
+            if *on { "on" } else { "off" },
             if f.requires_restart() { "yes" } else { "no" },
             f.description()
         );
     }
-    0
 }
 
 pub fn experiments_set(name: &str, enable: bool) -> i32 {
-    set_at(&crate::config::config_path(), name, enable)
-}
-
-fn set_at(path: &Path, name: &str, enable: bool) -> i32 {
     let verb = if enable { "enable" } else { "disable" };
     let Some(feature) = ReleaseFeature::from_key(name) else {
         let valid: Vec<&str> = ReleaseFeature::ALL.iter().map(|f| f.key()).collect();
@@ -71,22 +131,39 @@ fn set_at(path: &Path, name: &str, enable: bool) -> i32 {
         );
         return 1;
     };
-    let result = crate::config::edit::edit_config_file(path, |doc| {
-        if enable {
-            crate::config::edit::set_value(doc, &[TABLE, name], true.into())
-        } else {
-            crate::config::edit::remove_value(doc, &[TABLE, name]);
-            Ok(())
+    log::info!("experiments: {verb} name={name} requested");
+    let reply = match ask(verb, Some(name)) {
+        Ok(reply) => reply,
+        Err(error) => {
+            log::info!("experiments: {verb} {name} not sent ({error})");
+            eprintln!("error: {}", HostUnavailable::NotRunning.notice());
+            return 1;
         }
-    });
-    if let Err(e) = result {
-        eprintln!("error: experiments {verb} {name}: {e}");
-        return 1;
+    };
+    match reply {
+        super::reply::HostReply::Payload(_) => {
+            println!("{name}: {}", if enable { "on" } else { "off" });
+            println!("{}", follow_up(feature, &crate::cli::setup::cli_name()));
+            0
+        }
+        super::reply::HostReply::Refused(refusal) if refusal.fields["status"] == "needs_you" => {
+            log::info!(
+                "experiments: enable {name} filed needs_you={}",
+                refusal.fields["needs_you_id"]
+            );
+            println!("Request filed. Approve it in the Plexi window.");
+            EXIT_WAITING_FOR_APPROVAL
+        }
+        super::reply::HostReply::Refused(refusal) => refusal.report(super::OutputMode::Text),
+        super::reply::HostReply::Transport(error) => {
+            log::info!("experiments: {verb} {name} unanswered ({error})");
+            eprintln!(
+                "error: experiments {verb} {name}: {}",
+                HostUnavailable::NoAnswer.notice()
+            );
+            1
+        }
     }
-    log::info!("experiments: {verb} name={name} path={}", path.display());
-    println!("{name}: {}", if enable { "on" } else { "off" });
-    println!("{}", follow_up(feature, &crate::cli::setup::cli_name()));
-    0
 }
 
 /// What to run after toggling `feature`, as commands of the binary `bin`.
@@ -106,73 +183,20 @@ mod tests {
     use super::*;
     use clap::Parser;
 
-    const FIXTURE: &str = "# my config\nfont_size = 14.0 # big\n\n[ai.local]\n# local backend\nurl = \"http://127.0.0.1:3456\"\n\n[experiments]\n# keep me\nledger = true\n";
-
-    fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        std::fs::write(&path, FIXTURE).unwrap();
-        (dir, path)
-    }
-
     #[test]
-    fn enable_preserves_comments_and_unrelated_keys() {
-        let (_d, path) = fixture();
-        assert_eq!(set_at(&path, "assistant", true), 0);
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(
-            text,
-            FIXTURE.replace("ledger = true\n", "ledger = true\nassistant = true\n")
-        );
-    }
-
-    #[test]
-    fn disable_removes_only_its_key() {
-        let (_d, path) = fixture();
-        assert_eq!(set_at(&path, "ledger", false), 0);
-        let text = std::fs::read_to_string(&path).unwrap();
-        // A comment directly above a key belongs to that key and goes with it.
-        assert_eq!(text, FIXTURE.replace("# keep me\nledger = true\n", ""));
-    }
-
-    #[test]
-    fn disable_of_an_absent_key_is_a_noop() {
-        let (_d, path) = fixture();
-        assert_eq!(set_at(&path, "assistant", false), 0);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), FIXTURE);
-    }
-
-    #[test]
-    fn enable_unknown_name_fails_and_writes_nothing() {
-        let (_d, path) = fixture();
-        assert_eq!(set_at(&path, "assistent", true), 1);
-        assert_eq!(set_at(&path, "relay", true), 1);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), FIXTURE);
-    }
-
-    #[test]
-    fn enable_creates_the_table_in_a_missing_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        assert_eq!(set_at(&path, "assistant", true), 0);
-        let enabled = crate::config::experiments_from_path(&path).unwrap();
-        assert!(enabled.contains(&ReleaseFeature::Assistant));
-        assert_eq!(enabled.len(), 1);
-    }
-
-    #[test]
-    fn list_reports_state_and_restart_flag() {
-        let (_d, path) = fixture();
-        let rows = rows(&path).unwrap();
+    fn list_rows_follow_the_host_reply_not_config() {
+        let reply = serde_json::json!({"ok": true, "enabled": ["ledger", "retired_name"]});
+        let enabled = parse_enabled(&reply);
+        assert_eq!(enabled, BTreeSet::from([ReleaseFeature::Ledger]));
+        let rows = rows(&enabled);
         assert_eq!(rows.len(), ReleaseFeature::ALL.len());
-        let ledger = rows
-            .iter()
-            .find(|(f, _)| *f == ReleaseFeature::Ledger)
-            .unwrap();
-        assert!(ledger.1);
-        assert!(!ReleaseFeature::Ledger.requires_restart());
-        assert!(ReleaseFeature::Assistant.requires_restart());
-        assert!(rows.iter().filter(|(_, on)| *on).count() == 1);
+        assert_eq!(rows.iter().filter(|(_, on)| *on).count(), 1);
+    }
+
+    #[test]
+    fn enable_unknown_name_fails_before_any_request() {
+        assert_eq!(experiments_set("assistent", true), 1);
+        assert_eq!(experiments_set("relay", true), 1);
     }
 
     #[test]
