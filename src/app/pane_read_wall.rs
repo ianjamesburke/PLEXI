@@ -1,7 +1,8 @@
 //! Stint 1969: a pane reads another pane's content (state, capture, status)
 //! only in its own context or a context beneath it, so a parent still reads
 //! the children `agent spawn` placed in their own context. Nothing upward,
-//! nothing sideways. A caller outside every pane is not walled here.
+//! nothing sideways. A caller outside every pane is not walled here, and
+//! neither is the Assistant's Pi, whose cross-context reads pass a grant.
 
 use crate::broker::caller::{RequestOrigin, SocketCaller};
 
@@ -21,6 +22,9 @@ impl PlexiApp {
                 .map(|(window, _)| self.windows[window].context_id)
         };
         let caller = match origin {
+            // The Assistant's wall is its consent gate: `admit_assistant_socket_request`
+            // already refused every ungranted cross-context read before dispatch.
+            RequestOrigin::Socket(socket) if self.assistant_socket_pane(socket).is_some() => None,
             RequestOrigin::Socket(SocketCaller::Pane(pane)) => {
                 Some((pane.terminal_pane, pane.context_id))
             }
