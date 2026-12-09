@@ -5,7 +5,7 @@ use crate::broker::consent::{consent_request_key, ConsentDecision, ConsentGuard,
 use crate::broker::gate::{ApprovalChoice, ASSISTANT_CROSS_CONTEXT_TOOL};
 use crate::broker::principal::Principal;
 use crate::ui::button::ButtonKind;
-use crate::ui::dialog::{ActionModal, DialogAction, DialogField};
+use crate::ui::dialog::{ActionModal, DialogAction, DialogField, DialogShortcut};
 use crate::ui::focus::SurfaceKey;
 use crate::ui::text_field::OpenSession;
 use crate::ui::{style, typography};
@@ -25,6 +25,12 @@ pub(super) struct Dialog {
     guard: ConsentGuard,
     shown: bool,
     session: OpenSession,
+}
+
+impl Dialog {
+    pub(super) fn is_approval(&self) -> bool {
+        matches!(self.kind, DialogKind::Approval(_))
+    }
 }
 
 enum DialogKind {
@@ -650,9 +656,18 @@ impl AssistantView {
         let ids: Vec<_> = (0..options.len()).map(|index| index.to_string()).collect();
         let cancel = DialogAction::new("cancel", "Cancel", ButtonKind::Secondary).refuses();
         let actions = match &dialog.kind {
+            // Stint 2038's keys: Enter allows, X denies, Esc leaves the ask pending.
             DialogKind::Approval(_) => vec![
-                DialogAction::new("deny", "Deny", ButtonKind::Secondary).refuses(),
-                DialogAction::new("allow_once", "Allow once", ButtonKind::Primary),
+                DialogAction::new("deny", "Deny", ButtonKind::Secondary)
+                    .refuses()
+                    .shortcut(DialogShortcut::new(
+                        &["X"],
+                        egui::Modifiers::NONE,
+                        egui::Key::X,
+                    )),
+                DialogAction::new("allow_once", "Allow once", ButtonKind::Primary).shortcut(
+                    DialogShortcut::new(&["Enter"], egui::Modifiers::NONE, egui::Key::Enter),
+                ),
             ],
             DialogKind::Question(Question::Select(_)) => ids
                 .iter()

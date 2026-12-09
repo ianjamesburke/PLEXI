@@ -435,18 +435,19 @@ impl<'a> ActionModal<'a> {
                 );
                 action.id
             });
+        let mut pressed_keys = None;
         if selected.is_none() {
-            selected = self
-                .actions
-                .iter()
-                .find(|action| {
-                    action
-                        .shortcut
-                        .iter()
-                        .chain(&action.alternate)
-                        .any(|shortcut| action_shortcut(action, *shortcut).pressed(ctx))
-                })
-                .map(|action| action.id);
+            selected = self.actions.iter().find_map(|action| {
+                action
+                    .shortcut
+                    .iter()
+                    .chain(&action.alternate)
+                    .find(|shortcut| action_shortcut(action, **shortcut).pressed(ctx))
+                    .map(|shortcut| {
+                        pressed_keys = Some((shortcut.keys, action.id));
+                        action.id
+                    })
+            });
         }
 
         if selected.is_none() && self.default_action.is_some() && default_shortcut.pressed(ctx) {
@@ -574,6 +575,9 @@ impl<'a> ActionModal<'a> {
                 );
                 selected = None;
             }
+        }
+        if let Some((keys, id)) = pressed_keys.filter(|(_, id)| selected == Some(*id)) {
+            log::info!("ui: modal {} key {} chose {id}", self.id, keys.join("+"));
         }
         DialogResponse {
             selected,

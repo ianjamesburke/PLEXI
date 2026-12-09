@@ -565,6 +565,100 @@ fn assistant_pi_launches_in_its_context_root() {
     });
 }
 
+/// Stint 2185: with the Assistant focused, Enter allows a Pi approval and X
+/// denies it; Esc and synthetic key frames answer nothing.
+#[test]
+fn assistant_pi_approval_answers_by_key_and_never_by_synthetic_input() {
+    use super::pi_events::Event;
+    with_assistant_pi_fixture(|harness, pane, root, _| {
+        let answers = || -> Vec<Value> {
+            let deadline = Instant::now() + Duration::from_millis(200);
+            loop {
+                let sent: Vec<Value> = std::fs::read_to_string(root.join("pi-stdin"))
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .filter(|line| line["type"] == "extension_ui_response")
+                    .collect();
+                if Instant::now() >= deadline {
+                    return sent;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let ask = |harness: &mut crate::testing::HostHarness, id: &str| {
+            harness
+                .assistant_mut(pane)
+                .apply_pi_event(Event::ApprovalNeeded {
+                    id: id.into(),
+                    title: "Allow bash?".into(),
+                    message: "pane send 3 hello".into(),
+                });
+            assert!(harness.app.pane_navigate(pane));
+            harness.run_frames(2);
+            std::thread::sleep(crate::broker::consent::ARM_DELAY);
+            harness.run_frames(1);
+        };
+        let pending = |harness: &mut crate::testing::HostHarness| {
+            harness
+                .assistant_mut(pane)
+                .pi
+                .as_ref()
+                .unwrap()
+                .dialogs
+                .len()
+        };
+
+        ask(harness, "ask-allow");
+        for key in [egui::Key::Enter, egui::Key::X] {
+            // A pane key batch, as `plexi pane key` queues it: one tap.
+            let edge = |pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            assert!(harness.app.pane_navigate(pane));
+            harness
+                .app
+                .pending_pane_inputs
+                .entry(pane)
+                .or_default()
+                .push(egui::RawInput {
+                    events: vec![edge(true), edge(false)],
+                    ..Default::default()
+                });
+            harness.run_frames(1);
+            assert!(harness.app.synthetic_input_frame, "{key:?} frame not synthetic");
+        }
+        harness.press_key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(
+            pending(harness),
+            1,
+            "synthetic keys or Esc answered the ask"
+        );
+        assert!(answers().is_empty(), "sent {:?}", answers());
+
+        let logs = crate::testing::test_log::capture();
+        harness.press_key(egui::Key::Enter, egui::Modifiers::NONE);
+        let trace = format!("ui: modal pi-prompt-{pane}-ask-allow key Enter chose allow_once");
+        assert!(logs.lines().contains(&trace), "missing {trace:?}");
+        assert_eq!(
+            answers(),
+            [json!({"type":"extension_ui_response","id":"ask-allow","confirmed":true})]
+        );
+
+        ask(harness, "ask-deny");
+        harness.press_key(egui::Key::X, egui::Modifiers::NONE);
+        assert_eq!(pending(harness), 0);
+        assert_eq!(
+            answers()[1],
+            json!({"type":"extension_ui_response","id":"ask-deny","confirmed":false})
+        );
+    });
+}
+
 fn with_assistant_pi_fixture(test: impl FnOnce(&mut crate::testing::HostHarness, u64, &Path, u32)) {
     use crate::app::view_trait::View;
     use crate::broker::pane_authority::GrantSource;
@@ -586,7 +680,7 @@ fn with_assistant_pi_fixture(test: impl FnOnce(&mut crate::testing::HostHarness,
     let wrapper = fixture.path().join("pi");
     std::fs::write(
         &wrapper,
-        "#!/bin/sh\n/bin/pwd -P > pi-cwd\n/bin/cat > /dev/null\n",
+        "#!/bin/sh\n/bin/pwd -P > pi-cwd\n/bin/cat > pi-stdin\n",
     )
     .unwrap();
     std::fs::set_permissions(wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();

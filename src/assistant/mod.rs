@@ -5322,7 +5322,10 @@ impl View for AssistantView {
         if let Some(pi) = &self.pi {
             if !pi.dialogs.is_empty() {
                 if input.key_pressed(egui::Key::Escape) {
-                    self.answer_pi_dialog(pi_events::DialogAnswer::Cancel);
+                    // Esc leaves an approval pending (stint 2038's keys); it cancels a question.
+                    if !pi.dialogs.front().is_some_and(pi_ui::Dialog::is_approval) {
+                        self.answer_pi_dialog(pi_events::DialogAnswer::Cancel);
+                    }
                     return KeyDisposition::Consumed;
                 }
                 return KeyDisposition::Passthrough;
