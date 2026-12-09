@@ -2714,7 +2714,7 @@ impl PlexiApp {
                     &["esc"],
                     if showing_actions { "back" } else { "dismiss" },
                 ));
-                HintBar::new(&hints).show(ui, &colors);
+                crate::ui::picker::footer(ui, picker, &hints, &colors);
                 #[cfg(test)]
                 {
                     modal_rect = ui.min_rect().expand2(egui::vec2(

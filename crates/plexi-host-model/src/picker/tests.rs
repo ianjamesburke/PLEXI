@@ -312,6 +312,33 @@ fn unavailable_row_stays_listed_and_refuses_enter() {
     assert!(state.is_open());
 }
 
+/// Stint 2159: the refusal's reason stays on the picker until the selection
+/// or the query changes; a click refuses and selects the row it hit.
+#[test]
+fn unavailable_notice_lasts_until_selection_or_query_changes() {
+    let (mut state, _) = opened(THREE_STOPS);
+    let mut parked = row("commands", "parked", 0, None);
+    parked.unavailable = Some("no live window".into());
+    answer(&mut state, vec![parked, row("commands", "live", 0, None)]);
+    state.apply(PickerCommand::Accept(None, Default::default()));
+    assert_eq!(state.notice(), Some("no live window"));
+    state.apply(PickerCommand::Move(Step::Down));
+    assert_eq!(state.notice(), None, "moving the selection clears it");
+    assert_eq!(
+        state.apply(PickerCommand::Click(
+            hit(&state, "parked"),
+            Default::default()
+        )),
+        vec![PickerEffect::Unavailable {
+            reason: "no live window".into()
+        }]
+    );
+    assert_eq!(state.selected().map(RowKey::stable_id), Some("parked"));
+    assert_eq!(state.notice(), Some("no live window"));
+    state.apply(PickerCommand::QueryEdited("p".into()));
+    assert_eq!(state.notice(), None, "editing the query clears it");
+}
+
 #[test]
 fn grouped_ranking_keeps_groups_contiguous_and_pins_first() {
     let (mut state, _) = opened(THREE_STOPS);

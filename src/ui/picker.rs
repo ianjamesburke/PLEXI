@@ -413,15 +413,16 @@ pub(crate) fn results<C: Clone + Eq + std::fmt::Debug>(
                             .data_mut(|d| d.insert_temp(reveal_id, state.reveal_epoch()));
                     }
                 }
-                if row.unavailable.is_some() {
-                    continue;
-                }
                 let hit = || Hit {
                     stamp,
                     key: row.key.clone(),
                 };
+                // A click on an unavailable row reaches the picker, which says why it is refused.
                 if response.row_clicked() {
                     out.clicked = Some(hit());
+                }
+                if row.unavailable.is_some() {
+                    continue;
                 }
                 if response.row_hovered() {
                     out.hovered = Some(hit());
@@ -439,6 +440,35 @@ pub(crate) fn results<C: Clone + Eq + std::fmt::Debug>(
         line(ui, notice, colors);
     }
     out
+}
+
+/// The picker's footer: the key hints, or in their place the reason the
+/// last activation was refused while its selection and query stand.
+pub(crate) fn footer<C: Clone + Eq + std::fmt::Debug>(
+    ui: &mut egui::Ui,
+    state: &PickerState<C>,
+    hints: &[crate::ui::hints::HintGroup],
+    colors: &Colors,
+) {
+    let Some(notice) = state.notice() else {
+        crate::ui::hints::HintBar::new(hints).show(ui, colors);
+        return;
+    };
+    // The same gap above as the hint bar, so the modal does not jump.
+    ui.add_space(style::SPACE_MD);
+    let surface = crate::ui::foreground::Surface::over(colors.bg_darkest, colors.bg_sidebar);
+    let color = surface.foreground(colors.warning, crate::ui::foreground::Role::SmallText);
+    ui.vertical_centered(|ui| {
+        ui.set_min_height(crate::ui::shortcuts::chip_row_height(ui));
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(notice)
+                    .size(style::TEXT_HINT)
+                    .color(color),
+            )
+            .wrap(),
+        );
+    });
 }
 
 /// Shown below an answer whose source stopped at a limit.

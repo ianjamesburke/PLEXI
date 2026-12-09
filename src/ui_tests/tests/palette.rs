@@ -3218,46 +3218,74 @@ fn screenshot_palette_open_assistant_with_experiment_off() {
     );
 }
 
-/// Stint 2159: Enter on an unavailable row shows the row's reason as a
-/// notice from the shared picker, runs nothing, and leaves the palette open.
-#[test]
-fn screenshot_enter_on_unavailable_palette_row_shows_its_reason() {
-    let _off = crate::release::set_test_experiments(&[]);
+/// Stint 2159: the palette with `assistant` off and "open assistant" typed,
+/// its Open Assistant row selected.
+fn palette_on_unavailable_assistant_row() -> PlexiUiHarness {
     let mut h = palette_harness();
-    let _channel = crate::config::set_test_channel("alpha");
     h.harness()
         .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
     h.run_steps(2);
     type_palette_text(&mut h, "open assistant");
     h.run_steps(2);
-    let selected = h.with_app(|app| {
-        let picker = app
-            .host
+    assert_eq!(
+        palette_selected_title(&h).as_deref(),
+        Some("Open Assistant")
+    );
+    h
+}
+
+fn palette_selected_title(h: &PlexiUiHarness) -> Option<String> {
+    h.with_app(|app| {
+        app.host
             .picker(plexi_host_model::picker::PickerId::Palette)
-            .expect("palette picker");
-        picker.selected_row().map(|row| row.title.clone())
-    });
-    assert_eq!(selected.as_deref(), Some("Open Assistant"));
+            .and_then(|picker| picker.selected_row())
+            .map(|row| row.title.clone())
+    })
+}
+
+fn palette_notice(h: &PlexiUiHarness) -> Option<String> {
+    h.with_app(|app| {
+        app.host
+            .picker(plexi_host_model::picker::PickerId::Palette)
+            .filter(|picker| picker.is_open())
+            .and_then(|picker| picker.notice().map(str::to_owned))
+    })
+}
+
+/// Stint 2159: Enter on an unavailable row shows the row's reason in the
+/// picker's footer in place of the key hints, and in the top-bar hint for
+/// after the picker closes. It runs nothing and leaves the palette open;
+/// editing the query brings the hints back.
+#[test]
+fn screenshot_enter_on_unavailable_palette_row_shows_its_reason() {
+    let _off = crate::release::set_test_experiments(&[]);
+    let _channel = crate::config::set_test_channel("alpha");
+    let mut h = palette_on_unavailable_assistant_row();
+    let expected =
+        crate::release::feature_unavailable_short_text(crate::release::ReleaseFeature::Assistant);
     let panes = h.with_app(|app| app.windows.iter().map(|w| w.panes.len()).sum::<usize>());
+    let shown = |h: &mut PlexiUiHarness| h.harness().query_all_by_label(&expected).count();
+    let before = shown(&mut h);
     h.harness().key_press(egui::Key::Enter);
     h.run_steps(2);
+    assert_eq!(
+        palette_notice(&h),
+        Some(expected.clone()),
+        "the palette stays open with the notice"
+    );
+    assert!(shown(&mut h) > before, "the footer shows the reason");
+    assert!(
+        h.harness().query_by_label("navigate").is_none(),
+        "the notice takes the key hints' place"
+    );
     assert_eq!(
         h.with_app(|app| app
             .attention_queue
             .transient_hint
             .as_ref()
             .map(|(hint, _)| hint.clone())),
-        Some(crate::release::feature_unavailable_short_text(
-            crate::release::ReleaseFeature::Assistant
-        )),
-        "Enter on the row shows its reason"
-    );
-    assert!(
-        h.with_app(|app| app
-            .host
-            .picker(plexi_host_model::picker::PickerId::Palette)
-            .is_some_and(|picker| picker.is_open())),
-        "the row is not accepted; the palette stays open"
+        Some(expected),
+        "the top-bar hint says it too"
     );
     assert_eq!(
         h.with_app(|app| app.windows.iter().map(|w| w.panes.len()).sum::<usize>()),
@@ -3265,4 +3293,23 @@ fn screenshot_enter_on_unavailable_palette_row_shows_its_reason() {
         "an unavailable row opens no pane"
     );
     h.save_screenshot(&evidence_png!()).expect("render failed");
+    type_palette_text(&mut h, "x");
+    h.run_steps(2);
+    assert_eq!(palette_notice(&h), None);
+    h.harness().get_by_label("navigate");
+}
+
+/// Stint 2159: a click on an unavailable row gives the same notice.
+#[test]
+fn click_on_unavailable_palette_row_shows_its_reason() {
+    let _off = crate::release::set_test_experiments(&[]);
+    let mut h = palette_on_unavailable_assistant_row();
+    h.harness().get_by_label("Open Assistant").click();
+    h.run_steps(2);
+    assert_eq!(
+        palette_notice(&h),
+        Some(crate::release::feature_unavailable_short_text(
+            crate::release::ReleaseFeature::Assistant
+        ))
+    );
 }
