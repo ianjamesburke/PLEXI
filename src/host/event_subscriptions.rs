@@ -26,8 +26,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::broker::principal::Principal;
 use crate::broker::{
-    ActorScope, ActorType, Decision, GrantDuration, GrantRecord, GrantSource, GrantStore,
-    PermissionPosture, PermissionRequest, ResourceScope,
+    ActorScope, ActorType, Decision, GrantDuration, GrantRecord, GrantSource, PermissionPosture,
+    PermissionRequest, ResourceScope,
 };
 use crate::host::event_log;
 use crate::host::plugin_timeline::{EmittedEvent, PluginTimeline, SubscriptionRecord};
@@ -48,7 +48,7 @@ pub fn plugin_subscriber_id(pane_id: u64) -> String {
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 pub fn evaluate_and_record_subscription(
-    grant_store: &GrantStore,
+    grant_store: &crate::broker::GrantStore,
     posture: Option<&PermissionPosture>,
     workspace_root: Option<&Path>,
     timeline: &Arc<Mutex<PluginTimeline>>,
@@ -162,7 +162,7 @@ fn event_stream_request(
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_subscription(
-    grant_store: &GrantStore,
+    grant_store: &crate::broker::GrantStore,
     posture: Option<&PermissionPosture>,
     workspace_root: Option<&Path>,
     publisher_plugin_id: &str,
@@ -229,11 +229,46 @@ fn admit_stream_members_for_resource(
     resource_id: Option<&str>,
     allowed_once: bool,
 ) -> Result<crate::broker::permit::Coverage, Decision> {
-    let targets = subscription_targets(publisher_plugin_id, event_names);
+    let approved = admit_targets(
+        monitor,
+        posture,
+        workspace_root,
+        subscriber,
+        actor_scope,
+        session_id,
+        "event.subscribe",
+        &subscription_targets(publisher_plugin_id, event_names),
+        resource_id,
+        allowed_once,
+    )?;
+    let members = event_names.iter().cloned().zip(approved).collect();
+    Ok(crate::broker::permit::Coverage::new(
+        Arc::clone(monitor),
+        members,
+    ))
+}
+
+/// Admit `principal` to every event-stream target of one operation in the
+/// profile's live store, claiming any once grant a target rests on.
+/// `allowed_once` means a person just allowed this one use: a once grant is
+/// created, already claimed, only for targets nothing else allows.
+#[allow(clippy::too_many_arguments)]
+fn admit_targets(
+    monitor: &Arc<crate::broker::gate::PermissionMonitor>,
+    posture: Option<&PermissionPosture>,
+    workspace_root: Option<&Path>,
+    principal: &Principal,
+    actor_scope: ActorScope,
+    session_id: Option<&str>,
+    operation: &str,
+    targets: &[String],
+    resource_id: Option<&str>,
+    allowed_once: bool,
+) -> Result<Vec<crate::broker::gate::Approved>, Decision> {
     let trace = |target: &str, decision: Decision, mechanism: &str| {
         crate::broker::principal::AdmissionTrace {
-            principal: subscriber,
-            effect: &format!("event.subscribe:{target}"),
+            principal,
+            effect: &format!("{operation}:{target}"),
             resource_class: "app_event_stream",
             decision: decision.as_str(),
             mechanism,
@@ -243,7 +278,7 @@ fn admit_stream_members_for_resource(
         .emit();
     };
     let Some(workspace) = workspace_root else {
-        for target in &targets {
+        for target in targets {
             trace(target, Decision::Deny, "missing_workspace");
         }
         return Err(Decision::Deny);
@@ -252,7 +287,7 @@ fn admit_stream_members_for_resource(
         .iter()
         .map(|target| {
             event_stream_request(
-                subscriber,
+                principal,
                 actor_scope,
                 target,
                 workspace,
@@ -263,7 +298,7 @@ fn admit_stream_members_for_resource(
         .collect();
     let once_row = |request: &PermissionRequest| {
         let mut row = GrantRecord::event_stream_allow(
-            subscriber,
+            principal,
             request.actor_scope,
             &request.target_id,
             workspace,
@@ -281,51 +316,48 @@ fn admit_stream_members_for_resource(
         monitor.admit_questions(questions, posture)
     };
     let decision = admitted.as_ref().err().copied().unwrap_or(Decision::Allow);
-    for target in &targets {
+    for target in targets {
         trace(target, decision, "broker_admission");
     }
-    let members = event_names
-        .iter()
-        .cloned()
-        .zip(admitted?.into_iter().map(|(approved, _)| approved))
-        .collect();
-    Ok(crate::broker::permit::Coverage::new(
-        Arc::clone(monitor),
-        members,
-    ))
+    Ok(admitted?
+        .into_iter()
+        .map(|(approved, _)| approved)
+        .collect())
 }
 
-/// Evaluate the broker over `publish:`-prefixed targets so a subscribe grant
-/// never authorizes a publish.
+/// Ask the live monitor, read-only, for the strictest current decision
+/// (`Deny` > `Ask` > `Allow`) over `targets`. Files no ask, claims no once.
 #[allow(clippy::too_many_arguments)]
-fn evaluate_publish(
-    grant_store: &GrantStore,
+fn inspect_targets(
+    monitor: &crate::broker::gate::PermissionMonitor,
     posture: Option<&PermissionPosture>,
-    workspace_root: Option<&Path>,
-    plugin_id: &str,
-    publisher: &Principal,
+    workspace: &Path,
+    principal: &Principal,
     actor_scope: ActorScope,
-    session_id: Option<&str>,
-    event_names: &[String],
+    targets: &[String],
+    resource_id: Option<&str>,
 ) -> Decision {
-    evaluate_targets(
-        grant_store,
-        posture,
-        workspace_root,
-        publisher,
-        actor_scope,
-        session_id,
-        "event.publish",
-        &publish_targets(plugin_id, event_names),
-        None,
-    )
+    targets
+        .iter()
+        .map(|target| {
+            let request =
+                event_stream_request(principal, actor_scope, target, workspace, None, resource_id);
+            monitor.inspect(request, posture).decision
+        })
+        .fold(Decision::Allow, |worst, next| match (worst, next) {
+            (Decision::Deny, _) | (_, Decision::Deny) => Decision::Deny,
+            (Decision::Ask, _) | (_, Decision::Ask) => Decision::Ask,
+            _ => Decision::Allow,
+        })
 }
 
-/// Run the broker over an explicit target-id list and return the strictest
-/// decision (`Deny` > `Ask` > `Allow`).
+/// Run the grant store over an explicit target-id list and return the
+/// strictest decision (`Deny` > `Ask` > `Allow`). Historical test fixture
+/// only: production admits through the monitor ([`admit_targets`]).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn evaluate_targets(
-    grant_store: &GrantStore,
+    grant_store: &crate::broker::GrantStore,
     posture: Option<&PermissionPosture>,
     workspace_root: Option<&Path>,
     principal: &Principal,
@@ -610,6 +642,8 @@ enum ConsentAction {
         /// Pane the emitting agent lives in (host-stamped); recorded on emitted
         /// events. `0` when the connection had no pane context.
         pane_id: u64,
+        /// The pane ceiling captured at admission, as for subscribe.
+        ceiling: Option<PermissionPosture>,
         reply: SyncSender<HostPublishReply>,
     },
 }
@@ -1132,21 +1166,19 @@ impl HostSubscriptionService {
                     resource_id.as_deref(),
                     self.posture_with_ceiling(ceiling.as_ref()),
                 ),
-                ConsentAction::Publish { .. } => (
+                ConsentAction::Publish { ceiling, .. } => (
                     "event.publish",
                     publish_targets(&plugin_id, &event_names),
                     None,
-                    self.posture.clone(),
+                    self.posture_with_ceiling(ceiling.as_ref()),
                 ),
             };
-            let decision = evaluate_targets(
-                &monitor.grant_store(),
+            let decision = inspect_targets(
+                &monitor,
                 posture.as_ref(),
-                Some(&workspace_root),
+                &workspace_root,
                 &principal,
                 ActorScope::User,
-                Some(monitor.session_id()),
-                operation,
                 &targets,
                 resource_id,
             );
@@ -1282,6 +1314,7 @@ impl HostSubscriptionService {
                 publish,
                 pane_id,
                 reply,
+                ..
             } => {
                 if choice == ConsentChoice::Deny {
                     log::info!(
@@ -1291,6 +1324,28 @@ impl HostSubscriptionService {
                     let _ = reply.send(HostPublishReply::Err {
                         message: "publish denied by user".to_string(),
                     });
+                    return;
+                }
+                if let Err(decision) = admit_targets(
+                    &self.monitor,
+                    posture.as_ref(),
+                    Some(&workspace_root),
+                    &principal,
+                    ActorScope::User,
+                    Some(self.monitor.session_id()),
+                    "event.publish",
+                    &publish_targets(&plugin_id, &event_names),
+                    None,
+                    choice == ConsentChoice::AllowOnce,
+                ) {
+                    let message = format!(
+                        "the consent does not cover this publish ({})",
+                        decision.as_str()
+                    );
+                    log::info!(
+                        "event_subscriptions: consent for '{subscriber_id}' refused: {message}"
+                    );
+                    let _ = reply.send(HostPublishReply::Err { message });
                     return;
                 }
                 let outcome = Self::perform_publish(
@@ -1381,19 +1436,41 @@ impl HostSubscriptionService {
                 return None;
             }
         }
-        let decision = evaluate_publish(
-            &self.monitor.grant_store(),
-            self.posture.as_ref(),
+        // A pane publishes under the scope revision its request was admitted
+        // at and within its own ceiling, as its subscribe does.
+        let admitted = req
+            .socket_caller
+            .as_ref()
+            .and_then(crate::broker::caller::SocketCaller::pane)
+            .map(crate::broker::caller::PaneCaller::admitted_scope);
+        let ceiling = match admitted.clone().map(SubscriberAuthority::Pane) {
+            Some(authority) => authority.ceiling(),
+            None => Ok(None),
+        };
+        let ceiling = match ceiling {
+            Ok(ceiling) => ceiling,
+            Err(message) => {
+                log::info!("event_subscriptions: publish refused for '{actor_id}': {message}");
+                let _ = req.reply.send(HostPublishReply::Err { message });
+                return None;
+            }
+        };
+        let posture = self.posture_with_ceiling(ceiling.as_ref());
+        let admission = admit_targets(
+            &self.monitor,
+            posture.as_ref(),
             req.workspace_root_override.as_deref(),
-            &req.plugin_id,
             &publisher,
             ActorScope::User,
             Some(self.monitor.session_id()),
-            &event_names,
+            "event.publish",
+            &publish_targets(&req.plugin_id, &event_names),
+            None,
+            false,
         );
         let pane_id = req.from_pane_id.unwrap_or(0);
-        match decision {
-            Decision::Allow => {
+        match admission {
+            Ok(_) => {
                 let outcome = Self::perform_publish(
                     &self.timeline,
                     context_id,
@@ -1404,13 +1481,18 @@ impl HostSubscriptionService {
                 let _ = req.reply.send(outcome);
                 None
             }
-            Decision::Deny => {
+            Err(Decision::Deny) => {
+                log::info!(
+                    "event_subscriptions: publish to '{}' for {actor_type:?} '{actor_id}' \
+                     refused by broker",
+                    req.plugin_id
+                );
                 let _ = req.reply.send(HostPublishReply::Err {
                     message: "blocked by broker: deny".to_string(),
                 });
                 None
             }
-            Decision::Ask => {
+            Err(_) => {
                 log::info!(
                     "event_subscriptions: publish to '{}' for {actor_type:?} '{actor_id}' \
                      awaiting user consent",
@@ -1425,18 +1507,13 @@ impl HostSubscriptionService {
                     subscriber_id: actor_id,
                     plugin_id: req.plugin_id,
                     event_names,
-                    admitted: req
-                        .socket_caller
-                        .as_ref()
-                        .and_then(|caller| caller.pane())
-                        .map(|pane| {
-                            crate::host::plugin_timeline::AdmittedScope::of(&pane.authority)
-                        }),
+                    admitted,
                     subscriber_context_id: context_id,
                     workspace_root: req.workspace_root_override.clone().unwrap_or_default(),
                     action: ConsentAction::Publish {
                         publish: req.action,
                         pane_id,
+                        ceiling,
                         reply: req.reply,
                     },
                 })
@@ -1738,7 +1815,7 @@ mod tests {
     #[test]
     fn subscribe_refused_without_grant() {
         let timeline = timeline_with_stream();
-        let store = GrantStore::default();
+        let store = crate::broker::GrantStore::default();
         let res = evaluate_and_record_subscription(
             &store,
             None,
