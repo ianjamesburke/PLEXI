@@ -3217,3 +3217,52 @@ fn screenshot_palette_open_assistant_with_experiment_off() {
         "an experiment-off row opens no pane"
     );
 }
+
+/// Stint 2159: Enter on an unavailable row shows the row's reason as a
+/// notice from the shared picker, runs nothing, and leaves the palette open.
+#[test]
+fn screenshot_enter_on_unavailable_palette_row_shows_its_reason() {
+    let _off = crate::release::set_test_experiments(&[]);
+    let mut h = palette_harness();
+    let _channel = crate::config::set_test_channel("alpha");
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
+    h.run_steps(2);
+    type_palette_text(&mut h, "open assistant");
+    h.run_steps(2);
+    let selected = h.with_app(|app| {
+        let picker = app
+            .host
+            .picker(plexi_host_model::picker::PickerId::Palette)
+            .expect("palette picker");
+        picker.selected_row().map(|row| row.title.clone())
+    });
+    assert_eq!(selected.as_deref(), Some("Open Assistant"));
+    let panes = h.with_app(|app| app.windows.iter().map(|w| w.panes.len()).sum::<usize>());
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert_eq!(
+        h.with_app(|app| app
+            .attention_queue
+            .transient_hint
+            .as_ref()
+            .map(|(hint, _)| hint.clone())),
+        Some(crate::release::feature_unavailable_short_text(
+            crate::release::ReleaseFeature::Assistant
+        )),
+        "Enter on the row shows its reason"
+    );
+    assert!(
+        h.with_app(|app| app
+            .host
+            .picker(plexi_host_model::picker::PickerId::Palette)
+            .is_some_and(|picker| picker.is_open())),
+        "the row is not accepted; the palette stays open"
+    );
+    assert_eq!(
+        h.with_app(|app| app.windows.iter().map(|w| w.panes.len()).sum::<usize>()),
+        panes,
+        "an unavailable row opens no pane"
+    );
+    h.save_screenshot(&evidence_png!()).expect("render failed");
+}

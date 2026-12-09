@@ -535,6 +535,11 @@ pub enum PickerEffect<C> {
         field: usize,
         values: Vec<String>,
     },
+    /// Enter reached a row marked unavailable: show `reason` as a notice.
+    /// Nothing runs and the picker stays open.
+    Unavailable {
+        reason: std::borrow::Cow<'static, str>,
+    },
     Closed,
 }
 
@@ -1562,7 +1567,9 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
         };
         if let Some(reason) = &row.unavailable {
             log::info!("picker: refused unavailable row ({reason})");
-            return Vec::new();
+            return vec![PickerEffect::Unavailable {
+                reason: reason.clone(),
+            }];
         }
         let chosen = match action {
             Some(id) => row.actions.iter().find(|action| action.id == id),

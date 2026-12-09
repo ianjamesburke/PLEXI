@@ -295,15 +295,20 @@ fn unavailable_row_stays_listed_and_refuses_enter() {
     parked.unavailable = Some("no live window".into());
     answer(&mut state, vec![parked]);
     assert_eq!(state.rows().len(), 1);
-    assert!(state
-        .apply(PickerCommand::Accept(None, Default::default()))
-        .is_empty());
-    assert!(state
+    // Enter says why instead of refusing silently (stint 2159).
+    assert_eq!(
+        state.apply(PickerCommand::Accept(None, Default::default())),
+        vec![PickerEffect::Unavailable {
+            reason: "no live window".into()
+        }]
+    );
+    assert!(!state
         .apply(PickerCommand::Click(
             hit(&state, "parked"),
             Default::default()
         ))
-        .is_empty());
+        .iter()
+        .any(|effect| matches!(effect, PickerEffect::Activate { .. })));
     assert!(state.is_open());
 }
 

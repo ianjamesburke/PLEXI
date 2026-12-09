@@ -1585,6 +1585,12 @@ impl PlexiApp {
                     });
                     self.ctx.request_repaint();
                 }
+                PickerEffect::Unavailable { reason } => {
+                    log::info!("palette: {id:?} notice for unavailable row: {reason}");
+                    self.attention_queue.transient_hint =
+                        Some((reason.into_owned(), std::time::Instant::now()));
+                    self.ctx.request_repaint();
+                }
                 PickerEffect::Closed => {
                     self.palette_input.reset("");
                     self.palette_answer = None;
