@@ -792,10 +792,8 @@ pub(crate) fn configure_native_semantics(ctx: &egui::Context) {
 }
 
 /// Single-byte sentinel written back to the socket peer once the host has
-/// captured its ancestry (`capture_peer_ancestry`) for a `Notify`/
-/// `DismissNotification` request. `notify_cli`/`dismiss_notify_cli` block
-/// reading this before the fire-and-forget path is allowed to exit — see
-/// the long comment at the ack-write call site below for why this exists.
+/// captured its ancestry for a request in `plexi_protocol::IDENTITY_ACK_REQUESTS`.
+/// The CLI blocks reading this before a fire-and-forget request may exit.
 pub(crate) const PEER_IDENTITY_ACK: &[u8] = &[0x06]; // ASCII ACK
 
 /// Handle one newline-delimited JSON line from the notify socket: parse the
@@ -995,17 +993,26 @@ pub(crate) fn handle_socket_line_in(
                 *token = crate::rpc::response_file_in(profile, prefix, "json");
                 reply_token = Some(token.clone());
             }
-            if peer.is_none() {
-                log::warn!("pane_ipc: request arrived without a kernel peer credential");
-            }
             // A request with a reply token holds its connection open until the
-            // reply, so its peer stays readable; a fire-and-forget client that
-            // waits for this ack before exiting gets it once the witness exists.
-            let needs_identity_ack = matches!(
-                cmd,
-                plexi_protocol::HostRequest::Notify { .. }
-                    | plexi_protocol::HostRequest::DismissNotification { .. }
-            ) || reply_token.is_none();
+            // reply, so its peer stays readable; a fire-and-forget client whose
+            // caller matters waits for this ack before exiting and gets it once
+            // the witness exists. Any other fire-and-forget client may already
+            // be gone, so it is neither acked nor warned about (stint 2138).
+            let awaits_ack = plexi_protocol::IDENTITY_ACK_REQUESTS.contains(&request_type.as_str());
+            if peer.is_none() {
+                if awaits_ack || reply_token.is_some() {
+                    log::warn!("pane_ipc: request arrived without a kernel peer credential");
+                } else {
+                    log::debug!("pane_ipc: {request_type} sender left before its peer was read");
+                }
+            }
+            let needs_identity_ack = awaits_ack
+                && (reply_token.is_none()
+                    || matches!(
+                        cmd,
+                        plexi_protocol::HostRequest::Notify { .. }
+                            | plexi_protocol::HostRequest::DismissNotification { .. }
+                    ));
             // A reply is written on the same connection, so there the ack goes
             // first; with no reply it follows the queueing below.
             if needs_identity_ack && reply_token.is_some() {
