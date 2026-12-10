@@ -3,11 +3,9 @@
 //! through the steps a single Cmd+W runs on the focused pane, in selection
 //! order: the view's close veto and unsaved-changes dialog, `confirm_close`,
 //! the context-close dialog for a portal, then overlay restore or
-//! `close_pane_by_id`. Two single-close steps do not apply: a conjoined parent
-//! pane is not in the window's pane map, so it is never selected (a focused
-//! conjoined parent makes Cmd+W a single close), and nav-back is Cmd+W's
-//! "step back one screen" for the one focused view, while a selection asks to
-//! close the panes.
+//! `close_pane_by_id`. One single-close step does not apply: nav-back is
+//! Cmd+W's "step back one screen" for the one focused view, while a selection
+//! asks to close the panes.
 //!
 //! The selection a batch acts on is only the one drawn on screen:
 //! [`PlexiApp::reconcile_pane_selections`] ends a selection the moment a zoom,
@@ -57,11 +55,6 @@ impl PlexiApp {
         if self.host.pane_close_batch().is_some() {
             log::info!("close_batch: {action} ignored, a batch is waiting on its dialog");
             return true;
-        }
-        if self.conjoined_parent_focus.is_some()
-            && self.conjoined_parent_focus == self.conjoined_parent()
-        {
-            return false;
         }
         if self.windows[self.active_window].window_id != window_id {
             return false;

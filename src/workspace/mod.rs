@@ -25,8 +25,6 @@ pub struct WorkspaceFile {
     pub windows: Vec<SavedWindow>,
     #[serde(default, serialize_with = "sorted_map")]
     pub strips: HashMap<u64, plexi_host_model::strip::Strip>,
-    #[serde(default, serialize_with = "sorted_map")]
-    pub conjoined_contexts: HashMap<u64, PaneId>,
     /// context_id → last active window_id for that context.
     #[serde(default, serialize_with = "sorted_map")]
     pub context_active_window: HashMap<u64, u64>,
@@ -935,18 +933,6 @@ impl WorkspaceFile {
         }
         if self.version == 3 && self.strips.len() != context_ids.len() {
             return Err(invalid("version 3 must have one strip per context".into()));
-        }
-        for (child, parent_pane) in &self.conjoined_contexts {
-            let parent_context = self
-                .contexts
-                .iter()
-                .find(|context| context.context_id == *child)
-                .and_then(|context| context.parent_id);
-            if parent_context.is_none() || owners.get(parent_pane).copied() != parent_context {
-                return Err(invalid(format!(
-                    "invalid conjoined parent {parent_pane} for context {child}"
-                )));
-            }
         }
         for window in &self.windows {
             if let Some(root) = window.tree.root() {

@@ -615,18 +615,19 @@ impl PlexiApp {
             .insert(new_id, Pane::Terminal(Box::new(pane)))
             .map_err(|_| format!("pane id {new_id} is already installed"))?;
         self.push_focus_history(old_window_id, old_focus);
-        self.insert_pane_as_tab(target_win_idx, focused, new_id);
+        self.insert_pane_as_tab(target_win_idx, focused, new_id, true);
         Ok(new_id)
     }
 
     /// Install `new_id` (already in the window's pane map) as a tab beside the
-    /// `focused` pane tile and focus it. Joins the tile's tab group, or wraps
-    /// the tile in a new one.
+    /// `focused` pane tile, focusing it when `focus`. Joins the tile's tab
+    /// group, or wraps the tile in a new one.
     pub(crate) fn insert_pane_as_tab(
         &mut self,
         target_win_idx: usize,
         focused: egui_tiles::TileId,
         new_id: PaneId,
+        focus: bool,
     ) {
         let ctx = &mut self.windows[target_win_idx];
         let new_tile = ctx.tree.tiles.insert_pane(new_id);
@@ -634,14 +635,16 @@ impl PlexiApp {
         if let Some((tabs_id, _)) = ctx.find_ancestor_tabs(focused) {
             if let Some(Tile::Container(Container::Tabs(tabs))) = ctx.tree.tiles.get_mut(tabs_id) {
                 tabs.add_child(new_tile);
-                tabs.set_active(new_tile);
+                if focus {
+                    tabs.set_active(new_tile);
+                }
             }
         } else {
             let parent = ctx.tree.tiles.parent_of(focused);
             let tab_tile = ctx.tree.tiles.insert_tab_tile(vec![focused, new_tile]);
 
             if let Some(Tile::Container(Container::Tabs(tabs))) = ctx.tree.tiles.get_mut(tab_tile) {
-                tabs.set_active(new_tile);
+                tabs.set_active(if focus { new_tile } else { focused });
             }
 
             if let Some(parent_id) = parent {
@@ -653,7 +656,9 @@ impl PlexiApp {
             }
         }
 
-        ctx.navigate_to(new_tile);
+        if focus {
+            ctx.navigate_to(new_tile);
+        }
         ctx.simplify_and_reconcile();
     }
 
@@ -783,14 +788,6 @@ impl PlexiApp {
     }
 
     pub(crate) fn close_focused(&mut self) {
-        if let Some(parent) = self
-            .conjoined_parent()
-            .filter(|id| self.conjoined_parent_focus == Some(*id))
-        {
-            self.zoom_out_of_context();
-            self.close_pane_by_id(parent);
-            return;
-        }
         let focused = match self.windows[self.active_window]
             .focused_pane
             .and_then(|tile| self.windows[self.active_window].find_first_pane_in(tile))
@@ -892,11 +889,6 @@ impl PlexiApp {
         // Resolved up front: the unlink takes a mutable borrow of the window
         // that a `&self` router lookup at the emit site would conflict with.
         let context_root = self.context_root_for(self.windows[ctx_idx].context_id);
-        self.rehome_agent_children(closing, ctx_idx, closing);
-        // Re-homing settles the layout, which can re-id the closing tile.
-        let Some(tile_id) = self.windows[ctx_idx].tree.tiles.find_pane(&closing) else {
-            return;
-        };
         let Some(Unlinked {
             pane_id: unlinked_id,
             pane: mut removed_pane,
@@ -1397,44 +1389,6 @@ impl PlexiApp {
 
     /// Move focus or active page in `dir`, returning whether navigation succeeded.
     pub(crate) fn navigate(&mut self, dir: Direction) -> bool {
-        // The conjoined parent is rendered beside, rather than inside, the active
-        // child window. Its tile therefore cannot participate in that window's
-        // ordinary geometric navigation. Treat the visible parent strip as the
-        // left-hand neighbor of the child layout.
-        if let Some(parent) = self
-            .conjoined_parent()
-            .filter(|parent| self.conjoined_parent_focus == Some(*parent))
-        {
-            if dir != Direction::Right {
-                log::info!("navigate({dir:?}): conjoined parent={parent} remains focused");
-                return false;
-            }
-
-            let child = {
-                let window = &self.windows[self.active_window];
-                window
-                    .focused_pane
-                    .filter(|tile| matches!(window.tree.tiles.get(*tile), Some(Tile::Pane(_))))
-                    .or_else(|| self.leftmost_pane_in_window(self.active_window))
-            };
-            let Some(child) = child else {
-                log::warn!("navigate(Right): conjoined parent={parent} has no child pane");
-                return false;
-            };
-            let Some(Tile::Pane(child_pane)) =
-                self.windows[self.active_window].tree.tiles.get(child)
-            else {
-                log::warn!("navigate(Right): conjoined child tile={child:?} is no longer a pane");
-                return false;
-            };
-            let child_pane = *child_pane;
-            self.conjoined_parent_focus = None;
-            self.windows[self.active_window].navigate_to(child);
-            self.mark_agent_seen(child_pane);
-            log::info!("navigate(Right): conjoined parent={parent} -> child pane={child_pane}");
-            return true;
-        }
-
         let (dx, dy) = match dir {
             Direction::Left => (-1, 0),
             Direction::Right => (1, 0),
@@ -1453,16 +1407,10 @@ impl PlexiApp {
             // the first TextInput on the next frame.
             true
         } else if dir == Direction::Left {
-            if let Some(parent) = self.conjoined_parent() {
-                self.conjoined_parent_focus = Some(parent);
-                log::info!("navigate(Left): child boundary -> conjoined parent={parent}");
-                true
-            } else {
-                log::info!("navigate({:?}): falling through to page navigation", dir);
-                let old_active_window = self.active_window;
-                self.navigate_page(dx, dy);
-                self.active_window != old_active_window
-            }
+            log::info!("navigate({:?}): falling through to page navigation", dir);
+            let old_active_window = self.active_window;
+            self.navigate_page(dx, dy);
+            self.active_window != old_active_window
         } else if dy != 0 {
             // Vertical boundary: jump to the first or last window in the current
             // workspace (the minimap list). Down at bottom → last window;

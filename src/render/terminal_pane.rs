@@ -163,6 +163,7 @@ pub fn render(
         .or_else(|| tab_activities.get(pane_id).map(|(state, _)| state.clone()));
     let pane_agent_state = terminal.shown_state(pane_agent_state.as_ref()).cloned();
     let needs_you = matches!(pane_agent_state, Some(AgentState::NeedsYou));
+    let child_pips = terminal.child_pips.clone();
     let spawned_by_badge = terminal.spawned_by_badge();
     let waiting_results_badge = (!terminal.pending_child_results.is_empty()).then(|| {
         let count = terminal.pending_child_results.len();
@@ -193,6 +194,7 @@ pub fn render(
                     spawned_by_badge: spawned_by_badge.as_deref(),
                     waiting_results_badge: waiting_results_badge.as_deref(),
                     overtake_hint: false,
+                    child_pips: &child_pips,
                 },
             )
         } else {
@@ -240,6 +242,7 @@ pub fn render(
             spawned_by_badge: spawned_by_badge.as_deref(),
             waiting_results_badge: waiting_results_badge.as_deref(),
             overtake_hint: false,
+            child_pips: &child_pips,
         },
     );
 
@@ -397,6 +400,8 @@ pub(crate) struct NameBarParams<'a> {
     pub(crate) spawned_by_badge: Option<&'a str>,
     pub(crate) waiting_results_badge: Option<&'a str>,
     pub(crate) overtake_hint: bool,
+    /// Header-right pips, one per direct child agent (stint 2199).
+    pub(crate) child_pips: &'a [crate::ui::pane_header::ChildPip],
 }
 
 /// Place the cursor flush under the header. egui's `advance_cursor_after_rect` adds item
@@ -445,6 +450,7 @@ pub(crate) fn render_name_bar_and_tabs(
         spawned_by_badge,
         waiting_results_badge,
         overtake_hint,
+        child_pips,
     } = params;
     let has_name = pane_names.contains_key(pane_id);
     let tab_group = tab_info.get(&tile_id);
@@ -478,6 +484,7 @@ pub(crate) fn render_name_bar_and_tabs(
         let extent = header_pip_extent(ui.ctx(), agent_state);
         let leading = if agent_state.is_some() || is_error { TAB_PIP_MARGIN + TAB_PIP_RADIUS + extent } else { 0.0 };
         let labels = crate::ui::pane_header::Labels {
+            children: child_pips,
             outside: outside_workspace, waiting: waiting_results_badge, provenance: spawned_by_badge,
             state: escalation_lbl.zip(escalation_col),
         };
@@ -558,7 +565,9 @@ pub(crate) fn render_name_bar_and_tabs(
             tab_action = Some((group.container_tile, action));
         }
 
-        layout.paint(ui, &labels, *pane_id, colors.pane_header_bg());
+        if let Some(child) = layout.paint(ui, &labels, *pane_id, colors.pane_header_bg(), colors) {
+            tab_action = Some((group.container_tile, TabBarAction::Focus(child)));
+        }
 
         capture.finish(ui.painter(), bar_rect, colors.pane_header_bg(), vec![], vec![]);
         #[cfg(test)]
@@ -566,6 +575,7 @@ pub(crate) fn render_name_bar_and_tabs(
             d.insert_temp(egui::Id::new(("terminal_tab_bar_layout", *pane_id)), recorded);
         });
     } else if has_name
+        || !child_pips.is_empty()
         || outside_workspace
         || has_escalation
         || spawned_by_badge.is_some_and(|b| b != crate::host::pane::SPAWNED_BY_HUMAN_BADGE)
@@ -579,6 +589,7 @@ pub(crate) fn render_name_bar_and_tabs(
         advance_past_header(ui, bar_rect);
                 let leading = if agent_state.is_some() || is_error { crate::ui::style::PANE_CONTENT_INSET + crate::ui::style::PANE_HEADER_GLYPH } else { 0.0 };
         let labels = crate::ui::pane_header::Labels {
+            children: child_pips,
             outside: outside_workspace, waiting: waiting_results_badge, provenance: spawned_by_badge,
             state: escalation_lbl.zip(escalation_col),
         };
@@ -607,7 +618,9 @@ pub(crate) fn render_name_bar_and_tabs(
         }
 
         layout.record_slots(&mut capture);
-        layout.paint(ui, &labels, *pane_id, colors.pane_header_bg().blend(escalation_col.map(|c| egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 28)).unwrap_or(egui::Color32::TRANSPARENT)));
+        if let Some(child) = layout.paint(ui, &labels, *pane_id, colors.pane_header_bg().blend(escalation_col.map(|c| egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 28)).unwrap_or(egui::Color32::TRANSPARENT)), colors) {
+            tab_action = Some((tile_id, TabBarAction::Focus(child)));
+        }
 
         let title_text = if has_name {
             Some(pane_names[pane_id].as_str())
@@ -757,7 +770,7 @@ mod tests {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, TAB_BAR_HEIGHT))), |ui| {
                     render_name_bar_and_tabs(ui, NameBarParams {
                         tile_id: TileId::from_u64(1), pane_id: &7, tab_info: &HashMap::new(), tab_labels: &HashMap::new(), tab_activities: &HashMap::new(), pane_names: &names,
-                        pane_agent_state: Some(&state), is_error: false, colors: &colors, outside_workspace: false, name_font_size: 12.0, spawned_by_badge: Some("human"), waiting_results_badge: None, overtake_hint: false,
+                        pane_agent_state: Some(&state), is_error: false, colors: &colors, outside_workspace: false, name_font_size: 12.0, spawned_by_badge: Some("human"), waiting_results_badge: None, overtake_hint: false, child_pips: &[],
                     });
                 });
             });
@@ -791,7 +804,7 @@ mod tests {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, TAB_BAR_HEIGHT))), |ui| {
                     render_name_bar_and_tabs(ui, NameBarParams {
                         tile_id: TileId::from_u64(1), pane_id: &7, tab_info: &HashMap::new(), tab_labels: &HashMap::new(), tab_activities: &HashMap::new(), pane_names: &HashMap::new(),
-                        pane_agent_state: None, is_error: false, colors: &colors, outside_workspace: false, name_font_size: 12.0, spawned_by_badge: Some("human"), waiting_results_badge: None, overtake_hint: false,
+                        pane_agent_state: None, is_error: false, colors: &colors, outside_workspace: false, name_font_size: 12.0, spawned_by_badge: Some("human"), waiting_results_badge: None, overtake_hint: false, child_pips: &[],
                     });
                 });
             });
@@ -825,7 +838,7 @@ mod tests {
                         ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, TAB_BAR_HEIGHT))), |ui| {
                             render_name_bar_and_tabs(ui, NameBarParams {
                                 tile_id: TileId::from_u64(1), pane_id: &7, tab_info: &HashMap::new(), tab_labels: &HashMap::new(), tab_activities: &HashMap::new(), pane_names: &names,
-                                pane_agent_state: Some(&AgentState::Idle), is_error: false, colors: &colors, outside_workspace: false, name_font_size: 12.0, spawned_by_badge: Some(badge), waiting_results_badge: None, overtake_hint: false,
+                                pane_agent_state: Some(&AgentState::Idle), is_error: false, colors: &colors, outside_workspace: false, name_font_size: 12.0, spawned_by_badge: Some(badge), waiting_results_badge: None, overtake_hint: false, child_pips: &[],
                             });
                         });
                     });
@@ -866,7 +879,7 @@ mod tests {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, TAB_BAR_HEIGHT))), |ui| {
                     render_name_bar_and_tabs(ui, NameBarParams {
                         tile_id: TileId::from_u64(1), pane_id: &7, tab_info: &HashMap::new(), tab_labels: &HashMap::new(), tab_activities: &HashMap::new(), pane_names: &names,
-                        pane_agent_state: None, is_error: false, colors: &colors, outside_workspace: true, name_font_size: 12.0, spawned_by_badge: None, waiting_results_badge: None, overtake_hint: false,
+                        pane_agent_state: None, is_error: false, colors: &colors, outside_workspace: true, name_font_size: 12.0, spawned_by_badge: None, waiting_results_badge: None, overtake_hint: false, child_pips: &[],
                     });
                 });
             });
@@ -908,7 +921,7 @@ mod tests {
             ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(55.0, TAB_BAR_HEIGHT))), |ui| {
                 render_name_bar_and_tabs(ui, NameBarParams {
                     tile_id: TileId::from_u64(1), pane_id: &7, tab_info: &HashMap::new(), tab_labels: &HashMap::new(), tab_activities: &HashMap::new(), pane_names: &HashMap::new(),
-                    pane_agent_state: None, is_error: true, colors: &colors, outside_workspace: false, name_font_size: 12.0, spawned_by_badge: None, waiting_results_badge: None, overtake_hint: false,
+                    pane_agent_state: None, is_error: true, colors: &colors, outside_workspace: false, name_font_size: 12.0, spawned_by_badge: None, waiting_results_badge: None, overtake_hint: false, child_pips: &[],
                 });
             });
         });

@@ -604,7 +604,14 @@ impl PlexiApp {
                 // whichever pane it presents, tiled or zoomed.
                 let mut pending_pane_clicks = std::mem::take(&mut self.pending_pane_clicks);
 
-                let child_agent_strips = self.child_agent_strips();
+                // With `agent_children` on, header pips replace the badge row (stint 2199).
+                let child_agent_strips = if crate::release::feature_enabled(
+                    crate::release::ReleaseFeature::AgentChildren,
+                ) {
+                    HashMap::new()
+                } else {
+                    self.child_agent_strips()
+                };
                 let pane_lineage = self.pane_lineage();
                 let lineage_log_id = egui::Id::new("visible_pane_lineage");
                 if ui.ctx().data(|d| d.get_temp::<HashMap<PaneId, String>>(lineage_log_id)).as_ref() != Some(&pane_lineage) {
@@ -614,14 +621,7 @@ impl PlexiApp {
                     ui.ctx().data_mut(|d| d.insert_temp(lineage_log_id, pane_lineage.clone()));
                 }
                 let focus_painter = ui.painter().clone();
-                let right = self.render_conjoined_parent(ui, &mut focused_terminal_input);
                 let owner_pane = self.visual_owner_pane();
-                let mut child_ui;
-                let ui = if let Some(rect) = right {
-                    child_ui = ui.new_child(egui::UiBuilder::new().id_salt("conjoined-children").max_rect(rect));
-                    child_ui.set_clip_rect(rect);
-                    &mut child_ui
-                } else { ui };
                 let canvas_full_rect = ui.available_rect_before_wrap();
                 let ctx = &mut self.windows[self.active_window];
 
@@ -793,7 +793,6 @@ impl PlexiApp {
                     panes: &mut ctx.panes,
                     child_agent_strips,
                     pane_lineage,
-                    child_agent_dive: None,
                     theme: self.theme.clone(),
                     new_focused: None,
                     clicked: None,
@@ -974,11 +973,9 @@ impl PlexiApp {
                 let new_focused = behavior.new_focused;
                 let clicked_tile = behavior.clicked;
                 let pane_clicked = clicked_tile.is_some();
-                if new_focused.is_some() { self.conjoined_parent_focus = None; }
                 let should_close_exited = behavior.close_exited.is_some();
                 let tab_action = behavior.tab_action.take();
                 let portal_zoom = behavior.portal_zoom_request.take();
-                let child_agent_dive = behavior.child_agent_dive.take();
                 let reopen_sealed = behavior.reopen_sealed.take();
 
                 drop(behavior);
@@ -1131,6 +1128,10 @@ impl PlexiApp {
                                 self.mark_workspace_dirty();
                             }
                         }
+                        crate::spatial::tiling::TabBarAction::Focus(child) => {
+                            let focused = self.pane_navigate(child);
+                            log::info!("agent_children: header pip focuses child={child} focused={focused}");
+                        }
                     }
                 }
 
@@ -1142,7 +1143,6 @@ impl PlexiApp {
                     self.collapse_subcontext_if_empty(ctx_id);
                 }
 
-                if let Some(parent) = child_agent_dive { self.dive_into_agent_children(parent); }
                 if let Some(sealed) = reopen_sealed {
                     // A new pane is the person's own: only physical input
                     // opens one, never an injected click (stint 1632).

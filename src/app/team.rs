@@ -67,7 +67,6 @@ mod tests {
         h.app.start_team(&json!({"workspace":workspace,"name":"test-team","question":"Choose","out":workspace.join("out")}), &team_caller(), reply.as_str()).unwrap();
         let root = h.app.team_runs[0].root_pane;
         let team_ctx = h.app.windows[h.app.find_pane_in_any_window(root).unwrap().0].context_id;
-        assert!(h.app.conjoined_contexts.is_empty());
         assert!(h.app.windows.iter().flat_map(|w| w.panes.values()).any(|p| p.portal_target() == Some(team_ctx)));
         for (member, _) in &h.app.team_runs[0].members {
             let win = h.app.find_pane_in_any_window(*member).unwrap().0;
@@ -919,7 +918,6 @@ impl PlexiApp {
                 None,
                 Some(run.root_pane),
                 Some(run.execution_cwd.clone()),
-                false,
                 crate::pane_ops::create::AgentOrigin::Active,
             )?;
             // A member is admitted under the task pane's grant and its own

@@ -70,6 +70,8 @@ pub(crate) struct AgentPlacement {
     pub(crate) parent_pane_id: Option<u64>,
     pub(crate) effective_cwd: PathBuf,
     pub(crate) target: AgentTarget,
+    /// An unfocused tab of the parent's tile, not a split (stint 2199).
+    pub(crate) as_tab: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -89,7 +91,6 @@ pub(crate) enum AgentTarget {
         parent_win_idx: usize,
         parent_context_id: u64,
         depth: u32,
-        conjoined: bool,
     },
 }
 
@@ -1167,7 +1168,7 @@ impl PlexiApp {
                 let window_id = self.windows[active].window_id;
                 let old_focus = self.windows[active].focused_pane;
                 self.push_focus_history(window_id, old_focus);
-                self.insert_pane_as_tab(active, focused, new_id);
+                self.insert_pane_as_tab(active, focused, new_id, true);
                 log::info!("plugin::{plugin_id}: launched as tab pane {new_id}");
                 return Some(new_id);
             }
@@ -2409,8 +2410,7 @@ impl PlexiApp {
         })
     }
 
-    /// The child context a pane's agents share: `agent call` always, and
-    /// `agent spawn` with the `agent_children` experiment on.
+    /// The child context a pane's `agent call` workers share.
     pub(crate) fn agent_children_context_name(parent: PaneId) -> String {
         format!("agent-tools-{parent}")
     }
@@ -2434,7 +2434,6 @@ impl PlexiApp {
         subcontext: Option<SubcontextTarget<'_>>,
         from_pane_id: Option<u64>,
         cwd_override: Option<std::path::PathBuf>,
-        conjoined: bool,
         origin: AgentOrigin,
     ) -> Result<AgentPlacement, String> {
         let AgentSpawnParent {
@@ -2492,18 +2491,12 @@ impl PlexiApp {
                         split_at: self.agent_split_at(win_idx, parent_pane_id),
                     }
                 }
-                None => {
-                    if conjoined && parent_pane_id.is_none() {
-                        return Err("conjoined children require a parent pane".into());
-                    }
-                    AgentTarget::NewSubcontext {
-                        name: sub_name.to_string(),
-                        parent_win_idx,
-                        parent_context_id: parent_ctx_id,
-                        depth: parent_depth + 1,
-                        conjoined,
-                    }
-                }
+                None => AgentTarget::NewSubcontext {
+                    name: sub_name.to_string(),
+                    parent_win_idx,
+                    parent_context_id: parent_ctx_id,
+                    depth: parent_depth + 1,
+                },
             }
         } else {
             AgentTarget::Window {
@@ -2516,6 +2509,7 @@ impl PlexiApp {
             parent_pane_id,
             effective_cwd,
             target,
+            as_tab: false,
         })
     }
 
@@ -2528,7 +2522,6 @@ impl PlexiApp {
         anchor_pane: Option<u64>,
         origin_context_id: Option<u64>,
         cwd_override: Option<std::path::PathBuf>,
-        conjoined: bool,
     ) -> Result<AgentPlacement, String> {
         let anchor_at = anchor_pane.and_then(|pane| {
             let (window, _) = self.find_pane_in_any_window(pane)?;
@@ -2537,13 +2530,8 @@ impl PlexiApp {
         let origin = origin_context_id
             .or(anchor_at.map(|(_, _, context_id)| context_id))
             .map_or(AgentOrigin::Active, AgentOrigin::Context);
-        let mut placement = self.resolve_agent_spawn_location(
-            subcontext,
-            parent_pane,
-            cwd_override,
-            conjoined,
-            origin,
-        )?;
+        let mut placement =
+            self.resolve_agent_spawn_location(subcontext, parent_pane, cwd_override, origin)?;
         if let (
             Some((pane, anchor_window, anchor_context)),
             AgentTarget::Window {
@@ -2603,8 +2591,8 @@ impl PlexiApp {
     }
 
     /// Install a constructed worker at its staged destination, creating the
-    /// sub-context (and its portal, unless conjoined) only now. Returns the
-    /// worker's window index and context id.
+    /// sub-context and its portal only now. Returns the worker's window index
+    /// and context id.
     fn install_agent_worker(
         &mut self,
         placement: &AgentPlacement,
@@ -2612,6 +2600,28 @@ impl PlexiApp {
         pane: TerminalPane,
     ) -> Result<(usize, u64), String> {
         let new_id = pane.id;
+        // Checked before anything changes: a child tab joins its parent's
+        // tile, in the parent's own window of the target context.
+        let parent_tab = match (&placement.target, placement.as_tab) {
+            (_, false) => None,
+            (AgentTarget::Window { context_id, .. }, true) => {
+                let parent = placement
+                    .parent_pane_id
+                    .ok_or("an agent child tab needs a parent pane")?;
+                let found = self
+                    .find_pane_in_any_window(parent)
+                    .filter(|(win, _)| self.windows[*win].context_id == *context_id)
+                    .ok_or_else(|| {
+                        format!("agent child tab: parent pane {parent} is not in context {context_id}")
+                    })?;
+                Some((parent, found))
+            }
+            (AgentTarget::NewSubcontext { name, .. }, true) => {
+                return Err(format!(
+                    "an agent child tab cannot open sub-context '{name}'"
+                ));
+            }
+        };
         let (target_win_idx, target_ctx_id, window_split_at) = match (&placement.target, staged) {
             (
                 AgentTarget::Window {
@@ -2627,20 +2637,12 @@ impl PlexiApp {
                     parent_win_idx,
                     parent_context_id,
                     depth,
-                    conjoined,
                 },
                 StagedAgentDestination::NewSubcontext { context, window_id },
             ) => {
                 let ctx_id = context.context_id;
-                if *conjoined {
-                    let parent = placement
-                        .parent_pane_id
-                        .ok_or("conjoined children require a parent pane")?;
-                    self.conjoined_contexts.insert(ctx_id, parent);
-                } else {
-                    // A PortalPane in the parent window, beside the caller.
-                    self.link_portal_beside(*parent_win_idx, placement.parent_pane_id, ctx_id)?;
-                }
+                // A PortalPane in the parent window, beside the caller.
+                self.link_portal_beside(*parent_win_idx, placement.parent_pane_id, ctx_id)?;
                 self.router.push(crate::host::context::Context {
                     name: crate::host::context::ContextName::custom(name.clone()),
                     root: placement.effective_cwd.clone(),
@@ -2668,10 +2670,16 @@ impl PlexiApp {
             }
             _ => return Err("agent destination changed between staging and install".into()),
         };
+        let target_win_idx = parent_tab.map_or(target_win_idx, |(_, (win, _))| win);
         self.windows[target_win_idx]
             .panes
             .insert(new_id, Pane::Terminal(Box::new(pane)))
             .map_err(|_| format!("agent worker pane {new_id} id is taken"))?;
+        if let Some((parent, (_, tile))) = parent_tab {
+            self.insert_pane_as_tab(target_win_idx, tile, new_id, false);
+            log::info!("agent_children: child={new_id} is a background tab of parent={parent}");
+            return Ok((target_win_idx, target_ctx_id));
+        }
         // An existing window's anchor was resolved with the placement; a new
         // sub-context's window is empty.
         let split_target = window_split_at.flatten();
@@ -2771,7 +2779,7 @@ impl PlexiApp {
         cwd_override: Option<std::path::PathBuf>,
         result_schema: Option<serde_json::Value>,
         run_token: Option<&str>,
-        conjoined: bool,
+        as_tab: bool,
         origin_context_id: Option<u64>,
     ) -> Result<(plexi_host_model::model::PaneId, u64), String> {
         self.spawn_agent_worker_attributed(
@@ -2793,7 +2801,7 @@ impl PlexiApp {
                 from_pane_id,
                 cwd_override,
                 run_token,
-                conjoined,
+                as_tab,
                 origin_context_id,
             },
         )
@@ -2820,17 +2828,17 @@ impl PlexiApp {
             from_pane_id,
             cwd_override,
             run_token,
-            conjoined,
+            as_tab,
             origin_context_id,
         } = spawn;
-        let placement = self.resolve_anchored_spawn_location(
+        let mut placement = self.resolve_anchored_spawn_location(
             subcontext.map(SubcontextTarget::Named),
             from_pane_id,
             anchor_pane,
             origin_context_id,
             cwd_override,
-            conjoined,
         )?;
+        placement.as_tab = as_tab;
         // An admitted request names its own source. In-process spawns derive
         // theirs: the parent's grant, a team run, or an outside caller. A
         // named role must resolve or nothing starts.
@@ -5176,7 +5184,8 @@ pub(crate) struct WorkerSpawn<'a> {
     pub(crate) from_pane_id: Option<u64>,
     pub(crate) cwd_override: Option<std::path::PathBuf>,
     pub(crate) run_token: Option<&'a str>,
-    pub(crate) conjoined: bool,
+    /// An unfocused tab of the parent's tile (`agent_children`, stint 2199).
+    pub(crate) as_tab: bool,
     pub(crate) origin_context_id: Option<u64>,
 }
 

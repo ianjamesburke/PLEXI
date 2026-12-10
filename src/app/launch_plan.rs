@@ -1312,7 +1312,6 @@ impl PlexiApp {
             subcontext,
             plan.child_parent,
             Some(cwd),
-            true,
             AgentOrigin::Window {
                 window_id: plan.origin.window_id,
                 context_id: plan.origin.context_id,
@@ -3937,7 +3936,6 @@ mod tests {
                 }),
                 Some(parent),
                 None,
-                false,
                 AgentOrigin::Active,
             )
             .expect_err("moved parent refuses");

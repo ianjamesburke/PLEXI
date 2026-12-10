@@ -157,15 +157,6 @@ impl PlexiApp {
         if let Some(surface) = self.overlay_surface() {
             return InputOwner::Overlay(surface);
         }
-        if let Some(parent) = self.conjoined_parent() {
-            if self.conjoined_parent_focus == Some(parent) {
-                return if self.pane_qualifies_for_input(parent) {
-                    InputOwner::Pane(parent)
-                } else {
-                    InputOwner::Nobody
-                };
-            }
-        }
         let win = &self.windows[self.active_window];
         if let Some(focused_tile) = win.focused_pane {
             // `focused_pane` can transiently point at a container after

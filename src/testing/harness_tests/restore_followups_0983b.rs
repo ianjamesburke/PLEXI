@@ -15,7 +15,6 @@ fn restore_skips_completed_script_pane() {
         assistant_tool_modes: Default::default(),
         version: 3,
         strips: Default::default(),
-        conjoined_contexts: Default::default(),
         active_context: 0,
         sidebar_visible: true,
         next_pane_id: 50,

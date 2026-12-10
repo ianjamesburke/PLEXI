@@ -221,11 +221,6 @@ impl PlexiApp {
         let ctx_id = self.router.active().context_id;
         self.zoom.context_last_pane.insert(ctx_id, pane_id);
 
-        if Some(pane_id) == self.conjoined_parent() {
-            let strip = self.ensure_authoritative_strip(ctx_id);
-            strip.ensure_column_visible(0);
-            return;
-        }
         let strip = self.ensure_authoritative_strip(ctx_id);
         let _ = strip.focus_pane(pane_id);
     }
@@ -440,37 +435,12 @@ impl PlexiApp {
     }
 
     /// Derive the ordered horizontal strip of columns for `context_id` from the single
-    /// authoritative strip model in `HostModel` (plus conjoined parent column when active).
+    /// authoritative strip model in `HostModel`.
     pub fn columns_for_context(&self, context_id: u64) -> Vec<StripColumn> {
         let mut out = Vec::new();
-        let mut base_index = 0usize;
-
-        // Include conjoined parent as column 0 when active in this child context.
-        if context_id == self.router.active().context_id {
-            if let Some(parent_pane_id) = self.conjoined_parent() {
-                let parent_ctx_id = self
-                    .find_pane_in_any_window(parent_pane_id)
-                    .map(|(wi, _)| self.windows[wi].context_id)
-                    .unwrap_or(context_id);
-                if parent_ctx_id != context_id {
-                    out.push(StripColumn {
-                        index: 0,
-                        column_id: plexi_host_model::strip::ColumnId(usize::MAX),
-                        context_id: parent_ctx_id,
-                        panes: vec![parent_pane_id],
-                        preset: ColumnWidthPreset::Parent35,
-                        width: plexi_host_model::strip::ColumnWidth::Preset(ColumnWidthPreset::Parent35),
-                        last_focused: Some(parent_pane_id),
-                    });
-                    base_index = 1;
-                }
-            }
-        }
-
         let strip = self.strip_for_context(context_id);
-        let total = base_index + strip.column_count();
-        for (i, column) in strip.columns.iter().enumerate() {
-            let idx = base_index + i;
+        let total = strip.column_count();
+        for (idx, column) in strip.columns.iter().enumerate() {
             let preset = match column.width {
                 plexi_host_model::strip::ColumnWidth::Preset(preset) => preset,
                 _ if total >= 2 && idx == 0 => ColumnWidthPreset::Parent35,
@@ -631,9 +601,6 @@ impl PlexiApp {
         if self.active_focused_pane_id() != Some(pane_id) {
             return false;
         }
-        if Some(pane_id) == self.conjoined_parent() {
-            return true;
-        }
         self.windows.get(self.active_window).is_some_and(|window| {
             window.panes.contains_key(&pane_id)
                 && window
@@ -646,12 +613,6 @@ impl PlexiApp {
     /// Focus `pane_id` inside its context and update column & context focus memory
     /// in the single authoritative `Strip` in `HostModel`.
     pub fn focus_pane_in_strip(&mut self, pane_id: PaneId) -> bool {
-        if Some(pane_id) == self.conjoined_parent() {
-            self.conjoined_parent_focus = Some(pane_id);
-            self.sync_attention_queue();
-            return true;
-        }
-
         let Some((win_idx, tile_id)) = self.find_pane_in_any_window(pane_id) else {
             return false;
         };
@@ -664,7 +625,6 @@ impl PlexiApp {
         if self.windows[win_idx].zoomed_pane != Some(tile_id) {
             self.windows[win_idx].clear_zoom();
         }
-        self.conjoined_parent_focus = None;
         let ctx_id = self.windows[win_idx].context_id;
         if let Some(router_idx) = self
             .router
@@ -832,11 +792,6 @@ impl PlexiApp {
     ///   is recorded.
     /// - Otherwise, zooms the focused pane to fullscreen.
     pub fn toggle_columns_pane_zoom(&mut self) -> bool {
-        if let Some(parent) = self.fleet_focused_pane() {
-            if self.dive_into_agent_children(parent) {
-                return true;
-            }
-        }
         let (focused_tile, portal_target) = {
             let win = &self.windows[self.active_window];
             let tile = win.focused_pane;

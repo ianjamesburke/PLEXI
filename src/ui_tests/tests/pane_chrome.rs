@@ -83,102 +83,78 @@ fn screenshot_pane_corners_lineage_themes() {
         ("catppuccin-mocha", 1440.0, 1.0),
         ("catppuccin-latte", 720.0, 1.5),
     ] {
-        for conjoined in [true, false] {
-            let mut h = PlexiUiHarness::new_sized_scaled(width, 900.0, scale);
-            h.step();
-            std::fs::write(
-                crate::config::config_path(),
-                format!("pane_gap = 0.0\nui_scale = {scale}\n[theme]\npreset = \"{theme}\"\n"),
-            )
+        let mut h = PlexiUiHarness::new_sized_scaled(width, 900.0, scale);
+        h.step();
+        std::fs::write(
+            crate::config::config_path(),
+            format!("pane_gap = 0.0\nui_scale = {scale}\n[theme]\npreset = \"{theme}\"\n"),
+        )
+        .unwrap();
+        h.with_app_mut(|app| {
+            app.reload_config();
+        });
+        let (parent, child, portal) = h.with_app_mut(|app| {
+            let (parent, _) = app
+                .spawn_agent_worker_pane(
+                    "lead",
+                    "pi",
+                    "printf 'Lead: review evidence\\n'; sleep 120",
+                    "Coordinate",
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                )
+                .unwrap();
+            let (child, context) = app
+                .spawn_agent_worker_pane(
+                    "researcher",
+                    "pi",
+                    "printf 'Researcher: checking evidence\\n'; sleep 120",
+                    "Review",
+                    Some("research"),
+                    true,
+                    Some(parent),
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                )
+                .unwrap();
+            let portal = app
+                .windows
+                .iter()
+                .flat_map(|w| w.panes.iter())
+                .find_map(|(&id, p)| (p.portal_target() == Some(context)).then_some(id));
+            (parent, child, portal)
+        });
+        wait_for_lineage_fixture(&mut h, &[parent, child]);
+        h.with_app(|app| {
+            let expected = crate::ui::theme::Colors::from_config(
+                &crate::ui::theme::preset_colors(theme).unwrap(),
+            );
+            assert_eq!(
+                app.colors.bg_darkest, expected.bg_darkest,
+                "fixture theme must survive startup"
+            );
+        });
+        h.focus_pane(portal.expect("portal fixture")).unwrap();
+        h.run_steps(3);
+        h.save_screenshot(&evidence_png!(&format!("_{theme}_portal")))
             .unwrap();
-            h.with_app_mut(|app| {
-                app.reload_config();
-            });
-            let (parent, child, portal) = h.with_app_mut(|app| {
-                let (parent, _) = app
-                    .spawn_agent_worker_pane(
-                        "lead",
-                        "pi",
-                        "printf 'Lead: review evidence\\n'; sleep 120",
-                        "Coordinate",
-                        None,
-                        false,
-                        None,
-                        None,
-                        None,
-                        None,
-                        false,
-                        None,
-                    )
-                    .unwrap();
-                let (child, context) = app
-                    .spawn_agent_worker_pane(
-                        "researcher",
-                        "pi",
-                        "printf 'Researcher: checking evidence\\n'; sleep 120",
-                        "Review",
-                        Some("research"),
-                        true,
-                        Some(parent),
-                        None,
-                        None,
-                        None,
-                        conjoined,
-                        None,
-                    )
-                    .unwrap();
-                let portal = app
-                    .windows
-                    .iter()
-                    .flat_map(|w| w.panes.iter())
-                    .find_map(|(&id, p)| (p.portal_target() == Some(context)).then_some(id));
-                if conjoined {
-                    assert!(app.dive_into_agent_children(parent));
-                }
-                (parent, child, portal)
-            });
-            wait_for_lineage_fixture(&mut h, &[parent, child]);
-            h.with_app(|app| {
-                let expected = crate::ui::theme::Colors::from_config(
-                    &crate::ui::theme::preset_colors(theme).unwrap(),
-                );
-                assert_eq!(
-                    app.colors.bg_darkest, expected.bg_darkest,
-                    "fixture theme must survive startup"
-                );
-            });
-            if conjoined {
-                h.focus_pane(child).unwrap();
-                h.run_steps(3);
-                h.save_screenshot(&evidence_png!(&format!("_{theme}_child")))
-                    .unwrap();
-                h.with_app_mut(|app| app.conjoined_parent_focus = Some(parent));
-                h.run_steps(3);
-                let (rect, accent) =
-                    h.with_app(|app| (app.conjoined_parent_rect.unwrap().1, app.colors.accent));
-                assert!(h.harness().output().shapes.iter().any(|shape| {
-                    matches!(&shape.shape, egui::Shape::Rect(r) if r.rect == rect
-                        && r.corner_radius == crate::ui::style::pane_radius(None, rect)
-                        && r.stroke.color == accent && r.stroke.width == crate::ui::style::PANE_FOCUS_WIDTH
-                        && r.stroke_kind == egui::StrokeKind::Inside)
-                }), "conjoined parent must use the shared radius and independent focus width");
-                h.save_screenshot(&evidence_png!(&format!("_{theme}_conjoined")))
-                    .unwrap();
-            } else {
-                h.focus_pane(portal.expect("portal fixture")).unwrap();
-                h.run_steps(3);
-                h.save_screenshot(&evidence_png!(&format!("_{theme}_portal")))
-                    .unwrap();
-                h.focus_pane(parent).unwrap();
-                h.run_steps(3);
-                h.save_screenshot(&evidence_png!(&format!("_{theme}_terminal")))
-                    .unwrap();
-            }
-        }
+        h.focus_pane(parent).unwrap();
+        h.run_steps(3);
+        h.save_screenshot(&evidence_png!(&format!("_{theme}_terminal")))
+            .unwrap();
     }
 }
 
-// Agent lineage and pinned-parent input ownership cannot be seeded by scenes.
+// Agent lineage cannot be seeded by scenes.
 #[test]
 fn screenshot_child_lineage_and_focus_outline() {
     let mut h = PlexiUiHarness::new_sized(1440.0, 900.0);
@@ -212,11 +188,11 @@ fn screenshot_child_lineage_and_focus_outline() {
                 None,
                 None,
                 None,
-                true,
+                false,
                 None,
             )
             .unwrap();
-        assert!(app.dive_into_agent_children(parent));
+        assert!(app.pane_navigate(child));
         (parent, child)
     });
     wait_for_lineage_fixture(&mut h, &[parent, child]);
@@ -2347,5 +2323,113 @@ fn screenshot_parent_rolls_up_its_live_children_header_and_sidebar() {
         });
         h.save_screenshot(&evidence_png!(&format!("_{theme}")))
             .expect("render failed");
+    }
+}
+
+/// Stint 2199: with `agent_children` on, three children are background tabs
+/// of the lead's tile, each tab with a state nub, and the lead's header shows
+/// one pip per child; a pip click focuses that child's tab. Three widths, in
+/// dawn and dusk.
+#[test]
+fn screenshot_agent_children_tabs_nubs_and_header_pips() {
+    let _x = crate::release::set_test_experiments(&[
+        crate::release::ReleaseFeature::AgentMesh,
+        crate::release::ReleaseFeature::AgentChildren,
+    ]);
+    for theme in ["plexi-dawn", "plexi-dusk"] {
+        for width in [720.0, 1100.0, 1600.0] {
+            let mut h = PlexiUiHarness::new_sized_ppp(width, 640.0, 2.0);
+            apply_fixture_theme(&mut h, theme);
+            h.step();
+            let spawn = |h: &mut PlexiUiHarness, role: &str, parent: Option<u64>| {
+                h.with_app_mut(|app| {
+                    app.spawn_agent_worker_pane(
+                        role,
+                        "pi",
+                        "sleep 30",
+                        "",
+                        None,
+                        false,
+                        parent,
+                        None,
+                        None,
+                        None,
+                        parent.is_some(),
+                        None,
+                    )
+                    .expect("spawn an agent")
+                    .0
+                })
+            };
+            let lead = spawn(&mut h, "lead", None);
+            h.focus_pane(lead).unwrap();
+            let children = [
+                spawn(&mut h, "builder", Some(lead)),
+                spawn(&mut h, "reviewer", Some(lead)),
+                spawn(&mut h, "tester", Some(lead)),
+            ];
+            for (pane, state) in [
+                (lead, "idle"),
+                (children[0], "working"),
+                (children[1], "needs_you"),
+                (children[2], "idle"),
+            ] {
+                h.with_app_mut(|app| {
+                    app.handle_pane_ipc_request(
+                        crate::broker::caller::RequestOrigin::HostSystem,
+                        serde_json::from_value(serde_json::json!({
+                            "type": "set_agent_state", "pane_id": pane, "state": state,
+                            "agent": "pi", "event": "tool_result",
+                        }))
+                        .unwrap(),
+                    );
+                });
+            }
+            h.run_steps(3);
+            let pips = h.with_app(|app| {
+                let win = &app.windows[app.active_window];
+                let tile = win.tree.tiles.find_pane(&lead).unwrap();
+                let group = win.compute_tab_info().remove(&tile).expect("lead is tabbed");
+                assert_eq!(group.members, [vec![lead], children.to_vec()].concat());
+                assert_eq!(app.active_focused_pane_id(), Some(lead), "the lead keeps focus");
+                for child in children {
+                    assert!(
+                        win.panes.get(&child).unwrap().effective_activity().is_some(),
+                        "child {child} tab has a nub"
+                    );
+                }
+                children.map(|child| {
+                    app.ctx
+                        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("child_pip_rect", child))))
+                        .unwrap_or_else(|| panic!("child {child} has a header pip at {width}"))
+                })
+            });
+            assert!(pips.windows(2).all(|p| p[0].right() <= p[1].left()), "{pips:?}");
+            h.save_screenshot(&evidence_png!(&format!("_{theme}_{width}")))
+                .expect("render failed");
+            if width == 1100.0 {
+                let at = pips[1].center();
+                for pressed in [true, false] {
+                    h.harness().input_mut().events.extend([
+                        egui::Event::PointerMoved(at),
+                        egui::Event::PointerButton {
+                            pos: at,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]);
+                    h.step();
+                }
+                h.run_steps(2);
+                h.with_app(|app| {
+                    assert_eq!(
+                        app.active_focused_pane_id(),
+                        Some(children[1]),
+                        "the pip click focuses its child's tab"
+                    )
+                });
+            }
+        }
     }
 }

@@ -63,11 +63,6 @@ impl PlexiApp {
                 "pane {pane_id} is the last pane in context {source}; moving it would leave only portals"
             ));
         }
-        if let Some((child, _)) = self.conjoined_contexts.iter().find(|(_, p)| **p == pane_id) {
-            return Err(format!(
-                "pane {pane_id} is the parent of conjoined context {child}; it cannot move"
-            ));
-        }
         let tile = self.windows[source_idx]
             .tree
             .tiles

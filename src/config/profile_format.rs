@@ -16,11 +16,18 @@ pub(crate) struct ProfileFormat {
 
 /// Every format, oldest first, versions counting up from 0. A profile with no
 /// stamp but with saved data is format 0.
-const FORMATS: &[ProfileFormat] = &[ProfileFormat {
-    version: 0,
-    changed: "first stamped format; saved data as of stint 2204",
-    resets: &["workspaces"],
-}];
+const FORMATS: &[ProfileFormat] = &[
+    ProfileFormat {
+        version: 0,
+        changed: "first stamped format; saved data as of stint 2204",
+        resets: &["workspaces"],
+    },
+    ProfileFormat {
+        version: 1,
+        changed: "agent children are tabs of their parent's tile; saved hidden child contexts are gone (stint 2199)",
+        resets: &["workspaces"],
+    },
+];
 
 /// The format this binary reads and writes.
 pub const PROFILE_FORMAT: u32 = FORMATS[FORMATS.len() - 1].version;
@@ -288,6 +295,25 @@ mod tests {
             std::fs::read_to_string(dir.path().join(STAMP_FILE)).unwrap(),
             "0\n"
         );
+    }
+
+    /// Stint 2199: layouts saved before children became tabs are not read;
+    /// a format-0 profile with a saved layout refuses with the reset.
+    #[test]
+    fn a_format_zero_profile_with_a_saved_layout_refuses_this_binary() {
+        assert_eq!(PROFILE_FORMAT, 1);
+        let dir = profile_with_layout();
+        std::fs::write(dir.path().join(STAMP_FILE), "0\n").unwrap();
+        let refusal = check(dir.path()).unwrap_err().to_string();
+        for expected in [
+            "saved data is format 0",
+            "needs format 1",
+            "agent children are tabs",
+            "profile reset --data",
+        ] {
+            assert!(refusal.contains(expected), "{expected}: {refusal}");
+        }
+        assert!(dir.path().join("workspaces/default.json").exists());
     }
 
     #[test]

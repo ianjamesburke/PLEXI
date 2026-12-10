@@ -193,6 +193,9 @@ pub const PROVENANCE_ICON_SIZE: f32 = 14.0;
 pub const PANE_RING_WIDTH: f32 = PANE_FOCUS_WIDTH + PANE_STATE_WIDTH;
 /// Header glyphs (state pip, provenance icon) sit in square slots of this edge.
 pub const PANE_HEADER_GLYPH: f32 = PROVENANCE_ICON_SIZE;
+/// One header-right child pip (stint 2199) is a dot of this radius centred
+/// in a `PANE_HEADER_GLYPH` square.
+pub const PANE_HEADER_PIP_RADIUS: f32 = 4.0;
 /// Header height. Glyphs and chips center in the whole bar, so the gap from the pane's outer
 /// top edge to the ink equals the gap from the ink to the bar's bottom edge; the side inset
 /// (ring + gap) is at least that vertical gap.

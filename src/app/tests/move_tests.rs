@@ -200,7 +200,6 @@ fn move_refusals_name_the_problem_and_change_nothing() {
         .find(|(_, p)| p.as_portal().is_some())
         .unwrap()
         .0;
-    h.app.conjoined_contexts.insert(child2, d);
 
     let cases: Vec<(&str, u64, u64, Vec<String>)> = vec![
         (
@@ -244,12 +243,6 @@ fn move_refusals_name_the_problem_and_change_nothing() {
             a,
             parent,
             vec![format!("context {parent}"), "direct child".into()],
-        ),
-        (
-            "conjoined parent",
-            d,
-            child1,
-            vec![format!("pane {d}"), "conjoined".into()],
         ),
     ];
     for (name, pane, context, words) in cases {

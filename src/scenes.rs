@@ -559,7 +559,7 @@ pub enum Step {
     ChessApproval {
         chess_approval: ChessApprovalSpec,
     },
-    /// Seed, spawn (through `agent spawn`) or complete a conjoined agent family.
+    /// Spawn (through `agent spawn`) or complete a lead's agent children.
     AgentChildren {
         agent_children: String,
     },
@@ -3725,7 +3725,7 @@ impl HeadlessBackend {
     }
 
     // Deliberately exempt from agent_mesh admission: this headless-only fixture
-    // seeds worker topology to test conjoined-pane rendering and teardown, not
+    // seeds worker topology to test child-tab rendering and teardown, not
     // a user launch route. The live runner rejects AgentChildren; production
     // admission is covered by the agent_mesh_gate harness tests.
     fn agent_children(&mut self, phase: &str) -> Result<Option<StepDetail>, SceneError> {
@@ -3734,7 +3734,7 @@ impl HeadlessBackend {
         match phase {
             // `spawn` places the children through the production `agent
             // spawn` route from the lead's own shell (stint 2126).
-            "seed" | "spawn" => {
+            "spawn" => {
                 let result = self
                     .h
                     .with_app_mut(|app| -> Result<Vec<(&str, u64)>, String> {
@@ -3758,53 +3758,34 @@ impl HeadlessBackend {
                         app.windows[app.active_window].focused_pane = Some(tile);
                         let mut members = vec![("lead", parent)];
                         for role in ["implementer", "tester"] {
-                            if phase == "spawn" {
-                                let pid = app
-                                    .terminal_incarnation(parent)
-                                    .ok_or("missing parent")?
-                                    .backend
-                                    .child_pid();
-                                let origin = app.socket_origin_for_pids(&[pid]);
-                                let reply = app.agent_spawn_reply(
-                                    &origin,
-                                    &plexi_protocol::HostRequest::AgentSpawn {
-                                        role: role.into(),
-                                        harness: "pi".into(),
-                                        command: "sleep 120".into(),
-                                        task: Some("Verify".into()),
-                                        subcontext: None,
-                                        ephemeral: Some(true),
-                                        name: None,
-                                        anchor_pane: None,
-                                        cwd: None,
-                                        worktree: None,
-                                        result_schema: None,
-                                        initial_slots: vec![],
-                                        focus: false,
-                                        response_file: String::new(),
-                                    },
-                                );
-                                let child = reply["pane_id"]
-                                    .as_u64()
-                                    .ok_or_else(|| format!("agent spawn refused: {reply}"))?;
-                                members.push((role, child));
-                                continue;
-                            }
-                            let (child, _) = app.spawn_agent_worker_pane(
-                                role,
-                                "pi",
-                                "sleep 120",
-                                "Verify",
-                                Some("agent-tools-scene"),
-                                true,
-                                Some(parent),
-                                None,
-                                None,
-                                None,
-                                true,
-                                None,
-                            )?;
-                            app.agent_tool_children.insert(child, Some(parent));
+                            let pid = app
+                                .terminal_incarnation(parent)
+                                .ok_or("missing parent")?
+                                .backend
+                                .child_pid();
+                            let origin = app.socket_origin_for_pids(&[pid]);
+                            let reply = app.agent_spawn_reply(
+                                &origin,
+                                &plexi_protocol::HostRequest::AgentSpawn {
+                                    role: role.into(),
+                                    harness: "pi".into(),
+                                    command: "sleep 120".into(),
+                                    task: Some("Verify".into()),
+                                    subcontext: None,
+                                    ephemeral: Some(true),
+                                    name: None,
+                                    anchor_pane: None,
+                                    cwd: None,
+                                    worktree: None,
+                                    result_schema: None,
+                                    initial_slots: vec![],
+                                    focus: false,
+                                    response_file: String::new(),
+                                },
+                            );
+                            let child = reply["pane_id"]
+                                .as_u64()
+                                .ok_or_else(|| format!("agent spawn refused: {reply}"))?;
                             members.push((role, child));
                         }
                         Ok(members)
@@ -3833,7 +3814,7 @@ impl HeadlessBackend {
             _ => {
                 return Err(SceneError::new(
                     "agent_fixture",
-                    "expected seed, spawn or complete",
+                    "expected spawn or complete",
                 ))
             }
         }

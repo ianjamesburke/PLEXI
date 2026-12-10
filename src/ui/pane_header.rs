@@ -9,7 +9,17 @@ use std::sync::Arc;
 pub(crate) const OUTSIDE_LABEL: &str = "Outside workspace";
 const OUTSIDE_TEXT: &str = "outside workspace";
 
+/// One header-right pip for a direct child agent (stint 2199): the child's
+/// shown state (its own folded with its subtree roll-up) and a hover peek.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ChildPip {
+    pub pane_id: u64,
+    pub state: plexi_protocol::AgentState,
+    pub peek: String,
+}
+
 pub(crate) struct Labels<'a> {
+    pub children: &'a [ChildPip],
     pub outside: bool,
     pub waiting: Option<&'a str>,
     pub provenance: Option<&'a str>,
@@ -89,6 +99,7 @@ impl PaneHeader {
         let state = labels.state.map(|(label, _)| make(label));
         let waiting = labels.waiting.map(make);
         let candidates = [
+            ("children", None, colors.text_dim),
             ("outside", outside, colors.zoom_needs),
             (
                 "state",
@@ -111,6 +122,10 @@ impl PaneHeader {
                     .or_else(|| {
                         (*id == "provenance" && labels.provenance.is_some())
                             .then_some(style::PROVENANCE_ICON_SIZE)
+                    })
+                    .or_else(|| {
+                        (*id == "children" && !labels.children.is_empty())
+                            .then_some(labels.children.len() as f32 * style::PANE_HEADER_GLYPH)
                     })?;
                 Some(bounded::Slot {
                     id,
@@ -157,7 +172,9 @@ impl PaneHeader {
             ) else {
                 continue;
             };
-            let rect = if galley.is_none() {
+            let rect = if slot.id == "children" {
+                rect
+            } else if galley.is_none() {
                 super::provenance::provenance_icon_rect(rect, rect.right())
             } else {
                 rect
@@ -188,9 +205,20 @@ impl PaneHeader {
         }
     }
 
-    pub fn paint(&self, ui: &mut egui::Ui, labels: &Labels<'_>, pane_id: u64, backdrop: Color32) {
+    /// Paints the measured items; returns the child whose pip was clicked.
+    pub fn paint(
+        &self,
+        ui: &mut egui::Ui,
+        labels: &Labels<'_>,
+        pane_id: u64,
+        backdrop: Color32,
+        colors: &Colors,
+    ) -> Option<u64> {
+        let mut clicked = None;
         for item in &self.items {
-            if item.id == "outside" {
+            if item.id == "children" {
+                clicked = paint_child_pips(ui, item.rect, labels.children, colors).or(clicked);
+            } else if item.id == "outside" {
                 paint_outside_chip(ui, item, backdrop);
                 ui.interact(
                     item.rect,
@@ -231,7 +259,46 @@ impl PaneHeader {
                 .on_hover_text(super::provenance::provenance_tooltip(label));
             }
         }
+        clicked
     }
+}
+
+/// One dot per direct child, left to right in spawn order, each a click
+/// target that peeks the child's last lines on hover.
+fn paint_child_pips(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    children: &[ChildPip],
+    colors: &Colors,
+) -> Option<u64> {
+    let time = ui.input(|i| i.time);
+    let mut clicked = None;
+    for (index, child) in children.iter().enumerate() {
+        let cell = Rect::from_min_size(
+            egui::pos2(rect.left() + index as f32 * style::PANE_HEADER_GLYPH, rect.top()),
+            egui::vec2(style::PANE_HEADER_GLYPH, rect.height()),
+        );
+        let color = super::activity::dot_color_from_time(&child.state, colors, time, index);
+        super::activity::paint_pip(
+            ui.painter(),
+            cell.center(),
+            style::PANE_HEADER_PIP_RADIUS,
+            Some(&child.state),
+            color,
+        );
+        let response = ui
+            .interact(cell, egui::Id::new(("child_pip", child.pane_id)), egui::Sense::click())
+            .on_hover_text(&child.peek);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &child.peek)
+        });
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new(("child_pip_rect", child.pane_id)), cell));
+        if response.clicked() {
+            clicked = Some(child.pane_id);
+        }
+    }
+    clicked
 }
 
 #[cfg(test)]
@@ -250,6 +317,7 @@ mod tests {
                     bar,
                     24.0,
                     &Labels {
+                        children: &[],
                         outside: true,
                         waiting: Some("3 results"),
                         provenance: Some("human"),

@@ -1194,6 +1194,8 @@ pub struct TerminalPane {
     pub parent_pane_id: Option<u64>,
     /// Host-derived roll-up of live agent descendants (`refresh_agent_rollups`).
     pub(crate) child_rollup: Option<crate::agent::fleet::ChildRollup>,
+    /// Header-right pips for live direct children (`refresh_agent_rollups`).
+    pub(crate) child_pips: Vec<crate::ui::pane_header::ChildPip>,
     pub(crate) parent_owner: Option<crate::broker::principal::PanePrincipal>,
     /// Unspoofable spawner provenance (`"human"`, `"agent:<name>"`, `"team:<team>/<run_id>"`, `"system"`).
     pub spawned_by: Option<String>,
@@ -1514,6 +1516,7 @@ impl TerminalPane {
             parent_owner: None,
             parent_pane_id,
             child_rollup: None,
+            child_pips: Vec::new(),
             spawned_by,
             pending_child_results: Vec::new(),
             agent_harness,
@@ -1875,6 +1878,11 @@ impl TerminalPane {
     /// any previously preserved `tail_preview`.
     pub fn capture_tail_preview(&self) -> Option<String> {
         self.tail_preview_window(8, 4)
+    }
+
+    /// The last 3 non-blank rows a header pip peeks (stint 2199).
+    pub(crate) fn capture_peek(&self) -> Option<String> {
+        self.tail_preview_window(8, 3)
     }
 
     /// Capture the newest [`PALETTE_PREVIEW_ROWS`] non-blank rows, bottom
