@@ -887,7 +887,7 @@ impl TerminalBackend {
         grid: &alacritty_terminal::Grid<alacritty_terminal::term::cell::Cell>,
         n: usize,
     ) -> Vec<String> {
-        use alacritty_terminal::index::{Column, Line};
+        use alacritty_terminal::index::Line;
         if n == 0 {
             return Vec::new();
         }
@@ -895,37 +895,41 @@ impl TerminalBackend {
         let history_size = grid.history_size();
         let total = screen_lines + history_size;
         let take = n.min(total);
-        let columns = grid.columns();
         let first = screen_lines as i32 - take as i32;
         let last = screen_lines as i32 - 1;
-        let mut result = Vec::with_capacity(take);
-        for line_idx in first..=last {
-            let row = &grid[Line(line_idx)];
-            let mut s: String =
-                (0..columns).map(|col_idx| row[Column(col_idx)].c).collect();
-            let trimmed_len = s.trim_end().len();
-            s.truncate(trimmed_len);
-            result.push(s);
-        }
-        result
+        (first..=last)
+            .map(|line_idx| Self::row_text(grid, Line(line_idx)))
+            .collect()
     }
 
-    /// Derive the bounded `--lines` view from the whole scrollback buffer,
-    /// dropping only trailing blank screen padding before taking the tail.
+    fn row_text(
+        grid: &alacritty_terminal::Grid<alacritty_terminal::term::cell::Cell>,
+        line: alacritty_terminal::index::Line,
+    ) -> String {
+        use alacritty_terminal::index::Column;
+        let row = &grid[line];
+        let mut s: String = (0..grid.columns())
+            .map(|col_idx| row[Column(col_idx)].c)
+            .collect();
+        s.truncate(s.trim_end().len());
+        s
+    }
+
+    /// The last `n` rows of the whole buffer, ignoring trailing blank rows.
+    /// Walks up from the bottom: this runs per frame under the term lock.
     fn capture_last_content_lines(
         grid: &alacritty_terminal::Grid<alacritty_terminal::term::cell::Cell>,
         n: usize,
     ) -> Vec<String> {
-        let total = grid.screen_lines() + grid.history_size();
-        Self::last_content_tail(Self::capture_lines_from_grid(grid, total), n)
-    }
-
-    fn last_content_tail(mut lines: Vec<String>, n: usize) -> Vec<String> {
-        let last_content =
-            lines.iter().rposition(|line| !line.trim().is_empty());
-        lines.truncate(last_content.map_or(0, |index| index + 1));
-        let start = lines.len().saturating_sub(n);
-        lines.drain(..start);
+        use alacritty_terminal::index::Line;
+        let top = -(grid.history_size() as i32);
+        let mut lines: Vec<String> = (top..grid.screen_lines() as i32)
+            .rev()
+            .map(|line_idx| Self::row_text(grid, Line(line_idx)))
+            .skip_while(|line| line.is_empty())
+            .take(n)
+            .collect();
+        lines.reverse();
         lines
     }
 
@@ -2254,17 +2258,41 @@ mod tests {
     }
 
     #[test]
-    fn capture_tail_keeps_history_content_when_screen_bottom_is_blank() {
-        let captured = TerminalBackend::last_content_tail(
-            vec![
-                "Codex session output".to_string(),
-                "working…".to_string(),
-                String::new(),
-                String::new(),
-            ],
-            20,
-        );
-        assert_eq!(captured, vec!["Codex session output", "working…"]);
+    fn capture_tail_returns_the_last_content_rows() {
+        use super::{EventProxy, Term, TerminalSize};
+        let tail = |output: &str, n: usize| {
+            let size = TerminalSize {
+                num_cols: 20,
+                num_lines: 5,
+                ..Default::default()
+            };
+            let (sender, _receiver) = std::sync::mpsc::channel();
+            let mut term =
+                Term::new(super::terminal_config(), &size, EventProxy(sender));
+            let mut parser: alacritty_terminal::vte::ansi::Processor =
+                alacritty_terminal::vte::ansi::Processor::new();
+            parser.advance(&mut term, output.as_bytes());
+            TerminalBackend::capture_last_content_lines(term.grid(), n)
+        };
+        let numbered: String = (0..5000).map(|i| format!("l{i}\r\n")).collect();
+
+        // Large scrollback.
+        assert_eq!(tail(&numbered, 3), ["l4997", "l4998", "l4999"]);
+        // Interior blanks stay and count toward n; trailing blanks do not.
+        assert_eq!(tail("a\r\n\r\nb\r\n\r\n\r\n", 2), ["", "b"]);
+        // Leading blanks survive when n reaches past the first content.
+        assert_eq!(tail("\r\na", 20), ["", "a"]);
+        // All blank.
+        assert!(tail("", 8).is_empty());
+        assert!(tail(&"\r\n".repeat(40), 8).is_empty());
+        assert!(tail("a", 0).is_empty());
+        // n above the total row count.
+        let all = tail(&numbered, usize::MAX);
+        assert_eq!(all.len(), 5000);
+        assert_eq!((all[0].as_str(), all[4999].as_str()), ("l0", "l4999"));
+        // Content only in history, with the whole screen blank.
+        let scrolled = format!("old{}", "\r\n".repeat(30));
+        assert_eq!(tail(&scrolled, 8), ["old"]);
     }
 
     /// Stint 0385: a fresh pane (few real lines, well under the viewport
