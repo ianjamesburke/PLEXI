@@ -222,11 +222,6 @@ impl PlexiApp {
     }
 
     pub(crate) fn fleet_focused_pane(&self) -> Option<u64> {
-        if let Some(parent) = self.conjoined_parent() {
-            if self.conjoined_parent_focus == Some(parent) {
-                return Some(parent);
-            }
-        }
         let win = self.windows.get(self.active_window)?;
         Self::find_pane_in_tile(&win.tree, win.focused_pane?)
     }
@@ -671,6 +666,38 @@ impl PlexiApp {
                 );
                 t.child_rollup = next;
             }
+        }
+        // Stint 2199: each parent's header pips read the same derivation, the
+        // child's shown state, so a pip and its tab nub never disagree.
+        let mut pips: std::collections::BTreeMap<u64, Vec<crate::ui::pane_header::ChildPip>> =
+            Default::default();
+        for (id, parent, _) in &live {
+            let (Some(parent), Some(pane)) = (parent, self.windows.iter().find_map(|w| w.panes.get(id))) else {
+                continue;
+            };
+            let (Some(state), Some(t)) = (pane.effective_activity(), pane.as_terminal()) else {
+                continue;
+            };
+            let name = t.name.clone().unwrap_or_else(|| format!("pane {id}"));
+            let peek = match t.capture_peek() {
+                Some(tail) => format!("{name} · {}\n{tail}", state.as_str()),
+                None => format!("{name} · {}", state.as_str()),
+            };
+            pips.entry(*parent).or_default().push(crate::ui::pane_header::ChildPip {
+                pane_id: *id,
+                state: state.clone(),
+                peek,
+            });
+        }
+        for (&id, pane) in self.windows.iter_mut().flat_map(|w| w.panes.iter_mut()) {
+            let Some(t) = pane.as_terminal_mut() else { continue };
+            let mut next = pips.remove(&id).unwrap_or_default();
+            // Spawn order: pane ids are allocated monotonically.
+            next.sort_by_key(|pip| pip.pane_id);
+            if t.child_pips.len() != next.len() {
+                log::info!("agent_children: pane={id} header pips {} -> {}", t.child_pips.len(), next.len());
+            }
+            t.child_pips = next;
         }
     }
 

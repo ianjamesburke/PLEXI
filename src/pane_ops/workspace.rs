@@ -1481,7 +1481,6 @@ impl PlexiApp {
                 self.router.depth_stack.truncate(index + 1);
                 self.router.pop_depth().expect("matching entry retained")
             });
-        self.conjoined_parent_focus = None;
         self.switch_workspace(parent_idx);
         if let Some((_, window_id, focus)) = entry {
             if let Some(index) = self
@@ -2340,7 +2339,6 @@ impl PlexiApp {
 
     /// Same save, but hands the cause back so the quit path can show it.
     pub(crate) fn save_workspace_result(&mut self) -> std::io::Result<()> {
-        self.prune_conjoined_contexts();
         if let Some(block) = self.workspace_save_block() {
             log::error!("workspace_save: refused; {block}");
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, block));
@@ -2516,7 +2514,6 @@ impl PlexiApp {
 
         let ws = WorkspaceFile {
             version: 3,
-            conjoined_contexts: self.conjoined_contexts.clone(),
             strips: self
                 .router
                 .iter()

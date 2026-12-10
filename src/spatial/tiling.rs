@@ -27,6 +27,8 @@ pub(crate) fn host_simplification_options() -> SimplificationOptions {
 pub(crate) enum TabBarAction {
     Switch(usize),
     Reorder { from_idx: usize, to_idx: usize },
+    /// A header pip asked to focus this child pane (stint 2199).
+    Focus(PaneId),
 }
 
 #[derive(Clone, Copy)]
@@ -475,9 +477,9 @@ impl Default for PortalPreview {
 
 pub struct PlexiBehavior<'a> {
     pub(crate) panes: &'a mut crate::host::context::PaneMap,
+    /// The badge row above a parent, with the `agent_children` experiment off.
     pub child_agent_strips: HashMap<PaneId, Vec<crate::agent::fleet::AgentRow>>,
     pub pane_lineage: HashMap<PaneId, String>,
-    pub child_agent_dive: Option<PaneId>,
     pub theme: TerminalTheme,
     pub new_focused: Option<TileId>,
     /// Set only by a pointer press inside a pane, never by file-drag hover,
@@ -671,24 +673,8 @@ impl PlexiBehavior<'_> {
                     if label.is_empty() {
                         break;
                     }
-                    let response = crate::ui::badge::badge(ui, &label, color, &self.colors);
-                    let button = ui.interact(
-                        response.rect,
-                        ui.id().with(("child-agent", child.pane_id)),
-                        egui::Sense::click(),
-                    );
-                    button.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &text)
-                    });
-                    if button
-                        .on_hover_text(format!(
-                            "Open child agents ({})",
-                            crate::ui::shortcuts::key_text(&["cmd", "down"])
-                        ))
-                        .clicked()
-                    {
-                        self.child_agent_dive = Some(*pane_id);
-                    }
+                    crate::ui::badge::badge(ui, &label, color, &self.colors)
+                        .on_hover_text(&text);
                 }
             });
         }
@@ -750,6 +736,7 @@ impl PlexiBehavior<'_> {
                         spawned_by_badge: None,
                         waiting_results_badge: None,
                         overtake_hint: is_overtaken,
+                        child_pips: &[],
                     },
                 ) {
                     self.tab_action = Some(action);

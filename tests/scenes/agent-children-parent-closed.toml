@@ -1,0 +1,22 @@
+# Stint 2199: closing the lead of two agent children leaves them as ordinary
+# panes where they stood: nothing to re-home, no portal, no child context.
+size = [1280.0, 800.0]
+experiments = ["agent_mesh", "agent_children"]
+
+[[steps]]
+open = { kind = "builtin", id = "agents", as = "agents" }
+
+[[steps]]
+agent_children = "spawn"
+
+[[steps]]
+assert = { pane_count = 4, context_count = 1, portal_count = 0 }
+
+[[steps]]
+close = "lead"
+
+[[steps]]
+assert = { pane_count = 3, context_count = 1, portal_count = 0 }
+
+[[steps]]
+shot = "agent-children-parent-closed.png"

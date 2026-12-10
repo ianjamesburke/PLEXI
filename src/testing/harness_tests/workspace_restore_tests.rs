@@ -283,7 +283,6 @@ fn restore_workspace_reconstructs_windows_contexts_heartbeats_and_focus() {
         assistant_tool_modes: Default::default(),
         version: 3,
         strips: Default::default(),
-        conjoined_contexts: Default::default(),
         active_context: 1,
         sidebar_visible: false,
         next_pane_id: 77,

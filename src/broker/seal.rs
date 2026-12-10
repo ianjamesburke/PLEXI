@@ -1368,7 +1368,6 @@ mod tests {
             }],
             windows: Vec::new(),
             strips: Default::default(),
-            conjoined_contexts: Default::default(),
             context_active_window: Default::default(),
         };
         let config = crate::config::PlexiConfig::default();

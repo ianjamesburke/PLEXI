@@ -7,8 +7,8 @@
 //!   context) and restored whole, with its effective scope. A record that
 //!   fails any check, or does not decode, is sealed. Workspace injection is
 //!   bound to the root of the restored context.
-//! - A pre-grant (legacy) save is imported. Every window and conjoined
-//!   context is indexed so a parent is found wherever it was saved; ancestry
+//! - A pre-grant (legacy) save is imported. Every window is indexed so a
+//!   parent is found wherever it was saved; ancestry
 //!   is walked with cycle detection; and each ancestor's recoverable
 //!   restriction is met with the child's independently of whether the
 //!   child's own role still resolves. A missing parent, an unresolvable role
@@ -88,7 +88,6 @@ pub(crate) fn import(
         profile,
         roots: &roots,
         panes: &panes,
-        conjoined: &ws.conjoined_contexts,
         resolve_role,
     };
     let mut memo = HashMap::new();
@@ -121,7 +120,6 @@ struct Importer<'a> {
     profile: &'a Path,
     roots: &'a HashMap<u64, PathBuf>,
     panes: &'a HashMap<u64, (&'a SavedPane, u64)>,
-    conjoined: &'a HashMap<u64, u64>,
     resolve_role: &'a dyn Fn(&str, &Path) -> Option<crate::broker::pane_authority::AdmittedRole>,
 }
 
@@ -252,9 +250,8 @@ impl Importer<'_> {
         (grant, live)
     }
 
-    /// The tree parent a legacy save records: the session's parent, or the
-    /// pane a conjoined context hangs under. A current-format record names
-    /// its own.
+    /// The tree parent a legacy save records: the session's parent. A
+    /// current-format record names its own.
     fn parent_of(&self, pane_id: u64) -> Option<u64> {
         let (pane, context_id) = self.panes.get(&pane_id)?;
         if let Some(Ok(saved)) = self.current(pane, *context_id) {
@@ -263,7 +260,6 @@ impl Importer<'_> {
         pane.agent_session
             .as_ref()
             .and_then(|s| s.parent_pane_id)
-            .or_else(|| self.conjoined.get(context_id).copied())
             .filter(|parent| *parent != pane_id)
     }
 

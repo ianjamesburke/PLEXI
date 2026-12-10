@@ -194,7 +194,6 @@ fn retired_v2_layout_boots_empty_and_is_never_rewritten() {
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     legacy["version"] = 2.into();
     legacy.as_object_mut().unwrap().remove("strips");
-    legacy.as_object_mut().unwrap().remove("conjoined_contexts");
     let original = serde_json::to_vec_pretty(&legacy).unwrap();
     std::fs::write(&path, &original).unwrap();
 

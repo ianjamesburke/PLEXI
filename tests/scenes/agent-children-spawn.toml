@@ -1,6 +1,6 @@
-# Stint 2126: with agent_children on, two `agent spawn`s from one pane land in
-# that pane's conjoined child context: the parent shows its child strip, and
-# the zoom key dives in with the parent pinned left.
+# Stint 2126 and 2199: with agent_children on, two `agent spawn`s from one
+# pane are background tabs of that pane's own tile, in its own context: no
+# child context, no portal, and the lead keeps focus.
 size = [1280.0, 800.0]
 experiments = ["agent_mesh", "agent_children"]
 
@@ -8,25 +8,16 @@ experiments = ["agent_mesh", "agent_children"]
 agent_children = "spawn"
 
 [[steps]]
-assert = { pane_count = 1, context_count = 2, portal_count = 0 }
+assert = { pane_count = 3, context_count = 1, portal_count = 0 }
 
 [[steps]]
-shot = "agent-children-strip.png"
-
-[[steps]]
-key = { target = "host", value = "cmd+down" }
-
-[[steps]]
-assert = { pane_count = 2, context_count = 2, portal_count = 0 }
-
-[[steps]]
-shot = "agent-children-dive.png"
+shot = "agent-children-tabs.png"
 
 [[steps]]
 close = "implementer"
 
 [[steps]]
-assert = { pane_count = 1, context_count = 2 }
+assert = { pane_count = 2, context_count = 1 }
 
 [[steps]]
 close = "tester"

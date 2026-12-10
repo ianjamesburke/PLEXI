@@ -35,7 +35,6 @@ ask = ["pane.send"]
         assistant_tool_modes: Default::default(),
         version: 3,
         strips: Default::default(),
-        conjoined_contexts: Default::default(),
         active_context: 0,
         sidebar_visible: false,
         next_pane_id: 20,
@@ -207,7 +206,7 @@ ask = ["pane.send"]
             Some(ws.clone()),
             None,
             None,
-            true,
+            false,
             None,
         )
         .expect("spawn lead");
@@ -318,7 +317,7 @@ ask = ["pane.send"]
             Some(ws.clone()),
             None,
             None,
-            true,
+            false,
             None,
         )
         .expect("spawn lead");

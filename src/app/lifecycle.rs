@@ -746,15 +746,12 @@ impl PlexiApp {
             }
         };
         // Experiment gate (stint 2126): only where a worker spawned from a
-        // pane lands. With `agent_children` on it joins the pane's child
-        // context, the one `agent call` uses; `--subcontext`, `agent start`
-        // and parentless spawns are never children.
+        // pane lands. With `agent_children` on it is a background tab of the
+        // pane's own tile (stint 2199); `--subcontext`, `agent start` and
+        // parentless spawns are never children.
         let child_parent = effective_parent.filter(|_| subcontext.is_none() && !*focus);
         let children = child_parent.is_some()
             && crate::release::feature_enabled(crate::release::ReleaseFeature::AgentChildren);
-        let children_context = child_parent
-            .filter(|_| children)
-            .map(Self::agent_children_context_name);
         let result = self.spawn_agent_worker_attributed(
             crate::pane_ops::create::WorkerAttribution {
                 spawned_by: Some(spawned_by.clone()),
@@ -765,11 +762,11 @@ impl PlexiApp {
                 role,
                 command,
                 task: task.as_deref().unwrap_or_default(),
-                subcontext: subcontext.as_deref().or(children_context.as_deref()),
+                subcontext: subcontext.as_deref(),
                 from_pane_id: effective_parent,
                 cwd_override: cwd.as_deref().map(std::path::PathBuf::from),
                 run_token: None,
-                conjoined: children,
+                as_tab: children,
                 origin_context_id: None,
             },
         );
@@ -890,7 +887,6 @@ impl PlexiApp {
                 caller.anchor_pane,
                 None,
                 Some(record.cwd.clone()),
-                false,
             )
             .and_then(|placement| {
                 let role_grant = match record.config_name.as_deref() {
@@ -3054,7 +3050,6 @@ impl PlexiApp {
                     }).collect();
                     serde_json::json!({"context_id":context_id, "geometry_generation":snapshot.generation,
                         "scroll_offset_px":snapshot.layout.scroll_offset_px, "focused_pane":snapshot.strip.focused_pane, "columns":columns,
-                        "conjoined_parent":self.conjoined_contexts.get(&context_id),
                         "panes":panes, "input_owner":owner})
                 } else {
                     serde_json::json!({"error":"workspace geometry is not available yet"})

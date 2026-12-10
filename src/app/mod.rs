@@ -14,7 +14,7 @@ pub(crate) mod canvas_bindings;
 pub(crate) mod card_gallery;
 mod cli_actions;
 pub mod cli_operation;
-mod conjoined;
+mod lineage;
 pub(crate) mod context_scope;
 mod assistant_socket;
 pub(crate) mod core_only;
@@ -347,15 +347,12 @@ pub struct PlexiApp {
     requester_gone: std::cell::RefCell<HashSet<PaneId>>,
     pub(crate) fleet_history: std::cell::RefCell<Vec<crate::workspace::AgentHistoryRecord>>,
     pub(crate) pane_results: HashMap<PaneId, crate::host::pane_result::PaneResultState>,
-    /// `plexi pane result --wait` requests parked until a valid result is committed
-    /// or their caller-supplied deadline passes (stint 0666).
-    pub(crate) conjoined_parent_rect: Option<(u64, egui::Rect)>,
-    pub(crate) conjoined_parent_focus: Option<u64>,
-    pub(crate) conjoined_contexts: std::collections::HashMap<u64, u64>,
     pub(crate) agent_tool_children: std::collections::HashMap<u64, Option<u64>>,
     pub(crate) agent_tool_waits: Vec<agent_tools::AgentToolWait>,
     /// Last measured new-context initialization stage timings (stint 1008).
     pub(crate) last_new_context_timing: Option<crate::pane_ops::NewContextTiming>,
+    /// `plexi pane result --wait` requests parked until a valid result is committed
+    /// or their caller-supplied deadline passes (stint 0666).
     pub(crate) pending_result_waits: Vec<crate::app::pane_wait::PendingResultWait>,
     pub(crate) pending_agent_waits: Vec<crate::app::pane_wait::PendingAgentWait>,
     pub(crate) child_result_events: HashMap<PaneId, crate::workspace::QueuedChildResult>,
@@ -2031,9 +2028,6 @@ impl PlexiApp {
                     delivered_child_batches: HashMap::new(),
                     agent_tool_waits: Vec::new(),
                     agent_tool_children: std::collections::HashMap::new(),
-                    conjoined_contexts: restored.conjoined_contexts,
-                    conjoined_parent_focus: None,
-                    conjoined_parent_rect: None,
                     team_runs: Vec::new(),
                     pending_agent_boots: Vec::new(),
                     pending_submits: Vec::new(),
@@ -2333,9 +2327,6 @@ impl PlexiApp {
             delivered_child_batches: HashMap::new(),
             agent_tool_waits: Vec::new(),
             agent_tool_children: std::collections::HashMap::new(),
-            conjoined_contexts: std::collections::HashMap::new(),
-            conjoined_parent_focus: None,
-            conjoined_parent_rect: None,
             team_runs: Vec::new(),
             pending_agent_boots: Vec::new(),
             pending_submits: Vec::new(),
@@ -2517,7 +2508,6 @@ impl PlexiApp {
         self.next_window_id = restored.next_window_id;
         self.host.seed_next_pane_id(restored.next_pane_id);
         self.host.replace_strips(restored.strips);
-        self.conjoined_contexts = restored.conjoined_contexts;
         self.apply_context_transition_effects();
     }
 
@@ -3328,9 +3318,6 @@ impl PlexiApp {
             delivered_child_batches: HashMap::new(),
             agent_tool_waits: Vec::new(),
             agent_tool_children: std::collections::HashMap::new(),
-            conjoined_contexts: std::collections::HashMap::new(),
-            conjoined_parent_focus: None,
-            conjoined_parent_rect: None,
             team_runs: Vec::new(),
             last_sent_window_title: None,
             permission_store_dir,
@@ -4286,37 +4273,19 @@ impl eframe::App for PlexiApp {
             && self.focused_builtin_editor_captures_shortcuts();
         // Fallback chords participate in the same ordered scan as registered
         // chords, with priority given to an explicit binding for the event.
-        let tool_children = self.visual_owner_pane().is_some_and(|parent| {
-            self.conjoined_contexts.iter().any(|(context, id)| {
-                *id == parent
-                    && self.windows.iter().any(|window| {
-                        window.context_id == *context && !window.panes.is_empty()
-                    })
-            })
-        });
         let has_selection = self.host
             .pane_selection(self.windows[self.active_window].window_id)
             .is_some();
         // Ctrl+Enter reaches a terminal's program, an editor or a text field
         // being edited instead of opening the actions menu (stint 1940).
         let skip_show_actions = self.show_actions_exempt(ctx);
-        let filtered_bindings = (skip_toggle_shortcuts || skip_show_actions || tool_children || has_selection).then(|| {
+        let filtered_bindings = (skip_toggle_shortcuts || skip_show_actions || has_selection).then(|| {
             let mut table: Vec<_> = self.binding_table
                 .iter()
                 .filter(|entry| !skip_toggle_shortcuts || entry.action != Action::ToggleShortcuts)
                 .filter(|entry| !skip_show_actions || entry.action != Action::ShowActions)
                 .cloned()
                 .collect();
-            if tool_children {
-                table.push(keys::BindingEntry {
-                    modifiers: egui::Modifiers::COMMAND,
-                    key: egui::Key::ArrowDown,
-                    exact: true,
-                    no_repeat: true,
-                    context: keys::BindingContext::Normal,
-                    action: Action::ToggleZoom,
-                });
-            }
             if has_selection {
                 table.push(keys::BindingEntry {
                     modifiers: egui::Modifiers::NONE,
@@ -6202,7 +6171,6 @@ pub(crate) struct WorkspaceRestoreCollaborators<'a> {
 
 /// Reconstructed workspace state returned by [`restore_workspace`].
 pub(crate) struct RestoredWorkspace {
-    pub conjoined_contexts: HashMap<u64, u64>,
     pub strips: HashMap<u64, plexi_host_model::strip::Strip>,
     pub router: crate::workspace::router::WorkspaceRouter,
     pub windows: Vec<Window>,
@@ -6976,7 +6944,6 @@ pub(crate) fn restore_workspace(
     );
 
     Some(RestoredWorkspace {
-        conjoined_contexts: ws.conjoined_contexts,
         strips: ws.strips,
         router,
         windows,

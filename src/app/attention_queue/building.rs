@@ -3,15 +3,8 @@
 use super::*;
 
 impl PlexiApp {
-    /// Returns the currently focused pane ID at the active context/window,
-    /// including `conjoined_parent_focus` when focused on a conjoined parent column.
+    /// Returns the currently focused pane ID at the active context/window.
     pub fn active_focused_pane_id(&self) -> Option<u64> {
-        if let Some(parent_id) = self
-            .conjoined_parent()
-            .filter(|id| self.conjoined_parent_focus == Some(*id))
-        {
-            return Some(parent_id);
-        }
         let win = self.windows.get(self.active_window)?;
         let tile = win.focused_pane?;
         let pane_tile = match win.tree.tiles.get(tile) {

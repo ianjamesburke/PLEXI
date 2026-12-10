@@ -626,52 +626,6 @@ impl PlexiApp {
     }
 
     pub(crate) fn service_agent_tool_waits(&mut self, ctx: &egui::Context) {
-        // Rebuild attachment from persisted worker ancestry after session restore.
-        // Portal-backed sub-contexts keep their original navigation model.
-        for win in &self.windows {
-            if self.conjoined_contexts.contains_key(&win.context_id) {
-                continue;
-            }
-            if !self
-                .router
-                .iter()
-                .any(|c| c.context_id == win.context_id && c.parent_id.is_some())
-            {
-                continue;
-            }
-            if self
-                .windows
-                .iter()
-                .flat_map(|w| w.panes.values())
-                .any(|p| p.portal_target() == Some(win.context_id))
-            {
-                continue;
-            }
-            if let Some(parent) = win
-                .panes
-                .values()
-                .filter_map(|p| p.as_terminal().and_then(|t| t.parent_pane_id))
-                .find(|id| {
-                    self.find_pane_in_any_window(*id)
-                        .is_some_and(|(index, _)| self.windows[index].context_id != win.context_id)
-                })
-            {
-                self.conjoined_contexts.insert(win.context_id, parent);
-                for (&id, pane) in win.panes.iter() {
-                    if pane
-                        .as_terminal()
-                        .is_some_and(|t| t.parent_pane_id == Some(parent))
-                    {
-                        self.agent_tool_children.insert(id, Some(parent));
-                    }
-                }
-                log::info!(
-                    "agent_conjoined: restored parent={parent} context={}",
-                    win.context_id
-                );
-            }
-        }
-        self.prune_conjoined_contexts();
         self.agent_tool_children
             .retain(|id, _| self.windows.iter().any(|w| w.panes.contains_key(id)));
         let now = Instant::now();
@@ -1108,18 +1062,12 @@ mod tests {
         let parent_window_panes = h.app.windows[0].panes.len();
         let (child, _) = h.app.spawn_agent_worker_pane("tester", "pi", "sleep 30", "Verify",
             Some("agent-tools-test"), true, Some(parent), None,
-            Some(json!({"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}})), None, true, None).unwrap();
+            Some(json!({"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}})), None, false, None).unwrap();
         assert_eq!(
             h.app.windows[0].panes.len(),
-            parent_window_panes,
-            "call must not split the parent's window"
+            parent_window_panes + 1,
+            "the call's sub-context is linked by one portal beside the parent"
         );
-        assert!(!h
-            .app
-            .windows
-            .iter()
-            .flat_map(|w| w.panes.values())
-            .any(|p| matches!(p, crate::host::pane::Pane::Portal(_))));
         h.app.agent_tool_children.insert(child, Some(parent));
         let call_reply = crate::testing::reply::expect("call");
         h.app

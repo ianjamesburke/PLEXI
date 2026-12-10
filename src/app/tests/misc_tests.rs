@@ -423,7 +423,7 @@ fn pane_send_socket_approval(disconnect: bool, standing: bool) {
             Some(ws),
             None,
             None,
-            true,
+            false,
             None,
         )
         .unwrap();

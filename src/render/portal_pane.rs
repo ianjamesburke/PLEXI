@@ -122,6 +122,7 @@ pub(crate) fn render(
             spawned_by_badge: None,
             waiting_results_badge: None,
             overtake_hint: false,
+            child_pips: &[],
         },
     );
 
