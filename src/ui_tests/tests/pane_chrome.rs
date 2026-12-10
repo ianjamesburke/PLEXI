@@ -2385,6 +2385,8 @@ fn screenshot_agent_children_tabs_nubs_and_header_pips() {
                     );
                 });
             }
+            // Spawning the first pane reloads config; the fixture theme goes last.
+            apply_fixture_theme(&mut h, theme);
             h.run_steps(3);
             let pips = h.with_app(|app| {
                 let win = &app.windows[app.active_window];

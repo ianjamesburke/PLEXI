@@ -286,9 +286,9 @@ fn paint_child_pips(
             Some(&child.state),
             color,
         );
-        let response = ui
-            .interact(cell, egui::Id::new(("child_pip", child.pane_id)), egui::Sense::click())
-            .on_hover_text(&child.peek);
+        let id = egui::Id::new(("child_pip", child.pane_id));
+        // layout-raw: src/ui/pane_header.rs: Each child pip is a fixed glyph cell inside the bounded children slot PaneHeader measured; screenshot_agent_children_tabs_nubs_and_header_pips renders it at three widths in Dawn and Dusk.
+        let response = ui.interact(cell, id, egui::Sense::click()).on_hover_text(&child.peek);
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &child.peek)
         });

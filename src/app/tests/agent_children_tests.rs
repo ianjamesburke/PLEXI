@@ -98,7 +98,12 @@ fn header_pips(h: &HostHarness, pane: u64) -> Vec<(u64, AgentState)> {
         .iter()
         .find_map(|w| w.panes.get(&pane))
         .and_then(|p| p.as_terminal())
-        .map(|t| t.child_pips.iter().map(|pip| (pip.pane_id, pip.state.clone())).collect())
+        .map(|t| {
+            t.child_pips
+                .iter()
+                .map(|pip| (pip.pane_id, pip.state.clone()))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -127,7 +132,11 @@ fn flag_on_three_spawns_are_three_background_tabs_of_the_parent_tile_with_nubs()
     );
     for child in children {
         assert_eq!(h.app.windows[window_of(&h, child)].context_id, ctx);
-        assert_eq!(nub(&h, child), Some(AgentState::Working), "child {child} has a nub");
+        assert_eq!(
+            nub(&h, child),
+            Some(AgentState::Working),
+            "child {child} has a nub"
+        );
     }
     assert_eq!(
         h.app.active_focused_pane_id(),
@@ -135,7 +144,10 @@ fn flag_on_three_spawns_are_three_background_tabs_of_the_parent_tile_with_nubs()
         "the parent keeps focus and stays the active tab"
     );
     assert_eq!(
-        header_pips(&h, parent).iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        header_pips(&h, parent)
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
         children.to_vec(),
         "one header pip per direct child"
     );
@@ -150,15 +162,24 @@ fn a_grandchild_needing_you_colours_its_parents_nub_and_the_top_parents_pip() {
     report(&mut h, grandchild, AgentState::NeedsYou);
     h.hidden_frame();
 
-    assert_eq!(nub(&h, lead), Some(AgentState::NeedsYou), "the lead's tab nub");
+    assert_eq!(
+        nub(&h, lead),
+        Some(AgentState::NeedsYou),
+        "the lead's tab nub"
+    );
     assert_eq!(nub(&h, other), Some(AgentState::Working));
     let pips = header_pips(&h, top);
     assert_eq!(
-        pips.iter().find(|(id, _)| *id == lead).map(|(_, s)| s.clone()),
+        pips.iter()
+            .find(|(id, _)| *id == lead)
+            .map(|(_, s)| s.clone()),
         Some(AgentState::NeedsYou),
         "the top parent's pip for the lead: {pips:?}"
     );
-    assert_eq!(header_pips(&h, lead), vec![(grandchild, AgentState::NeedsYou)]);
+    assert_eq!(
+        header_pips(&h, lead),
+        vec![(grandchild, AgentState::NeedsYou)]
+    );
     assert!(
         !pips.iter().any(|(id, _)| *id == grandchild),
         "a pip is per direct child only"
@@ -178,7 +199,10 @@ fn closing_the_parent_leaves_its_children_as_ordinary_panes() {
     assert!(h.app.find_pane_in_any_window(parent).is_none());
     for child in children {
         let win = window_of(&h, child);
-        assert_eq!(h.app.windows[win].context_id, ctx, "child {child} stays in place");
+        assert_eq!(
+            h.app.windows[win].context_id, ctx,
+            "child {child} stays in place"
+        );
     }
     assert_eq!(tab_members(&h, children[0]), children.to_vec());
     assert_eq!(h.app.router.len(), 1);
