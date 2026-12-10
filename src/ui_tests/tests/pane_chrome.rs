@@ -2264,3 +2264,88 @@ fn outside_workspace_badge_does_not_overlap_tab_label_in_narrow_tile() {
         );
     }
 }
+
+/// Stint 2198: an idle lead whose children work and need you shows needs-you
+/// in its header, border and sidebar pip, in dawn and dusk.
+#[test]
+fn screenshot_parent_rolls_up_its_live_children_header_and_sidebar() {
+    for theme in ["plexi-dawn", "plexi-dusk"] {
+        let mut h = PlexiUiHarness::new_sized_ppp(1100.0, 640.0, 2.0);
+        apply_fixture_theme(&mut h, theme);
+        h.step();
+        let ws_root = h.workspace_root().to_path_buf();
+        h.open_target(HarnessOpenTarget::Builtin {
+            id: "file_browser",
+            cwd: &ws_root,
+            args: &[],
+        })
+        .expect("open a first pane");
+        h.step();
+        let spawn = |h: &mut PlexiUiHarness, role: &str| {
+            h.with_app_mut(|app| {
+                app.sidebar_visible = true;
+                app.spawn_agent_worker_pane(
+                    role, "pi", "sleep 30", "", None, false, None, None, None, None, false,
+                    None,
+                )
+                .expect("spawn an agent")
+                .0
+            })
+        };
+        let lead = spawn(&mut h, "lead");
+        let children = [spawn(&mut h, "builder"), spawn(&mut h, "reviewer")];
+        let send = |h: &mut PlexiUiHarness, pane: u64, state: &str| {
+            h.with_app_mut(|app| {
+                app.handle_pane_ipc_request(
+                    crate::broker::caller::RequestOrigin::HostSystem,
+                    serde_json::from_value(serde_json::json!({
+                        "type": "set_agent_state", "pane_id": pane, "state": state,
+                        "agent": "pi", "event": "tool_result",
+                    }))
+                    .unwrap(),
+                );
+            });
+        };
+        h.with_app_mut(|app| {
+            for child in children {
+                app.windows
+                    .iter_mut()
+                    .find_map(|w| w.panes.get_mut(&child))
+                    .and_then(|p| p.as_terminal_mut())
+                    .expect("child terminal")
+                    .parent_pane_id = Some(lead);
+            }
+        });
+        let _x = crate::release::set_test_experiments(&[
+            crate::release::ReleaseFeature::AgentMesh,
+            crate::release::ReleaseFeature::AgentChildren,
+        ]);
+        send(&mut h, lead, "idle");
+        send(&mut h, children[0], "working");
+        send(&mut h, children[1], "needs_you");
+        h.run_steps(3);
+        let colors = h.with_app(|app| app.colors.clone());
+        h.with_app(|app| {
+            let shown = app
+                .windows
+                .iter()
+                .find_map(|w| w.panes.get(&lead))
+                .expect("lead pane");
+            assert_eq!(
+                shown.agent().map(|a| a.state.clone()),
+                Some(plexi_protocol::AgentState::Idle),
+                "the lead's own report is unchanged"
+            );
+            assert_eq!(
+                shown.effective_activity(),
+                Some(&plexi_protocol::AgentState::NeedsYou)
+            );
+            assert_eq!(
+                crate::ui::activity::pane_state_color(shown, &colors),
+                Some(colors.state_needs_you)
+            );
+        });
+        h.save_screenshot(&evidence_png!(&format!("_{theme}")))
+            .expect("render failed");
+    }
+}

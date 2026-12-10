@@ -643,8 +643,40 @@ impl PlexiApp {
         )
     }
 
+    /// Stint 2198: store each pane's live-descendant roll-up, the one
+    /// derivation every surface reads. With `agent_children` off none is set.
+    pub(crate) fn refresh_agent_rollups(&mut self) {
+        let live: Vec<_> = if crate::release::feature_enabled(
+            crate::release::ReleaseFeature::AgentChildren,
+        ) {
+            self.windows
+                .iter()
+                .flat_map(|w| w.panes.iter())
+                .filter_map(|(&id, pane)| {
+                    let t = pane.as_terminal().filter(|t| !t.exited)?;
+                    Some((id, t.parent_pane_id, pane.effective_agent()?.state))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let rollups = crate::agent::fleet::child_rollups(&live);
+        for (&id, pane) in self.windows.iter_mut().flat_map(|w| w.panes.iter_mut()) {
+            let Some(t) = pane.as_terminal_mut() else { continue };
+            let next = rollups.get(&id).cloned();
+            if t.child_rollup != next {
+                log::info!(
+                    "agent_rollup: pane={id} {:?} -> {:?}",
+                    t.child_rollup, next
+                );
+                t.child_rollup = next;
+            }
+        }
+    }
+
     /// Runs from logic, including hidden windows and inactive contexts.
     pub(crate) fn sync_agents_panes(&mut self, ctx: &egui::Context) {
+        self.refresh_agent_rollups();
         self.service_agent_attention(ctx);
         if let Some(id) = self.fleet_focused_pane() {
             self.mark_agent_seen(id);

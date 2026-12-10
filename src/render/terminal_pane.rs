@@ -161,6 +161,7 @@ pub fn render(
                 .map(|_| AgentState::NeedsYou)
         })
         .or_else(|| tab_activities.get(pane_id).map(|(state, _)| state.clone()));
+    let pane_agent_state = terminal.shown_state(pane_agent_state.as_ref()).cloned();
     let needs_you = matches!(pane_agent_state, Some(AgentState::NeedsYou));
     let spawned_by_badge = terminal.spawned_by_badge();
     let waiting_results_badge = (!terminal.pending_child_results.is_empty()).then(|| {

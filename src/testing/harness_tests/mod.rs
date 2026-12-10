@@ -46,6 +46,7 @@ mod agent_activity_tests;
 mod agent_ask;
 mod agent_mesh_gate_tests;
 mod agent_pane_restore_tests;
+mod agent_rollup_tests;
 mod agent_start_tests;
 mod agent_state_restoration_tests;
 mod attention_review;

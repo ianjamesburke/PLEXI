@@ -3342,33 +3342,54 @@ pub fn agent_status_cli(blocked: bool, working: bool, idle: bool, mode: OutputMo
     let show_detail = filtered
         .iter()
         .any(|s| s.get("detail").and_then(|v| v.as_str()).is_some());
-    if show_detail {
-        println!(
-            "{:<12} {:<16} {:<12} {:<20} DETAIL",
-            "PANE_ID", "AGENT", "STATE", "SESSION_ID"
-        );
-    } else {
-        println!(
-            "{:<12} {:<16} {:<12} SESSION_ID",
-            "PANE_ID", "AGENT", "STATE"
-        );
-    }
+    // The ROLLUP column appears only when a parent has live children rolled up.
+    let show_rollup = filtered.iter().any(|s| rollup_label(s).is_some());
+    let rollup_col = |text: &str| {
+        if show_rollup {
+            format!("{text:<24} ")
+        } else {
+            String::new()
+        }
+    };
+    let tail = |session_id: &str, detail: Option<&str>| match (show_detail, detail) {
+        (true, detail) => format!("{session_id:<20} {}", detail.unwrap_or("-")),
+        (false, _) => session_id.to_string(),
+    };
+    println!(
+        "{:<12} {:<16} {:<12} {}{}",
+        "PANE_ID",
+        "AGENT",
+        "STATE",
+        rollup_col("ROLLUP"),
+        tail("SESSION_ID", Some("DETAIL"))
+    );
     for s in &filtered {
         let pane_id = s["pane_id"].as_u64().unwrap_or(0);
         let agent = s["agent"].as_str().unwrap_or("unknown");
         let state = s["state"].as_str().unwrap_or("unknown");
         let session_id = s.get("session_id").and_then(|v| v.as_str()).unwrap_or("-");
-        if show_detail {
-            let detail = s.get("detail").and_then(|v| v.as_str()).unwrap_or("-");
-            println!(
-                "{:<12} {:<16} {:<12} {:<20} {}",
-                pane_id, agent, state, session_id, detail
-            );
-        } else {
-            println!("{:<12} {:<16} {:<12} {}", pane_id, agent, state, session_id);
-        }
+        let detail = s.get("detail").and_then(|v| v.as_str());
+        println!(
+            "{:<12} {:<16} {:<12} {}{}",
+            pane_id,
+            agent,
+            state,
+            rollup_col(rollup_label(s).as_deref().unwrap_or("-")),
+            tail(session_id, detail)
+        );
     }
     0
+}
+
+/// A row's child roll-up as `working (3 children)` (stint 2198).
+fn rollup_label(state: &serde_json::Value) -> Option<String> {
+    let rollup = state.get("rollup")?;
+    let n = rollup["children"].as_u64().unwrap_or(0);
+    let noun = if n == 1 { "child" } else { "children" };
+    Some(format!(
+        "{} ({n} {noun})",
+        rollup["state"].as_str().unwrap_or("unknown")
+    ))
 }
 
 /// `plexi agent history [--limit <n>] [--json]` — list closed agent runs and sessions.
@@ -4780,6 +4801,20 @@ mod agent_tests {
         crate::config::AgentEntries::from_toml(
             "[agents.default]\nharness = \"pi\"\nprovider = \"openrouter\"\nmodel = \"vendor/fast\"\nthinking = \"low\"\n",
         )
+    }
+
+    #[test]
+    fn rollup_label_names_state_and_child_count() {
+        let row = |rollup| serde_json::json!({"pane_id": 1, "state": "idle", "rollup": rollup});
+        assert_eq!(
+            super::rollup_label(&row(serde_json::json!({"state": "working", "children": 3}))),
+            Some("working (3 children)".into())
+        );
+        assert_eq!(
+            super::rollup_label(&row(serde_json::json!({"state": "needs_you", "children": 1}))),
+            Some("needs_you (1 child)".into())
+        );
+        assert_eq!(super::rollup_label(&serde_json::json!({"state": "idle"})), None);
     }
 
     #[test]
