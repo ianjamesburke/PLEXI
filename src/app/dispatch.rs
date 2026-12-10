@@ -744,6 +744,14 @@ impl PlexiApp {
                         log::warn!("plugin events: source pane {pane_id} has no resolvable origin");
                         continue;
                     };
+                    // The one guest publish path, for Python and native WASM
+                    // views alike (stint 1238 slice 6). A guest declares and
+                    // emits only under its own host-stamped manifest id, and
+                    // that namespace is its own: publishing there needs no
+                    // broker grant (lead ruling, option 1). The broker
+                    // boundary for these events is each subscriber's
+                    // admission. The context is the pane's at this use, so a
+                    // moved view publishes where it now lives.
                     let response = match request {
                         plexi_protocol::HostRequest::DeclareEventStreams { streams } => {
                             match crate::host::plugin_timeline::global()
@@ -758,6 +766,9 @@ impl PlexiApp {
                                     }
                                 }
                                 Err(error) => {
+                                    log::info!(
+                                        "plugin events: declare by pane {pane_id} ('{plugin_id}', context {context_id}) refused: {error}"
+                                    );
                                     plexi_protocol::PlexiEvent::DeclareEventStreamsResult {
                                         streams: None,
                                         error: Some(error),
@@ -806,10 +817,15 @@ impl PlexiApp {
                                     sequence: Some(outcome.event_id),
                                     error: None,
                                 },
-                                Err(error) => plexi_protocol::PlexiEvent::EmitEventResult {
-                                    sequence: None,
-                                    error: Some(error),
-                                },
+                                Err(error) => {
+                                    log::info!(
+                                        "plugin events: emit by pane {pane_id} ('{plugin_id}', context {context_id}) refused: {error}"
+                                    );
+                                    plexi_protocol::PlexiEvent::EmitEventResult {
+                                        sequence: None,
+                                        error: Some(error),
+                                    }
+                                }
                             }
                         }
                         plexi_protocol::HostRequest::SubscribePluginEvents {

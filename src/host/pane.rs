@@ -2933,7 +2933,7 @@ impl ViewRuntime {
                         emitter: None,
                     })
                     .collect();
-                commands.extend(app.take_pipe_commands());
+                commands.extend(app.take_view_commands());
                 commands
             }
         }

@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use crate::host::guest_text;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_queue::ArrayQueue;
@@ -22,7 +22,6 @@ use url::Url;
 use crate::broker::gate::PermissionMonitor;
 use crate::broker::Decision;
 use crate::app::view_trait::KeyDisposition;
-use crate::host::plugin_timeline::{EmittedEvent, PluginTimeline};
 use crate::host::services::{
     default_picker_service, FilePickOutcome, FilePickRequest, HttpResponse as HostHttpResponse,
     NetService, PickerService, UreqNetService,
@@ -508,13 +507,10 @@ pub struct WasmPane {
     deferred_ai_queries: VecDeque<AiQueryEffect>,
     net: Arc<dyn NetService>,
     ai_broker: Arc<dyn AiBroker>,
-    plugin_timeline: Arc<Mutex<PluginTimeline>>,
+    /// Declares and emits for the host, which resolves this pane's plugin
+    /// and context at use (stint 1238 slice 6).
+    event_requests: Vec<crate::app::view_trait::ViewCommand>,
     pane_id: u64,
-    /// Host-established context this plugin instance lives in (stint 0724 Phase
-    /// D) — stamped onto every stream this pane declares/emits on. `0`
-    /// (matches no real context) until `set_context_id` is called from the
-    /// pane-placement closure that also calls `set_pane_id`.
-    context_id: u64,
     http_tx: Sender<InputEvent>,
     http_rx: Receiver<InputEvent>,
     /// File-picker backend (stint 0508); scripted in tests / under
@@ -555,9 +551,8 @@ impl WasmPane {
             deferred_ai_queries: VecDeque::new(),
             net: Arc::new(UreqNetService::new()),
             ai_broker: Arc::new(LiveAiBroker::from_current_config()),
-            plugin_timeline: crate::host::plugin_timeline::global(),
+            event_requests: Vec::new(),
             pane_id: 0,
-            context_id: 0,
             http_tx,
             http_rx,
             picker: default_picker_service(),
@@ -621,11 +616,6 @@ impl WasmPane {
         self.ai_broker = ai_broker;
     }
 
-    #[cfg(test)]
-    fn set_plugin_timeline(&mut self, plugin_timeline: Arc<Mutex<PluginTimeline>>) {
-        self.plugin_timeline = plugin_timeline;
-    }
-
     pub fn set_pane_id(&mut self, pane_id: u64) {
         self.pane_id = pane_id;
     }
@@ -642,7 +632,6 @@ impl WasmPane {
     /// onto the instance's typed-pipe registry (Phase D 2/2), since both
     /// halves of `Scope::Pane` are only known once both setters have run.
     pub fn set_context_id(&mut self, context_id: u64) {
-        self.context_id = context_id;
         self.app.set_pipe_owner(crate::host::scope::Scope::Pane {
             pane_id: self.pane_id,
             context_id,
@@ -670,8 +659,12 @@ impl WasmPane {
         self.app.take_pipe_request(request_id)
     }
 
-    pub fn take_pipe_commands(&mut self) -> Vec<crate::app::view_trait::ViewCommand> {
-        self.app.take_pipe_commands()
+    /// The pipe commands and event declares/emits the guest made since the
+    /// last call, for the host to serve.
+    pub fn take_view_commands(&mut self) -> Vec<crate::app::view_trait::ViewCommand> {
+        let mut commands = self.app.take_pipe_commands();
+        commands.append(&mut self.event_requests);
+        commands
     }
 
     #[cfg(test)]
@@ -1345,14 +1338,19 @@ impl WasmPane {
             }
             Effect::DeclareEventStreams(req) => {
                 log::info!("wasm events: declare {} stream(s)", req.streams.len());
-                let result = self.declare_event_streams(req);
-                self.queue
-                    .push_back(InputEvent::DeclareEventStreamsResult(result));
+                match Self::declare_request(req) {
+                    Ok(request) => self.request_event_publish(request),
+                    Err(error) => self
+                        .queue
+                        .push_back(InputEvent::DeclareEventStreamsResult(Err(error))),
+                }
             }
             Effect::EmitEvent(req) => {
                 log::info!("wasm events: emit '{}'", guest_text::shown(&req.event));
-                let result = self.emit_event(req);
-                self.queue.push_back(InputEvent::EmitEventResult(result));
+                match Self::emit_request(req) {
+                    Ok(request) => self.request_event_publish(request),
+                    Err(error) => self.queue.push_back(InputEvent::EmitEventResult(Err(error))),
+                }
             }
             Effect::SubscribeEventStreams(req) => self.subscribe_event_streams(req),
             Effect::UnsubscribeEventStreams(req) => self.unsubscribe_event_streams(req),
@@ -1797,10 +1795,19 @@ impl WasmPane {
         }
     }
 
-    fn declare_event_streams(
-        &mut self,
+    /// Hand a declare or emit to the host, which answers through
+    /// `queue_outbound_event` like any host request.
+    fn request_event_publish(&mut self, request: plexi_protocol::HostRequest) {
+        self.event_requests
+            .push(crate::app::view_trait::ViewCommand::PluginEventRequest {
+                request,
+                pane_id: None,
+            });
+    }
+
+    fn declare_request(
         req: DeclareEventStreamsEffect,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<plexi_protocol::HostRequest, String> {
         let mut streams = Vec::with_capacity(req.streams.len());
         for stream in req.streams {
             let schema = serde_json::from_str::<serde_json::Value>(&stream.schema_json)
@@ -1811,14 +1818,10 @@ impl WasmPane {
                 description: stream.description,
             });
         }
-        self.plugin_timeline.lock().unwrap().declare_streams(
-            self.context_id,
-            self.app.plugin_id(),
-            streams,
-        )
+        Ok(plexi_protocol::HostRequest::DeclareEventStreams { streams })
     }
 
-    fn emit_event(&mut self, req: EmitEventEffect) -> Result<u64, String> {
+    fn emit_request(req: EmitEventEffect) -> Result<plexi_protocol::HostRequest, String> {
         let payload = match req.payload_json {
             Some(json) => Some(
                 serde_json::from_str::<serde_json::Value>(&json)
@@ -1832,7 +1835,7 @@ impl WasmPane {
             .as_deref()
             .map(|raw| parse_enum::<TriggerMode>("trigger mode", raw))
             .transpose()?;
-        let emitted = EmittedEvent {
+        Ok(plexi_protocol::HostRequest::EmitEvent {
             event: req.event,
             actor,
             actor_id: req.actor_id,
@@ -1847,14 +1850,7 @@ impl WasmPane {
             rollback_token: req.rollback_token,
             changed_resources: req.changed_resources,
             suggested_trigger,
-        };
-        let outcome = self.plugin_timeline.lock().unwrap().record_event(
-            self.context_id,
-            self.app.plugin_id(),
-            self.pane_id,
-            emitted,
-        )?;
-        Ok(outcome.event_id)
+        })
     }
 
     fn subscribe_event_streams(&mut self, req: SubscribeEventStreamsEffect) {
@@ -2447,6 +2443,12 @@ impl LiveWasmPane {
         self.capability_guard.backdate(ago);
     }
 
+    /// Test hook: run one guest effect as the guest's effect loop would.
+    #[cfg(test)]
+    pub(crate) fn exec_effect_for_test(&mut self, effect: Effect) {
+        self.inner.exec(effect, 0);
+    }
+
     pub fn set_pane_id(&mut self, pane_id: u64) {
         self.inner.set_pane_id(pane_id);
     }
@@ -2509,8 +2511,8 @@ impl LiveWasmPane {
 
     /// The directed pipe opens, sends and closes the guest made through the
     /// `pipes` import since the last call (stint 1681).
-    pub fn take_pipe_commands(&mut self) -> Vec<crate::app::view_trait::ViewCommand> {
-        self.inner.take_pipe_commands()
+    pub fn take_view_commands(&mut self) -> Vec<crate::app::view_trait::ViewCommand> {
+        self.inner.take_view_commands()
     }
 
     pub(crate) fn input_sender(&self, repaint: egui::Context) -> WasmInputSender {
@@ -5372,47 +5374,44 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    /// Declares and emits cross to the host, which resolves the pane's
+    /// plugin and context at use; the pane records nothing itself.
     #[test]
-    fn plugin_events_declare_and_emit_into_timeline() {
+    fn plugin_event_publishes_cross_the_host_boundary() {
+        use crate::app::view_trait::ViewCommand;
         let mut p = pane(0.0);
-        p.set_pane_id(44);
-        let timeline = Arc::new(Mutex::new(PluginTimeline::default()));
-        p.set_plugin_timeline(Arc::clone(&timeline));
-
         p.exec(declare_stream("move.played"), 0);
-        match pop_event(&mut p) {
-            InputEvent::DeclareEventStreamsResult(Ok(names)) => {
-                assert_eq!(names, vec!["move.played".to_string()]);
-            }
-            other => panic!("expected declare-event-streams result, got {other:?}"),
-        }
-
         p.exec(emit_event("move.played"), 0);
-        match pop_event(&mut p) {
-            InputEvent::EmitEventResult(Ok(event_id)) => assert_eq!(event_id, 1),
-            other => panic!("expected emit-event result, got {other:?}"),
-        }
-        let timeline = timeline.lock().unwrap();
-        assert_eq!(timeline.events().len(), 1);
-        assert_eq!(timeline.events()[0].event, "move.played");
-        assert_eq!(timeline.events()[0].pane_id, 44);
-        assert_eq!(timeline.events()[0].resource_id, "game-1");
+        let commands = p.take_view_commands();
+        assert!(matches!(
+            &commands[..],
+            [
+                ViewCommand::PluginEventRequest {
+                    request: plexi_protocol::HostRequest::DeclareEventStreams { streams },
+                    pane_id: None,
+                },
+                ViewCommand::PluginEventRequest {
+                    request: plexi_protocol::HostRequest::EmitEvent { event, resource_id, .. },
+                    pane_id: None,
+                },
+            ] if streams[0].name == "move.played" && event == "move.played" && resource_id == "game-1"
+        ));
+        assert!(p.queue.is_empty(), "the host answers, not the pane");
     }
 
     #[test]
-    fn plugin_event_emit_without_declaration_returns_error() {
+    fn plugin_event_emit_with_invalid_payload_is_refused_in_the_pane() {
         let mut p = pane(0.0);
-        let timeline = Arc::new(Mutex::new(PluginTimeline::default()));
-        p.set_plugin_timeline(Arc::clone(&timeline));
-
-        p.exec(emit_event("move.played"), 0);
+        let Effect::EmitEvent(mut emit) = emit_event("move.played") else {
+            unreachable!()
+        };
+        emit.payload_json = Some("{".to_string());
+        p.exec(Effect::EmitEvent(emit), 0);
         match pop_event(&mut p) {
-            InputEvent::EmitEventResult(Err(msg)) => {
-                assert!(msg.contains("not a declared event stream"));
-            }
+            InputEvent::EmitEventResult(Err(msg)) => assert!(msg.contains("invalid payload json")),
             other => panic!("expected emit-event error, got {other:?}"),
         }
-        assert!(timeline.lock().unwrap().events().is_empty());
+        assert!(p.take_view_commands().is_empty());
     }
 
     #[test]
