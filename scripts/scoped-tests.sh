@@ -90,6 +90,7 @@ selftest() {
     [[ "$first" == "$(select_filters src/host/model.rs src/ui/widgets.rs)" ]] || return 1
     printf 'PASS determinism: byte-identical, sorted and deduplicated\n'
     [[ "$(select_filters src/future/module.rs)" == "::"$'\n'"$layout_check" ]] || return 1
+    [[ "$(select_filters tests/scenes/example.toml)" == *"$layout_check"* ]] || { printf 'FAIL scene edit skips layout guard\n'; return 1; }
     [[ -z "$(select_filters scripts/example.sh)" ]] || return 1
     [[ "$(select_filters plugins/example/app.py sdk/python/example.py)" == suite:python ]] || return 1
     printf 'PASS unknown src: :: and layout guard; scripts: <empty>; PGAP: suite:python\n'
