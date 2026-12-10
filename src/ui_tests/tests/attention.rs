@@ -667,7 +667,7 @@ fn screenshot_attention_queue_realistic_asks_and_results() {
             actor: crate::broker::principal::RecordOwner::requester(
                 &crate::broker::principal::Principal::agent("agent:coder").unwrap(),
             ),
-            resource: "src/app/attention_queue.rs".to_string(),
+            resource: "src/app/attention_queue/mod.rs".to_string(),
             summary: "Should we return to parent conversation on Enter?".to_string(),
             expires_at: None,
             run_tag: None,

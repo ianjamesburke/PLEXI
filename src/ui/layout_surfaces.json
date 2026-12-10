@@ -10,15 +10,15 @@
       "minimum": "Delegates geometry to src/ui/actions_menu.rs"
     },
     {
-      "id": "src/app/attention_queue.rs::draw_attention_queue_and_decision_overlay",
+      "id": "src/app/attention_queue/render.rs::draw_attention_queue_and_decision_overlay",
       "gap": "Unresolved: attention_queue has no registered full layout-report matrix. Existing local tests are not a whole-surface geometry/contrast guarantee; register a seeded fixture before claiming coverage."
     },
     {
-      "id": "src/app/attention_queue.rs::draw_attention_queue_list_panel",
+      "id": "src/app/attention_queue/render.rs::draw_attention_queue_list_panel",
       "gap": "Unresolved: attention_queue has no registered full layout-report matrix. Existing local tests are not a whole-surface geometry/contrast guarantee; register a seeded fixture before claiming coverage."
     },
     {
-      "id": "src/app/attention_queue.rs::draw_decision_overlay_modal",
+      "id": "src/app/attention_queue/render.rs::draw_decision_overlay_modal",
       "gap": "Unresolved: attention_queue has no registered full layout-report matrix. Existing local tests are not a whole-surface geometry/contrast guarantee; register a seeded fixture before claiming coverage."
     },
     {
