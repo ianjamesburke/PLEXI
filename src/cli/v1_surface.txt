@@ -141,6 +141,9 @@ experiments
 experiments disable
 experiments enable
 experiments list
+# profile: `profile reset --data` is named by the start refusal for an older profile format (stint 2204)
+profile
+profile reset
 # skill: `skill install` writes the embedded skill, the skill's first workflow;
 # `skill show` prints it and is named by the pane session primer (stint 2046)
 skill

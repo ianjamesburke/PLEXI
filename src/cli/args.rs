@@ -623,6 +623,18 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: ExperimentsCmd,
     },
+    /// Reset this channel profile's saved data
+    ///
+    /// A profile whose saved data is an older format than this Plexi reads
+    /// refuses to start and names `profile reset --data`. Config and secrets
+    /// are never touched.
+    ///
+    /// Example: plexi profile reset --data
+    #[command(next_help_heading = "System")]
+    Profile {
+        #[command(subcommand)]
+        cmd: ProfileCmd,
+    },
     /// Install the agent skill compiled into this binary.
     ///
     /// Writes `SKILL.md` where Claude Code (`~/.claude/skills`) and Codex
@@ -848,6 +860,7 @@ impl Commands {
             | Self::Ledger { .. }
             | Self::Debug { .. }
             | Self::Experiments { .. }
+            | Self::Profile { .. }
             | Self::Skill { .. }
             | Self::Completions { .. }
             | Self::Cli { .. }
@@ -1008,6 +1021,18 @@ pub enum ExperimentsCmd {
     Disable {
         /// Experiment name; see `plexi experiments list`.
         name: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ProfileCmd {
+    /// Clear the saved data this Plexi's profile format lists (the saved
+    /// layout) and stamp the current format. Keeps config.toml and secrets.
+    /// Refuses while Plexi is running on the profile.
+    Reset {
+        /// Required: name what is reset.
+        #[arg(long, required = true)]
+        data: bool,
     },
 }
 

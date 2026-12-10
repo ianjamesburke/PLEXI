@@ -736,6 +736,7 @@ pub mod plugin;
 pub mod plugin_check;
 pub mod plugin_guide;
 pub mod plugin_state;
+pub mod profile;
 pub mod registry_watch;
 pub mod release_resolver;
 pub mod routine;

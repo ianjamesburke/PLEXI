@@ -1240,3 +1240,11 @@ fn an_unknown_flag_in_a_display_cluster_is_named() {
     let text = error_text(&["-hx"]);
     assert!(text.contains("'-x'"), "{text}");
 }
+
+/// Stint 2204: the reset a profile-format refusal names parses, and `--data` is required.
+#[test]
+fn profile_reset_requires_data() {
+    run_of(&["profile", "reset", "--data"]);
+    run_of(&["--profile", "pr-1", "profile", "reset", "--data"]);
+    expect(&["profile", "reset"], "grammar");
+}

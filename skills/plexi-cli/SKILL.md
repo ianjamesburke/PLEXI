@@ -602,6 +602,8 @@ Outside a pane, context state uses the nearest `.plexi` ancestor of cwd.
 - `plexi experiments list`: Show every experiment: name, on/off, whether a host restart is needed
 - `plexi experiments enable`: Ask to turn an experiment on
 - `plexi experiments disable`: Turn an experiment off
+- `plexi profile`: Reset this channel profile's saved data
+- `plexi profile reset`: Clear the saved data this Plexi's profile format lists (the saved layout) and stamp the current format
 - `plexi skill`: Install the agent skill compiled into this binary
 - `plexi skill draft`: Draft a reusable skill or commands.toml snippet from captured CLI calls
 - `plexi skill install`: Write this binary's skill for one agent CLI, or all supported agents

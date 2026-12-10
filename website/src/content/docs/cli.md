@@ -2419,6 +2419,26 @@ Turn an experiment off. Applies at once
 |---|---|---|---|
 | `<name>` | string | yes | Experiment name; see `plexi experiments list` |
 
+## `plexi profile`
+
+Reset this channel profile's saved data
+
+A profile whose saved data is an older format than this Plexi reads refuses to start and names `profile reset --data`. Config and secrets are never touched.
+
+Example: plexi profile reset --data
+
+| Subcommand | Description |
+|---|---|
+| `reset` | Clear the saved data this Plexi's profile format lists (the saved layout) and stamp the current format. Keeps config.toml and secrets. Refuses while Plexi is running on the profile |
+
+### `plexi profile reset`
+
+Clear the saved data this Plexi's profile format lists (the saved layout) and stamp the current format. Keeps config.toml and secrets. Refuses while Plexi is running on the profile
+
+| Flag / Arg | Type | Required | Description |
+|---|---|---|---|
+| `--data` | flag | yes | Required: name what is reset |
+
 ## `plexi skill`
 
 Install the agent skill compiled into this binary.
