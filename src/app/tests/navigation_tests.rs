@@ -1481,6 +1481,65 @@ fn assistant_pane_count(app: &PlexiApp) -> usize {
         .count()
 }
 
+/// Stint 2187: the Assistant splits right of the terminal it was opened from.
+/// `overlay` would share that terminal's pane id, so it splits too; a tab is
+/// made only when asked for.
+#[test]
+fn assistant_open_splits_right_unless_a_tab_is_asked_for() {
+    use egui_tiles::{Container, LinearDir, Tile};
+
+    let _channel = crate::config::set_test_channel("pr-0538");
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::Assistant]);
+    for (configured, wants_tab) in [(None, false), (Some("overlay"), false), (Some("tab"), true)] {
+        let mut h = HostHarness::new();
+        let terminal = h.add_focused_terminal();
+        h.app.config.views = configured.map(|placement| {
+            let view = crate::config::ViewConfig {
+                placement: Some(placement.to_string()),
+            };
+            [("assistant".to_string(), view)].into()
+        });
+
+        h.app.open_assistant_pane();
+
+        let context_id = h.app.windows[0].context_id;
+        let (assistant, _) = h
+            .app
+            .find_view_pane_by_type("assistant", Some(context_id))
+            .expect("opened the Assistant");
+        let tiles = &h.app.windows[0].tree.tiles;
+        let tile = |pane| tiles.find_pane(&pane).expect("pane is in the tree");
+        // Every pane sits in a tab strip of its own; a shared strip is a tab.
+        let strip = |pane| tiles.parent_of(tile(pane)).expect("pane has a strip");
+        if wants_tab {
+            assert_eq!(strip(assistant), strip(terminal), "{configured:?}");
+        } else {
+            assert_ne!(strip(assistant), strip(terminal), "{configured:?}: a tab");
+            let Some(Tile::Container(Container::Linear(split))) = tiles
+                .parent_of(strip(terminal))
+                .and_then(|id| tiles.get(id))
+            else {
+                panic!("{configured:?}: the terminal must be in a split");
+            };
+            assert_eq!(split.dir, LinearDir::Horizontal, "{configured:?}");
+            let at = |pane| split.children.iter().position(|c| *c == strip(pane));
+            assert_eq!(
+                at(assistant),
+                at(terminal).map(|i| i + 1),
+                "{configured:?}: right of the terminal"
+            );
+        }
+
+        let assistant_tile = tile(assistant);
+        let terminal_tile = tile(terminal);
+        h.app.set_window_focused_pane(0, terminal_tile);
+        h.app.open_assistant_pane();
+        assert_eq!(assistant_pane_count(&h.app), 1, "{configured:?}");
+        assert_eq!(h.app.windows[0].focused_pane, Some(assistant_tile));
+    }
+}
+
 /// A second open in the SAME window focuses the existing assistant instead of
 /// spawning a duplicate.
 #[test]

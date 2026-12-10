@@ -3845,9 +3845,8 @@ impl PlexiApp {
         // route as every other builtin so scene and CLI callers do not need an
         // plugin-specific command.
         if id == "assistant" {
-            let layout = layout.unwrap_or_else(|| self.builtin_view_placement(id, "tab"));
             let pane_id = self
-                .open_assistant_pane_with_hint_at(target_win, &layout)
+                .open_assistant_pane_at(target_win, layout)
                 .ok_or_else(|| "assistant pane could not be opened".to_string())?;
             log::info!(
                 "open_view_by_id_with_layout: 'assistant' resolved as builtin pane_id={pane_id}"
@@ -4356,13 +4355,14 @@ impl PlexiApp {
     /// routed through the registry resolver, so its dedup — matching
     /// `focus_existing_in_context` semantics — is kept hardcoded here.
     pub(crate) fn open_assistant_pane(&mut self) {
-        self.open_assistant_pane_with_hint_at(self.active_window, "tab");
+        self.open_assistant_pane_at(self.active_window, None);
     }
 
-    fn open_assistant_pane_with_hint_at(
+    /// Every Assistant launch resolves its placement here.
+    fn open_assistant_pane_at(
         &mut self,
         target_win: usize,
-        hint: &str,
+        layout: Option<String>,
     ) -> Option<PaneId> {
         if self.plugin_blocked("assistant") {
             return None;
@@ -4388,8 +4388,14 @@ impl PlexiApp {
             .context_root_for(caller_context_id)
             .or_else(crate::config::active_workspace_root)
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
+        let mut placement =
+            layout.unwrap_or_else(|| self.builtin_view_placement("assistant", "split_right"));
+        // Overlay reuses the covered pane's id, and with it that pane's authority.
+        if placement == "overlay" {
+            placement = "split_right".to_string();
+        }
         log::info!(
-            "assistant: opening pane for workspace {} in context {caller_context_id}",
+            "assistant: opening pane for workspace {} in context {caller_context_id} placement={placement}",
             workspace_root.display()
         );
         let app = crate::assistant::AssistantView::new_pi(
@@ -4401,7 +4407,7 @@ impl PlexiApp {
         match self.open_builtin_view_pane_at(
             BuiltinPlacement {
                 window: target_win,
-                hint: Some(if hint == "overlay" { "tab" } else { hint }),
+                hint: Some(&placement),
                 share: None,
             },
             Box::new(app),

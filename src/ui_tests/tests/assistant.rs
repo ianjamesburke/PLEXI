@@ -730,3 +730,30 @@ fn screenshot_assistant_code_block_and_composer_light_and_dark() {
             .expect("render failed");
     }
 }
+
+/// Stint 2187: Cmd+Ctrl+A splits the Assistant to the right of the open pane.
+#[test]
+fn screenshot_assistant_opens_beside_the_pane() {
+    let _channel = crate::config::set_test_channel("alpha");
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::Assistant]);
+    for theme in ["plexi-dawn", "plexi-dusk"] {
+        let mut h = PlexiUiHarness::new_sized(1200.0, 720.0);
+        add_focused_pane(&mut h);
+        h.with_app_mut(|app| {
+            let cfg = crate::ui::theme::preset_colors(theme).unwrap();
+            app.colors = crate::ui::theme::Colors::from_config(&cfg);
+            app.theme = crate::ui::theme::terminal_theme(
+                &cfg,
+                crate::config::DEFAULT_TERMINAL_MINIMUM_CONTRAST,
+            );
+            crate::ui::theme::setup_style(&app.ctx, &app.colors);
+            let ctx = app.ctx.clone();
+            app.dispatch_host_action(crate::host::keys::Action::OpenAssistant, &ctx);
+        });
+        h.run_steps(3);
+        let path = evidence_png!(&format!("_{theme}"));
+        h.save_screenshot(&path).expect("render failed");
+        println!("Screenshot saved to {path}");
+    }
+}
