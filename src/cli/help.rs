@@ -29,6 +29,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
         "System",
         &[
             "experiments",
+            "profile",
             "skill",
             "completions",
             "cli",
