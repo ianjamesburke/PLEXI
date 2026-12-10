@@ -18,11 +18,14 @@ use serde_json::Value;
 pub struct PaneResultState {
     /// Optional JSON Schema declared for this pane's structured return value.
     pub schema: Option<Value>,
-    /// Validated JSON result committed once by the pane.
+    /// The latest turn's validated JSON result.
     pub committed: Option<Value>,
-    /// Completed Pi Assistant turns, numbered in order of settlement.
+    /// Every committed result; turn N is `turns[N - 1]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    assistant_turns: Vec<Value>,
+    turns: Vec<Value>,
+    /// A turn began after the latest commit and has not committed yet.
+    #[serde(default)]
+    turn_open: bool,
     /// Final output of a harness that exited without `agent done`. Diagnostic
     /// only: never a result, and dropped once a valid one is committed.
     pub unvalidated: Option<Value>,
@@ -38,7 +41,7 @@ pub struct PaneResultState {
 /// Reason a `plexi pane result write` call was rejected by the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteResultError {
-    /// A valid result was already committed for this pane (write-once contract).
+    /// A valid result was already committed for this turn (write-once per turn).
     AlreadySet,
     /// The payload was not valid JSON or failed schema validation.
     Invalid {
@@ -57,9 +60,9 @@ impl WriteResultError {
 
     pub fn message(&self) -> String {
         match self {
-            Self::AlreadySet => {
-                "pane result has already been committed (pane result is write-once)".to_string()
-            }
+            Self::AlreadySet => "pane result has already been committed for this turn \
+                 (pane result is write-once per turn)"
+                .to_string(),
             Self::Invalid { summary, .. } => summary.clone(),
         }
     }
@@ -81,18 +84,43 @@ impl PaneResultState {
         mut body: Value,
     ) -> Option<usize> {
         if self
-            .assistant_turns
+            .turns
             .iter()
             .any(|record| record["turn_id"] == turn_id)
         {
             return None;
         }
-        let turn = self.assistant_turns.len() + 1;
-        body["turn"] = Value::from(turn);
+        body["turn"] = Value::from(self.turns.len() + 1);
         body["turn_id"] = Value::from(turn_id);
-        self.committed = Some(body.clone());
-        self.assistant_turns.push(body);
-        Some(turn)
+        Some(self.commit(body))
+    }
+
+    fn commit(&mut self, result: Value) -> usize {
+        self.committed = Some(result.clone());
+        self.turns.push(result);
+        self.turn_open = false;
+        self.turns.len()
+    }
+
+    /// The agent started a new turn: its next result is that turn's.
+    pub fn begin_turn(&mut self) -> bool {
+        self.turn_open = self.committed.is_some();
+        self.turn_open
+    }
+
+    /// The latest committed result and its turn number.
+    pub fn latest(&self) -> Option<(usize, &Value)> {
+        self.result(self.turns.len())
+    }
+
+    /// Turn `turn`'s committed result.
+    pub fn result(&self, turn: usize) -> Option<(usize, &Value)> {
+        Some((turn, self.turns.get(turn.checked_sub(1)?)?))
+    }
+
+    /// The result a waiter takes: none while a later turn is still running.
+    pub fn settled(&self) -> Option<(usize, &Value)> {
+        self.latest().filter(|_| !self.turn_open)
     }
 
     /// Declare or update the JSON Schema for this pane before a result is committed.
@@ -107,13 +135,14 @@ impl PaneResultState {
         Ok(normalized)
     }
 
-    /// Validate and commit a structured result payload (write-once).
+    /// Validate and commit this turn's structured result payload (write-once per
+    /// turn), returning its turn number.
     ///
     /// On malformed JSON or schema violation, records the error in `last_invalid_error`
     /// without committing a result, and returns `Err(WriteResultError::Invalid { .. })`
     /// so the caller receives a synchronous rejection and can self-correct.
-    pub fn write_payload(&mut self, raw_payload: &str) -> Result<Value, WriteResultError> {
-        if self.committed.is_some() {
+    pub fn write_payload(&mut self, raw_payload: &str) -> Result<(usize, Value), WriteResultError> {
+        if self.committed.is_some() && !self.turn_open {
             return Err(WriteResultError::AlreadySet);
         }
 
@@ -168,9 +197,16 @@ impl PaneResultState {
         self.last_invalid_error = None;
         self.last_validation_errors.clear();
         self.unvalidated = None;
-        self.committed = Some(parsed.clone());
-        Ok(parsed)
+        Ok((self.commit(parsed.clone()), parsed))
     }
+}
+
+/// The `pane_result_read` reply body: a result and the turn that committed it.
+pub fn read_reply((turn, result): (usize, &Value)) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(&serde_json::json!({"turn": turn, "result": result}))
+        .unwrap_or_else(|_| b"{}".to_vec());
+    bytes.push(b'\n');
+    bytes
 }
 
 /// Parse a `<json-or-path>` string into a validated JSON Schema object.
@@ -1003,7 +1039,7 @@ mod tests {
         assert!(state.committed.is_none());
 
         // 3. Agent self-corrects with valid payload
-        let committed = state
+        let (_, committed) = state
             .write_payload(r#"{"verdict": "PASS", "summary": "All checks green", "bugs": []}"#)
             .expect("valid payload should commit");
         assert_eq!(committed["verdict"], "PASS");
@@ -1101,9 +1137,42 @@ mod assistant_turn_tests {
             state.record_assistant_turn("next".into(), serde_json::json!({"text":"again"})),
             Some(2)
         );
-        assert_eq!(state.assistant_turns[0]["text"], "hello");
+        assert_eq!(state.turns[0]["text"], "hello");
         let latest = state.committed.unwrap();
         assert_eq!(latest["turn"], 2);
         assert_eq!(latest["text"], "again");
+    }
+}
+
+#[cfg(test)]
+mod per_turn_tests {
+    use super::*;
+
+    #[test]
+    fn results_are_write_once_per_turn() {
+        let mut state = PaneResultState::default();
+        assert!(
+            !state.begin_turn(),
+            "a turn before any result opens nothing"
+        );
+        assert_eq!(state.write_payload(r#"{"n":1}"#).unwrap().0, 1);
+        assert_eq!(
+            state.write_payload(r#"{"n":9}"#).unwrap_err(),
+            WriteResultError::AlreadySet
+        );
+        assert!(state.begin_turn());
+        assert_eq!(state.latest().unwrap().0, 1, "turn 2 has no result yet");
+        assert!(state.settled().is_none(), "a waiter waits for turn 2");
+        assert_eq!(state.write_payload(r#"{"n":2}"#).unwrap().0, 2);
+        assert_eq!(
+            state.write_payload(r#"{"n":9}"#).unwrap_err(),
+            WriteResultError::AlreadySet
+        );
+        assert_eq!(state.latest(), Some((2, &serde_json::json!({"n":2}))));
+        assert_eq!(state.settled(), state.latest());
+        assert_eq!(state.result(1), Some((1, &serde_json::json!({"n":1}))));
+        assert_eq!(state.result(0), None);
+        assert_eq!(state.result(3), None);
+        assert_eq!(state.committed, Some(serde_json::json!({"n":2})));
     }
 }

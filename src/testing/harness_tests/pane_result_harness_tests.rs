@@ -51,6 +51,7 @@ fn spawn_pane_with_result_schema_rejects_invalid_writes_synchronously_and_allows
         pane_id,
         wait: false,
         timeout_secs: 300.0,
+        turn: None,
         response_file: read_before.clone(),
     });
     h.run_frames(1);
@@ -110,6 +111,7 @@ fn spawn_pane_with_result_schema_rejects_invalid_writes_synchronously_and_allows
         pane_id,
         wait: false,
         timeout_secs: 300.0,
+        turn: None,
         response_file: read_after_invalid.clone(),
     });
     h.run_frames(1);
@@ -164,6 +166,7 @@ fn spawn_pane_with_result_schema_rejects_invalid_writes_synchronously_and_allows
         pane_id,
         wait: false,
         timeout_secs: 300.0,
+        turn: None,
         response_file: read_committed.clone(),
     });
     h.run_frames(1);
@@ -171,14 +174,11 @@ fn spawn_pane_with_result_schema_rejects_invalid_writes_synchronously_and_allows
         crate::testing::reply::peek(&read_committed).expect("read_committed data");
     let outcome_committed = pane_result_read_outcome(Ok(SlotReply::Data(committed_bytes)));
     assert_eq!(outcome_committed.exit_code(), 0);
-    let PaneResultReadOutcome::Validated(bytes) = outcome_committed else {
+    let PaneResultReadOutcome::Validated { turn, result } = outcome_committed else {
         panic!("expected Validated outcome");
     };
-    let committed_json: serde_json::Value = serde_json::from_slice(&bytes).expect("committed json");
-    assert_eq!(
-        committed_json,
-        serde_json::json!({"status": "pass", "pr": 42})
-    );
+    assert_eq!(turn, 1);
+    assert_eq!(result, serde_json::json!({"status": "pass", "pr": 42}));
 }
 
 #[test]
@@ -208,6 +208,7 @@ fn pane_result_wait_ignores_rejected_writes_and_wakes_when_valid_result_is_commi
         pane_id,
         wait: true,
         timeout_secs: 60.0,
+        turn: None,
         response_file: wait_resp.clone(),
     });
     h.run_frames(1);
@@ -246,5 +247,77 @@ fn pane_result_wait_ignores_rejected_writes_and_wakes_when_valid_result_is_commi
     assert_eq!(good_reply["ok"].as_bool(), Some(true));
 
     let waited_json = crate::testing::reply::json(&wait_resp);
-    assert_eq!(waited_json, serde_json::json!({"verdict": "PASS"}));
+    assert_eq!(
+        waited_json,
+        serde_json::json!({"turn": 1, "result": {"verdict": "PASS"}})
+    );
+}
+
+fn agent_done(h: &mut HostHarness, pane_id: u64, result: &str) -> serde_json::Value {
+    let reply = crate::testing::reply::expect("turn-done");
+    h.inject_ipc(HostRequest::AgentDone {
+        pane_id,
+        result: Some(result.to_string()),
+        summary: None,
+        response_file: reply.clone(),
+    });
+    h.run_frames(1);
+    crate::testing::reply::json(&reply)
+}
+
+fn read_result(h: &mut HostHarness, pane_id: u64, wait: bool, turn: Option<usize>) -> String {
+    let reply = crate::testing::reply::expect("turn-read");
+    h.inject_ipc(HostRequest::PaneResultRead {
+        pane_id,
+        wait,
+        timeout_secs: 60.0,
+        turn,
+        response_file: reply.clone(),
+    });
+    h.run_frames(1);
+    reply
+}
+
+/// A follow-up turn commits its own result; each turn is write-once (stint 2094).
+#[test]
+fn agent_results_are_write_once_per_turn_and_readable_by_turn() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    crate::testing::agent_submission_tests::hook(&mut h, pane, "working", "UserPromptSubmit");
+    assert_eq!(agent_done(&mut h, pane, r#"{"n":1}"#)["ok"], true);
+    let same_turn = agent_done(&mut h, pane, r#"{"n":9}"#);
+    assert_eq!(same_turn["error_code"], "result_already_set");
+
+    crate::testing::agent_submission_tests::hook(&mut h, pane, "working", "UserPromptSubmit");
+    // Started during turn 2, a wait is answered by turn 2, not turn 1.
+    let wait = read_result(&mut h, pane, true, None);
+    assert!(
+        !crate::testing::reply::answered(&wait),
+        "a wait during turn 2 must not take turn 1's result"
+    );
+    let turn_two = agent_done(&mut h, pane, r#"{"n":2}"#);
+    assert_eq!(turn_two["ok"], true, "{turn_two}");
+    assert_eq!(
+        crate::testing::reply::json(&wait),
+        serde_json::json!({"turn": 2, "result": {"n": 2}})
+    );
+    assert_eq!(
+        agent_done(&mut h, pane, r#"{"n":9}"#)["error_code"],
+        "result_already_set"
+    );
+
+    let latest = read_result(&mut h, pane, false, None);
+    assert_eq!(
+        crate::testing::reply::json(&latest),
+        serde_json::json!({"turn": 2, "result": {"n": 2}})
+    );
+    let first = read_result(&mut h, pane, false, Some(1));
+    assert_eq!(
+        crate::testing::reply::json(&first),
+        serde_json::json!({"turn": 1, "result": {"n": 1}})
+    );
+    let missing = read_result(&mut h, pane, false, Some(3));
+    let err = crate::testing::reply::peek(&format!("{missing}.err")).expect("turn 3 .err");
+    let err: serde_json::Value = serde_json::from_slice(&err).unwrap();
+    assert_eq!(err["error_code"], "no_result_yet");
 }

@@ -57,7 +57,7 @@ impl Worker {
         self.h.inject_ipc(HostRequest::PaneResultRead {
             pane_id: self.pane,
             wait,
-            timeout_secs: 600.0,
+            timeout_secs: 600.0, turn: None,
             response_file: reply.clone(),
         });
         self.h.run_frames(1);
@@ -178,7 +178,12 @@ fn a_relaunched_agents_validated_result_reaches_its_parent() {
         hook(&mut w.h, w.pane, "working", "UserPromptSubmit");
         let parked = w.read_result("parked", true);
         assert_eq!(w.commit()["ok"], true, "{}", w.case);
-        assert_eq!(crate::testing::reply::json(&parked), json!({"verdict":"PASS"}), "{}", w.case);
+        assert_eq!(
+            crate::testing::reply::json(&parked),
+            json!({"turn": 1, "result": {"verdict":"PASS"}}),
+            "{}",
+            w.case
+        );
         assert!(w.h.app.pane_results[&w.pane].unvalidated.is_none());
     }
 }

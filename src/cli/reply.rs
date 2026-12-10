@@ -515,7 +515,7 @@ mod waiter_tests {
             "submit" => pane::pane_send_cli(42, "fixture", true, false),
             "slot wait long" => pane::pane_slot_wait_cli("result", Some(42), ".*", 20.0),
             "message recv" => pane::pane_message_recv_cli(Some(42), true, 1.0),
-            "pane result" => pane::pane_result_read_cli(Some(42), true, 1.0),
+            "pane result" => pane::pane_result_read_cli(Some(42), true, 1.0, None),
             "notify choice closed" => notify::notify_cli(notify::NotifyCliArgs {
                 title: "fixture",
                 choices: &[crate::cli::parse_notify_choice("a:Continue").unwrap()],
@@ -953,7 +953,8 @@ mod waiter_tests {
     fn a_value_that_looks_like_a_refusal_is_read_as_the_value() {
         const FRAMES: &str = r#"{"version_text":"0.7.0 (new1234)","refusals_framed":true}"#;
         const PARSE: &[&str] = &[OLD_PARSE_REFUSAL, FRAMES];
-        for entry in RAW_READERS {
+        // A pane result comes wrapped with its turn, so it never looks like a refusal.
+        for entry in RAW_READERS.into_iter().filter(|entry| *entry != "pane result") {
             let (output, served) = run_against_replies(entry, PARSE);
             assert_eq!(output.status.code(), Some(0), "{entry}: {output:?}");
             assert_eq!(served, 2, "{entry}");

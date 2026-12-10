@@ -123,7 +123,7 @@ fn slot_wait_ends_when_its_terminal_exits() {
 fn park_result_wait(h: &mut HostHarness, pane: PaneId) -> String {
     let reply = crate::testing::reply::expect("result-wait");
     h.inject_ipc(HostRequest::PaneResultRead {
-        pane_id: pane, wait: true, timeout_secs: 600.0, response_file: reply.clone(),
+        pane_id: pane, wait: true, timeout_secs: 600.0, response_file: reply.clone(), turn: None,
     });
     h.run_frames(1);
     assert!(any_reply(&reply).is_none());
@@ -154,7 +154,7 @@ fn result_wait_on_an_idle_agent_times_out_and_never_succeeds() {
     set_agent(&mut h, pane, AgentState::Idle);
     let reply = crate::testing::reply::expect("idle");
     h.inject_ipc(HostRequest::PaneResultRead {
-        pane_id: pane, wait: true, timeout_secs: 0.1, response_file: reply.clone(),
+        pane_id: pane, wait: true, timeout_secs: 0.1, response_file: reply.clone(), turn: None,
     });
     let err = answered(&mut h, &format!("{reply}.err"));
     assert_eq!(err["timeout"], true, "{err}");
@@ -217,7 +217,7 @@ fn waits_that_arrive_after_the_process_exited_end_at_once() {
     }));
     let result = crate::testing::reply::expect("result");
     h.inject_ipc(HostRequest::PaneResultRead {
-        pane_id: pane, wait: true, timeout_secs: 600.0, response_file: result.clone(),
+        pane_id: pane, wait: true, timeout_secs: 600.0, response_file: result.clone(), turn: None,
     });
     let slot = crate::testing::reply::expect("slot");
     h.inject_ipc(HostRequest::SlotWait {

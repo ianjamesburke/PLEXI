@@ -870,16 +870,19 @@ pub enum HostRequest {
     },
 
     /// Read a pane's validated structured result (`plexi pane result <id>`, stint 0666).
-    /// When `wait` is false, returns the committed JSON object immediately or writes a
-    /// typed error (`"no_result_yet"` vs `"invalid_result"`) to `<response_file>.err`.
-    /// When `wait` is true, blocks until a valid result is committed or `timeout_secs`
-    /// expires.
+    /// Replies `{"turn": N, "result": <json>}`: the latest turn's result, or turn
+    /// `turn` when given (stint 2094). When `wait` is false, replies immediately or
+    /// writes a typed error (`"no_result_yet"` vs `"invalid_result"`) to
+    /// `<response_file>.err`. When `wait` is true, blocks until the current turn
+    /// commits a valid result or `timeout_secs` expires.
     PaneResultRead {
         pane_id: u64,
         #[serde(default)]
         wait: bool,
         #[serde(default)]
         timeout_secs: f64,
+        #[serde(default)]
+        turn: Option<usize>,
         response_file: String,
     },
 

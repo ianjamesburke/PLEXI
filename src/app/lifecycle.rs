@@ -1009,7 +1009,8 @@ impl PlexiApp {
             .or_default()
             .write_payload(raw_result)
         {
-            Ok(committed) => {
+            Ok((turn, committed)) => {
+                log::info!("pane_result: agent done committed pane_id={pane_id} turn={turn}");
                 self.complete_result_waits(*pane_id);
                 self.finish_agent_tool_waits(
                     *pane_id,
@@ -2565,8 +2566,8 @@ impl PlexiApp {
                     .or_default()
                     .write_payload(payload)
                 {
-                    Ok(committed) => {
-                        log::info!("pane_result: valid result committed for pane_id={pane_id}");
+                    Ok((turn, committed)) => {
+                        log::info!("pane_result: valid result committed for pane_id={pane_id} turn={turn}");
                         write_json_response(
                             response_file,
                             serde_json::json!({
@@ -2600,10 +2601,11 @@ impl PlexiApp {
                 pane_id,
                 wait,
                 timeout_secs,
+                turn,
                 response_file,
             } => {
                 log::info!(
-                    "pane_ipc: kind=pane_result_read pane_id={pane_id} wait={wait} timeout={timeout_secs}"
+                    "pane_ipc: kind=pane_result_read pane_id={pane_id} wait={wait} timeout={timeout_secs} turn={turn:?}"
                 );
                 if *wait
                     && (!timeout_secs.is_finite()
@@ -2626,16 +2628,34 @@ impl PlexiApp {
                 if self.child_result_events.contains_key(pane_id) {
                     self.mark_child_result_delivered(*pane_id);
                 }
-                if let Some(committed) = self
-                    .pane_results
-                    .get(pane_id)
-                    .and_then(|state| state.committed.as_ref())
-                    .cloned()
-                {
+                if let Some(turn) = *turn {
+                    let state = self.pane_results.get(pane_id);
+                    match state.and_then(|state| state.result(turn)) {
+                        Some(found) => {
+                            log::info!("pane_result_read: pane_id={pane_id} turn={turn} read");
+                            write_response(response_file, &crate::host::pane_result::read_reply(found));
+                        }
+                        None => {
+                            let latest = state.and_then(|s| s.latest()).map_or(0, |(t, _)| t);
+                            log::info!("pane_result_read: pane_id={pane_id} turn={turn} has no result (latest {latest})");
+                            write_json_response(
+                                &format!("{response_file}.err"),
+                                serde_json::json!({
+                                    "ok": false,
+                                    "error_code": "no_result_yet",
+                                    "error": format!("pane {pane_id} has no result for turn {turn} (latest result is turn {latest})"),
+                                }),
+                            );
+                        }
+                    }
+                    return;
+                }
+                let found = self.pane_results.get(pane_id).and_then(|state| {
+                    if *wait { state.settled() } else { state.latest() }
+                        .map(crate::host::pane_result::read_reply)
+                });
+                if let Some(bytes) = found {
                     self.mark_child_result_delivered(*pane_id);
-                    let mut bytes =
-                        serde_json::to_vec(&committed).unwrap_or_else(|_| b"{}".to_vec());
-                    bytes.push(b'\n');
                     log::info!(
                         "pane_result_read: pane_id={pane_id} satisfied immediately ({} bytes)",
                         bytes.len()

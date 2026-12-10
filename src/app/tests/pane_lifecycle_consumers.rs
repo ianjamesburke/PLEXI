@@ -572,7 +572,7 @@ fn a_result_sent_before_the_exit_is_not_lost_to_it() {
     let ctx = h.app.ctx.clone();
     h.app.service_pending_result_waits(&ctx);
     let read: Value = serde_json::from_str(&crate::testing::reply::text(&reply)).unwrap();
-    assert_eq!(read, json!({"verdict":"PASS"}));
+    assert_eq!(read, json!({"turn": 1, "result": {"verdict":"PASS"}}));
 }
 
 /// A fire-and-forget sender may exit on the acknowledgement, so its request is

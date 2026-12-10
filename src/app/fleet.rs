@@ -205,8 +205,14 @@ impl PlexiApp {
     }
 
     /// A prompt started a turn: the pane's last completion describes earlier
-    /// work. Its result stays readable.
+    /// work. Its result stays readable; the new turn may commit its own.
     pub(crate) fn end_agent_completion(&mut self, pane_id: u64) {
+        if let Some(results) = self.pane_results.get_mut(&pane_id) {
+            if results.begin_turn() {
+                let turn = results.latest().map_or(0, |(turn, _)| turn) + 1;
+                log::info!("pane_result: turn opened pane_id={pane_id} turn={turn}");
+            }
+        }
         let Some(t) = self
             .windows
             .iter_mut()

@@ -795,7 +795,7 @@ fn plain_human_shell_spawner_does_not_retain_pending_child_results_badge() {
     h.inject_ipc(HostRequest::PaneResultRead {
         pane_id: worker_id,
         wait: false,
-        timeout_secs: 0.0,
+        timeout_secs: 0.0, turn: None,
         response_file: read_reply.clone(),
     });
     h.hidden_frame();

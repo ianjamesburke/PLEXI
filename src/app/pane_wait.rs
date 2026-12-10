@@ -1300,16 +1300,14 @@ impl PlexiApp {
         {
             return;
         }
-        let Some(committed) = self
+        let Some(bytes) = self
             .pane_results
             .get(&pane_id)
-            .and_then(|state| state.committed.as_ref())
-            .cloned()
+            .and_then(|state| state.settled())
+            .map(crate::host::pane_result::read_reply)
         else {
             return;
         };
-        let mut bytes = serde_json::to_vec(&committed).unwrap_or_else(|_| b"{}".to_vec());
-        bytes.push(b'\n');
         let (matched, live): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_result_waits)
             .into_iter()
             .partition(|wait| wait.pane_id == pane_id);
@@ -1418,14 +1416,12 @@ impl PlexiApp {
                 .partition(|wait| now >= wait.expires_at || self.pane_end_reason(wait.pane_id).is_some());
             self.pending_result_waits = live;
             for wait in done {
-                if let Some(committed) = self
+                if let Some(bytes) = self
                     .pane_results
                     .get(&wait.pane_id)
-                    .and_then(|state| state.committed.as_ref())
+                    .and_then(|state| state.settled())
+                    .map(crate::host::pane_result::read_reply)
                 {
-                    let mut bytes =
-                        serde_json::to_vec(committed).unwrap_or_else(|_| b"{}".to_vec());
-                    bytes.push(b'\n');
                     log::info!(
                         "pane_result_wait: pane_id={} delivered committed result on close/expiry check",
                         wait.pane_id
