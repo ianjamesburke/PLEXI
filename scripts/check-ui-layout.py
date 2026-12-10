@@ -23,7 +23,7 @@ def inventory(root: Path) -> set[str]:
                 continue
             result.add(path.relative_to(root).as_posix())
     for directory in ("src/overlays", "src/app"):
-        for path in (root / directory).glob("*.rs"):
+        for path in (root / directory).rglob("*.rs"):
             source = production(path.read_text())
             for symbol in re.findall(r"\bfn (draw_\w+)\s*\(", source):
                 result.add(f"{path.relative_to(root).as_posix()}::{symbol}")
@@ -63,7 +63,7 @@ def raw_sites(root: Path) -> dict[str, dict[str, int]]:
     enclosing named function; identical calls retain multiplicity."""
     result = {}
     for directory in ("src/ui", "src/render", "src/overlays", "src/app"):
-        for path in sorted((root / directory).glob("*.rs")):
+        for path in sorted((root / directory).rglob("*.rs") if directory == "src/app" else (root / directory).glob("*.rs")):
             if path.stem.endswith("_tests"):
                 continue
             symbol = "module"

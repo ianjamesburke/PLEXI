@@ -2,7 +2,7 @@
   "base_commit": "c9bcffdf2410f3170639466e7711fd28303aab66",
   "policy": "Legacy syntax inventory is migration debt. New raw calls need a scoped rationale and a surface with a registered fixture. This syntax guard cannot establish runtime conformance. ComboBox construction is confined to src/ui/dropdown.rs and enforced by clippy.toml; migrated scope and descriptor options use ListRow.",
   "legacy": {
-    "src/app/attention_queue.rs": {
+    "src/app/attention_queue/render.rs": {
       "draw_attention_queue_list_panel | ui.horizontal(|ui| {": 1,
       "draw_attention_queue_list_panel | let (row_rect, resp) = ui.allocate_exact_size(": 1,
       "draw_attention_queue_list_panel | let hit = ui.interact(": 1,
