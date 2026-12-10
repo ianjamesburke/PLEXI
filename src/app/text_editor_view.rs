@@ -3619,9 +3619,11 @@ impl super::PlexiApp {
                 .iter()
                 .find(|context| context.context_id == window.context_id)
                 .map(|context| context.root.as_path());
+            let mode = self.assistant_tool_modes.get(&window.context_id).copied();
             for pane in window.panes.values_mut() {
                 if let Some(app) = pane.as_view_mut() {
                     app.runtime.show_context_root(root);
+                    app.runtime.show_assistant_tool_mode(mode);
                     changed |= app.runtime.service_external(&self.ui_wake);
                 }
             }

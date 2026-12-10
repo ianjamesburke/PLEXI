@@ -929,6 +929,9 @@ impl PlexiApp {
                     }
                 }
                 ViewCommand::SetExplorerPrefs(prefs) => self.set_explorer_prefs(prefs),
+                ViewCommand::SetAssistantToolMode { pane_id, mode } => {
+                    self.set_assistant_tool_mode(pane_id, mode)
+                }
                 ViewCommand::ShowActions {
                     pane_id: Some(pane_id),
                     at,
@@ -1512,6 +1515,12 @@ impl PlexiApp {
                         deferred.push(ViewCommand::ExposeTools {
                             tools,
                             pane_id: Some(pane_id),
+                        });
+                    }
+                    ViewCommand::SetAssistantToolMode { mode, .. } => {
+                        deferred.push(ViewCommand::SetAssistantToolMode {
+                            pane_id: Some(pane_id),
+                            mode,
                         });
                     }
                     ViewCommand::ShowActions { at, set, .. } => {
@@ -2329,5 +2338,36 @@ fn stamp_notification_origin(
             on_dismiss,
         },
         other => other,
+    }
+}
+
+impl PlexiApp {
+    /// Record the Assistant tool mode a person chose in `pane_id`'s context.
+    /// Every Assistant in that context shows it on the next external-I/O pass.
+    pub(crate) fn set_assistant_tool_mode(
+        &mut self,
+        pane_id: Option<u64>,
+        mode: crate::config::AssistantToolMode,
+    ) {
+        let Some(context_id) = pane_id.and_then(|pane| {
+            self.windows.iter().find_map(|window| {
+                window
+                    .panes
+                    .get(&pane)
+                    .and_then(|pane| pane.as_view())
+                    .is_some_and(|view| view.runtime.type_id() == "assistant")
+                    .then_some(window.context_id)
+            })
+        }) else {
+            log::warn!(
+                "assistant_mode: pane {pane_id:?} is not an Assistant in a context; mode {mode:?} not recorded"
+            );
+            return;
+        };
+        let from = self.assistant_tool_modes.insert(context_id, mode);
+        log::info!("assistant_mode: changed context={context_id} from={from:?} to={mode:?}");
+        if from != Some(mode) {
+            self.mark_workspace_dirty();
+        }
     }
 }

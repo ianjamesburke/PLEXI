@@ -168,7 +168,14 @@ const KNOWN_AGENTS: &[&str] = &[
 const KNOWN_CLI: &[&str] = &["tips"];
 const KNOWN_VIEW: &[&str] = &["placement"];
 const KNOWN_EXPLORER: &[&str] = &["show_hidden", "folders_first", "sort", "columns"];
-const KNOWN_PERMISSIONS: &[&str] = &["soft_grant_days", "default_posture", "allow", "ask", "deny"];
+const KNOWN_PERMISSIONS: &[&str] = &[
+    "soft_grant_days",
+    "assistant_mode",
+    "default_posture",
+    "allow",
+    "ask",
+    "deny",
+];
 const KNOWN_THEME: &[&str] = &[
     "pip_working",
     "pip_idle",
@@ -1366,6 +1373,32 @@ pub const DEFAULT_SOFT_GRANT_DAYS: u32 = 30;
 pub struct PermissionsConfig {
     /// Expiry window in days for soft grants (`--grant tool=allow:soft`). After this window, a soft grant reverts to `ask`. Default: 30.
     pub soft_grant_days: Option<u32>,
+    /// How the Assistant answers Pi's own tool prompts in a context that has no mode chosen in its pane: `ask`, `trust_context` or `full_auto`. Default: `ask`. Global config only. Secrets, other contexts and sensitive plugin permissions ask in every mode.
+    pub assistant_mode: Option<AssistantToolMode>,
+}
+
+/// How the Assistant answers Pi's own tool prompts (`[permissions] assistant_mode`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantToolMode {
+    /// Every Pi tool call asks.
+    Ask,
+    /// Pi tool calls run unprompted unless they name a path outside the context root.
+    TrustContext,
+    /// No Pi tool call asks.
+    FullAuto,
+}
+
+pub const DEFAULT_ASSISTANT_TOOL_MODE: AssistantToolMode = AssistantToolMode::Ask;
+
+impl AssistantToolMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::TrustContext => "trust_context",
+            Self::FullAuto => "full_auto",
+        }
+    }
 }
 
 impl PermissionsConfig {
@@ -1373,6 +1406,8 @@ impl PermissionsConfig {
         if other.soft_grant_days.is_some() {
             self.soft_grant_days = other.soft_grant_days;
         }
+        // assistant_mode is global-only: a cloned repository must not be able
+        // to turn off the Assistant's tool prompts.
     }
 
     pub fn effective_soft_grant_days(&self) -> u32 {
@@ -2818,6 +2853,7 @@ pub(crate) fn workspace_config_shadows(root: &Path, saved_key: Option<&str>) -> 
         ("terminal", "minimum_contrast", toml::Value::Float(DEFAULT_TERMINAL_MINIMUM_CONTRAST as f64)),
         ("terminal", "open_in_plexi", toml::Value::Boolean(PlexiConfig::default().terminal_open_in_plexi())),
         ("permissions", "soft_grant_days", toml::Value::Integer(DEFAULT_SOFT_GRANT_DAYS as i64)),
+        ("permissions", "assistant_mode", toml::Value::String(DEFAULT_ASSISTANT_TOOL_MODE.as_str().to_owned())),
         ("cloud", "retain_local_history", toml::Value::Boolean(CloudConfig::default().retain_local_history())),
     ] {
         let section = global.entry(section).or_insert_with(|| toml::Value::Table(toml::Table::new()));
@@ -2978,6 +3014,14 @@ impl PlexiConfig {
             .as_ref()
             .map(PermissionsConfig::effective_soft_grant_days)
             .unwrap_or(DEFAULT_SOFT_GRANT_DAYS)
+    }
+
+    /// The Assistant tool mode for a context with none chosen in its pane.
+    pub fn assistant_tool_mode(&self) -> AssistantToolMode {
+        self.permissions
+            .as_ref()
+            .and_then(|permissions| permissions.assistant_mode)
+            .unwrap_or(DEFAULT_ASSISTANT_TOOL_MODE)
     }
 
     pub fn agent_restore_mode(&self) -> AgentRestoreMode {
@@ -3185,7 +3229,11 @@ impl PlexiConfig {
         }
         match (self.permissions.as_mut(), other.permissions) {
             (Some(existing), Some(incoming)) => existing.overlay(incoming),
-            (None, Some(incoming)) => self.permissions = Some(incoming),
+            (None, Some(mut incoming)) => {
+                // assistant_mode is global-only; see PermissionsConfig::overlay.
+                incoming.assistant_mode = None;
+                self.permissions = Some(incoming);
+            }
             _ => {}
         }
         match (self.views.as_mut(), other.views) {
@@ -3462,6 +3510,30 @@ mod tests {
 
     /// Fix round 1 defect 3: a workspace overlay setting `[notifications]
     /// sound` must override the global value, not be silently discarded.
+    /// Stint 2120: a config without the key keeps prompting, a bad value is
+    /// named, and a workspace config cannot relax the global choice.
+    #[test]
+    fn assistant_mode_defaults_to_ask_names_a_bad_value_and_is_global_only() {
+        use AssistantToolMode::{Ask, FullAuto, TrustContext};
+        assert_eq!(parse_text("").assistant_tool_mode(), Ask);
+        assert_eq!(
+            parse_text("[permissions]\nassistant_mode = \"trust_context\"\n").assistant_tool_mode(),
+            TrustContext
+        );
+        let diagnostics = validate_text(
+            "[permissions]\nassistant_mode = \"yolo\"\n",
+            Path::new("config.toml"),
+        );
+        let named = diagnostics.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(named.iter().any(|line| line.contains("assistant_mode")), "{named:?}");
+        for global in ["[permissions]\nassistant_mode = \"ask\"\n", ""] {
+            let mut merged = parse_text(global);
+            merged.overlay(parse_text("[permissions]\nassistant_mode = \"full_auto\"\n"));
+            assert_eq!(merged.assistant_tool_mode(), Ask, "global {global:?}");
+            assert_ne!(merged.assistant_tool_mode(), FullAuto);
+        }
+    }
+
     #[test]
     fn notifications_overlay_carries_sound() {
         let mut base = NotificationsConfig {

@@ -354,6 +354,16 @@ pub fn config_check_report(
                             });
                         }
                     }
+                    if table
+                        .get("permissions")
+                        .and_then(|permissions| permissions.get("assistant_mode"))
+                        .is_some()
+                    {
+                        diags.push(crate::config::ConfigDiagnostic::WorkspaceGlobalOnly {
+                            path: cfg_path.display().to_string(),
+                            key: "permissions.assistant_mode".to_owned(),
+                        });
+                    }
                 }
             }
         } else {

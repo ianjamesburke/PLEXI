@@ -18,6 +18,48 @@ use crate::platform::process::{process_info, ProcStart};
 use crate::plexi_ai::pi_proxy;
 
 use super::pi_events::{dialog_response, DialogAnswer, Event, Translator};
+use crate::config::AssistantToolMode;
+
+fn rank(mode: AssistantToolMode) -> u8 {
+    match mode {
+        AssistantToolMode::Ask => 0,
+        AssistantToolMode::TrustContext => 1,
+        AssistantToolMode::FullAuto => 2,
+    }
+}
+
+/// Whether the `path` a Pi tool call names (its prompt message is the call's
+/// JSON input) resolves inside `root`. A call with no path, such as bash,
+/// passes: Trust this context is a relevance boundary, not a sandbox.
+fn stays_in_context(root: &Path, message: &str) -> bool {
+    let Ok(input) = serde_json::from_str::<Value>(message) else {
+        return false;
+    };
+    let Some(path) = input.get("path") else {
+        return input.is_object();
+    };
+    // Pi expands `~`, `@` and `file:` spellings itself; those ask.
+    let Some(path) = path.as_str().filter(|path| {
+        !path.is_empty() && !path.starts_with(['~', '@']) && !path.starts_with("file:")
+    }) else {
+        return false;
+    };
+    let target = root.join(path);
+    if target
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return false;
+    }
+    let Ok(root) = root.canonicalize() else {
+        return false;
+    };
+    // A new file has no real path yet; its nearest existing folder decides.
+    target
+        .ancestors()
+        .find_map(|ancestor| ancestor.canonicalize().ok())
+        .is_some_and(|real| real.starts_with(root))
+}
 
 pub(super) enum SessionRequest<'a> {
     New,
@@ -44,6 +86,8 @@ pub(super) struct PiProcess {
     route: pi_proxy::RouteBinding,
     input: mpsc::Sender<(&'static str, Value)>,
     pub(super) events: mpsc::Receiver<Event>,
+    /// The folder Pi started in; a re-rooted context leaves it behind.
+    root: PathBuf,
 }
 
 impl PiProcess {
@@ -200,6 +244,7 @@ impl PiProcess {
             route,
             input,
             events,
+            root,
         })
     }
 
@@ -302,6 +347,15 @@ pub(super) struct PiSession {
     pub(super) pending: Option<super::pi_ui::PendingSessionCommand>,
     /// The waiting approval mirrored into Needs you: its owner and summary.
     pub(super) filed_approval: Option<(crate::broker::principal::PanePrincipal, String)>,
+    /// The tool mode chosen for this context once the host has shown it;
+    /// the inner `None` means none is chosen yet.
+    pub(super) context_mode: Option<Option<AssistantToolMode>>,
+    /// A mode chosen in this pane that the host has not shown back yet.
+    pub(super) requested_mode: Option<AssistantToolMode>,
+    /// `[permissions] assistant_mode`, for a context with no mode chosen.
+    pub(super) default_mode: AssistantToolMode,
+    pub(super) trust_offer_guard: crate::broker::consent::ConsentGuard,
+    pub(super) trust_offer_shown: bool,
 }
 
 impl PiSession {
@@ -319,6 +373,49 @@ impl PiSession {
             context_consent_guard: Default::default(),
             pending: None,
             filed_approval: None,
+            context_mode: None,
+            requested_mode: None,
+            default_mode: crate::config::PlexiConfig::load().assistant_tool_mode(),
+            trust_offer_guard: Default::default(),
+            trust_offer_shown: false,
+        }
+    }
+
+    pub(super) fn tool_mode(&self) -> AssistantToolMode {
+        self.requested_mode
+            .or(self.context_mode.flatten())
+            .unwrap_or(self.default_mode)
+    }
+
+    /// The first open in a context with no mode chosen, under the Ask default.
+    pub(super) fn trust_offer_due(&self) -> bool {
+        self.requested_mode.is_none()
+            && self.context_mode == Some(None)
+            && self.default_mode == AssistantToolMode::Ask
+    }
+
+    /// Whether the current mode answers this Pi tool prompt without asking.
+    /// Only the host-kept mode waives; a choice the host has not taken yet
+    /// can only tighten it.
+    pub(super) fn waives(&self, message: &str) -> bool {
+        if self
+            .process
+            .as_ref()
+            .is_some_and(|process| process.root != self.scope.workspace_root)
+        {
+            return false;
+        }
+        let kept = self.context_mode.flatten().unwrap_or(self.default_mode);
+        let mode = match self.requested_mode {
+            Some(requested) if rank(requested) < rank(kept) => requested,
+            _ => kept,
+        };
+        match mode {
+            AssistantToolMode::Ask => false,
+            AssistantToolMode::TrustContext => {
+                stays_in_context(&self.scope.workspace_root, message)
+            }
+            AssistantToolMode::FullAuto => true,
         }
     }
 
@@ -390,5 +487,28 @@ impl PiSession {
             }
         }
         Ok(sessions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stays_in_context;
+
+    #[test]
+    fn trust_this_context_asks_for_paths_outside_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ctx");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), root.join("out")).unwrap();
+        let inside = |message: &str| stays_in_context(&root, message);
+        assert!(inside(r#"{"command":"cargo test"}"#));
+        assert!(inside(r#"{"path":"src/new.rs","content":"x"}"#));
+        assert!(inside(&format!(r#"{{"path":"{}/src"}}"#, root.display())));
+        assert!(!inside(r#"{"path":"../secret"}"#));
+        assert!(!inside(r#"{"path":"/etc/hosts"}"#));
+        assert!(!inside(r#"{"path":"out/elsewhere.txt"}"#));
+        assert!(!inside(r#"{"path":"~/notes"}"#));
+        assert!(!inside(r#"{"path":7}"#));
+        assert!(!inside("not json"));
     }
 }

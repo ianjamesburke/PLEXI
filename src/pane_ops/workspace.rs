@@ -1916,6 +1916,14 @@ impl PlexiApp {
         }
         self.router.get_mut(idx).root = root.clone();
         drop(guard);
+        // Trust was given to the old folder, not this one.
+        if old_root != root {
+            if let Some(mode) = self.assistant_tool_modes.remove(&context_id) {
+                log::info!(
+                    "assistant_mode: cleared context={context_id} mode={mode:?} on re-root"
+                );
+            }
+        }
         auto_init_workspace(&root);
 
         let is_auto = matches!(self.router.get(idx).name, ContextName::Auto(_));
@@ -2520,6 +2528,7 @@ impl PlexiApp {
             contexts: saved_contexts,
             windows: saved_windows,
             context_active_window: self.context_active_window.clone(),
+            assistant_tool_modes: self.assistant_tool_modes.clone(),
         };
 
         ws.save()
