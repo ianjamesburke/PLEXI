@@ -504,6 +504,7 @@ pub(crate) fn draw_button_sizes(ui: &mut egui::Ui, colors: &Colors) {
         (ButtonSize::Lg, "Lg · 40"),
     ] {
         crate::ui::typography::caption(ui, caption, colors);
+        // layout-raw: src/overlays/ui_gallery.rs::draw_button_sizes: The button matrix wraps complete kit actions by size class; the one-kit-gallery scene renders it in both themes.
         ui.horizontal_wrapped(|ui| {
             for specimen in kit_specimens().filter(|specimen| matches!(specimen, KitSpecimen::Button { size: specimen_size, .. } if *specimen_size == size)) {
                 specimen.show(ui, colors, false, "", "");
@@ -757,6 +758,7 @@ impl PlexiApp {
                         });
 
                         chrome_section(ui, "Permission modal", &colors, |ui| {
+                            // layout-raw: src/ui/permission.rs: Host UI gallery's row of permission modal fixture buttons (stint 2038); developer-only, the modal they open is the permission-modal scene's surface.
                             ui.horizontal_wrapped(|ui| {
                                 for (index, fixture) in
                                     crate::ui::permission::gallery_asks().iter().enumerate()

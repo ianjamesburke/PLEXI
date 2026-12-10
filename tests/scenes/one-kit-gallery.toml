@@ -1,3 +1,6 @@
+# layout-surface: src/overlays/ui_gallery.rs::draw_button_sizes
+# layout-states: Primary/Secondary/Danger/Ghost and disabled at Sm/Md/Lg; Dusk/Dawn
+# layout-minimum: Gallery button rows wrap at the available width; complete labels remain visible and padded from the pane edge
 size = [1100.0, 640.0]
 themes = ["plexi-dusk", "plexi-dawn"]
 

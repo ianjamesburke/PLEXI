@@ -467,6 +467,9 @@ fn portal_tile_report(
 /// Stint 1338: every text a Portal tile paints stays inside its own tile,
 /// neighbouring tiles never collide, long names elide with U+2026, and a
 /// tile too short for its body hides rows instead of overflowing.
+// layout-surface: src/render/portal_pane.rs
+// layout-states: two adjacent Portal tiles with 60+ character context names and long path descriptions at 360x200, 520x260 and a 520x90 tile too short for the minimap; standard header geometry and tab-group switching in the additional fixtures
+// layout-minimum: Shared pane header owns the title budget and elides with U+2026; the minimap hides below PORTAL_MINIMAP_MIN_H; description, lineage and counts move to the hover tooltip
 #[test]
 fn portal_tiles_keep_long_names_inside_small_tiles() {
     // 520x110 leaves the tiles taller than the pane header but shorter
@@ -542,6 +545,7 @@ fn portal_tiles_keep_long_names_inside_small_tiles() {
 /// Stint 1166: a Portal tile paints the standard pane header (same
 /// height, background and centred elided title as a named terminal
 /// header) and a body holding only the minimap.
+// layout-surface: src/render/portal_pane.rs
 #[test]
 fn portal_tile_uses_standard_pane_header() {
     let mut h = PlexiUiHarness::new_sized(1200.0, 500.0);
@@ -792,6 +796,7 @@ fn zoomed_pane_keeps_shared_header_attention_and_focus_ring() {
 
 /// Stint 1166: a Portal that shares a tab group paints the tab bar, and
 /// clicking a sibling's tab switches to it and back.
+// layout-surface: src/render/portal_pane.rs
 #[test]
 fn portal_tile_in_tab_group_switches_to_sibling() {
     let mut h = PlexiUiHarness::new_sized(1200.0, 500.0);
@@ -1806,6 +1811,12 @@ fn pane_chrome_rings_are_concentric_at_both_scales() {
     }
 }
 
+// layout-surface: src/render/terminal_pane.rs
+// layout-states: terminal/app/portal/tabbed callers covered by renderer tests; states in screenshot matrix; terminal content with focused state ring, normal/narrow, Dusk/Dawn in the additional fixture
+// layout-minimum: Terminal grid clears pane rings using the shared content inset; padded grid determines PTY size
+// layout-surface: src/ui/pane_header.rs
+// layout-states: seven activity states; narrow/wide; Dusk/Dawn; zoom 1/2; human provenance with focused state in the additional fixture
+// layout-minimum: Right accessories clear the shared content inset; optional accessories collapse before minimum title lane
 #[test]
 fn screenshot_pane_chrome_state_matrix() {
     use plexi_protocol::AgentState;

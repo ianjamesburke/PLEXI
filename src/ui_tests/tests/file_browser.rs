@@ -626,6 +626,7 @@ fn screenshot_explorer_typed_filter_and_hidden_files() {
 /// The folder filter's trailing hint sits in a status slot that is its hit
 /// target: the hint stays inside the pane at a wide and a narrow window, and a
 /// click in the slot widens to deep search with the query kept.
+// layout-surface: src/ui/search_bar.rs
 #[test]
 fn explorer_filter_hint_slot_click_widens_to_deep_search() {
     const HINT: &str = "\u{2318}F for subfolders and contents";

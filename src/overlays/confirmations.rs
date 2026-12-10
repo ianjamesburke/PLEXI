@@ -8,6 +8,7 @@ impl PlexiApp {
             ctx,
             &self.colors,
             |ui| {
+                // layout-raw: src/ui/toast.rs: The quit toast uses a content-sized row for its caption and progress dots; the registered toast fixture renders the quit state.
                 ui.horizontal(|ui| {
                     let dots = crate::ui::toast::ProgressDots::new(count, 3);
                     ui.scope(|ui| {

@@ -1154,6 +1154,21 @@ fn text_entry_field_keeps_the_draft_when_uncovered() {
 /// Visual review (stint 1559): each text-entry dialog is an `ActionModal`
 /// with a field body and a "Cancel Esc" / commit button row, at a roomy
 /// and a narrow window.
+// layout-surface: src/overlays/misc.rs::draw_edit_description_overlay
+// layout-states: field filled and selected; 900px and 360px windows
+// layout-minimum: ActionModal field body owns the field above bounded action rows.
+// layout-surface: src/overlays/misc.rs::draw_rename_context_overlay
+// layout-states: field filled and selected; 900px and 360px windows
+// layout-minimum: ActionModal field body owns the field above bounded action rows.
+// layout-surface: src/overlays/misc.rs::draw_rename_pane_overlay
+// layout-states: field filled and selected; 900px and 360px windows
+// layout-minimum: ActionModal field body owns the field above bounded action rows.
+// layout-surface: src/overlays/misc.rs::draw_single_line_rename_overlay
+// layout-states: field filled and selected; 900px and 360px windows
+// layout-minimum: ActionModal field body owns the field above bounded action rows.
+// layout-surface: src/overlays/misc.rs::draw_text_input_overlay
+// layout-states: field filled and selected; 900px and 360px windows
+// layout-minimum: ActionModal field body owns the field above bounded action rows.
 #[test]
 fn screenshot_text_entry_dialogs() {
     for width in [900.0, 360.0] {

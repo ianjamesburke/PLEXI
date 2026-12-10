@@ -51,9 +51,11 @@ pub fn glyph_ink_centered(
     font_id: FontId,
     color: Color32,
 ) -> Rect {
+    // layout-raw: src/ui/scope_switcher.rs: Icon-font side bearings are uneven, so the glyph is measured to center its ink. The scope switcher fixtures show the result inside its square cells.
     let galley = painter.layout_no_wrap(glyph.to_string(), font_id, color);
     let min = (center - galley.mesh_bounds.center().to_vec2())
         .round_to_pixels(painter.pixels_per_point());
+    // layout-raw: src/ui/scope_switcher.rs: Paints the measured glyph at the pixel-snapped ink origin. The scope switcher fixtures show the result inside its square cells.
     painter.galley(min, galley.clone(), color);
     galley.mesh_bounds.translate(min.to_vec2())
 }

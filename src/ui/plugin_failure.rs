@@ -87,6 +87,7 @@ pub(crate) fn pane(
                 );
                 typography::caption(ui, line, &text_colors);
             }
+            // layout-raw: src/ui/plugin_failure.rs: The strip puts kit actions below bounded text and wraps complete controls when pane width is limited.
             ui.horizontal_wrapped(|ui| {
                 let reload = ui
                     .add_enabled(
@@ -144,6 +145,7 @@ pub(crate) fn toast(
                 .push_id(plugin_id, |ui| {
                     typography::body_strong(ui, &toast.name, &text_colors);
                     typography::body(ui, toast.message, &text_colors);
+                    // layout-raw: src/app/view_commands.rs::draw_plugin_failure_toasts: The toast puts copy and dismiss in a shared action row that wraps whole controls on narrow widths.
                     ui.horizontal_wrapped(|ui| {
                         (dismiss(ui, colors, fill), copy(ui, colors, fill, failure))
                     })

@@ -1150,6 +1150,7 @@ mod tests {
         }
     }
 
+    // layout-surface: src/ui/dropdown.rs
     #[cfg(target_os = "macos")]
     #[test]
     fn screenshot_scope_popup_rows_stay_fixed_on_hover() {

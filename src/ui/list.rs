@@ -100,6 +100,7 @@ pub(crate) struct ListGroupHeader<'a> {
 impl ListGroupHeader<'_> {
     pub(crate) fn show(self, ui: &mut egui::Ui, id: egui::Id, colors: &Colors) -> Response {
         let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), style::LIST_DROPDOWN_HEADER_H));
+        // layout-raw: src/ui/list.rs: Keyed outlines (stint 1994): a group header is one full-width click target laid out by ListGroupHeader, and a row's fold mark is a fixed slot ListRow reserves in its leading width before the status mark; the outline harness tests and the list-outline-folding scene assert both hit targets and layout_valid at 320x240 and 800x600.
         let response = ui.interact(rect, id, egui::Sense::click());
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), self.label)
@@ -569,6 +570,7 @@ impl<'a> ListRow<'a> {
         let size = Vec2::new(ui.available_width(), row_h);
         let (rect, response) = if let Some(id) = self.id {
             let (_, rect) = ui.allocate_space(size);
+            // layout-raw: src/ui/list.rs: Keyed plugin rows associate the ListRow rectangle with a stable item and action identity. The keyed list fixtures exercise selection, activation and keyboard traversal among the list and its actions.
             let response = ui.interact(rect, id, self.sense);
             (rect, response)
         } else {
@@ -597,6 +599,7 @@ impl<'a> ListRow<'a> {
             }
         });
         let trailing = trailing_rect.map(|hit| {
+            // layout-raw: src/ui/list.rs: ListRow owns measured action reservation, shared bounded text/metadata lanes, required action hit geometry and emitted layout reports; rendered and pointer fixtures exercise reflow.
             ui.interact(
                 hit,
                 self.trailing_id.unwrap_or_else(|| response.id.with("_trailing_action")),
@@ -604,6 +607,7 @@ impl<'a> ListRow<'a> {
             )
         });
         let fold = self.fold_mark(primary_rect).map(|(rect, id, folded)| {
+            // layout-raw: src/ui/list.rs: Keyed outlines (stint 1994): a group header is one full-width click target laid out by ListGroupHeader, and a row's fold mark is a fixed slot ListRow reserves in its leading width before the status mark; the outline harness tests and the list-outline-folding scene assert both hit targets and layout_valid at 320x240 and 800x600.
             (ui.interact(rect, id, egui::Sense::click()), folded)
         });
         if self.id.is_some() && !ui.is_rect_visible(rect) {
@@ -681,6 +685,7 @@ impl<'a> ListRow<'a> {
             };
             let color = surface.foreground(preferred, super::foreground::Role::SmallText);
             capture.text_slot("action", &galley, hit);
+            // layout-raw: src/ui/list.rs: ListRow owns measured action reservation, shared bounded text/metadata lanes, required action hit geometry and emitted layout reports; rendered and pointer fixtures exercise reflow.
             ui.painter().galley_with_override_text_color(
                 hit.center() - galley.size() / 2.0,
                 galley,

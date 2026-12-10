@@ -37,7 +37,7 @@ select_filters() {
                     continue ;;
             esac
         fi
-        if [[ "$path" == src/* ]]; then
+        if [[ "$path" == src/* || "$path" == tests/scenes/* ]]; then
             printf '%s\n' "$layout_check"
         fi
         # The Markdown classifier decides whether Rust tests apply. Other

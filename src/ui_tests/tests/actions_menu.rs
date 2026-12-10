@@ -301,6 +301,7 @@ fn ctrl_enter_is_reserved_against_user_bindings() {
 }
 
 /// Visual review: the menu on an Explorer row, wide and narrow.
+// layout-surface: src/ui/actions_menu.rs
 #[test]
 fn screenshot_actions_menu_on_explorer_row() {
     for (width, suffix) in [(1168.0, "_normal"), (520.0, "_narrow")] {

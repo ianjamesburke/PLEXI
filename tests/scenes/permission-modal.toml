@@ -1,3 +1,9 @@
+# layout-surface: src/ui/permission.rs
+# layout-states: Every gallery ask (six mockup asks plus folder trust) at 800x600 and 1280x800 in Dusk and Dawn; a Run of five commands with tags; hostile requester strings.
+# layout-minimum: The footer (picker, Allow, Deny) is pinned and stays on screen at 800x600 while the scope rows scroll; the picker moves above the buttons when the row is too narrow.
+# layout-surface: src/ui/segmented.rs
+# layout-states: Two- and three-choice lifetime pickers and the single-choice caption, Dusk and Dawn.
+# layout-minimum: Each member is a BUTTON_H_MD Ghost KitButton; a single choice draws as a caption.
 # Stint 2038 slice 2: the permission modal kit pieces, not wired. Each
 # gallery ask (the six of the approved mockup, plus the folder-trust ask)
 # draws over a fixture pane: header, one row per scope, the lifetime picker

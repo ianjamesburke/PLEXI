@@ -128,6 +128,12 @@ fn screenshot_changelog_update_status_line() {
 /// normal, narrow, scaled and narrow-at-2x window. Every required action
 /// keeps a full painted label, a hit rect inside the panel and no overlap
 /// with the panel's text; the confirm step keeps the caption in place.
+// layout-surface: src/overlays/misc.rs::draw_changelog_overlay
+// layout-states: update status checking, downloading, ready, restart confirm, failed with a long URL reason, unavailable; 1024 and 420 wide at 1x, 1024 at 1.5x, 560 at 2x
+// layout-minimum: The update status is a StatusPanel; its actions keep full labels inside the panel and stack before eliding. The changelog body below it is unchanged and not covered.
+// layout-surface: src/ui/status_panel.rs
+// layout-states: update status checking, downloading, ready, restart confirm, failed with a long URL reason, unavailable; 1024 and 420 wide at 1x, 1024 at 1.5x, 560 at 2x
+// layout-minimum: Caption elides to one row; the message wraps on word boundaries in at most three rows with overlong tokens middle-elided; the busy mark hides below its own width; actions use the dialog kit row, which stacks full width when the row does not fit.
 #[test]
 fn screenshot_update_ui_matrix() {
     use crate::host::update_status::{UpdateEvent, UpdateStatus};

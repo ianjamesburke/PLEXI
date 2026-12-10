@@ -384,6 +384,7 @@ impl<'a> PermissionModal<'a> {
 
 /// One object cell: wrapped monospace text, then its tags.
 fn object_line(ui: &mut egui::Ui, text: &str, tags: &[&str], colors: &Colors) {
+    // layout-raw: src/ui/permission.rs: A scope's object cell: wrapped monospace text with its badge tags after it on the same flow. The permission-modal scene asserts layout_valid at both sizes and themes.
     ui.horizontal_wrapped(|ui| {
         ui.add(
             egui::Label::new(

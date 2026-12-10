@@ -1,3 +1,6 @@
+# layout-surface: src/ui/bounded.rs
+# layout-states: ViewRoot normal, narrow and below minimum with a named Restore action
+# layout-minimum: Complete action rectangles or a named overflow. Below the reported minimum, show the noninteractive fallback only when it fully fits.
 sizes = [[320.0, 240.0], [800.0, 600.0]]
 experiments = ["wasm_apps"]
 

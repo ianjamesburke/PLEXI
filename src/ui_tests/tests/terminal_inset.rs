@@ -580,6 +580,8 @@ fn terminal_inset_screenshots(script: &str, ready: &str, name: impl Fn(&str, f32
     }
 }
 
+// layout-surface: src/render/terminal_pane.rs
+// layout-surface: src/ui/pane_header.rs
 #[test]
 #[ignore = "requires-pty"]
 fn screenshot_terminal_inset_and_provenance_matrix() {

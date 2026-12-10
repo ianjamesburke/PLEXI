@@ -939,6 +939,9 @@ fn click_at(h: &mut PlexiUiHarness, pos: egui::Pos2) {
 /// Stint 1922: a pip jumps to its pane. Pip N of a non-active context focuses
 /// that context's Nth pane, a pip in the active context focuses that pane, and
 /// the "+N" overflow counter does nothing.
+// layout-surface: src/ui/sidebar_row.rs
+// layout-states: Pips in the active and a non-active context, and a context with an overflow counter
+// layout-minimum: Each visible pip has its own hit cell that focuses its pane. The overflow counter senses nothing.
 #[test]
 fn sidebar_pane_pips_jump_to_their_pane() {
     let mut h = PlexiUiHarness::new_sized(1100.0, 700.0);

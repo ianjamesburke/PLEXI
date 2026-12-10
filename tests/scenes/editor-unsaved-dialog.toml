@@ -1,3 +1,6 @@
+# layout-surface: src/app/focus.rs::draw_unsaved_changes
+# layout-states: dirty plain file; dark; light; cancel; default save
+# layout-minimum: ActionModal owns bounded action rows and wrapping at the host minimum size.
 size = [1000.0, 700.0]
 themes = ["plexi-dusk", "plexi-dawn"]
 

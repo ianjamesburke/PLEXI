@@ -703,6 +703,7 @@ fn sense_pips(
                 Pos2::new(origin.x + local_cx, origin.y),
                 Vec2::new(PANE_DOT_SPACING, layout.height),
             );
+            // layout-raw: src/ui/sidebar_row.rs: Pips are painted at computed positions inside the row, so each needs its own sensed cell. The fixture clicks pips by label and covers the overflow counter.
             let hit = ui.interact(rect, id.with(("pip", pane.id)), Sense::click());
             hit.widget_info(|| {
                 egui::WidgetInfo::labeled(

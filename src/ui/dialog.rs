@@ -729,6 +729,7 @@ impl<'a> ButtonRow<'a, '_> {
             static ABOVE: std::sync::Once = std::sync::Once::new();
             ABOVE
                 .call_once(|| log::info!("ui: button row leading control moved above the buttons"));
+            // layout-raw: src/ui/dialog.rs: ButtonRow leading slot (stint 2038), when the row is too narrow for it and the buttons: the control takes its own line above them. Its members join the modal_action report; the permission-modal scene covers it.
             let members = ui.horizontal(|ui| (leading.draw)(ui)).inner;
             reports.extend(members);
             ui.add_space(style::SPACE_SM);
@@ -780,6 +781,7 @@ impl<'a> ButtonRow<'a, '_> {
                     }
                     if let Some(leading) = leading.as_mut().filter(|_| leading_inline) {
                         let members = ui
+                            // layout-raw: src/ui/dialog.rs: ButtonRow leading slot (stint 2038): after the right-to-left buttons, the leading control fills the row's remaining start. Its members join the modal_action report; the permission-modal scene covers it.
                             .with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 (leading.draw)(ui)
                             })

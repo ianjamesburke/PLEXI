@@ -4349,6 +4349,12 @@ mod tests {
         }
     }
 
+    // layout-surface: src/app/text_editor_view.rs::draw_find_bar
+    // layout-states: panes 100/140/180/250 wide by 100/120/200 tall; query with one match; replace row inline, stacked or collapsed; header kept at every size; scene editor-find-bar captures Dusk and Dawn screenshots at large, small and narrow sizes
+    // layout-minimum: Find row always present with the clear action; count degrades full, compact, hidden; Replace and All are required actions that stack under the input, then the replace block collapses before the editor drops under two lines
+    // layout-surface: src/ui/search_bar.rs
+    // layout-states: SearchBar as embedded in the editor find bar: query with one match, panes 100/140/180/250 wide; count degrades full, compact, hidden. The Explorer folder filter's clickable scope label at wide and narrow windows; other Explorer wiring is covered by file_browser tests, not by these fixtures
+    // layout-minimum: Clear is a required slot; icon and input yield last; the status badge is optional and hides before the input drops under its minimum
     #[test]
     fn find_bar_and_header_stay_inside_pane_at_every_size() {
         use egui_kittest::kittest::{NodeT, Queryable};

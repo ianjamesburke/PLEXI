@@ -165,6 +165,9 @@ fn titlebar_compact_controls_preserve_native_exclusion() {
     }
 }
 
+// layout-surface: src/overlays/toolbar.rs::draw_toolbar
+// layout-states: compact/full; Dusk/Dawn; zoom 0.8/1/1.3/2
+// layout-minimum: 400 physical pixels; native safe area kept; toolbar actions overflow
 #[cfg(target_os = "macos")]
 #[test]
 fn screenshot_titlebar_scales() {

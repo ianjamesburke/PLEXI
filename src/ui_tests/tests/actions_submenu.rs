@@ -440,6 +440,7 @@ fn right_click_on_empty_space_offers_sort_by() {
 /// Visual review: the open Sort by submenu beside the row menu (right of
 /// it), beside the Actions menu at the window's edge (flipped left), and at
 /// a narrow width.
+// layout-surface: src/ui/actions_menu.rs
 #[test]
 fn screenshot_sort_by_submenu() {
     for (width, suffix) in [(1168.0, "normal"), (520.0, "narrow")] {
