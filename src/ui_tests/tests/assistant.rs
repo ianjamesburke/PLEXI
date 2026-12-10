@@ -797,6 +797,10 @@ fn screenshot_pi_tool_traces_open_on_click_light_and_dark() {
                 crate::config::DEFAULT_TERMINAL_MINIMUM_CONTRAST,
             );
             crate::ui::theme::setup_style(&app.ctx, &app.colors);
+            // A context with a kept mode gets no trust offer over the transcript.
+            let context = app.windows[app.active_window].context_id;
+            app.assistant_tool_modes
+                .insert(context, crate::config::AssistantToolMode::Ask);
         });
         let context_id = h.with_app(|app| app.windows[app.active_window].context_id);
         let mut assistant = crate::assistant::AssistantView::new_pi(
