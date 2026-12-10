@@ -1,4 +1,5 @@
 pub mod edit;
+pub(crate) mod profile_format;
 pub(crate) mod profile_home;
 mod profile_name;
 pub(crate) mod test_hooks;
@@ -1842,6 +1843,7 @@ fn profile_initialization_needed() -> Result<bool, String> {
 pub enum ProfileInitError {
     UnsafeProfile(String),
     RetiredLayout(crate::app::retired_layout::RetiredLayout),
+    Format(profile_format::FormatRefusal),
     Other(String),
 }
 
@@ -1849,6 +1851,7 @@ impl std::fmt::Display for ProfileInitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::RetiredLayout(error) => error.fmt(f),
+            Self::Format(refusal) => refusal.fmt(f),
             Self::UnsafeProfile(message) | Self::Other(message) => f.write_str(message),
         }
     }
@@ -1979,12 +1982,15 @@ pub fn lock_profile_for_host_launch() -> Result<ProfileInitLock, ProfileInitErro
 }
 
 /// Refuse a profile in the retired plugin layout, whatever build it belongs
-/// to. Only the claimed host calls this, still holding the lock it claimed
+/// to, or one whose saved-data format this build does not read; stamp a
+/// fresh profile's format. Only the claimed host calls this, still holding the lock it claimed
 /// under. Returns whether the profile needs seeding.
 pub fn initialize_claimed_profile(
     _claimed_under: &ProfileInitLock,
 ) -> Result<bool, ProfileInitError> {
-    crate::app::retired_layout::check(&config_dir()).map_err(ProfileInitError::RetiredLayout)?;
+    let dir = config_dir();
+    crate::app::retired_layout::check(&dir).map_err(ProfileInitError::RetiredLayout)?;
+    profile_format::gate_host_start(&dir)?;
     Ok(profile_initialization_needed()?)
 }
 

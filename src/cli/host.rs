@@ -901,6 +901,13 @@ pub fn host_start_cli(
         return 1;
     }
 
+    // The host refuses the same profile at launch; checking here names the
+    // reset on this terminal instead of an early-exit notice.
+    if let Err(refusal) = crate::config::profile_format::check(&target.dir) {
+        log::info!("host_start: refused, profile format: {refusal}");
+        eprintln!("error: {refusal}");
+        return 1;
+    }
     if !bundle_path.exists() {
         log::error!("host_start: bundle not found at {bundle_path:?}");
         eprintln!(

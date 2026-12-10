@@ -620,6 +620,9 @@ fn main() -> eframe::Result {
                             cli::trace::exit(cli::experiments::experiments_set(&name, false))
                         }
                     },
+                    Commands::Profile {
+                        cmd: cli::args::ProfileCmd::Reset { .. },
+                    } => cli::trace::exit(cli::profile::profile_reset_data_cli(json)),
                     Commands::Skill { cmd } => match cmd {
                         SkillCmd::Draft {
                             from_session,

@@ -50,6 +50,14 @@ impl StartupErrorView {
                 reassurance: Some("Nothing was moved or changed.".into()),
                 log_path,
             },
+            ProfileInitError::Format(refusal) => Self {
+                title: "Plexi cannot open this profile's saved data".into(),
+                file: None,
+                reason: plain_text(&refusal.to_string()),
+                fix: None,
+                reassurance: Some("Nothing was moved or changed.".into()),
+                log_path,
+            },
             ProfileInitError::UnsafeProfile(message) | ProfileInitError::Other(message) => Self {
                 title: "Plexi could not prepare its profile".into(),
                 file: None,
@@ -389,6 +397,20 @@ mod tests {
         );
         assert_eq!(view.log_path, "/p/plexi.log");
         assert!(!details.contains('`'), "{details}");
+    }
+
+    #[test]
+    fn an_older_profile_format_names_the_reset_and_reassures() {
+        let profile = tempfile::tempdir().unwrap();
+        std::fs::write(profile.path().join("profile-format"), "99\n").unwrap();
+        let refusal = crate::config::profile_format::check(profile.path()).unwrap_err();
+        let view = StartupErrorView::from_error(
+            &ProfileInitError::Format(refusal),
+            Path::new("/p/plexi.log"),
+        );
+        assert!(view.reason.contains("profile reset --data"), "{}", view.reason);
+        assert!(!view.reason.contains('`'), "{}", view.reason);
+        assert_eq!(view.reassurance.as_deref(), Some("Nothing was moved or changed."));
     }
 
     #[test]
