@@ -921,7 +921,7 @@ pub(super) fn resolve_artifact_target(
 /// canonicalized `workspace_root`. Complements the lexical `normalize_path`
 /// check: a symlink inside the workspace pointing outside it passes the lexical
 /// gate but fails here (#2242).
-fn within_canonical_root(root: &std::path::Path, checked: &std::path::Path) -> bool {
+pub(crate) fn within_canonical_root(root: &std::path::Path, checked: &std::path::Path) -> bool {
     let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     checked.starts_with(&canonical_root)
 }
@@ -931,7 +931,7 @@ fn within_canonical_root(root: &std::path::Path, checked: &std::path::Path) -> b
 /// on the existing prefix, so this catches a workspace-internal symlink that
 /// redirects outside the sandbox even when the final target does not exist yet.
 /// Falls back to the lexical normalization when nothing on the chain exists.
-pub(super) fn canonicalize_existing_prefix(path: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn canonicalize_existing_prefix(path: &std::path::Path) -> std::path::PathBuf {
     for ancestor in path.ancestors() {
         if let Ok(canonical) = ancestor.canonicalize() {
             return match path.strip_prefix(ancestor) {

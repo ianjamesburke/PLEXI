@@ -8168,6 +8168,52 @@ mod tests {
         assert!(!dir.path().join("gone").exists(), "the link target stays absent");
     }
 
+    /// Stint 2151: New File and Open judge one root. A name that would land
+    /// outside the context (the Explorer sits above it, or a link inside it
+    /// leads out) is refused at the check and at the run, names the root and
+    /// creates nothing; a name inside still creates and opens.
+    #[test]
+    fn create_outside_the_context_root_is_refused_and_creates_nothing() {
+        use crate::host::keys::ViewCommandScope;
+        let base = tempfile::tempdir().expect("tempdir");
+        let parent = base.path().canonicalize().expect("canonical parent");
+        let root = parent.join("root");
+        std::fs::create_dir(&root).expect("root");
+        std::os::unix::fs::symlink(&parent, root.join("escape")).expect("link out");
+        let explorer_in = |folder: &Path| {
+            let mut app = FileBrowserView::new(folder.to_path_buf());
+            app.show_context_root(Some(&root));
+            app
+        };
+        let refuse = |folder: &Path, kind: &str| {
+            let mut app = explorer_in(folder);
+            let scope = ViewCommandScope {
+                folder: folder.to_path_buf(),
+                selection: Vec::new(),
+            };
+            for id in ["explorer/new-file", "explorer/new-folder"] {
+                let args = ["made.md".to_owned()];
+                let err = app.check_explorer_command(id, &scope, &args).expect_err(kind);
+                assert!(err.contains(&root.display().to_string()), "{kind}: {err}");
+                let err = app.run_explorer_command(id, &scope, &args).expect_err(kind);
+                assert!(err.contains(&root.display().to_string()), "{kind}: {err}");
+            }
+            assert!(!parent.join("made.md").exists(), "{kind}: nothing is created");
+            assert!(app.opened_files.is_empty(), "{kind}: nothing may open");
+        };
+        refuse(&parent, "folder above the root");
+        refuse(&root.join("escape"), "link out of the root");
+
+        let mut app = explorer_in(&root);
+        let inside = ViewCommandScope {
+            folder: root.clone(),
+            selection: Vec::new(),
+        };
+        app.run_explorer_command("explorer/new-file", &inside, &["made.md".to_owned()])
+            .expect("a file inside the root is created");
+        assert_eq!(app.opened_files.last(), Some(&root.join("made.md")));
+    }
+
     #[test]
     fn host_harness_file_browser_overlay_keeps_new_pane_and_new_file_separate() {
         let mut h = crate::testing::HostHarness::new();

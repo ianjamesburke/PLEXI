@@ -531,7 +531,7 @@ impl FileBrowserView {
     ) -> Result<(), String> {
         let command = self.available_command(id, scope)?;
         if command.verb.field().is_some() {
-            typed_target(command.verb, scope, args)?;
+            typed_target(command.verb, scope, args, self.context_root.as_deref())?;
         }
         Ok(())
     }
@@ -615,7 +615,7 @@ impl FileBrowserView {
                 self.toggle_quick_look();
             }
             Verb::NewFile | Verb::NewFolder => {
-                let target = typed_target(command.verb, scope, args)?;
+                let target = typed_target(command.verb, scope, args, self.context_root.as_deref())?;
                 let folder = command.verb == Verb::NewFolder;
                 let outcome = self.create_entry(&target, folder);
                 log::info!(
@@ -633,7 +633,7 @@ impl FileBrowserView {
                 }
             }
             Verb::GoToFolder => {
-                let target = typed_target(command.verb, scope, args)?;
+                let target = typed_target(command.verb, scope, args, self.context_root.as_deref())?;
                 self.navigate_into(target.clone());
                 log::info!(
                     "file_browser: command {id} folder='{}' outcome=went to '{}'",
@@ -726,12 +726,30 @@ fn resolve_typed_path(typed: &str, base: &Path) -> PathBuf {
 /// What a fielded command's value names, once checked: a free name in the
 /// captured folder for New File and New Folder (a taken name, even a
 /// dangling link's, is refused), an existing folder for Go to Folder.
-fn typed_target(verb: Verb, scope: &ViewCommandScope, args: &[String]) -> Result<PathBuf, String> {
+fn typed_target(
+    verb: Verb,
+    scope: &ViewCommandScope,
+    args: &[String],
+    context_root: Option<&Path>,
+) -> Result<PathBuf, String> {
     let typed = args.first().map(String::as_str).unwrap_or_default();
     match verb {
         Verb::NewFile | Verb::NewFolder => {
             let name = new_entry_name(verb, typed)?;
             let path = scope.folder.join(&name);
+            // The rule `OpenArtifact` applies, so a file created here can be opened.
+            if let Some(root) = context_root {
+                let resolved = crate::app::canvas_bindings::canonicalize_existing_prefix(&path);
+                if !crate::app::canvas_bindings::within_canonical_root(root, &resolved) {
+                    log::warn!(
+                        "file_browser: refused {name:?}: {resolved:?} is outside context root {root:?}"
+                    );
+                    return Err(format!(
+                        "{name} would be outside this context ({}). Open its folder inside the context first.",
+                        root.display()
+                    ));
+                }
+            }
             if std::fs::symlink_metadata(&path).is_ok() {
                 let here = scope.folder.file_name().map_or_else(
                     || scope.folder.display().to_string(),
