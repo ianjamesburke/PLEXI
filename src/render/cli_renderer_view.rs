@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! Built-in CLI renderer: a native host plugin that turns any CLI into a GUI.
 //!
 //! Parses a `PlexiDescriptor` JSON file (resolved by the Tier 1/2/3 chain in

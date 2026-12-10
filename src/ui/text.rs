@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! Measured text elision.
 //!
 //! One algorithm and one ellipsis for every truncated label the host paints,

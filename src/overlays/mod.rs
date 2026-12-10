@@ -32,6 +32,7 @@ pub(crate) fn pick_folder() -> Option<std::path::PathBuf> {
     }
 }
 
+// layout-gap: no layout-report matrix yet
 pub(crate) fn draw_contact_footer(ui: &mut egui::Ui, colors: &Colors) {
     ui.vertical_centered(|ui| {
         ui.label(

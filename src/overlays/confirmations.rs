@@ -1,6 +1,7 @@
 use super::*;
 
 impl PlexiApp {
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_quit_confirm_overlay(&self, ctx: &egui::Context) {
         let count = self.quit_coordinator.keyboard_presses();
         let shortcut = crate::ui::shortcuts::egui_chord_label(self.key_bindings.quit);
@@ -29,6 +30,7 @@ impl PlexiApp {
     }
 
     /// Shown when the final quit save failed `MAX_QUIT_SAVE_ATTEMPTS` times.
+    // layout-gap: no layout-report matrix yet
     fn draw_quit_save_failure(&mut self, ctx: &egui::Context, cause: &str) {
         let actions = quit_save_failure_actions();
         let response = quit_save_failure_modal(&actions)
@@ -48,6 +50,7 @@ impl PlexiApp {
         }
     }
 
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_confirm_close(&mut self, ctx: &egui::Context) {
         let agents_quit = self.quit_coordinator.confirming_agents();
         if let Some(cause) = self.quit_coordinator.save_failure().map(str::to_owned) {
@@ -136,6 +139,7 @@ impl PlexiApp {
     /// Capability / secret consent modal for the focused view pane.
     /// Called from step 2 of `update()` so it holds exclusive keyboard
     /// ownership before `dispatch_plugin_key_events` runs.
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_capability_modal(&mut self, ctx: &egui::Context) {
         let active = self.active_window;
         let pane_id = self.windows[active].focused_pane.and_then(|tile| {
@@ -162,6 +166,7 @@ impl PlexiApp {
 
     /// Context-close confirmation dialog. Shows pane inventory with three choices:
     /// Close All (Enter), Dissolve (D), Cancel (Escape).
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_context_close_confirm(&mut self, ctx: &egui::Context) {
         let state = match self.pending_context_close.take() {
             Some(s) => s,
@@ -323,6 +328,7 @@ impl PlexiApp {
     /// `Ask`. The subscriber identity shown is host-stamped — it is never taken
     /// from the user's choice. Enter allows once, `A` allows always (persists a grant),
     /// Esc/Deny refuses. Resolving the consent fires the transport's reply.
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_event_consent_modal(&mut self, ctx: &egui::Context) {
         use crate::host::event_subscriptions::ConsentChoice;
         let (request, subscriber, verb, target, standing) =
@@ -402,6 +408,7 @@ impl PlexiApp {
         crate::app::view_trait::KeyDisposition::Consumed
     }
 
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_raw_wasm_review_modal(&mut self, ctx: &egui::Context) {
         let Some(review) = self.pending_raw_wasm_launches.front().cloned() else {
             return;

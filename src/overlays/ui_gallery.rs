@@ -518,6 +518,7 @@ pub(crate) fn draw_button_sizes(ui: &mut egui::Ui, colors: &Colors) {
 }
 
 impl PlexiApp {
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_ui_gallery(&mut self, ctx: &egui::Context) {
         if self.show_ui_gallery && self.plugin_blocked("ui-gallery") {
             self.show_ui_gallery = false;

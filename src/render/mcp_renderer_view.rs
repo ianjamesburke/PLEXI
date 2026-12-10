@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! Native, broker-admitted MCP explorer. Transport is host-owned and serviced off paint.
 use super::{descriptor_widgets, mcp_descriptor};
 use crate::app::plexi_descriptor::Command;

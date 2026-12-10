@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! Spatial-grid minimap overlay.
 //!
 //! Renders a small bottom-right overlay showing the 2-D window grid for the

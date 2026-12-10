@@ -2565,6 +2565,7 @@ impl PlexiApp {
             .then(|| actions.into_iter().map(|(_, action)| action).collect())
     }
 
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_command_palette(&mut self, ctx: &egui::Context) {
         let colors = self.colors;
         let Some(picker) = self

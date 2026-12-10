@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! Pixel-grid snapping for hand-painted text (stint 0530).
 //!
 //! Plain egui `Label`s land on the physical pixel grid via egui's own widget

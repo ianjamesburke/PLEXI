@@ -6,6 +6,10 @@ A fixture names what it covers in comment lines directly above its test fn
     layout-surface: <surface id>
     layout-states: <text>
     layout-minimum: <text>
+A surface no fixture names says so with `// layout-gap: <short reason>`:
+directly above its `draw_` fn, or, for a whole-file surface in `src/ui` or
+`src/render`, in the file's leading comment block. A surface with neither is
+unregistered; one with both is stale.
 A new raw layout or painter call carries `// layout-raw: <surface id>: <rationale>`
 on the line above it. Surface ids are the census built by `inventory()`.
 """
@@ -24,6 +28,8 @@ FILE_SURFACES = ("src/ui", "src/render")
 ANNOTATION = re.compile(r"^\s*(?:///?|#)\s*layout-(surface|states|minimum):\s*(.*?)\s*$")
 ITEM_PREFIX = re.compile(r"^\s*(?://|#\[)")
 FN = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+\w+")
+GAP = re.compile(r"^\s*//+\s*layout-gap:\s*(.*?)\s*$")
+DRAW_FN = re.compile(r"\bfn (draw_\w+)\s*\(")
 RAW_NOTE = re.compile(r"^\s*//+\s*layout-raw:")
 RAW_APPROVAL = re.compile(r"^\s*// layout-raw: (\S+): (\S.*)$")
 RAW_CALL = re.compile(r"\.(?:horizontal(?:_wrapped)?|with_layout|allocate_exact_size|allocate_ui_at_rect|layout_no_wrap|text|galley(?:_with_override_text_color)?|interact|put)\s*\(")
@@ -45,18 +51,16 @@ def surface_sources(texts: dict[str, str]):
         directory = next((d for d in SCOPES if name.startswith(f"{d}/")), None)
         if not directory or path.suffix != ".rs" or path.stem.endswith("_tests") or "tests" in path.parts:
             continue
-        if directory in FILE_SURFACES and path.stem == "mod":
-            continue
         yield directory, name, production(source)
 
 
 def inventory(texts: dict[str, str]) -> set[str]:
     result = set()
     for directory, name, source in surface_sources(texts):
-        if directory in FILE_SURFACES:
+        if directory not in FILE_SURFACES:
+            result.update(f"{name}::{symbol}" for symbol in DRAW_FN.findall(source))
+        elif Path(name).stem != "mod":
             result.add(name)
-        else:
-            result.update(f"{name}::{symbol}" for symbol in re.findall(r"\bfn (draw_\w+)\s*\(", source))
     return result
 
 
@@ -94,9 +98,39 @@ def coverage(texts: dict[str, str]) -> tuple[dict[str, dict[str, str]], list[str
     return covered, errors
 
 
+def gaps(texts: dict[str, str], census: set[str]) -> tuple[set[str], list[str]]:
+    """Surfaces that say they have no fixture, from `layout-gap:` comments."""
+    found, errors = set(), []
+    for name, text in texts.items():
+        lines = text.splitlines()
+        for number, line in enumerate(lines):
+            if not (match := GAP.match(line)):
+                continue
+            if name in census:
+                surface = name
+                placed = all(not above.strip() or above.startswith(("//", "#!")) for above in lines[:number])
+            else:
+                below = next((after for after in lines[number + 1 :] if not ITEM_PREFIX.match(after)), "")
+                symbol = DRAW_FN.search(below) if FN.match(below) else None
+                surface = f"{name}::{symbol[1]}" if symbol else None
+                placed = surface in census
+            if not placed:
+                errors.append(f"{name}:{number + 1}: layout-gap must sit directly above a draw_ fn surface, or at the top of a file surface")
+            elif not match[1]:
+                errors.append(f"{name}:{number + 1}: layout-gap is empty")
+            else:
+                found.add(surface)
+    return found, errors
+
+
 def check(texts: dict[str, str]) -> list[str]:
     covered, errors = coverage(texts)
     expected = inventory(texts)
+    gapped, gap_errors = gaps(texts, expected)
+    errors += gap_errors
+    errors += [f"unregistered surface: {item} (add a fixture annotation or `// layout-gap: <reason>`)"
+               for item in sorted(expected - set(covered) - gapped)]
+    errors += [f"stale layout-gap: {item} has a fixture" for item in sorted(gapped & set(covered))]
     errors += [f"unknown surface id in layout-surface: {item}" for item in sorted(set(covered) - expected)]
     errors += [f"{item}: fixture needs layout-states and layout-minimum"
                for item, fields in sorted(covered.items()) if {"states", "minimum"} - set(fields)]
@@ -187,6 +221,31 @@ def self_test(texts: dict[str, str]) -> None:
     assert gap in inventory(tree) and gap not in coverage(tree)[0]
     assert any("no fixture annotation" in e for e in check_raw({synthetic: noted}, {}))
     assert any("unregistered raw composition" in e for e in check_raw({synthetic: raw}, {}))
+
+    # A new surface must be a conscious choice: a fixture or an explicit gap.
+    file_surface = "src/ui/zz_synthetic.rs"
+    for surface, body, marked in (
+        (gap, raw, "// layout-gap: later\n#[allow(clippy::x)]\n" + raw),
+        (file_surface, "//! Doc.\nuse x;\n", "//! Doc.\n// layout-gap: later\nuse x;\n"),
+    ):
+        path = surface.split("::")[0]
+        errors = check({**texts, path: body})
+        assert any(f"unregistered surface: {surface}" in e for e in errors), errors
+        assert not check({**texts, path: marked}), check({**texts, path: marked})
+        errors = check({**texts, path: marked, scene: f"# layout-surface: {surface}\n{fields}"})
+        assert any(f"stale layout-gap: {surface}" in e for e in errors), errors
+    for path, body, message in (
+        (synthetic, "// layout-gap: later\nfn helper() {}\n" + raw, "must sit"),
+        (file_surface, "use x;\n// layout-gap: later\n", "must sit"),
+        (file_surface, "// layout-gap:\n", "is empty"),
+    ):
+        errors = check({**texts, path: body})
+        assert any(message in e for e in errors), (message, errors)
+
+    # mod.rs is no census surface, but its raw calls are still guarded.
+    for module in ("src/ui/mod.rs", "src/render/mod.rs"):
+        assert module not in inventory({module: raw})
+        assert any("unregistered raw composition" in e for e in check_raw({module: raw}, {}))
 
     # One new fixture annotation turns that gap into coverage, touching no other file.
     added = {**tree, scene: fixture}

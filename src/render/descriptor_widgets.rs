@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! Shared UI upcycle widgets for CLI and MCP descriptors.
 //! Callers own navigation, submission, validation and transport. These widgets
 //! only paint command choices and edit named values; they never execute tools.

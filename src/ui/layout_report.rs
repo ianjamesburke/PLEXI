@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! Diagnostics over emitted paint, not a second execution of the allocator.
 //! Enabled in debug builds or with PLEXI_UI_LAYOUT_REPORT=1. Reports belong to
 //! one egui pass; unrelated layers and intentional parent/child overlaps are

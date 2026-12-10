@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! Activity dot widget and semantic escalation colors for agent panes,
 //! `PortalPane` summary cards, and context sidebar indicators.
 

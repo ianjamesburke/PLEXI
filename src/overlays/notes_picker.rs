@@ -936,6 +936,7 @@ impl PlexiApp {
         }
     }
 
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_notes_delete_toast(&mut self, ctx: &egui::Context) {
         // A pending undo stays visible and clickable for its whole dwell. A
         // notice (a restore, or a background copy or cut that failed after the
@@ -1185,6 +1186,7 @@ impl PlexiApp {
         self.close_notes_picker();
     }
 
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_notes_picker(&mut self, ctx: &egui::Context) {
         let colors = self.colors;
         let filtered = self.notes_picker_filtered();
