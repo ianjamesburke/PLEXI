@@ -403,8 +403,8 @@ fn any_shown_field_changes_the_binding() {
             &Principal::External,
             TargetType::Secret,
             origin,
-            r#"{"name":"A","scope":"global","caller":"x"}"#,
-            r#"{"name":"A","scope":"global","caller":"y"}"#,
+            r#"{"name":"A","account":"plexi:user:A","caller":"x"}"#,
+            r#"{"name":"A","account":"plexi:user:A","caller":"y"}"#,
         ),
         (
             "secret.set",

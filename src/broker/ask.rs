@@ -238,7 +238,17 @@ impl Ask {
         let input: serde_json::Value = serde_json::from_str(input_json).unwrap_or_default();
         let text = |key: &str| input[key].as_str().map(str::to_string);
         if super::command_secret_tool(tool) {
-            let place = text("scope").unwrap_or_default();
+            // Single-name requests bind the keychain account and a workspace's
+            // folder (stint 1288); command requests still name `scope`.
+            let global = crate::workspace::secrets::keychain_user_name("");
+            let place = text("scope")
+                .or_else(|| text("folder"))
+                .or_else(|| {
+                    text("account")
+                        .filter(|account| account.starts_with(&global))
+                        .map(|_| "global".to_string())
+                })
+                .unwrap_or_default();
             let names = match input["names"].as_array() {
                 Some(names) => names
                     .iter()
