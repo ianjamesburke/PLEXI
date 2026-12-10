@@ -765,6 +765,7 @@ ownership_shards! {
     ownership_notify => ("notify", 0, 1),
     ownership_debug => ("debug", 0, 1),
     ownership_experiments => ("experiments", 0, 1),
+    ownership_profile => ("profile", 0, 1),
     ownership_skill => ("skill", 0, 1),
     ownership_completions => ("completions", 0, 1),
     ownership_cli => ("cli", 0, 1),

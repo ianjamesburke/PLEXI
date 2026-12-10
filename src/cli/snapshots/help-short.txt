@@ -35,6 +35,7 @@ AI:
 
 System:
   experiments   List, enable or disable experiments
+  profile       Reset this channel profile's saved data
   skill         Install the agent skill compiled into this binary
   completions   Print a shell completion script to stdout
   cli           Install the CLI launcher, completions and PATH entry
