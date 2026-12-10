@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! MCP schema adaptation for the shared descriptor list and form widgets.
 use crate::app::plexi_descriptor::{ArgSpec, ArgType, Command};
 use serde_json::{json, Value};

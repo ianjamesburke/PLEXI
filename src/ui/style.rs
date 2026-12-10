@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! Plexi design tokens — the single source of truth for spacing, typography,
 //! corner radii, modal widths, and overlay styling. All overlays, modals, and
 //! chrome should reference these constants rather than hard-coding magic

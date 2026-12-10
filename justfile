@@ -139,6 +139,10 @@ check-sysinfo-features:
 check-ui-layout:
     python3 scripts/check-ui-layout.py --test
 
+# Shrink the frozen raw-call debt in src/ui/layout_raw_sites.json; never adds
+prune-ui-layout-legacy:
+    python3 scripts/check-ui-layout.py --prune-legacy
+
 # Check a release artifact before packaging it.
 check-release-hook-names $binary:
     bash scripts/check-release-hook-names.sh "$binary"

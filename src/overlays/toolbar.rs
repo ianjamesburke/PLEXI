@@ -230,6 +230,7 @@ impl PlexiApp {
                     egui::pos2(left, row.top()),
                     egui::pos2(right, row.bottom()),
                 );
+                // layout-raw: src/overlays/toolbar.rs::draw_toolbar: Window drag regions use measured toolbar and title bounds; titlebar fixtures and pointer tests cover their exclusions.
                 let response = ui.interact(
                     drag_rect,
                     egui::Id::new(("titlebar_drag", index)),

@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 use fontdue::{Font, FontSettings};
 use serde_json::Value;
 use tiny_skia::{Paint, PathBuilder, Pixmap, PremultipliedColorU8, Stroke, Transform};

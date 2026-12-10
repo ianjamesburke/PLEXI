@@ -1,13 +1,12 @@
 {
   "base_commit": "c9bcffdf2410f3170639466e7711fd28303aab66",
-  "policy": "Legacy syntax inventory is migration debt. New raw calls need a scoped rationale and a surface with a registered fixture. This syntax guard cannot establish runtime conformance. ComboBox construction is confined to src/ui/dropdown.rs and enforced by clippy.toml; migrated scope and descriptor options use ListRow.",
   "legacy": {
     "src/app/attention_queue/render.rs": {
-      "draw_attention_queue_list_panel | ui.horizontal(|ui| {": 1,
       "draw_attention_queue_list_panel | let (row_rect, resp) = ui.allocate_exact_size(": 1,
       "draw_attention_queue_list_panel | let hit = ui.interact(": 1,
-      "draw_decision_overlay_modal | ui.horizontal(|ui| {": 1,
-      "draw_decision_overlay_modal | .interact(Sense::click());": 1
+      "draw_attention_queue_list_panel | ui.horizontal(|ui| {": 1,
+      "draw_decision_overlay_modal | .interact(Sense::click());": 1,
+      "draw_decision_overlay_modal | ui.horizontal(|ui| {": 1
     },
     "src/app/card_gallery.rs": {
       "draw_card_gallery | let (area, _) = ui.allocate_exact_size(Vec2::new(avail_w, plan.total_h), Sense::hover());": 1,
@@ -15,8 +14,8 @@
       "draw_card_gallery | painter.text(plan.captions[i][0], Align2::LEFT_TOP, note.join(\"\"), note_font.clone(), colors.text_dim);": 1
     },
     "src/app/zoom.rs": {
-      "draw_tree_atlas_canvas | painter.text(": 2,
       "draw_tree_atlas_canvas | let resp = ui.interact(": 1,
+      "draw_tree_atlas_canvas | painter.text(": 2,
       "draw_tree_atlas_canvas | painter.with_clip_rect(peek_rect.shrink(1.0)).text(": 1,
       "draw_tree_atlas_canvas | peek_painter.text(": 1
     },
@@ -34,24 +33,24 @@
       "draw_notes_picker | let (status_rect, _) = ui.allocate_exact_size(": 1
     },
     "src/overlays/quick_note.rs": {
-      "draw_quick_note_modal | let (rect, _) = ui.allocate_exact_size(": 1,
-      "draw_quick_note_modal | .allocate_exact_size(egui::vec2(max_width, height), egui::Sense::hover());": 1
+      "draw_quick_note_modal | .allocate_exact_size(egui::vec2(max_width, height), egui::Sense::hover());": 1,
+      "draw_quick_note_modal | let (rect, _) = ui.allocate_exact_size(": 1
     },
     "src/overlays/setup.rs": {
       "draw_welcome_screen | f.layout_no_wrap(\"PLEXI\".to_string(), font_id, colors.text_primary)": 1,
-      "draw_welcome_screen | ui.horizontal(|ui| {": 1,
-      "draw_welcome_screen | let (logo_rect, _) = ui.allocate_exact_size(": 1
+      "draw_welcome_screen | let (logo_rect, _) = ui.allocate_exact_size(": 1,
+      "draw_welcome_screen | ui.horizontal(|ui| {": 1
     },
     "src/overlays/toolbar.rs": {
       "draw_toolbar | f.layout_no_wrap(": 1,
-      "draw_toolbar | let mailbox_rect = ui.horizontal(|ui| {": 1,
-      "draw_toolbar | ui.with_layout(Layout::right_to_left(Align::Center), |ui| {": 1,
       "draw_toolbar | fonts.layout_no_wrap(visible.clone(), font, egui::Color32::PLACEHOLDER)": 1,
-      "draw_toolbar | ui.painter().galley(rect.min, galley, self.colors.text_dim);": 1
+      "draw_toolbar | let mailbox_rect = ui.horizontal(|ui| {": 1,
+      "draw_toolbar | ui.painter().galley(rect.min, galley, self.colors.text_dim);": 1,
+      "draw_toolbar | ui.with_layout(Layout::right_to_left(Align::Center), |ui| {": 1
     },
     "src/overlays/ui_gallery.rs": {
-      "draw_ui_gallery | ui.horizontal_wrapped(|ui| {": 4,
       "draw_ui_gallery | ui.horizontal(|ui| {": 2,
+      "draw_ui_gallery | ui.horizontal_wrapped(|ui| {": 4,
       "token_strip | ui.horizontal_wrapped(|ui| {": 1
     },
     "src/render/cli_renderer_view.rs": {
@@ -79,18 +78,18 @@
       "paint_attention_effect | painter.text(": 1
     },
     "src/ui/badge.rs": {
+      "badge | let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());": 1,
       "badge_galley | ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), badge_font(), color))": 1,
-      "paint_badge | painter.galley_with_override_text_color(": 1,
-      "badge | let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());": 1
+      "paint_badge | painter.galley_with_override_text_color(": 1
     },
     "src/ui/button.rs": {
-      "choice_button | ui.allocate_exact_size(Vec2::new(width, style::BUTTON_H_LG), egui::Sense::click());": 1,
-      "choice_button | let (rect, resp) = ui.allocate_exact_size(": 1
+      "choice_button | let (rect, resp) = ui.allocate_exact_size(": 1,
+      "choice_button | ui.allocate_exact_size(Vec2::new(width, style::BUTTON_H_LG), egui::Sense::click());": 1
     },
     "src/ui/card_block.rs": {
       "measure_fn | f.layout_no_wrap(s.to_string(), font.clone(), Color32::PLACEHOLDER)": 1,
-      "paint_card | p.text(": 4,
-      "paint_card | let galley = p.text(": 1
+      "paint_card | let galley = p.text(": 1,
+      "paint_card | p.text(": 4
     },
     "src/ui/hints.rs": {
       "show | ui.horizontal(|ui| {": 1,
@@ -98,17 +97,17 @@
       "show_pane_footer_band | let (rect, _) = ui.allocate_exact_size(": 1
     },
     "src/ui/list.rs": {
-      "show | let (rect, _) = ui.allocate_exact_size(": 1,
-      "show | let response = ui.interact(rect, id, egui::Sense::click());": 1,
-      "paint_text_left_center | let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.into(), font_id, color));": 1,
-      "paint_text_centered | let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.into(), font_id, color));": 1,
-      "show | ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), egui::Sense::click());": 1,
-      "show | let trailing_response = ui.interact(trailing_rect, id, egui::Sense::click());": 1,
-      "trailing_size | f.layout_no_wrap(": 1,
       "chip_galley | f.layout_no_wrap(": 1,
       "chip_size | f.layout_no_wrap(": 1,
+      "draw_pips | f.layout_no_wrap(": 1,
+      "paint_text_centered | let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.into(), font_id, color));": 1,
+      "paint_text_left_center | let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.into(), font_id, color));": 1,
       "pane_pips_width | f.layout_no_wrap(": 1,
-      "draw_pips | f.layout_no_wrap(": 1
+      "show | let (rect, _) = ui.allocate_exact_size(": 1,
+      "show | let response = ui.interact(rect, id, egui::Sense::click());": 1,
+      "show | let trailing_response = ui.interact(trailing_rect, id, egui::Sense::click());": 1,
+      "show | ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), egui::Sense::click());": 1,
+      "trailing_size | f.layout_no_wrap(": 1
     },
     "src/ui/pane_header.rs": {
       "measure | .layout_no_wrap(text.into(), badge::badge_font(), Color32::PLACEHOLDER)": 1,
@@ -119,21 +118,21 @@
       "selectable_row | let response = ui.interact(": 1
     },
     "src/ui/search_bar.rs": {
-      "show | ui.horizontal(|ui| {": 1,
-      "show | ui.allocate_exact_size(egui::vec2(icon_side, icon_side), Sense::click());": 1,
       "show | f.layout_no_wrap(status_label.clone(), font_id.clone(), colors.text_dim)": 1,
-      "show | ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {": 1,
-      "show | let (rect, _) = ui.allocate_exact_size(": 1
+      "show | let (rect, _) = ui.allocate_exact_size(": 1,
+      "show | ui.allocate_exact_size(egui::vec2(icon_side, icon_side), Sense::click());": 1,
+      "show | ui.horizontal(|ui| {": 1,
+      "show | ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {": 1
     },
     "src/ui/shortcuts.rs": {
       "chip_row_height | f.layout_no_wrap(\"M\".to_string(), combo_chip_font(), Color32::PLACEHOLDER)": 1,
-      "key_chip | let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, fg));": 1,
       "key_chip | let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());": 1,
+      "key_chip | let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, fg));": 1,
       "key_combo_list | ui.horizontal_wrapped(|ui| {": 1,
-      "key_combo_list_with_body | ui.horizontal(|ui| {": 1,
-      "paint_key_chip | let galley = painter.layout_no_wrap(label.to_string(), combo_chip_font(), fg);": 1,
       "key_combo_list_width | ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER))": 1,
-      "key_combo_owned_width | ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER))": 1
+      "key_combo_list_with_body | ui.horizontal(|ui| {": 1,
+      "key_combo_owned_width | ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER))": 1,
+      "paint_key_chip | let galley = painter.layout_no_wrap(label.to_string(), combo_chip_font(), fg);": 1
     },
     "src/ui/sidebar.rs": {
       "draw_sidebar | ui.horizontal(|ui| {": 1,
@@ -141,8 +140,8 @@
     },
     "src/ui/sidebar_row.rs": {
       "show | let (rect, _) = ui.allocate_exact_size(geom.rect.size(), Sense::hover());": 1,
-      "show | let response = ui.interact(rect, id, Sense::click_and_drag());": 1,
-      "show | let hit = ui.interact(": 1
+      "show | let hit = ui.interact(": 1,
+      "show | let response = ui.interact(rect, id, Sense::click_and_drag());": 1
     },
     "src/ui/snap.rs": {
       "galley_snapped | painter.galley(": 1,
@@ -150,12 +149,12 @@
       "text_snapped | painter.galley(rect.min, galley, color);": 1
     },
     "src/ui/surface.rs": {
-      "compact_copyable_command | f.layout_no_wrap(": 1,
+      "color_swatch | let (rect, response) = ui.allocate_exact_size(egui::vec2(84.0, 30.0), egui::Sense::hover());": 1,
       "command_row | ui.horizontal(|ui| {": 1,
       "command_row | ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {": 1,
-      "color_swatch | let (rect, response) = ui.allocate_exact_size(egui::vec2(84.0, 30.0), egui::Sense::hover());": 1,
-      "trust_decision_panel | ui.horizontal(|ui| {": 1,
-      "trust_decision_panel | ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());": 1
+      "compact_copyable_command | f.layout_no_wrap(": 1,
+      "trust_decision_panel | ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());": 1,
+      "trust_decision_panel | ui.horizontal(|ui| {": 1
     },
     "src/ui/text.rs": {
       "elide | f.layout_no_wrap(s.to_string(), font_id.clone(), Color32::PLACEHOLDER)": 1,
@@ -167,200 +166,10 @@
       "show | let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 8.0), egui::Sense::hover());": 1
     },
     "src/ui/view_chrome.rs": {
-      "paint_view_bar | let (rect, _) = ui.allocate_exact_size(": 1,
+      "paint_app_bar | let (rect, _) = ui.allocate_exact_size(": 1,
       "paint_no_wrap_text | let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, color));": 1,
-      "paint_app_bar | let (rect, _) = ui.allocate_exact_size(": 1
+      "paint_view_bar | let (rect, _) = ui.allocate_exact_size(": 1
     }
   },
-  "approved": [
-    {
-      "source": "src/ui/dialog.rs",
-      "site": "show | let members = ui.horizontal(|ui| (leading.draw)(ui)).inner;",
-      "count": 1,
-      "surface": "src/ui/dialog.rs",
-      "rationale": "ButtonRow leading slot (stint 2038), when the row is too narrow for it and the buttons: the control takes its own line above them. Its members join the modal_action report; the permission-modal scene covers it."
-    },
-    {
-      "source": "src/ui/dialog.rs",
-      "site": "show | .with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {",
-      "count": 1,
-      "surface": "src/ui/dialog.rs",
-      "rationale": "ButtonRow leading slot (stint 2038): after the right-to-left buttons, the leading control fills the row's remaining start. Its members join the modal_action report; the permission-modal scene covers it."
-    },
-    {
-      "source": "src/ui/permission.rs",
-      "site": "object_line | ui.horizontal_wrapped(|ui| {",
-      "count": 1,
-      "surface": "src/ui/permission.rs",
-      "rationale": "A scope's object cell: wrapped monospace text with its badge tags after it on the same flow. The permission-modal scene asserts layout_valid at both sizes and themes."
-    },
-    {
-      "source": "src/overlays/ui_gallery.rs",
-      "site": "draw_ui_gallery | ui.horizontal_wrapped(|ui| {",
-      "count": 1,
-      "surface": "src/ui/permission.rs",
-      "rationale": "Host UI gallery's row of permission modal fixture buttons (stint 2038); developer-only, the modal they open is the permission-modal scene's surface."
-    },
-    {
-      "source": "src/ui/sidebar_row.rs",
-      "site": "sense_pips | let hit = ui.interact(rect, id.with((\"pip\", pane.id)), Sense::click());",
-      "count": 1,
-      "surface": "src/ui/sidebar_row.rs",
-      "rationale": "Pips are painted at computed positions inside the row, so each needs its own sensed cell. The fixture clicks pips by label and covers the overflow counter."
-    },
-    {
-      "source": "src/ui/snap.rs",
-      "site": "glyph_ink_centered | let galley = painter.layout_no_wrap(glyph.to_string(), font_id, color);",
-      "count": 1,
-      "surface": "src/ui/scope_switcher.rs",
-      "rationale": "Icon-font side bearings are uneven, so the glyph is measured to center its ink. The scope switcher fixtures show the result inside its square cells."
-    },
-    {
-      "source": "src/ui/snap.rs",
-      "site": "glyph_ink_centered | painter.galley(min, galley.clone(), color);",
-      "count": 1,
-      "surface": "src/ui/scope_switcher.rs",
-      "rationale": "Paints the measured glyph at the pixel-snapped ink origin. The scope switcher fixtures show the result inside its square cells."
-    },
-    {
-      "source": "src/ui/list.rs",
-      "site": "show | let response = ui.interact(rect, id, self.sense);",
-      "count": 1,
-      "surface": "src/ui/list.rs",
-      "rationale": "Keyed plugin rows associate the ListRow rectangle with a stable item and action identity. The keyed list fixtures exercise selection, activation and keyboard traversal among the list and its actions."
-    },
-    {
-      "source": "src/ui/command_toast.rs",
-      "site": "paint_row | ui.interact(lane, ui.id().with(\"text\"), egui::Sense::hover())",
-      "count": 1,
-      "surface": "src/ui/command_toast.rs",
-      "rationale": "A hover-only sense over the row's allocated text lane shows the whole run, whose detail may be elided. The command failure and progress toast fixtures exercise the lane beside its actions."
-    },
-    {
-      "source": "src/ui/approval_wait.rs",
-      "site": "pane | ui.horizontal(|ui| {",
-      "count": 1,
-      "surface": "src/ui/approval_wait.rs",
-      "rationale": "One row keeps a short plugin pane's view: fixed title and key chips, then the request elided to the remaining width."
-    },
-    {
-      "source": "src/ui/plugin_failure.rs",
-      "site": "pane | ui.horizontal_wrapped(|ui| {",
-      "count": 1,
-      "surface": "src/ui/plugin_failure.rs",
-      "rationale": "The strip puts kit actions below bounded text and wraps complete controls when pane width is limited."
-    },
-    {
-      "source": "src/ui/plugin_failure.rs",
-      "site": "toast | ui.horizontal_wrapped(|ui| {",
-      "count": 1,
-      "surface": "src/app/view_commands.rs::draw_plugin_failure_toasts",
-      "rationale": "The toast puts copy and dismiss in a shared action row that wraps whole controls on narrow widths."
-    },
-    {
-      "source": "src/ui/scope_switcher.rs",
-      "site": "show | .interact(",
-      "count": 1,
-      "surface": "src/ui/scope_switcher.rs",
-      "rationale": "Scope icons are square hit cells placed from the search box's rect inside its reserved end inset; the palette and Notes fixtures assert every cell stays inside the box and typed text stops before the first."
-    },
-    {
-      "source": "src/ui/list.rs",
-      "site": "show | ui.interact(",
-      "count": 1,
-      "surface": "src/ui/list.rs",
-      "rationale": "ListRow owns measured action reservation, shared bounded text/metadata lanes, required action hit geometry and emitted layout reports; rendered and pointer fixtures exercise reflow."
-    },
-    {
-      "source": "src/ui/list.rs",
-      "site": "show | ui.painter().galley_with_override_text_color(",
-      "count": 1,
-      "surface": "src/ui/list.rs",
-      "rationale": "ListRow owns measured action reservation, shared bounded text/metadata lanes, required action hit geometry and emitted layout reports; rendered and pointer fixtures exercise reflow."
-    },
-    {
-      "source": "src/overlays/confirmations.rs",
-      "site": "draw_quit_confirm_overlay | ui.horizontal(|ui| {",
-      "count": 1,
-      "surface": "src/ui/toast.rs",
-      "rationale": "The quit toast uses a content-sized row for its caption and progress dots; the registered toast fixture renders the quit state."
-    },
-    {
-      "source": "src/ui/toast.rs",
-      "site": "show | ui.allocate_exact_size(egui::Vec2::splat(Self::SIZE), egui::Sense::hover());",
-      "count": 1,
-      "surface": "src/ui/command_toast.rs",
-      "rationale": "A spinning ToastRing is a progress indicator, not a control: it takes the same square a countdown ring's button does, with a hover-only sense. The command progress toast fixture paints it in its slot."
-    },
-    {
-      "source": "src/ui/toast.rs",
-      "site": "notice_action | ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {",
-      "count": 1,
-      "surface": "src/app/core_only.rs::draw_plugin_notice",
-      "rationale": "A notice toast wraps its whole explanation and right-aligns one kit action below it, so the action never competes with the message for width; the core-only scene renders it at narrow and normal widths."
-    },
-    {
-      "source": "src/overlays/toolbar.rs",
-      "site": "draw_toolbar | let response = ui.interact(",
-      "count": 1,
-      "surface": "src/overlays/toolbar.rs::draw_toolbar",
-      "rationale": "Window drag regions use measured toolbar and title bounds; titlebar fixtures and pointer tests cover their exclusions."
-    },
-    {
-      "source": "src/overlays/ui_gallery.rs",
-      "site": "draw_button_sizes | ui.horizontal_wrapped(|ui| {",
-      "count": 1,
-      "surface": "src/overlays/ui_gallery.rs::draw_button_sizes",
-      "rationale": "The button matrix wraps complete kit actions by size class; the one-kit-gallery scene renders it in both themes."
-    },
-    {
-      "source": "src/ui/search_bar.rs",
-      "site": "show | f.layout_no_wrap(text.to_owned(), font_id.clone(), colors.text_dim)",
-      "count": 1,
-      "surface": "src/ui/search_bar.rs",
-      "rationale": "SearchBar places its icon, input, clear action and status badge from bounded::allocate rectangles; the editor find bar fixture asserts every control stays inside panes of 100 to 250 points."
-    },
-    {
-      "source": "src/ui/search_bar.rs",
-      "site": "show | ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), Sense::hover());",
-      "count": 1,
-      "surface": "src/ui/search_bar.rs",
-      "rationale": "SearchBar places its icon, input, clear action and status badge from bounded::allocate rectangles; the editor find bar fixture asserts every control stays inside panes of 100 to 250 points."
-    },
-    {
-      "source": "src/ui/search_bar.rs",
-      "site": "show | let icon_resp = ui.interact(icon_rect, self.id.with(\"icon\"), Sense::click());",
-      "count": 1,
-      "surface": "src/ui/search_bar.rs",
-      "rationale": "SearchBar places its icon, input, clear action and status badge from bounded::allocate rectangles; the editor find bar fixture asserts every control stays inside panes of 100 to 250 points."
-    },
-    {
-      "source": "src/ui/search_bar.rs",
-      "site": "show | let btn = ui.put(",
-      "count": 1,
-      "surface": "src/ui/search_bar.rs",
-      "rationale": "SearchBar places its icon, input, clear action and status badge from bounded::allocate rectangles; the editor find bar fixture asserts every control stays inside panes of 100 to 250 points."
-    },
-    {
-      "source": "src/ui/search_bar.rs",
-      "site": "show | let resp = ui.interact(slot.rect, self.id.with(\"scope\"), Sense::click());",
-      "count": 1,
-      "surface": "src/ui/search_bar.rs",
-      "rationale": "A clickable scope label is hit-tested on the status slot bounded::allocate gave it, the same rectangle its text is painted in. The Explorer filter hint fixture asserts the label stays inside the pane at wide and narrow widths and that a click in the slot widens the search."
-    },
-    {
-      "source": "src/ui/list.rs",
-      "site": "show | let response = ui.interact(rect, id, egui::Sense::click());",
-      "count": 1,
-      "surface": "src/ui/list.rs",
-      "rationale": "Keyed outlines (stint 1994): a group header is one full-width click target laid out by ListGroupHeader, and a row's fold mark is a fixed slot ListRow reserves in its leading width before the status mark; the outline harness tests and the list-outline-folding scene assert both hit targets and layout_valid at 320x240 and 800x600."
-    },
-    {
-      "source": "src/ui/list.rs",
-      "site": "show | (ui.interact(rect, id, egui::Sense::click()), folded)",
-      "count": 1,
-      "surface": "src/ui/list.rs",
-      "rationale": "Keyed outlines (stint 1994): a group header is one full-width click target laid out by ListGroupHeader, and a row's fold mark is a fixed slot ListRow reserves in its leading width before the status mark; the outline harness tests and the list-outline-folding scene assert both hit targets and layout_valid at 320x240 and 800x600."
-    }
-  ]
+  "policy": "Legacy syntax inventory is migration debt. It only shrinks: `just prune-ui-layout-legacy`. New raw calls take a `// layout-raw:` comment at the call. This syntax guard cannot establish runtime conformance. ComboBox construction is confined to src/ui/dropdown.rs and enforced by clippy.toml; migrated scope and descriptor options use ListRow."
 }

@@ -110,6 +110,7 @@ fn has_label(h: &mut PlexiUiHarness, label: &str) -> bool {
     h.harness().query_by_label(label).is_some()
 }
 
+// layout-surface: src/ui/picker.rs
 #[test]
 fn palette_files_cold_build_shows_indexing() {
     let (mut h, _root) = harness_at(1168.0);
@@ -154,6 +155,7 @@ fn palette_files_cold_build_shows_indexing() {
         .expect("render failed");
 }
 
+// layout-surface: src/ui/picker.rs
 #[test]
 fn palette_files_capped_walk_shows_truncation_notice() {
     for (width, name) in [(1168.0, ""), (600.0, "_narrow")] {

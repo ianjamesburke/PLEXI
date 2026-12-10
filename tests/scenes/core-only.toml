@@ -1,3 +1,6 @@
+# layout-surface: src/app/core_only.rs::draw_plugin_notice
+# layout-states: core-only Notes shortcut refusal; notifications may be disabled
+# layout-minimum: Host ToastShell wraps explanation above the named Dismiss action; narrow matrix scene coverage
 sizes = [[520.0, 640.0], [1100.0, 700.0]]
 core_only = true
 macos_only = true

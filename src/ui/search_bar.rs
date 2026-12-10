@@ -131,6 +131,7 @@ impl<'a> SearchBar<'a> {
         let font_id = FontId::proportional(self.font_size);
         let measure = |ui: &Ui, text: &str| {
             ui.fonts_mut(|f| {
+                // layout-raw: src/ui/search_bar.rs: SearchBar places its icon, input, clear action and status badge from bounded::allocate rectangles; the editor find bar fixture asserts every control stays inside panes of 100 to 250 points.
                 f.layout_no_wrap(text.to_owned(), font_id.clone(), colors.text_dim)
                     .size()
                     .x
@@ -141,6 +142,7 @@ impl<'a> SearchBar<'a> {
             .max(24.0)
             .max(field_height_at(ui, self.font_size));
         let (bounds, _) =
+            // layout-raw: src/ui/search_bar.rs: SearchBar places its icon, input, clear action and status badge from bounded::allocate rectangles; the editor find bar fixture asserts every control stays inside panes of 100 to 250 points.
             ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), Sense::hover());
 
         // Trailing slots, right to left. Clear never shrinks; the status badge
@@ -190,6 +192,7 @@ impl<'a> SearchBar<'a> {
         );
         let mut icon_clicked = false;
         if icon_visible {
+            // layout-raw: src/ui/search_bar.rs: SearchBar places its icon, input, clear action and status badge from bounded::allocate rectangles; the editor find bar fixture asserts every control stays inside panes of 100 to 250 points.
             let icon_resp = ui.interact(icon_rect, self.id.with("icon"), Sense::click());
             paint_magnifier_icon(ui.painter(), icon_rect, colors.accent);
             icon_clicked = icon_resp.clicked();
@@ -235,6 +238,7 @@ impl<'a> SearchBar<'a> {
         {
             match slot.id {
                 "clear" => {
+                    // layout-raw: src/ui/search_bar.rs: SearchBar places its icon, input, clear action and status badge from bounded::allocate rectangles; the editor find bar fixture asserts every control stays inside panes of 100 to 250 points.
                     let btn = ui.put(
                         slot.rect,
                         crate::ui::button::KitButton::new("\u{00d7}", colors)
@@ -258,6 +262,7 @@ impl<'a> SearchBar<'a> {
                         &status_label
                     };
                     let hovered = status_clickable && {
+                        // layout-raw: src/ui/search_bar.rs: A clickable scope label is hit-tested on the status slot bounded::allocate gave it, the same rectangle its text is painted in. The Explorer filter hint fixture asserts the label stays inside the pane at wide and narrow widths and that a click in the slot widens the search.
                         let resp = ui.interact(slot.rect, self.id.with("scope"), Sense::click());
                         scope_clicked = resp.clicked();
                         resp.on_hover_cursor(egui::CursorIcon::PointingHand)

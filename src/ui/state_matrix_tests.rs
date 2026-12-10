@@ -411,6 +411,7 @@ fn state_guard_rejects_size_changing_control() {
     });
 }
 
+// layout-surface: src/ui/dropdown.rs
 #[test]
 fn dropdown_options_state_matrix() {
     for theme in ["plexi-dusk", "plexi-dawn"] {

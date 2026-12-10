@@ -1,3 +1,6 @@
+# layout-surface: src/ui/scope_switcher.rs
+# layout-states: Both Notes scopes and all Cmd+P stops at normal and narrow widths and raised UI scale
+# layout-minimum: Icons keep their square hit cells inside the search box, and typed text stops before them. The footer Tab hint sits in the hint bar.
 # Exercise the picker filter with an isolated quick-captured note.
 sizes = [[420.0, 640.0], [900.0, 640.0]]
 scales = [1.0, 1.5]

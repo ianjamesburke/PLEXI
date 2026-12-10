@@ -375,6 +375,9 @@ fn wasm_plugin_error_strip_keeps_the_view_and_reloads() {
     assert!(h.harness().query_by_label("Copy plugin error").is_none());
 }
 
+// layout-surface: src/ui/plugin_failure.rs
+// layout-states: Repeated malformed updates above a retained working view
+// layout-minimum: Fit the diagnostic on a bounded line and wrap whole kit controls when needed
 #[test]
 fn screenshot_plugin_error_strip() {
     let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
@@ -524,6 +527,7 @@ fn view_root_restore_pointer_keyboard_and_scroll_match_both_runtimes() {
     }
 }
 
+// layout-surface: src/ui/bounded.rs
 #[test]
 fn screenshot_view_root_actions_and_below_minimum() {
     for (size, expected) in [
@@ -1072,6 +1076,7 @@ fn keyed_list_renders_empty_and_thousands_of_items_on_both_runtimes() {
     }
 }
 
+// layout-surface: src/ui/dialog.rs
 #[test]
 fn screenshot_keyed_select_list_at_normal_and_narrow_width() {
     for (width, height) in [(800.0, 600.0), (320.0, 240.0)] {
@@ -2680,6 +2685,9 @@ fn trailing_footer_keys_sit_beside_the_actions_under_a_long_list_in_both_runtime
 
 /// Stint 2032: the host-drawn strip over a plugin pane whose request waits for
 /// the person's approval, at the smallest and a common pane size.
+// layout-surface: src/ui/approval_wait.rs
+// layout-states: A plugin pane whose request waits for approval, at 320x240 and 800x600
+// layout-minimum: One row above the plugin view: title, the Cmd+I chips, then the request elided to the remaining width
 #[test]
 fn screenshot_plugin_waiting_on_approval() {
     use crate::broker::gate::{Admission, AdmitRequest, PermissionMonitor};

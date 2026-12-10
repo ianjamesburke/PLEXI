@@ -20,6 +20,7 @@ pub(crate) fn quick_note_editor_rows(text: &str) -> usize {
 
 impl PlexiApp {
     /// Quick note compose phase: full-screen scrim + centered text input.
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_quick_note_modal(&mut self, ctx: &egui::Context) {
         use crate::ui::style;
         use egui::RichText;

@@ -113,6 +113,7 @@ fn should_render_changelog_body_line(line: &str) -> bool {
 }
 
 impl PlexiApp {
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_shortcuts_overlay(&mut self, ctx: &egui::Context) {
         if !self.show_shortcuts {
             return;

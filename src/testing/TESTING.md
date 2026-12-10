@@ -87,7 +87,7 @@ shot = "balls.png"                          # optional; written to the out dir
 
 ### Host layout matrices
 
-The internal layout contract is owned by [`ui::layout_report`](../ui/layout_report.rs), with the surface census in [`layout_surfaces.json`](../ui/layout_surfaces.json). Every census entry needs a seeded fixture and minimum-size policy, or an explicit unresolved gap. The coverage guard rejects missing entries; a gap never counts as passing geometry evidence.
+The internal layout contract is owned by [`ui::layout_report`](../ui/layout_report.rs). [`check-ui-layout.py`](../../scripts/check-ui-layout.py) derives the surface census from the code and the coverage from comment lines: `layout-surface:`, `layout-states:` and `layout-minimum:` directly above a fixture test fn or at the top of its scene, and `// layout-raw:` above a new raw layout or painter call; its docstring holds the exact format. A surface no fixture names carries `// layout-gap: <reason>` or fails as unregistered; a gap never counts as passing geometry evidence. Run `just check-ui-layout`.
 
 Scenes may set `scales`, `themes`, and `reduced_motion` alongside `size` or `sizes`; the runner takes their Cartesian product on isolated harnesses. See [`ui-layout-matrix.toml`](../../tests/scenes/ui-layout-matrix.toml). Sizes describe physical window dimensions; UI zoom is separate from native backing density. `assert = { layout_valid = true, layout_surfaces = ["toast", "titlebar"] }` checks current-pass production paint reports and fails when required surfaces are absent. Existing outer-bound and input-routing checks remain required.
 

@@ -246,6 +246,7 @@ fn measure_all(
 }
 
 impl PlexiApp {
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_card_gallery(&mut self, ui: &mut egui::Ui) {
         let colors = self.colors;
         let ctx = ui.ctx().clone();

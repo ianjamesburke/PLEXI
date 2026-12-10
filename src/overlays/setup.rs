@@ -3,6 +3,7 @@ use super::*;
 impl PlexiApp {
     /// Render the spatial-grid minimap in the bottom-right corner of the work
     /// area. Uses an `egui::Area` so it floats above all content.
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_minimap_overlay(&mut self, ctx: &egui::Context) {
         if !self.minimap_visible() {
             return;
@@ -56,6 +57,7 @@ impl PlexiApp {
             });
     }
 
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_welcome_screen(&self, ui: &mut egui::Ui) {
         let colors = self.colors;
         let center = ui.max_rect().center();

@@ -695,6 +695,12 @@ fn screenshot_notes_scope_switcher_states() {
     }
 }
 
+// layout-surface: src/app/focus.rs::draw_config_notice
+// layout-states: configuration shadow notice; Dusk/Dawn; zoom 1/2
+// layout-minimum: Show notice text without actions in the toast shell
+// layout-surface: src/ui/toast.rs
+// layout-states: delete/error/restored/quit; Dusk/Dawn; zoom 1/2
+// layout-minimum: Reflow action below message when inline reservation is infeasible
 #[test]
 fn screenshot_notes_delete_toast_themes() {
     for scale in [1.0, 2.0] {

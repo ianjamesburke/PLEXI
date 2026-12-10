@@ -42,6 +42,7 @@ fn open(h: &mut PlexiUiHarness, key: &str) {
 /// Enter with nothing moved allows the narrowest lifetime offered; `L` then
 /// Enter the next; `H` back from there the narrowest again. The footer stays
 /// on screen at 800x600 for the longest gallery ask.
+// layout-surface: src/ui/permission.rs
 #[test]
 fn enter_allows_the_narrowest_lifetime_and_l_moves_it() {
     for (keys, expect) in [

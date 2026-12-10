@@ -527,6 +527,7 @@ fn paint_row(
         text::Side::Trailing,
     );
     place(detail, ink.detail, "detail", &mut capture);
+    // layout-raw: src/ui/command_toast.rs: A hover-only sense over the row's allocated text lane shows the whole run, whose detail may be elided. The command failure and progress toast fixtures exercise the lane beside its actions.
     ui.interact(lane, ui.id().with("text"), egui::Sense::hover())
         .on_hover_text(&row.hover);
 

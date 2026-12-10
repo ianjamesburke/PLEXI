@@ -15,6 +15,9 @@ fn screenshot_list_and_table_rows() {
     std::fs::write(evidence_png!(), png).expect("write evidence");
 }
 
+// layout-surface: src/ui/card_block.rs
+// layout-states: all card states; sibling/atlas/queue forms; Dusk/Dawn; zoom 1/2
+// layout-minimum: Form-measured width and height; arbitrary smaller rect is unsupported
 #[test]
 fn screenshot_card_gallery_all_states_and_surfaces() {
     for theme in ["plexi-dusk", "plexi-dawn"] {
@@ -167,6 +170,12 @@ fn on_accent_text_prefers_white_and_clears_small_text_floor() {
         }
     }
 }
+// layout-surface: src/ui/badge.rs
+// layout-states: sidebar notifications and inline pills; Dusk/Dawn; zoom 1/2
+// layout-minimum: badge_size measured from full label
+// layout-surface: src/ui/button.rs
+// layout-states: normal/secondary/accent/danger/disabled; Dusk/Dawn; zoom 1/2
+// layout-minimum: Full named action needs complete label width or semantic parent reflow
 #[test]
 fn screenshot_foreground_buttons_and_badges() {
     for theme in ["plexi-dusk", "plexi-dawn"] {
@@ -958,6 +967,15 @@ fn ui_gallery_worst_case() {
         }
     }
 }
+// layout-surface: src/ui/dialog.rs
+// layout-states: Dusk/Dawn at 1x/2x; long app title and subtitle, worst-case list metadata and actions, context-close action modal. Focused adoption tests exercise wrapped translated labels and pointer activation.
+// layout-minimum: Required actions enforce BUTTON_H_MD; list actions stack when title budget is insufficient; app-bar text elides within its band; modal keys and labels wrap.
+// layout-surface: src/ui/list.rs
+// layout-states: Dusk/Dawn at 1x/2x; long app title and subtitle, worst-case list metadata and actions, context-close action modal. Focused adoption tests exercise wrapped translated labels and pointer activation.
+// layout-minimum: Required actions enforce BUTTON_H_MD; list actions stack when title budget is insufficient; app-bar text elides within its band; modal keys and labels wrap.
+// layout-surface: src/ui/view_chrome.rs
+// layout-states: Dusk/Dawn at 1x/2x; long app title and subtitle, worst-case list metadata and actions, context-close action modal. Focused adoption tests exercise wrapped translated labels and pointer activation.
+// layout-minimum: Required actions enforce BUTTON_H_MD; list actions stack when title budget is insufficient; app-bar text elides within its band; modal keys and labels wrap.
 #[test]
 fn screenshot_ui_kit_adoption() {
     use crate::overlays::ui_gallery::{UiGalleryDataMode, UiGalleryPreview};

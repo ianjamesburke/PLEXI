@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 use crate::config::ThemeConfig;
 use egui::{Color32, FontId};
 use egui_term::{ColorPalette, FontSettings, TerminalFont, TerminalTheme};

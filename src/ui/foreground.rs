@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! Semantic foregrounds resolved after surface composition, never by theme
 //! name. Callers supply the opaque backdrop and the actual painted fill.
 use super::theme;

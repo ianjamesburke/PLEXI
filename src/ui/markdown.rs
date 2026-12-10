@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! Shared markdown rendering style for host and PGAP surfaces.
 
 use crate::ui::style;

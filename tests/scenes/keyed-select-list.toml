@@ -1,3 +1,4 @@
+# layout-surface: src/ui/dialog.rs
 sizes = [[320.0, 240.0], [800.0, 600.0]]
 experiments = ["wasm_apps"]
 

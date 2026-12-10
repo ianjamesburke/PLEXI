@@ -1772,6 +1772,7 @@ impl PlexiApp {
     /// - Left: Context breadcrumb (`root › child`) + current zoom level badge when zoomed out
     /// - Center: Niri-style column strip position pips (`• ● •`) at `Columns`, or atlas count
     /// - Right: Calm Attention Queue pill (`◆N · total` + top bar preview, clickable to toggle `Cmd+I`)
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_zoom_path_bar(&mut self, ui: &mut egui::Ui) {
         let colors = self.colors;
         let active_ctx_id = match self.zoom.level {
@@ -1859,6 +1860,7 @@ impl PlexiApp {
     }
 
     /// Render the `ZoomLevel::TreeAtlas` view inside the central canvas (Mini Motorways style).
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_tree_atlas_canvas(&mut self, ui: &mut egui::Ui) {
         self.sync_attention_queue();
         let colors = self.colors;

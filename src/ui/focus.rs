@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! Per-frame text-surface registry (stint 0429).
 //!
 //! Text widgets never call `request_focus`/`surrender_focus` themselves.

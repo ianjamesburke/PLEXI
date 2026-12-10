@@ -4,6 +4,7 @@ use super::*;
 
 impl PlexiApp {
     /// Draw the pulled-up Attention Queue list (`Cmd+I`) and/or the Decision Overlay.
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_attention_queue_and_decision_overlay(&mut self, ctx: &egui::Context) {
         self.sync_attention_queue();
         // Only the top surface draws and takes hits: a queue covered by the
@@ -25,6 +26,7 @@ impl PlexiApp {
         }
     }
 
+    // layout-gap: no layout-report matrix yet
     fn draw_attention_queue_list_panel(&mut self, ctx: &egui::Context) {
         if self.attention_queue.selected_bar_id.is_none() {
             self.attention_queue.selected_bar_id =
@@ -260,6 +262,7 @@ impl PlexiApp {
         }
     }
 
+    // layout-gap: no layout-report matrix yet
     fn draw_decision_overlay_modal(&mut self, ctx: &egui::Context) {
         let Some(overlay) = self.attention_queue.decision_overlay.clone() else {
             return;

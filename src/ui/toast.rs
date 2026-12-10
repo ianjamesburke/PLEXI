@@ -84,6 +84,7 @@ impl<'a> ToastShell<'a> {
         self.show(ctx, colors, |ui| {
             crate::ui::typography::body(ui, message, colors);
             ui.add_space(style::SPACE_SM);
+            // layout-raw: src/app/core_only.rs::draw_plugin_notice: A notice toast wraps its whole explanation and right-aligns one kit action below it, so the action never competes with the message for width; the core-only scene renders it at narrow and normal widths.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.push_id(id, |ui| ui.add(Self::button(label, colors)))
                     .inner
@@ -357,6 +358,7 @@ impl ToastRing {
             response
         } else {
             let (_, response) =
+                // layout-raw: src/ui/command_toast.rs: A spinning ToastRing is a progress indicator, not a control: it takes the same square a countdown ring's button does, with a hover-only sense. The command progress toast fixture paints it in its slot.
                 ui.allocate_exact_size(egui::Vec2::splat(Self::SIZE), egui::Sense::hover());
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, "Running")

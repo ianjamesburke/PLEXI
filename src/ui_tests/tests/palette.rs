@@ -1405,6 +1405,9 @@ fn palette_enter_after_focus_approval_runs_no_row() {
 
 /// Stint 1391: Cmd+P opens on the Commands stop with today's rows and
 /// the first row selected; Tab and Shift+Tab keep the query. Enter runs the selected row.
+// layout-surface: src/ui/picker.rs
+// layout-states: Commands stop on an empty query (group headers, first row selected) and on a typed query; Files stop with a text preview, an image preview, the empty state, a narrow window, a cold index and a capped index; Dusk
+// layout-minimum: Field over a scroll body of ListRows; rows elide through ListRow; the list keeps a minimum scroll height; the preview half drops below MODAL_WIDTH_MD
 #[test]
 fn palette_commands_stop() {
     let mut h = PlexiUiHarness::new_sized(1168.0, 800.0);
@@ -1694,6 +1697,7 @@ fn palette_scope_switcher_states() {
     check_palette_scope_switcher_states(|_, _, _| {});
 }
 
+// layout-surface: src/ui/scope_switcher.rs
 #[test]
 fn screenshot_palette_scope_switcher_states() {
     check_palette_scope_switcher_states(|h, size, stop| {
@@ -1705,6 +1709,7 @@ fn screenshot_palette_scope_switcher_states() {
 /// Stint 1392: Tab from Commands lists the active context's files with an
 /// always-on preview: text, an image, the empty state, and no preview half
 /// below the compact modal width.
+// layout-surface: src/ui/picker.rs
 #[test]
 fn palette_files_stop_with_preview() {
     use plexi_host_model::picker::{PreviewBody, PreviewStatus};
@@ -2460,6 +2465,9 @@ fn closed_plugin_palette_command_copies_its_logged_toast() {
     );
 }
 
+// layout-surface: src/app/view_commands.rs::draw_plugin_failure_toasts
+// layout-states: Palette command refused after its plugin view closes
+// layout-minimum: Show the plugin name above copy and dismiss controls in ToastShell
 #[test]
 fn screenshot_plugin_error_toast() {
     let mut h = closed_plugin_palette_command_toast();
@@ -2485,6 +2493,10 @@ const DISMISS_X: &str = "\u{ea76}";
 /// step fails: the `worktree` command run with a branch name git rejects.
 /// Stint 1967: one compact row with a labelled Copy error and a countdown
 /// ring that turns into an X on hover.
+// layout-surface: src/ui/command_toast.rs
+// layout-states: A palette-launched saved command running (spinner), finished (countdown ring), or failed at a step; ring drained part way; ring hovered
+// layout-minimum: One row per run: mark, name and step or state, elided detail, then whole Copy error (failure only) and ring; actions drop below the text when the inline minimum does not fit
+// layout-surface: src/ui/toast.rs
 #[test]
 fn screenshot_command_failure_toast() {
     let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);
@@ -2640,6 +2652,7 @@ fn command_toast_violations(h: &mut PlexiUiHarness) -> Vec<String> {
 /// Stint 1960: the `worktree` command run from the palette shows a spinner
 /// row naming the step while its checkout is prepared, then a finished row
 /// with a countdown ring: the same compact bar as the failure toast.
+// layout-surface: src/ui/command_toast.rs
 #[test]
 fn screenshot_command_progress_toast() {
     let mut h = PlexiUiHarness::new_sized(1168.0, 720.0);

@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 use crate::ui::{style, syntax::layout_job, theme::Colors};
 
 pub(crate) struct ReadOnlyCodeViewer<'a> {

@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! View pane render path — extracted from `tiling::PlexiBehavior::pane_ui`.
 //!
 //! Chrome bands (overtake bar, nav bar) are allocated in the parent layout via

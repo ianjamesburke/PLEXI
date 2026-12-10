@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! The one theme-to-token color function and the LayoutJob builder for
 //! highlighted code. Spans come from `editor::highlight::highlight_text`
 //! (worker thread for the palette preview); this module only paints them.

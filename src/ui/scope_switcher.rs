@@ -118,6 +118,7 @@ impl<'a> ScopeSwitcher<'a> {
                     // height, so the inset highlight stays a comfortable target.
                     let hit = cell.expand2(vec2(GAP / 2.0, INSET_Y));
                     let response = ui
+                        // layout-raw: src/ui/scope_switcher.rs: Scope icons are square hit cells placed from the search box's rect inside its reserved end inset; the palette and Notes fixtures assert every cell stays inside the box and typed text stops before the first.
                         .interact(
                             hit,
                             ui.id().with(("scope", index)),

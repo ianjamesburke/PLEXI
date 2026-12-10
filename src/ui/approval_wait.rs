@@ -22,6 +22,7 @@ pub(crate) fn pane(ui: &mut egui::Ui, colors: &Colors, summary: &str) {
             text_colors.text_dim = surface.foreground(colors.state_needs_you, Role::SmallText);
             // One row, so a short pane keeps its view: title, key, then the
             // request elided to what is left.
+            // layout-raw: src/ui/approval_wait.rs: One row keeps a short plugin pane's view: fixed title and key chips, then the request elided to the remaining width.
             ui.horizontal(|ui| {
                 typography::caption_strong(ui, "Waiting on you", &text_colors);
                 ui.add_space(style::SPACE_SM);

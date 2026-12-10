@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! Pane-header provenance icon: who spawned the pane, as a glyph + tooltip.
 //!
 //! The GUI header paints no text for provenance; the badge string

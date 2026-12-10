@@ -1,3 +1,4 @@
+# layout-surface: src/ui/bounded.rs
 size = [320.0, 115.0]
 experiments = ["wasm_apps"]
 

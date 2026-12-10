@@ -1,3 +1,4 @@
+// layout-gap: no layout-report matrix yet
 //! Embedded pane-chrome bars (find/replace, status strips) pinned to the
 //! bottom edge of a pane's content area.
 //!

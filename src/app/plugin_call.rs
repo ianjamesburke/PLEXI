@@ -1080,6 +1080,7 @@ impl PlexiApp {
     /// prompt, counts only once armed, and the guard re-arms whenever the keys
     /// go live, so Enter typed into a pane never carries over; Not now counts
     /// at once.
+    // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_keychain_recovery_dialog(&mut self, ctx: &egui::Context) {
         use crate::ui::dialog::ActionModal;
         let Some(item) = self.open_keychain_recovery() else {

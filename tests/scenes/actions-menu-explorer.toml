@@ -1,3 +1,9 @@
+# layout-surface: src/app/actions_menu.rs::draw_actions_menu
+# layout-states: Explorer row menu from Ctrl+Enter, wide and narrow
+# layout-minimum: Delegates geometry to src/ui/actions_menu.rs
+# layout-surface: src/ui/actions_menu.rs
+# layout-states: Explorer row menu from Ctrl+Enter; highlighted, enabled and disabled-with-reason rows; open Sort by submenu to the right, flipped left and at the narrow width; 520 and 1168 wide
+# layout-minimum: ACTIONS_MENU_W capped to the window; ListRow rows with right-aligned chords; uses the room below its anchor, else moves up; longer lists scroll; a group's submenu (ACTIONS_SUBMENU_W) opens beside the menu without moving it, flips left, and stays on screen
 # Stint 1940: Ctrl+Enter on the selected Explorer row opens the host actions
 # menu with each command's chord; disabled rows show their reason. Stint 1938:
 # the row menu lists the selection's commands (Rename among them) and the
