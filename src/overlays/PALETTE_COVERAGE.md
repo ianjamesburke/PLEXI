@@ -22,7 +22,7 @@ construct an arbitrary shell command from a selected result.
 
 | Catalog | Current role | Boundary consequence |
 | --- | --- | --- |
-| `PaletteCommand` and `PALETTE_COMMANDS` in `command_palette.rs` | Searchable built-ins: `SplitRight`, `SplitDown`, `OpenConfig`, `OpenQuickNote`, `OpenScratchpad`. Context, app, note, agent, and user-command results are collected separately. | This is the current implementation subset, not the V1 set. New PAL-03/04 rows need an explicit typed result and executor. |
+| `PaletteCommand` and `PALETTE_COMMANDS` in `command_palette/` | Searchable built-ins: `SplitRight`, `SplitDown`, `OpenConfig`, `OpenQuickNote`, `OpenScratchpad`. Context, app, note, agent, and user-command results are collected separately. | This is the current implementation subset, not the V1 set. New PAL-03/04 rows need an explicit typed result and executor. |
 | `Action` and `build_binding_table` in `host::keys` | Existing keyboard-dispatched host behavior, including lifecycle, navigation, view, notes, config, and notification actions. | The actions named below are the primary reuse targets for palette execution. A palette action may need a stable selected target rather than the keybinding's focused target. |
 | Clap enums in `cli::args` | Terminal, scripting, authoring, diagnostic, and host-control command surface. | The CLI is an input to the inventory, not an automatic palette backlog. The CLI-only table is deliberate. |
 
