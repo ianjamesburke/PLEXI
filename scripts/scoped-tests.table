@@ -6,7 +6,7 @@
 # The selector also emits `check:ui-layout` for any path under src/.
 docs/*|.agents/*|.claude/*	
 src/overlays/*	overlays:: testing::
-src/testing/harness_tests.rs	testing::harness_tests::
+src/testing/harness_tests/*	testing::harness_tests::
 src/host/wasm_python.rs	host:: testing:: ui_tests:: cli::plugin_check::
 src/host/*	host:: testing:: ui_tests::
 src/scenes.rs	ui:: render:: ui_tests:: testing:: scene_suite
