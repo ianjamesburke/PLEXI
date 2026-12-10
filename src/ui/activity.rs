@@ -70,7 +70,8 @@ pub fn pane_state_color(pane: &crate::host::pane::Pane, colors: &Colors) -> Opti
             || terminal.observed_agent.is_some()
             || (terminal.is_agent_pane() && terminal.waits())
         {
-            return ring(&terminal.effective_agent_state().0);
+            let own = terminal.effective_agent_state().0;
+            return terminal.shown_state(Some(&own)).and_then(ring);
         }
     }
     pane.effective_activity().and_then(ring)

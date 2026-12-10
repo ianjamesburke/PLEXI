@@ -490,14 +490,10 @@ impl AgentsView {
             if r.dismissed {
                 continue;
             }
-            let mut root = r.pane_id;
-            let mut visited = HashSet::new();
-            while visited.insert(root) {
-                match parents.get(&root).copied().flatten() {
-                    Some(parent) if !visited.contains(&parent) => root = parent,
-                    _ => break,
-                }
-            }
+            let root = ancestors(&parents, r.pane_id)
+                .last()
+                .copied()
+                .unwrap_or(r.pane_id);
             // A root with children labels its task; workers are its rows.
             if root == r.pane_id && has_children.contains(&root) {
                 continue;
@@ -610,6 +606,93 @@ impl AgentsView {
     }
 }
 
+/// `id`'s ancestors through `parent_pane_id`, nearest first; a cycle ends the walk.
+fn ancestors(parents: &BTreeMap<u64, Option<u64>>, id: u64) -> Vec<u64> {
+    let mut visited = HashSet::from([id]);
+    let mut out = Vec::new();
+    let mut at = id;
+    while let Some(parent) = parents.get(&at).copied().flatten() {
+        if !visited.insert(parent) {
+            break;
+        }
+        out.push(parent);
+        at = parent;
+    }
+    out
+}
+
+/// What a pane shows for its live agent descendants (stint 2198): any that
+/// needs you, else any working. `children` counts the descendants in `state`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ChildRollup {
+    pub state: AgentState,
+    pub children: usize,
+}
+
+/// The one roll-up: each live pane's `(id, parent, own state)` folded into
+/// every ancestor, keyed by ancestor. Quieter states do not roll up.
+pub fn child_rollups(live: &[(u64, Option<u64>, AgentState)]) -> BTreeMap<u64, ChildRollup> {
+    let parents: BTreeMap<_, _> = live
+        .iter()
+        .map(|(id, parent, _)| (*id, *parent))
+        .collect();
+    let mut counts: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+    for (id, _, state) in live {
+        let needs_you = match state {
+            AgentState::NeedsYou => true,
+            AgentState::Working => false,
+            _ => continue,
+        };
+        for ancestor in ancestors(&parents, *id) {
+            let (n, w) = counts.entry(ancestor).or_default();
+            *if needs_you { n } else { w } += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .map(|(id, (needs_you, working))| {
+            let rollup = if needs_you > 0 {
+                ChildRollup {
+                    state: AgentState::NeedsYou,
+                    children: needs_you,
+                }
+            } else {
+                ChildRollup {
+                    state: AgentState::Working,
+                    children: working,
+                }
+            };
+            (id, rollup)
+        })
+        .collect()
+}
+
+/// The state a pane shows: its own, unless its roll-up outranks it. Needs-you
+/// first, then the pane's own attention states, then working, then quiet ones.
+pub fn shown_state<'a>(
+    own: Option<&'a AgentState>,
+    rollup: Option<&'a ChildRollup>,
+) -> Option<&'a AgentState> {
+    let rank = |state: Option<&AgentState>| match state {
+        Some(AgentState::NeedsYou) => 0,
+        Some(
+            AgentState::Blocked
+            | AgentState::Failed
+            | AgentState::Interrupted
+            | AgentState::ExitedUnreported,
+        ) => 1,
+        Some(AgentState::Working) => 2,
+        Some(AgentState::Idle | AgentState::Completed) => 3,
+        None => 4,
+    };
+    let rolled = rollup.map(|r| &r.state);
+    if rank(rolled) < rank(own) {
+        rolled
+    } else {
+        own
+    }
+}
+
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
@@ -673,6 +756,35 @@ mod tests {
         assert_eq!(v.tasks[0].rows.len(), 3);
         assert_eq!(v.tasks[0].display_state, DisplayState::Blocked);
         assert_eq!(v.tasks[0].counts(), "1 working · 1 blocked · 1 done-unseen");
+    }
+    #[test]
+    fn child_rollups_count_needs_you_over_working_through_every_ancestor() {
+        use AgentState::*;
+        let live = [
+            (1, None, Idle),
+            (2, Some(1), Working),
+            (3, Some(2), NeedsYou),
+            (4, Some(2), Working),
+            (5, Some(1), Completed),
+            // A cycle ends the walk instead of looping.
+            (6, Some(7), Working),
+            (7, Some(6), Idle),
+        ];
+        let r = child_rollups(&live);
+        let at = |id| r.get(&id).map(|r| (r.state.clone(), r.children));
+        assert_eq!(at(1), Some((NeedsYou, 1)));
+        assert_eq!(at(2), Some((NeedsYou, 1)));
+        assert_eq!(at(3), None);
+        assert_eq!(at(7), Some((Working, 1)));
+        assert_eq!(at(6), None);
+        let working = ChildRollup {
+            state: Working,
+            children: 2,
+        };
+        assert_eq!(shown_state(Some(&Idle), Some(&working)), Some(&Working));
+        assert_eq!(shown_state(None, Some(&working)), Some(&Working));
+        assert_eq!(shown_state(Some(&Failed), Some(&working)), Some(&Failed));
+        assert_eq!(shown_state(Some(&Idle), None), Some(&Idle));
     }
     #[test]
     fn e2_reasons_preserve_question_permission_and_unknown() {

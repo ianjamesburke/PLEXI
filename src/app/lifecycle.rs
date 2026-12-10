@@ -4698,6 +4698,7 @@ impl PlexiApp {
                     .map(|rect| [rect.min.x, rect.min.y, rect.max.x, rect.max.y]);
                 // A hidden window renders no frame, so the queue is refreshed here.
                 self.sync_attention_queue();
+                self.refresh_agent_rollups();
                 let wall = self.pane_read_wall(&origin, *pane_id, "state");
                 let pane = self.windows.iter().find_map(|win| win.panes.get(pane_id));
                 let json_str = match (wall, pane) {
@@ -4786,6 +4787,9 @@ impl PlexiApp {
                             for (key, value) in fields {
                                 response[key.as_str()] = value;
                             }
+                        }
+                        if let Some(rollup) = pane.as_terminal().and_then(|t| t.child_rollup.as_ref()) {
+                            response["rollup"] = serde_json::json!(rollup);
                         }
                         if let Some(lines) = capture_lines {
                             response["capture"] = terminal_capture(pane, *pane_id, *lines, false, None);
@@ -5303,11 +5307,18 @@ impl PlexiApp {
             }
             plexi_protocol::HostRequest::GetAgentStates { response_file } => {
                 log::info!("pane_ipc: kind=get_agent_states response_file={response_file:?}");
-                let states: Vec<plexi_protocol::PaneAgentState> = self
+                self.refresh_agent_rollups();
+                let states: Vec<serde_json::Value> = self
                     .windows
                     .iter()
                     .flat_map(|win| win.panes.values())
-                    .filter_map(|pane| pane.effective_agent())
+                    .filter_map(|pane| {
+                        let mut state = serde_json::json!(pane.effective_agent()?);
+                        if let Some(rollup) = pane.as_terminal().and_then(|t| t.child_rollup.as_ref()) {
+                            state["rollup"] = serde_json::json!(rollup);
+                        }
+                        Some(state)
+                    })
                     .collect();
                 let json_str = serde_json::to_string(&states).unwrap_or_else(|_| "[]".to_string());
                 write_response(response_file, json_str.as_bytes());

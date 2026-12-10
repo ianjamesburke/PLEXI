@@ -943,7 +943,15 @@ impl Pane {
 
     /// Activity state for the unified activity dot. Generic terminal process
     /// liveness is tracked separately and does not imply agent activity.
+    /// A terminal shows its live children's roll-up when it outranks its own.
     pub fn effective_activity(&self) -> Option<&plexi_protocol::AgentState> {
+        match self {
+            Pane::Terminal(t) => t.shown_state(self.own_activity()),
+            _ => self.own_activity(),
+        }
+    }
+
+    fn own_activity(&self) -> Option<&plexi_protocol::AgentState> {
         if let Some(pip) = self.pip_status() {
             return Some(pip.as_agent_state());
         }
@@ -1184,6 +1192,8 @@ pub struct TerminalPane {
     pub ephemeral: bool,
     /// Parent master pane ID (`PLEXI_PARENT_PANE`), used for Tier 1 `Blocked` escalation.
     pub parent_pane_id: Option<u64>,
+    /// Host-derived roll-up of live agent descendants (`refresh_agent_rollups`).
+    pub(crate) child_rollup: Option<crate::agent::fleet::ChildRollup>,
     pub(crate) parent_owner: Option<crate::broker::principal::PanePrincipal>,
     /// Unspoofable spawner provenance (`"human"`, `"agent:<name>"`, `"team:<team>/<run_id>"`, `"system"`).
     pub spawned_by: Option<String>,
@@ -1503,6 +1513,7 @@ impl TerminalPane {
             ephemeral,
             parent_owner: None,
             parent_pane_id,
+            child_rollup: None,
             spawned_by,
             pending_child_results: Vec::new(),
             agent_harness,
@@ -2076,6 +2087,14 @@ impl TerminalPane {
     /// Whether the live agent is waiting on someone, whatever it reports.
     pub(crate) fn waits(&self) -> bool {
         !self.exited && (self.waiting_on_person.is_some() || !self.open_prompts.is_empty())
+    }
+
+    /// `own` unless this pane's child roll-up outranks it (stint 2198).
+    pub(crate) fn shown_state<'a>(
+        &'a self,
+        own: Option<&'a plexi_protocol::AgentState>,
+    ) -> Option<&'a plexi_protocol::AgentState> {
+        crate::agent::fleet::shown_state(own, self.child_rollup.as_ref())
     }
 
     /// The state every surface shows: what the agent is waiting on, then its
