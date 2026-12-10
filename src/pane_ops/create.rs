@@ -2639,35 +2639,7 @@ impl PlexiApp {
                     self.conjoined_contexts.insert(ctx_id, parent);
                 } else {
                     // A PortalPane in the parent window, beside the caller.
-                    let portal_pane_id = self.host.alloc_pane_id();
-                    self.windows[*parent_win_idx]
-                        .panes
-                        .insert(
-                            portal_pane_id,
-                            Pane::Portal(Box::new(crate::host::pane::PortalPane {
-                                pane_id: portal_pane_id,
-                                target_context_id: ctx_id,
-                                context_state: None,
-                            })),
-                        )
-                        .map_err(|_| format!("portal pane {portal_pane_id} id is taken"))?;
-                    let split_target = placement
-                        .parent_pane_id
-                        .and_then(|pid| self.windows[*parent_win_idx].tree.tiles.find_pane(&pid))
-                        .or(self.windows[*parent_win_idx].focused_pane);
-                    super::layout::insert_split_tile(
-                        &mut self.windows[*parent_win_idx].tree,
-                        split_target,
-                        portal_pane_id,
-                        true,
-                        crate::host::command::ShareRatio {
-                            numerator: 1.0,
-                            denominator: 1.0,
-                        },
-                        false,
-                    );
-                    // The parent window is saved settled (stint 1440).
-                    self.windows[*parent_win_idx].simplify_and_reconcile();
+                    self.link_portal_beside(*parent_win_idx, placement.parent_pane_id, ctx_id)?;
                 }
                 self.router.push(crate::host::context::Context {
                     name: crate::host::context::ContextName::custom(name.clone()),
@@ -2718,6 +2690,45 @@ impl PlexiApp {
         }
         self.windows[target_win_idx].simplify_and_reconcile();
         Ok((target_win_idx, target_ctx_id))
+    }
+
+    /// Link a portal to `target_context_id` into window `win_idx`, split beside
+    /// `beside` (else the window's focus). Returns the portal's pane id.
+    pub(crate) fn link_portal_beside(
+        &mut self,
+        win_idx: usize,
+        beside: Option<u64>,
+        target_context_id: u64,
+    ) -> Result<u64, String> {
+        let portal_pane_id = self.host.alloc_pane_id();
+        let window = &mut self.windows[win_idx];
+        window
+            .panes
+            .insert(
+                portal_pane_id,
+                Pane::Portal(Box::new(crate::host::pane::PortalPane {
+                    pane_id: portal_pane_id,
+                    target_context_id,
+                    context_state: None,
+                })),
+            )
+            .map_err(|_| format!("portal pane {portal_pane_id} id is taken"))?;
+        let split_target = beside
+            .and_then(|pid| window.tree.tiles.find_pane(&pid))
+            .or(window.focused_pane);
+        let share =
+            crate::host::command::ShareRatio::new(1.0, 1.0).expect("1:1 is a valid ShareRatio");
+        super::layout::insert_split_tile(
+            &mut window.tree,
+            split_target,
+            portal_pane_id,
+            true,
+            share,
+            false,
+        );
+        // The window is saved settled (stint 1440).
+        window.simplify_and_reconcile();
+        Ok(portal_pane_id)
     }
 
     /// Hand focus to a freshly started interactive agent pane (stint 1117), through

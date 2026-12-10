@@ -210,3 +210,133 @@ fn a_workspace_saved_with_children_restores_with_the_flag_on_or_off() {
         assert!(restored.app.dive_into_agent_children(parent), "{label}");
     }
 }
+
+/// Stint 2146: a parent beside another pane, with two children in its
+/// conjoined context. Returns `(parent, parent_ctx, child_ctx, [a, b])`.
+fn parent_with_two_children(h: &mut HostHarness) -> (u64, u64, u64, [u64; 2]) {
+    h.add_focused_terminal();
+    let parent = h.add_focused_terminal();
+    let parent_ctx = h.app.router.active().context_id;
+    let (a, ctx) = spawn_from(h, parent, None);
+    let (b, _) = spawn_from(h, parent, None);
+    assert_eq!(h.app.conjoined_contexts.get(&ctx), Some(&parent));
+    (parent, parent_ctx, ctx, [a, b])
+}
+
+/// The one portal in `context` that targets `target`.
+fn portal_to(h: &HostHarness, context: u64, target: u64) -> u64 {
+    let portals: Vec<u64> = h
+        .app
+        .windows
+        .iter()
+        .filter(|w| w.context_id == context)
+        .flat_map(|w| w.panes.iter())
+        .filter(|(_, p)| p.portal_target() == Some(target))
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(portals.len(), 1, "one portal to {target} in {context}");
+    portals[0]
+}
+
+/// The children are alive and entering the portal shows both of them.
+fn enter_portal_shows(h: &mut HostHarness, portal: u64, ctx: u64, children: [u64; 2]) {
+    for child in children {
+        assert!(
+            h.app.find_pane_in_any_window(child).is_some(),
+            "child {child} alive"
+        );
+    }
+    let portal_win = window_of(h, portal);
+    let idx = h
+        .app
+        .router
+        .position(|c| c.context_id == h.app.windows[portal_win].context_id)
+        .unwrap();
+    h.app.switch_workspace(idx);
+    assert!(h.app.pane_navigate(portal));
+    assert!(h.app.toggle_columns_pane_zoom());
+    assert_eq!(
+        h.app.router.active().context_id,
+        ctx,
+        "entered the child context"
+    );
+    let shown = &h.app.windows[h.app.active_window].panes;
+    assert!(
+        children.iter().all(|c| shown.contains_key(c)),
+        "both children shown"
+    );
+}
+
+#[test]
+fn closing_a_parent_rehomes_its_children_behind_a_portal() {
+    let _x = experiments(true);
+    let mut h = HostHarness::new();
+    let (parent, parent_ctx, ctx, children) = parent_with_two_children(&mut h);
+
+    h.app.close_pane_by_id(parent);
+    h.hidden_frame();
+
+    assert!(h.app.conjoined_contexts.is_empty());
+    let portal = portal_to(&h, parent_ctx, ctx);
+    enter_portal_shows(&mut h, portal, ctx, children);
+}
+
+#[test]
+fn pushing_a_parent_into_a_new_context_rehomes_its_children_behind_a_portal() {
+    let _x = experiments(true);
+    let mut h = HostHarness::new();
+    let (parent, parent_ctx, ctx, children) = parent_with_two_children(&mut h);
+
+    h.app.push_pane_to_subcontext(None, Some(parent));
+    h.hidden_frame();
+
+    let pushed_ctx = h.app.windows[window_of(&h, parent)].context_id;
+    assert_ne!(pushed_ctx, parent_ctx, "the parent moved");
+    assert!(h.app.conjoined_contexts.is_empty());
+    let portal = portal_to(&h, parent_ctx, ctx);
+    enter_portal_shows(&mut h, portal, ctx, children);
+}
+
+#[test]
+fn closing_the_last_child_deletes_the_child_context_and_logs_the_true_cause() {
+    let _x = experiments(true);
+    let mut h = HostHarness::new();
+    let (_, _, ctx, [a, b]) = parent_with_two_children(&mut h);
+    let logs = crate::testing::test_log::capture();
+
+    h.app.close_pane_by_id(a);
+    h.hidden_frame();
+    h.app.close_pane_by_id(b);
+    h.hidden_frame();
+
+    assert!(h.app.router.iter().all(|c| c.context_id != ctx));
+    assert!(h.app.conjoined_contexts.is_empty());
+    let unlinks: Vec<String> = logs
+        .lines()
+        .into_iter()
+        .filter(|l| l.starts_with(&format!("conjoined: unlinked context={ctx} ")))
+        .collect();
+    assert_eq!(unlinks.len(), 1, "{unlinks:?}");
+    assert!(
+        unlinks[0].ends_with("the child context closed with its last child"),
+        "{unlinks:?}"
+    );
+    assert_eq!(portal_count(&h), 0, "no portal for a closed context");
+}
+
+#[test]
+fn a_rehomed_child_context_and_its_portal_survive_save_and_restore() {
+    let _x = experiments(true);
+    // Kept alive: dropping the harness removes its profile directory.
+    let mut h = HostHarness::new();
+    let (parent, parent_ctx, ctx, children) = parent_with_two_children(&mut h);
+    h.app.close_pane_by_id(parent);
+    h.hidden_frame();
+    assert!(h.app.save_workspace_now());
+
+    let mut restored = HostHarness::from_profile_dir(h.profile_dir().to_path_buf());
+    restored.hidden_frame();
+    assert!(restored.app.conjoined_contexts.is_empty());
+    let portal = portal_to(&restored, parent_ctx, ctx);
+    enter_portal_shows(&mut restored, portal, ctx, children);
+}
