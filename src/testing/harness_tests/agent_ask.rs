@@ -135,3 +135,19 @@ fn an_agent_wait_after_the_ask_returns_the_open_question_once() {
         "a delivered question must not answer the next wait"
     );
 }
+
+/// A child's open question goes when its pane closes: no later wait can be
+/// answered by a pane that is gone.
+#[test]
+fn closing_the_child_drops_its_open_question() {
+    let (_experiments, mut h, _parent, child) = live_parent_with_child();
+    assert_eq!(ask(&mut h, child, "Ship it?")["ok"], true);
+    assert!(h.app.child_questions.contains_key(&child));
+    h.inject_ipc(plexi_protocol::HostRequest::ClosePane {
+        pane_id: child,
+        response_file: None,
+    });
+    h.run_frames(3);
+    assert!(!h.app.windows.iter().any(|w| w.panes.contains_key(&child)));
+    assert!(!h.app.child_questions.contains_key(&child));
+}

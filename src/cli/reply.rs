@@ -762,6 +762,28 @@ mod waiter_tests {
         }
     }
 
+    /// A question and a child state each return early with their own exit code
+    /// and a readable line (stints 2183, 2203).
+    #[test]
+    fn agent_wait_early_returns_have_their_own_exit_codes() {
+        for (body, code, line) in [
+            (
+                r#"{"ok":true,"status":"question","questions":[{"pane_id":42,"question":"Ship it?"}]}"#,
+                3,
+                "#42 asks: Ship it?",
+            ),
+            (
+                r#"{"ok":true,"status":"child_state","children":[{"pane_id":42,"state":"failed","detail":"killed by signal 9"}]}"#,
+                4,
+                "#42 [failed]: killed by signal 9",
+            ),
+        ] {
+            let (output, _) = run_against_host("agent wait", body, false);
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            assert!(stdout_of(&output).contains(line), "{output:?}");
+        }
+    }
+
     /// An out-of-range timeout is a usage error, not a panic.
     #[test]
     fn agent_wait_oversized_timeout_is_a_usage_error() {

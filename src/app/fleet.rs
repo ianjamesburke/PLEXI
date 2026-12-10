@@ -677,6 +677,9 @@ impl PlexiApp {
     /// Runs from logic, including hidden windows and inactive contexts.
     pub(crate) fn sync_agents_panes(&mut self, ctx: &egui::Context) {
         self.refresh_agent_rollups();
+        if let Some(next_stall) = self.notify_parents_of_child_states() {
+            ctx.request_repaint_after(next_stall);
+        }
         self.service_agent_attention(ctx);
         if let Some(id) = self.fleet_focused_pane() {
             self.mark_agent_seen(id);

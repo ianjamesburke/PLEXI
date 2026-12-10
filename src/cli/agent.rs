@@ -3059,21 +3059,44 @@ pub fn agent_wait_cli(pane_ids: &[u64], timeout_secs: f64, mode: OutputMode) -> 
             }
             return code;
         }
+        if let Some(questions) = val.get("questions").and_then(|v| v.as_array()) {
+            for q in questions {
+                let pid = q["pane_id"].as_u64().unwrap_or(0);
+                println!("#{pid} asks: {}", q["question"].as_str().unwrap_or(""));
+            }
+            return code;
+        }
+        if let Some(children) = val.get("children").and_then(|v| v.as_array()) {
+            for c in children {
+                let pid = c["pane_id"].as_u64().unwrap_or(0);
+                let state = c["state"].as_str().unwrap_or("unknown");
+                match c["detail"].as_str().filter(|d| !d.is_empty()) {
+                    Some(detail) => println!("#{pid} [{state}]: {detail}"),
+                    None => println!("#{pid} [{state}]"),
+                }
+            }
+            return code;
+        }
     }
     println!("{content}");
     code
 }
 
-/// 0 only when every child reported completion through `agent done`.
+/// 0 only when every child reported completion through `agent done`; 3 when a
+/// child asked a question, 4 when a child failed, stalled or exited unreported
+/// before every child finished; 1 otherwise.
 fn agent_wait_exit_code(content: &str) -> i32 {
-    let done = serde_json::from_str::<serde_json::Value>(content)
-        .ok()
-        .and_then(|reply| {
-            reply["results"]
-                .as_array()
-                .map(|results| results.iter().all(|r| r["status"] == "completed"))
-        })
-        .unwrap_or(false);
+    let Ok(reply) = serde_json::from_str::<serde_json::Value>(content) else {
+        return 1;
+    };
+    match reply["status"].as_str() {
+        Some("question") => return 3,
+        Some("child_state") => return 4,
+        _ => {}
+    }
+    let done = reply["results"]
+        .as_array()
+        .is_some_and(|results| results.iter().all(|r| r["status"] == "completed"));
     i32::from(!done)
 }
 
