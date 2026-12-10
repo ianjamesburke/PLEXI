@@ -322,36 +322,186 @@ fn agent_results_are_write_once_per_turn_and_readable_by_turn() {
     assert_eq!(err["error_code"], "no_result_yet");
 }
 
-/// An agent that reports state only through OSC 7501 (Pi) opens turn 2 when it
-/// next goes working after a committed result (stint 2094).
-#[test]
-fn program_status_working_after_a_commit_opens_the_next_turn() {
-    let mut h = HostHarness::new();
-    let pane = h.add_focused_terminal();
-    super::program_status_agent::apply(&mut h, pane, "state=working:app=pi");
-    assert_eq!(agent_done(&mut h, pane, r#"{"n":1}"#)["ok"], true);
-    assert_eq!(
-        agent_done(&mut h, pane, r#"{"n":9}"#)["error_code"],
-        "result_already_set"
+fn claude_hook(h: &mut HostHarness, pane: u64, state: &str, event: &str) {
+    h.inject_ipc(
+        serde_json::from_value(serde_json::json!({
+            "type":"set_agent_state","pane_id":pane,"state":state,"agent":"claude","event":event,
+        }))
+        .unwrap(),
     );
-    // A permission prompt answered mid-turn resumes the same turn.
-    super::program_status_agent::apply(&mut h, pane, "state=blocked:kind=permission");
-    super::program_status_agent::apply(&mut h, pane, "state=working");
+    h.run_frames(1);
+}
+
+fn refused(h: &mut HostHarness, pane: u64) {
+    let done = agent_done(h, pane, r#"{"n":9}"#);
     assert_eq!(
-        agent_done(&mut h, pane, r#"{"n":9}"#)["error_code"],
-        "result_already_set"
+        done["error_code"], "result_already_set",
+        "no prompt reached the agent, so its turn is still the committed one: {done}"
     );
-    super::program_status_agent::apply(&mut h, pane, "state=done");
-    super::program_status_agent::apply(&mut h, pane, "state=working");
-    let turn_two = agent_done(&mut h, pane, r#"{"n":2}"#);
-    assert_eq!(turn_two["ok"], true, "{turn_two}");
-    assert_eq!(
-        agent_done(&mut h, pane, r#"{"n":9}"#)["error_code"],
-        "result_already_set"
-    );
-    let latest = read_result(&mut h, pane, false, None);
+}
+
+fn turn_two(h: &mut HostHarness, pane: u64) {
+    let done = agent_done(h, pane, r#"{"n":2}"#);
+    assert_eq!(done["ok"], true, "{done}");
+    let latest = read_result(h, pane, false, None);
     assert_eq!(
         crate::testing::reply::json(&latest),
         serde_json::json!({"turn": 2, "result": {"n": 2}})
     );
+}
+
+/// `pane send --submit` until its Enter is written, before the host confirms it.
+fn submit_until_enter(h: &mut HostHarness, pane: u64) {
+    super::pane_send_submit_tests::settle_terminal(h, pane);
+    super::pane_send_submit_tests::submit(h, pane, "true", None);
+    let until = std::time::Instant::now()
+        + crate::testing::load_aware_timeout(std::time::Duration::from_secs(10));
+    while !h
+        .app
+        .pending_submits
+        .iter()
+        .any(|s| s.pane_id == pane && s.confirming())
+    {
+        assert!(
+            std::time::Instant::now() < until,
+            "the submit never pressed Enter"
+        );
+        h.run_frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Claude reports Working through PostToolUse after `agent done`; that is
+/// busy, not a prompt, so a second done in the same turn is refused (stint 2094).
+#[test]
+fn working_after_a_commit_is_not_a_new_turn() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    claude_hook(&mut h, pane, "working", "UserPromptSubmit");
+    assert_eq!(agent_done(&mut h, pane, r#"{"n":1}"#)["ok"], true);
+    claude_hook(&mut h, pane, "working", "PostToolUse");
+    refused(&mut h, pane);
+}
+
+/// A hookless Pi reports only OSC 7501: going working again is no prompt, but
+/// a host submit is (stint 2094).
+#[test]
+fn osc_agent_opens_its_next_turn_on_a_host_submit() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    super::program_status_agent::apply(&mut h, pane, "state=working:app=pi");
+    assert_eq!(agent_done(&mut h, pane, r#"{"n":1}"#)["ok"], true);
+    super::program_status_agent::apply(&mut h, pane, "state=done");
+    super::program_status_agent::apply(&mut h, pane, "state=working");
+    super::program_status_agent::apply(&mut h, pane, "state=done");
+    refused(&mut h, pane);
+    submit_until_enter(&mut h, pane);
+    turn_two(&mut h, pane);
+}
+
+/// A finished child's result answers a late wait at once, and reads never
+/// open a turn (stint 2094).
+#[test]
+fn a_late_wait_takes_the_committed_turn_and_reads_change_nothing() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    claude_hook(&mut h, pane, "working", "UserPromptSubmit");
+    assert_eq!(agent_done(&mut h, pane, r#"{"n":1}"#)["ok"], true);
+    claude_hook(&mut h, pane, "working", "PostToolUse");
+    claude_hook(&mut h, pane, "idle", "Stop");
+    let wait = read_result(&mut h, pane, true, None);
+    assert_eq!(
+        crate::testing::reply::json(&wait),
+        serde_json::json!({"turn": 1, "result": {"n": 1}})
+    );
+    read_result(&mut h, pane, false, Some(2));
+    read_result(&mut h, pane, false, None);
+    refused(&mut h, pane);
+}
+
+/// A wait sent right after `pane send --submit` is answered by the new
+/// turn, never the previous one (stint 2094).
+#[test]
+fn a_wait_after_a_submit_takes_the_new_turn() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    claude_hook(&mut h, pane, "working", "UserPromptSubmit");
+    assert_eq!(agent_done(&mut h, pane, r#"{"n":1}"#)["ok"], true);
+    claude_hook(&mut h, pane, "idle", "Stop");
+    submit_until_enter(&mut h, pane);
+    let wait = read_result(&mut h, pane, true, None);
+    assert!(
+        !crate::testing::reply::answered(&wait),
+        "a wait after the submit must not take turn 1"
+    );
+    assert_eq!(agent_done(&mut h, pane, r#"{"n":2}"#)["ok"], true);
+    assert_eq!(
+        crate::testing::reply::json(&wait),
+        serde_json::json!({"turn": 2, "result": {"n": 2}})
+    );
+}
+
+/// The submit and the prompt hook it causes open one turn, not two (stint 2094).
+#[test]
+fn a_submit_and_its_prompt_hook_open_one_turn() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    claude_hook(&mut h, pane, "working", "UserPromptSubmit");
+    assert_eq!(agent_done(&mut h, pane, r#"{"n":1}"#)["ok"], true);
+    claude_hook(&mut h, pane, "idle", "Stop");
+    submit_until_enter(&mut h, pane);
+    claude_hook(&mut h, pane, "working", "UserPromptSubmit");
+    turn_two(&mut h, pane);
+    refused(&mut h, pane);
+}
+
+/// The person's Enter is a prompt, unless it answers a dialog (stint 2094).
+#[test]
+fn the_persons_enter_opens_a_turn_unless_the_agent_waits_on_them() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    super::program_status_agent::apply(&mut h, pane, "state=working:app=pi");
+    assert_eq!(agent_done(&mut h, pane, r#"{"n":1}"#)["ok"], true);
+    super::program_status_agent::apply(&mut h, pane, "state=blocked:kind=permission");
+    h.press_key(egui::Key::Enter, egui::Modifiers::NONE);
+    super::program_status_agent::apply(&mut h, pane, "state=working");
+    refused(&mut h, pane);
+    super::program_status_agent::apply(&mut h, pane, "state=done");
+    h.press_key(egui::Key::Enter, egui::Modifiers::NONE);
+    turn_two(&mut h, pane);
+}
+
+/// An Assistant prompt opens its turn: a wait during it takes that turn's
+/// answer (stint 2094).
+#[test]
+fn an_assistant_wait_during_a_turn_takes_that_turn() {
+    use crate::app::view_trait::ViewCommand;
+    let mut h = HostHarness::new();
+    let pane = h.add_assistant_pane();
+    let push = |h: &mut HostHarness, command: ViewCommand| {
+        h.assistant_mut(pane).pending_commands.push(command);
+        h.run_frames(1);
+    };
+    let result = |id: &str, text: &str| ViewCommand::AssistantTurnResult {
+        pane_id: None,
+        turn_id: id.into(),
+        body: serde_json::json!({"text": text}),
+    };
+    push(&mut h, result("t1", "one"));
+    push(
+        &mut h,
+        ViewCommand::AssistantTurnStarted {
+            pane_id: None,
+            turn_id: "t2".into(),
+        },
+    );
+    let wait = read_result(&mut h, pane, true, None);
+    assert!(
+        !crate::testing::reply::answered(&wait),
+        "turn 2 is still running"
+    );
+    push(&mut h, result("t2", "two"));
+    let reply = crate::testing::reply::json(&wait);
+    assert_eq!(reply["turn"], 2, "{reply}");
+    assert_eq!(reply["result"]["text"], "two");
 }

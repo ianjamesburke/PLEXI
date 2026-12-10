@@ -1230,9 +1230,6 @@ pub struct TerminalPane {
     /// A prompt started a turn after the last completion, so the `completed`
     /// slot describes earlier work (stint 1890).
     pub turn_since_completed: bool,
-    /// The agent went working from a settled state since the result state last
-    /// looked: a new result turn (stint 2094). Taken by `sync_result_turn`.
-    pub(crate) turn_begun: bool,
     /// What the agent is waiting on the person for. Written only by
     /// [`crate::app::PlexiApp::sync_person_waits`], from the open records.
     pub(crate) waiting_on_person: Option<PersonWait>,
@@ -1529,7 +1526,6 @@ impl TerminalPane {
             tail_preview: None,
             agent_completed: false,
             turn_since_completed: false,
-            turn_begun: false,
             waiting_on_person: None,
             open_prompts: Vec::new(),
             agent_launch: None,
@@ -1947,9 +1943,6 @@ impl TerminalPane {
             self.fleet_seen = false;
             self.fleet_dismissed = false;
         } else if next == Some(&AgentState::Working) {
-            // An answered prompt resumes its turn; anything else starts one.
-            self.turn_begun |=
-                !matches!(previous, Some(AgentState::Blocked | AgentState::NeedsYou));
             self.fleet_done_unseen = false;
             self.fleet_seen = false;
             self.fleet_dismissed = false;

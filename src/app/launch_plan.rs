@@ -1196,13 +1196,12 @@ impl PlexiApp {
     /// The handoff completion `old` would publish for `successor`, checked
     /// against its current write-once result state without writing it.
     fn validate_handoff_completion(
-        &mut self,
+        &self,
         old: PaneId,
         role: &str,
         task: &str,
         successor: PaneId,
     ) -> Result<(), String> {
-        self.sync_result_turn(old);
         let raw = handoff_completion(role, task, successor);
         let mut result_state = self.pane_results.get(&old).cloned().unwrap_or_default();
         result_state

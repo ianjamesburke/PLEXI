@@ -4,6 +4,30 @@ use crate::agent::fleet::{AgentInput, AgentsView, BlockedOn};
 use plexi_protocol::FleetFilter;
 use plexi_protocol::{AgentBlockedReason, AgentState};
 
+/// What carried a prompt to the agent (stint 2094).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TurnSource<'a> {
+    /// The harness's prompt hook (`UserPromptSubmit`, `before_agent_start`).
+    Hook(&'a str),
+    /// The host's Enter for `pane send --submit`.
+    HostSubmit,
+    /// The person's Enter on the pane.
+    PersonEnter,
+    /// The Assistant dispatched a prompt to Pi.
+    Assistant,
+}
+
+impl TurnSource<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Self::Hook(event) => event,
+            Self::HostSubmit => "host_submit",
+            Self::PersonEnter => "person_enter",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
 /// The open record that says terminal `t`'s agent is waiting on the person.
 fn open_human_record<'a>(
     t: &crate::host::pane::TerminalPane,
@@ -204,26 +228,32 @@ impl PlexiApp {
         }
     }
 
-    /// Open a result turn if the pane's agent went working since the last look
-    /// (`TerminalPane::turn_begun`, set by any state source). Every result
-    /// read and write calls this first.
-    pub(crate) fn sync_result_turn(&mut self, pane_id: u64) {
-        let begun = self
-            .windows
-            .iter_mut()
-            .find_map(|w| w.panes.get_mut(&pane_id)?.terminal_incarnation_mut())
-            .is_some_and(|t| std::mem::take(&mut t.turn_begun));
-        if let Some(results) = self.pane_results.get_mut(&pane_id).filter(|_| begun) {
+    /// A prompt reached the agent: the one turn boundary for every source
+    /// (stint 2094). Opens the next result turn once the current one has
+    /// committed; the pane's last completion now describes earlier work, and
+    /// its result stays readable.
+    pub(crate) fn begin_agent_turn(&mut self, pane_id: u64, source: TurnSource<'_>) {
+        if let Some(results) = self.pane_results.get_mut(&pane_id) {
             if results.begin_turn() {
                 let turn = results.latest().map_or(0, |(turn, _)| turn) + 1;
-                log::info!("pane_result: turn opened pane_id={pane_id} turn={turn}");
+                log::info!(
+                    "pane_result: turn opened pane_id={pane_id} turn={turn} source={}",
+                    source.name()
+                );
+                let mut provenance = self.pane_observation_provenance(pane_id);
+                if let TurnSource::Hook(event) = source {
+                    provenance.source = crate::host::pane_lifecycle::Source::Hook;
+                    provenance.raw_event = Some(event.to_string());
+                }
+                self.emit_pane_lifecycle(
+                    pane_id,
+                    crate::host::pane_lifecycle::PaneLifecycleEvent::TurnStarted {
+                        turn,
+                        provenance,
+                    },
+                );
             }
         }
-    }
-
-    /// A prompt started a turn: the pane's last completion describes earlier
-    /// work. Its result stays readable.
-    pub(crate) fn end_agent_completion(&mut self, pane_id: u64) {
         let Some(t) = self
             .windows
             .iter_mut()
@@ -236,6 +266,25 @@ impl PlexiApp {
         }
         t.agent_completed = false;
         t.turn_since_completed = true;
+    }
+
+    /// A PTY prompt source (host submit, the person's Enter) starts a turn
+    /// only on an agent pane that is not waiting on the person: an Enter that
+    /// answers a permission dialog resumes the current turn.
+    pub(crate) fn begin_agent_turn_from_input(&mut self, pane_id: u64, source: TurnSource<'_>) {
+        // The reported state, not the shown one: a standing completion masks a
+        // later report that the agent waits.
+        let prompts_agent = self
+            .windows
+            .iter()
+            .find_map(|w| w.panes.get(&pane_id))
+            .and_then(|pane| Some((pane.agent()?, pane.as_terminal()?)))
+            .is_some_and(|(agent, t)| {
+                !t.waits() && !matches!(agent.state, AgentState::Blocked | AgentState::NeedsYou)
+            });
+        if prompts_agent {
+            self.begin_agent_turn(pane_id, source);
+        }
     }
 
     pub(crate) fn fleet_focused_pane(&self) -> Option<u64> {

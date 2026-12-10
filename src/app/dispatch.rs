@@ -344,6 +344,15 @@ impl PlexiApp {
             })
         {
             self.record_agent_interaction(pane_id, "input");
+            if keyboard_events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                        if modifiers.is_none()
+                )
+            }) {
+                self.begin_agent_turn_from_input(pane_id, crate::app::fleet::TurnSource::PersonEnter);
+            }
         }
 
         // Feature instrumentation (stint 0387): confirm the structural handoff
@@ -887,6 +896,11 @@ impl PlexiApp {
                 }
                 ViewCommand::PluginEventRequest { pane_id: None, .. } => {
                     log::warn!("plugin events: request missing source pane")
+                }
+                ViewCommand::AssistantTurnStarted { pane_id, turn_id } => {
+                    let Some(pane_id) = pane_id else { continue };
+                    log::info!("assistant_pi: prompt dispatched pane={pane_id} turn_id={turn_id}");
+                    self.begin_agent_turn(pane_id, crate::app::fleet::TurnSource::Assistant);
                 }
                 ViewCommand::AssistantTurnResult { pane_id, turn_id, body } => {
                     let Some(pane_id) = pane_id else { continue };
@@ -1537,6 +1551,12 @@ impl PlexiApp {
                         deferred.push(ViewCommand::PluginEventRequest {
                             request,
                             pane_id: Some(pane_id),
+                        });
+                    }
+                    ViewCommand::AssistantTurnStarted { turn_id, .. } => {
+                        deferred.push(ViewCommand::AssistantTurnStarted {
+                            pane_id: Some(pane_id),
+                            turn_id,
                         });
                     }
                     ViewCommand::AssistantTurnResult { turn_id, body, .. } => {

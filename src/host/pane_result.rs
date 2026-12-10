@@ -102,10 +102,12 @@ impl PaneResultState {
         self.turns.len()
     }
 
-    /// The agent started a new turn: its next result is that turn's.
+    /// A prompt reached the agent: its next result is the next turn's. Opens a
+    /// turn only after a committed result; true when this call opened it.
     pub fn begin_turn(&mut self) -> bool {
-        self.turn_open = self.committed.is_some();
-        self.turn_open
+        let opened = self.committed.is_some() && !self.turn_open;
+        self.turn_open |= opened;
+        opened
     }
 
     /// The latest committed result and its turn number.
@@ -1161,6 +1163,7 @@ mod per_turn_tests {
             WriteResultError::AlreadySet
         );
         assert!(state.begin_turn());
+        assert!(!state.begin_turn(), "a second prompt signal opens nothing");
         assert_eq!(state.latest().unwrap().0, 1, "turn 2 has no result yet");
         assert!(state.settled().is_none(), "a waiter waits for turn 2");
         assert_eq!(state.write_payload(r#"{"n":2}"#).unwrap().0, 2);

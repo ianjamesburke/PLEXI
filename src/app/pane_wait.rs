@@ -141,6 +141,14 @@ pub(crate) struct PendingSubmit {
     requested_at: Instant,
 }
 
+#[cfg(test)]
+impl PendingSubmit {
+    /// Enter is written and the host is confirming it.
+    pub(crate) fn confirming(&self) -> bool {
+        matches!(self.phase, SubmitPhase::Confirm { .. })
+    }
+}
+
 /// A parked `plexi pane slot wait` request.
 pub(crate) struct PendingSlotWait {
     pub pane_id: u64,
@@ -1028,6 +1036,8 @@ impl PlexiApp {
                 }
                 let tail_hash = tail_hash(&self.pane_tail(pane_id));
                 self.press_enter(pane_id);
+                // Before the send reply, so a wait sent after it sees the new turn.
+                self.begin_agent_turn_from_input(pane_id, crate::app::fleet::TurnSource::HostSubmit);
                 log::info!(
                     "pane_submit: pane_id={pane_id} settled after {:.2}s (quiet={quiet}), Enter sent, confirming for {:.1}s",
                     submit.requested_at.elapsed().as_secs_f64(),

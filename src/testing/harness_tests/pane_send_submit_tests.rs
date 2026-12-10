@@ -24,7 +24,7 @@ fn tail(h: &mut HostHarness, pane: PaneId) -> Vec<String> {
 /// measures the text we typed rather than the shell still printing its
 /// prompt. Bails once the pane has produced nothing at all for a while —
 /// a shell that never wrote anything is already as settled as it gets.
-fn settle_terminal(h: &mut HostHarness, pane: PaneId) {
+pub(super) fn settle_terminal(h: &mut HostHarness, pane: PaneId) {
     let started = Instant::now();
     while started.elapsed() < crate::testing::load_aware_timeout(Duration::from_secs(10)) {
         h.run_frames(1);
@@ -75,7 +75,7 @@ fn resolve(h: &mut HostHarness, path: &str, hidden: bool) -> serde_json::Value {
     panic!("submit at {path} was never answered within {timeout:?}");
 }
 
-fn submit(h: &HostHarness, pane: PaneId, text: &str, response_file: Option<String>) {
+pub(super) fn submit(h: &HostHarness, pane: PaneId, text: &str, response_file: Option<String>) {
     h.inject_ipc(HostRequest::SendToPane {
         generated_operation_id: false,
         paste: false,
