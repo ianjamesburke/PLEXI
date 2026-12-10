@@ -13,7 +13,7 @@ Lead session only. No agents spawned for this.
    - (a) One line: overall state.
    - (b) At most five bullets: what changed since last report (merged PRs and stints as number plus title, incidents).
    - (c) Table `# | Decision | Options | My pick`, one row per open decision. Each names its stint or PR number with title. Options in a few words. One pick.
-   - (d) "Your hands": numbered steps only Ian can do (tests to run, settings to click), line by line.
+   - (d) "Your hands": numbered steps only Ian can do (tests to run, settings to click), line by line. The open `dogfood` walk stints (`stint list --tag dogfood --status backlog`) come first, each as number + title + what to check on alpha.
    - (e) One line: "Answer with row numbers, e.g. `yes to all`, `yes except 4`, `7: <comment>`."
 3. Four or fewer open decisions: also ask via AskUserQuestion, one question per decision, pick first and marked "(Recommended)". Built-in "Other" is how Ian comments or overrides. More than four: table only.
 4. On his answer: move the row to Ruled (date plus his words), or rewrite it if he commented. Log the ruling to the lead log. Act on it. Append `status report given <UTC timestamp>` to the lead log.
