@@ -28,7 +28,7 @@ Resolve text with `foreground::Surface` against the composited painted fill, inc
 
 Instrument migrated surfaces with `layout_report::Capture`, recording allocated text slots and required actions. Assertions inspect emitted paint as well as allocations. Only explicitly scrolling content may declare viewport clipping; a clip rectangle is not a fitting policy. Follow the matrix and screenshot contract in `src/testing/TESTING.md`.
 
-`layout_surfaces.json` is the surface census and fixture registry. An explicit unresolved gap records debt, not passing coverage. `layout_raw_sites.json` retains the legacy raw-call inventory; new raw layout or painter calls require a scoped rationale and a registered fixture in its `approved` entries. Custom canvas code remains usable under that explicit responsibility. Run `just check-ui-layout`; do not refresh the legacy baseline to bypass a new-site failure. This internal host contract does not certify arbitrary canvas or external plugin composition.
+`scripts/check-ui-layout.py` derives the surface census from code and coverage from `layout-surface:` comments beside fixtures; its docstring holds the format. A surface with no fixture carries `// layout-gap: <reason>` (debt, not passing coverage). A new raw layout or painter call needs `// layout-raw: <surface id>: <rationale>` on the line above, naming a surface with a fixture. Custom canvas code remains usable under that explicit responsibility. `layout_raw_sites.json` is frozen legacy debt that only shrinks; never add to it. Run `just check-ui-layout`. This internal host contract does not certify arbitrary canvas or external plugin composition.
 
 ## Reusable Widgets (`src/ui/shortcuts.rs`)
 
