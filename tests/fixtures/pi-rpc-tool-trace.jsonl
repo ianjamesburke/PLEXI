@@ -1,0 +1,4 @@
+{"type":"tool_execution_start","toolCallId":"call_read_notes.txt","toolName":"read","args":{"path":"notes.txt"}}
+{"type":"tool_execution_end","toolCallId":"call_read_notes.txt","toolName":"read","result":{"content":[{"type":"text","text":"alpha\nbeta\n"}],"structuredContent":"alpha\nbeta\n"},"isError":false,"durationMs":4}
+{"type":"tool_execution_start","toolCallId":"call_read_missing.txt","toolName":"read","args":{"path":"missing.txt"}}
+{"type":"tool_execution_end","toolCallId":"call_read_missing.txt","toolName":"read","result":{"content":[{"type":"text","text":"ENOENT: no such file or directory, access '/private/tmp/claude-501/s/222565580851/scratchpad/rec/root/missing.txt'"}],"details":{}},"isError":true,"durationMs":1}

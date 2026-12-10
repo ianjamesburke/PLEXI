@@ -295,7 +295,8 @@ pub(super) struct PiSession {
     pub(super) scope: CredentialScope,
     pub(super) process: Option<PiProcess>,
     pub(super) wake: Option<Arc<dyn UiWake>>,
-    pub(super) tools: HashMap<String, String>,
+    /// Running tool calls by Pi call id: tool name and its `args` JSON.
+    pub(super) tools: HashMap<String, (String, String)>,
     pub(super) dialogs: std::collections::VecDeque<super::pi_ui::Dialog>,
     pub(super) context_consent_guard: crate::broker::consent::ConsentGuard,
     pub(super) pending: Option<super::pi_ui::PendingSessionCommand>,

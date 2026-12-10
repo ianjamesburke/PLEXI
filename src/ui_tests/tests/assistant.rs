@@ -757,3 +757,68 @@ fn screenshot_assistant_opens_beside_the_pane() {
         println!("Screenshot saved to {path}");
     }
 }
+
+/// A real pointer press and release at `pos`, each in its own frame.
+fn click_at(h: &mut PlexiUiHarness, pos: egui::Pos2) {
+    for pressed in [true, false] {
+        h.harness().input_mut().events.extend([
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        h.step();
+    }
+    h.run_steps(2);
+}
+
+/// Stint 2135: recorded Pi tool calls render as collapsible traces. A
+/// successful call starts closed and opens on click to its input and
+/// output; a failed call starts open.
+#[test]
+fn screenshot_pi_tool_traces_open_on_click_light_and_dark() {
+    for theme in ["plexi-day", "plexi-night"] {
+        let profile = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut h = PlexiUiHarness::new_sized(1000.0, 720.0);
+        h.with_app_mut(|app| {
+            let cfg = crate::ui::theme::preset_colors(theme).unwrap();
+            app.colors = crate::ui::theme::Colors::from_config(&cfg);
+            app.theme = crate::ui::theme::terminal_theme(
+                &cfg,
+                crate::config::DEFAULT_TERMINAL_MINIMUM_CONTRAST,
+            );
+            crate::ui::theme::setup_style(&app.ctx, &app.colors);
+        });
+        let context_id = h.with_app(|app| app.windows[app.active_window].context_id);
+        let mut assistant = crate::assistant::AssistantView::new_pi(
+            workspace.path().into(),
+            profile.path(),
+            context_id,
+        );
+        assistant.seed_pi_tool_traces();
+        h.open_assistant_built(assistant, workspace.path().into());
+        h.run_steps(4);
+
+        let texts = painted_texts(&mut h);
+        painted_rect(&texts, "path: missing.txt");
+        painted_rect(&texts, "ENOENT: no such file or directory");
+        assert!(
+            !texts.iter().any(|(_, text)| text.contains("path: notes.txt")),
+            "the successful trace must start closed: {texts:?}"
+        );
+        h.save_screenshot(&evidence_png!(&format!("_closed_{theme}")))
+            .expect("render failed");
+
+        let header = painted_rect(&texts, "✓ read");
+        click_at(&mut h, header.center());
+        let texts = painted_texts(&mut h);
+        painted_rect(&texts, "path: notes.txt");
+        painted_rect(&texts, "alpha");
+        h.save_screenshot(&evidence_png!(&format!("_open_{theme}")))
+            .expect("render failed");
+    }
+}

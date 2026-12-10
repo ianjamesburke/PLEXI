@@ -332,19 +332,27 @@ impl AssistantView {
         match event {
             Event::TurnStarted => {}
             Event::TextDelta(text) => self.model.streaming.partial_answer.push_str(&text),
-            Event::ToolStarted { id, name } => {
-                self.model.tool_call_started(&name, "");
-                pi.tools.insert(id, name);
+            Event::ToolStarted { id, name, input } => {
+                self.model
+                    .tool_call_started(&name, &super::summarize_input(&input));
+                pi.tools.insert(id, (name, input));
             }
-            Event::ToolFinished { id, error } => {
-                if let Some(tool) = pi.tools.remove(&id) {
+            Event::ToolFinished { id, error, output } => {
+                if let Some((tool, input)) = pi.tools.remove(&id) {
                     let effects = self.model.tool_call_finished(FinishedToolCall {
                         completed_before_turn_cancel: false,
                         tool,
                         error: error.then(|| "Pi reported a tool error".into()),
                         detail: None,
-                        input_summary: None,
-                        output_preview: None,
+                        // Pi sends `{}` for a call without arguments; nothing to show.
+                        input_summary: (input != "{}").then(|| super::tool_input_detail(&input)),
+                        output_preview: (!output.trim().is_empty()).then(|| {
+                            crate::platform::text::head_tail(
+                                output.trim_end(),
+                                super::TOOL_OUTPUT_PREVIEW_BUDGET,
+                                crate::platform::text::Style::Block,
+                            )
+                        }),
                     });
                     self.execute_effects(effects);
                 }
@@ -650,11 +658,27 @@ impl AssistantView {
         self.apply_pi_event(Event::ToolStarted {
             id: "fixture-tool".into(),
             name: "write".into(),
+            input: r#"{"path":"notes.md"}"#.into(),
         });
         self.apply_pi_event(Event::ApprovalNeeded {
             id: "fixture-approval".into(),
             title: "Allow write?".into(),
             message: "{\n  \"path\": \"notes.md\",\n  \"content\": \"# Outline\"\n}".into(),
         });
+    }
+
+    /// Replays the recorded Pi `read` calls (one success, one failure) into
+    /// the transcript.
+    pub(crate) fn seed_pi_tool_traces(&mut self) {
+        self.model
+            .turns
+            .push(super::model::Turn::now(TurnRole::User, "Read notes.txt."));
+        self.model.streaming.in_flight = true;
+        let mut translator = super::pi_events::Translator::default();
+        for line in include_str!("../../tests/fixtures/pi-rpc-tool-trace.jsonl").lines() {
+            if let Some(event) = translator.translate(line).unwrap() {
+                self.apply_pi_event(event);
+            }
+        }
     }
 }
