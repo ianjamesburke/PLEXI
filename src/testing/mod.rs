@@ -812,9 +812,11 @@ impl HostHarness {
     }
 
     pub fn terminal_backend(&mut self, pane_id: PaneId) -> &mut egui_term::TerminalBackend {
-        &mut self.app.windows[0]
-            .panes
-            .get_mut(&pane_id)
+        &mut self
+            .app
+            .windows
+            .iter_mut()
+            .find_map(|window| window.panes.get_mut(&pane_id))
             .and_then(|pane| pane.as_terminal_mut())
             .expect("pane is not a terminal")
             .backend

@@ -64,7 +64,7 @@ pub(crate) fn send(
     reply
 }
 
-fn open_request(
+pub(crate) fn open_request(
     h: &HostHarness,
     line: &str,
     peer: Option<&PeerWitness>,

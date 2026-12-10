@@ -133,6 +133,12 @@ impl PiProcess {
         .collect();
         env.insert("PLEXI_PANE_ID".into(), pane.to_string());
         env.insert("PLEXI_CONTEXT_ID".into(), context.to_string());
+        // A bare `plexi` in Pi's bash routes to this channel as it does from
+        // a pane shell; otherwise the stable launcher runs another build.
+        env.insert("PLEXI_RUNNING".into(), "1".into());
+        if let Some(channel) = crate::config::build_channel() {
+            env.insert("PLEXI_CHANNEL".into(), channel);
+        }
         let cli = std::env::current_exe()
             .map_err(|err| format!("Cannot locate the Plexi binary for Pi tools: {err}"))?;
         let credentials =
