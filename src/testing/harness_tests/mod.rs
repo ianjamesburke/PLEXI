@@ -43,6 +43,7 @@ mod terminal_resize_debounce_tests;
 // ── Needs-you API round-trip ─────────────────────────────────────────────────
 
 mod agent_activity_tests;
+mod agent_ask;
 mod agent_mesh_gate_tests;
 mod agent_pane_restore_tests;
 mod agent_start_tests;

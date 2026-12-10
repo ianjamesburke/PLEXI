@@ -6187,6 +6187,9 @@ impl PlexiApp {
                         "agent_ask: pane_id={pane_id} parent={parent_pane_id:?} asked={}",
                         if asks_agent { "parent_agent" } else { "person" }
                     );
+                    if let Some(parent) = parent_pane_id.filter(|_| asks_agent) {
+                        self.deliver_question_to_parent(*pane_id, parent, &agent_label, question);
+                    }
                     let filed = if !asks_agent {
                         self.file_pane_needs_you(
                             *pane_id,

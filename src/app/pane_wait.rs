@@ -1785,13 +1785,71 @@ impl PlexiApp {
             .collect()
     }
 
+    /// Hand a child's `agent ask` to its live parent agent: the parent's inbox
+    /// (`pane message recv`) and any `agent wait` watching the child.
+    pub(crate) fn deliver_question_to_parent(
+        &mut self,
+        child_id: u64,
+        parent_id: u64,
+        agent: &str,
+        question: &str,
+    ) {
+        let payload = format!("[Plexi child question] {agent} (#{child_id}): {question}");
+        let (ask_id, woke) = self.enqueue_pane_message(parent_id, Some(child_id), payload);
+        log::info!(
+            "agent_ask: ask_id={ask_id} child={child_id} delivered to parent_pane={parent_id} recv_woke={woke}"
+        );
+        self.child_questions.insert(child_id, question.to_string());
+        self.complete_agent_waits();
+    }
+
+    /// Questions from `pane_ids` still open: asked, not yet handed to a wait,
+    /// and the child is still blocked on them with no result.
+    fn open_child_questions(&self, pane_ids: &[u64]) -> Vec<Value> {
+        pane_ids
+            .iter()
+            .filter(|cid| !self.child_result_events.contains_key(cid))
+            .filter_map(|cid| {
+                let question = self.child_questions.get(cid)?;
+                // The ask set this state; any later report replaced it.
+                let agent = self
+                    .windows
+                    .iter()
+                    .find_map(|win| win.panes.get(cid))
+                    .and_then(|pane| pane.agent())?;
+                (agent.state == plexi_protocol::AgentState::Blocked
+                    && agent.detail.as_ref() == Some(question))
+                .then(|| serde_json::json!({ "pane_id": cid, "question": question }))
+            })
+            .collect()
+    }
+
     /// Answer any `PendingAgentWait` whose watched child panes have all recorded a completion/exit
-    /// event. A result is consumed only once its reply was written.
+    /// event, or one of which has an open question. A result is consumed only once its reply was
+    /// written; a question is handed to one wait only.
     pub(crate) fn complete_agent_waits(&mut self) {
         if self.pending_agent_waits.is_empty() {
             return;
         }
         let mut parents = self.drop_dead_agent_waits();
+        let (asked, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_agent_waits)
+            .into_iter()
+            .partition(|w| !self.open_child_questions(&w.pane_ids).is_empty());
+        self.pending_agent_waits = waiting;
+        for wait in asked {
+            let questions = self.open_child_questions(&wait.pane_ids);
+            if !crate::rpc::write_json_response(
+                &wait.response_file,
+                serde_json::json!({ "ok": true, "status": "question", "questions": questions }),
+            ) {
+                log::info!("agent_wait: panes={:?} question not delivered; kept", wait.pane_ids);
+                continue;
+            }
+            log::info!("agent_wait: panes={:?} returned {} question(s)", wait.pane_ids, questions.len());
+            for cid in &wait.pane_ids {
+                self.child_questions.remove(cid);
+            }
+        }
         let (ready, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_agent_waits)
             .into_iter()
             .partition(|w| {
