@@ -1,5 +1,5 @@
 //! DAW release gate, host side (stint 0519): the same tiers the notes editor
-//! gate runs (`src/editor/gate.rs`, `src/testing/harness_tests.rs`), cloned
+//! gate runs (`src/editor/gate.rs`, `src/testing/harness_tests/unsaved_editor_tests.rs`), cloned
 //! onto the DAW so the whole plugin is agent-validatable under one command,
 //! `cargo test --bin plexi`.
 //!

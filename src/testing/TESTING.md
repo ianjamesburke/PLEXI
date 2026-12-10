@@ -317,6 +317,7 @@ exactly that seed with `PLEXI_DAW_GATE_SEED=<seed>`.
 - PTY-dependent tests are tagged `#[ignore = "requires-pty"]`. The manual `Rust host` workflow (`.github/workflows/rust-host.yml`) runs them in its `Test host PTY` step; any other ignored test must be added to that step's skip list. The same job runs the `deps/egui_term` unit tests (`cargo test -p egui_term`).
 - Test-first for host logic: a new `HostRequest` gets a failing `HostHarness` test before implementation.
 - New host UI component or overlay → a scene in `tests/scenes/` (open → act → assert → shot).
+- New harness tests go in their area's file under `src/testing/harness_tests/`; never append to a shared catch-all.
 - Coverage: `cargo llvm-cov --bin plexi` (cargo-llvm-cov installed at `~/.cargo/bin/`).
 
 ## Per-Test Profile Isolation

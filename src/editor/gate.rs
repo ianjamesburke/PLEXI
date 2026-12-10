@@ -5,7 +5,7 @@
 //!
 //! Compiled only under `cfg(test)`: the gate is test infrastructure, never
 //! product code. No egui dependency. The harness layer
-//! (`src/testing/harness_tests.rs`) reuses [`gate_cases`] to drive a
+//! (`src/testing/harness_tests/unsaved_editor_tests.rs`) reuses [`gate_cases`] to drive a
 //! representative subset through the installed-host input surface, and
 //! `scripts/editor-gate.sh` runs the scene-level installed-host gate.
 #![cfg(test)]
