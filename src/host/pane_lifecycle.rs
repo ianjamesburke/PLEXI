@@ -86,6 +86,11 @@ pub(crate) enum PaneLifecycleEvent {
         reason: AgentBlockedReason,
         provenance: Provenance,
     },
+    /// A prompt reached the agent and opened result turn `turn` (stint 2094).
+    TurnStarted {
+        turn: usize,
+        provenance: Provenance,
+    },
     TurnFinished {
         provenance: Provenance,
     },

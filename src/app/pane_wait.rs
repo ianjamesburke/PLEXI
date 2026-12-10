@@ -141,6 +141,14 @@ pub(crate) struct PendingSubmit {
     requested_at: Instant,
 }
 
+#[cfg(test)]
+impl PendingSubmit {
+    /// Enter is written and the host is confirming it.
+    pub(crate) fn confirming(&self) -> bool {
+        matches!(self.phase, SubmitPhase::Confirm { .. })
+    }
+}
+
 /// A parked `plexi pane slot wait` request.
 pub(crate) struct PendingSlotWait {
     pub pane_id: u64,
@@ -1028,6 +1036,8 @@ impl PlexiApp {
                 }
                 let tail_hash = tail_hash(&self.pane_tail(pane_id));
                 self.press_enter(pane_id);
+                // Before the send reply, so a wait sent after it sees the new turn.
+                self.begin_agent_turn_from_input(pane_id, crate::app::fleet::TurnSource::HostSubmit);
                 log::info!(
                     "pane_submit: pane_id={pane_id} settled after {:.2}s (quiet={quiet}), Enter sent, confirming for {:.1}s",
                     submit.requested_at.elapsed().as_secs_f64(),
@@ -1300,16 +1310,14 @@ impl PlexiApp {
         {
             return;
         }
-        let Some(committed) = self
+        let Some(bytes) = self
             .pane_results
             .get(&pane_id)
-            .and_then(|state| state.committed.as_ref())
-            .cloned()
+            .and_then(|state| state.settled())
+            .map(crate::host::pane_result::read_reply)
         else {
             return;
         };
-        let mut bytes = serde_json::to_vec(&committed).unwrap_or_else(|_| b"{}".to_vec());
-        bytes.push(b'\n');
         let (matched, live): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_result_waits)
             .into_iter()
             .partition(|wait| wait.pane_id == pane_id);
@@ -1418,14 +1426,12 @@ impl PlexiApp {
                 .partition(|wait| now >= wait.expires_at || self.pane_end_reason(wait.pane_id).is_some());
             self.pending_result_waits = live;
             for wait in done {
-                if let Some(committed) = self
+                if let Some(bytes) = self
                     .pane_results
                     .get(&wait.pane_id)
-                    .and_then(|state| state.committed.as_ref())
+                    .and_then(|state| state.settled())
+                    .map(crate::host::pane_result::read_reply)
                 {
-                    let mut bytes =
-                        serde_json::to_vec(committed).unwrap_or_else(|_| b"{}".to_vec());
-                    bytes.push(b'\n');
                     log::info!(
                         "pane_result_wait: pane_id={} delivered committed result on close/expiry check",
                         wait.pane_id

@@ -326,13 +326,13 @@ pub fn pane_message_recv_cli(pane_id: Option<u64>, wait: bool, timeout: f64) -> 
 /// Outcome of `plexi pane result <id>` / `plexi pane result read <id>`.
 ///
 /// Distinguishes:
-/// - `Validated`: committed JSON object (exit 0, printed to stdout)
+/// - `Validated`: committed JSON object (exit 0, printed to stdout) and its turn
 /// - `NoResultYet`: no result written yet or `--wait` timed out (exit 2, empty stdout)
 /// - `InvalidResult`: last write was rejected as malformed/schema-violating and not yet corrected (exit 1, empty stdout)
 /// - `Failed`: plumbing or usage error (exit 1, empty stdout)
 #[derive(Debug, PartialEq)]
 pub enum PaneResultReadOutcome {
-    Validated(Vec<u8>),
+    Validated { turn: u64, result: serde_json::Value },
     NoResultYet { error_code: String, message: String },
     InvalidResult { error_code: String, message: String },
     Failed(String),
@@ -341,7 +341,7 @@ pub enum PaneResultReadOutcome {
 impl PaneResultReadOutcome {
     pub fn exit_code(&self) -> i32 {
         match self {
-            PaneResultReadOutcome::Validated(_) => 0,
+            PaneResultReadOutcome::Validated { .. } => 0,
             PaneResultReadOutcome::NoResultYet { .. } => 2,
             PaneResultReadOutcome::InvalidResult { .. } | PaneResultReadOutcome::Failed(_) => 1,
         }
@@ -353,7 +353,20 @@ pub fn pane_result_read_outcome(
     reply: Result<crate::rpc::SlotReply, crate::rpc::PollError>,
 ) -> PaneResultReadOutcome {
     match HostReply::decode_slot(reply) {
-        HostReply::Payload(content) => PaneResultReadOutcome::Validated(content),
+        HostReply::Payload(content) => {
+            match serde_json::from_slice::<serde_json::Value>(&content) {
+                Ok(reply) if reply["turn"].is_u64() && reply.get("result").is_some() => {
+                    PaneResultReadOutcome::Validated {
+                        turn: reply["turn"].as_u64().unwrap_or_default(),
+                        result: reply["result"].clone(),
+                    }
+                }
+                _ => PaneResultReadOutcome::Failed(format!(
+                    "host sent a pane result reply without turn and result: {}",
+                    String::from_utf8_lossy(&content)
+                )),
+            }
+        }
         HostReply::Refused(refusal) => {
             let formatted = refusal.coded_reason();
             let error_code = refusal.code.as_deref().unwrap_or("");
@@ -396,8 +409,13 @@ pub fn pane_result_read_outcome(
     }
 }
 
-/// `plexi pane result [pane_id] [--wait] [--timeout <SECS>]`
-pub fn pane_result_read_cli(pane_id: Option<u64>, wait: bool, timeout: f64) -> i32 {
+/// `plexi pane result [pane_id] [--wait] [--timeout <SECS>] [--turn <N>]`
+pub fn pane_result_read_cli(
+    pane_id: Option<u64>,
+    wait: bool,
+    timeout: f64,
+    turn: Option<usize>,
+) -> i32 {
     if !timeout.is_finite()
         || !(0.0..=crate::app::pane_wait::MAX_WAIT_TIMEOUT_SECS).contains(&timeout)
     {
@@ -411,13 +429,16 @@ pub fn pane_result_read_cli(pane_id: Option<u64>, wait: bool, timeout: f64) -> i
         Ok(id) => id,
         Err(code) => return code,
     };
-    log::info!("pane_result_read:cli: pane_id={resolved_pane_id} wait={wait} timeout={timeout}");
+    log::info!(
+        "pane_result_read:cli: pane_id={resolved_pane_id} wait={wait} timeout={timeout} turn={turn:?}"
+    );
     let response_file = match super::send_request(
         serde_json::json!({
             "type": "pane_result_read",
             "pane_id": resolved_pane_id,
             "wait": wait,
             "timeout_secs": timeout,
+            "turn": turn,
         }),
         "pane-result-read-response",
         "pane result",
@@ -433,8 +454,9 @@ pub fn pane_result_read_cli(pane_id: Option<u64>, wait: bool, timeout: f64) -> i
     let outcome =
         pane_result_read_outcome(super::reply::poll_slot(&response_file, Some(deadline)));
     match &outcome {
-        PaneResultReadOutcome::Validated(content) => {
-            return print_json_output(&String::from_utf8_lossy(content));
+        PaneResultReadOutcome::Validated { turn, result } => {
+            eprintln!("turn {turn}");
+            return print_json_output(&result.to_string());
         }
         PaneResultReadOutcome::NoResultYet { message, .. }
         | PaneResultReadOutcome::InvalidResult { message, .. }
@@ -1949,12 +1971,15 @@ mod pane_result_tests {
     #[test]
     fn read_outcome_distinguishes_validated_no_result_yet_and_invalid_result() {
         let valid = pane_result_read_outcome(Ok(SlotReply::Data(
-            br#"{"status":"pass","pr":42}"#.to_vec(),
+            br#"{"turn":2,"result":{"status":"pass","pr":42}}"#.to_vec(),
         )));
         assert_eq!(valid.exit_code(), 0);
         assert_eq!(
             valid,
-            PaneResultReadOutcome::Validated(br#"{"status":"pass","pr":42}"#.to_vec())
+            PaneResultReadOutcome::Validated {
+                turn: 2,
+                result: serde_json::json!({"status":"pass","pr":42}),
+            }
         );
 
         let no_result = pane_result_read_outcome(Ok(SlotReply::Err(
@@ -2111,12 +2136,15 @@ mod pane_result_tests {
             let p5: serde_json::Value = serde_json::from_str(&line).expect("json 5");
             crate::cli::test_env::hold_reply_stream(&p5, stream);
             let rf5 = p5["response_file"].as_str().unwrap();
-            crate::rpc::write_json_response(rf5, serde_json::json!({ "status": "pass" }));
+            crate::rpc::write_json_response(
+                rf5,
+                serde_json::json!({ "turn": 1, "result": { "status": "pass" } }),
+            );
         });
 
-        assert_eq!(pane_result_read_cli(Some(7), false, 300.0), 1);
-        assert_eq!(pane_result_read_cli(Some(8), false, 300.0), 2);
-        assert_eq!(pane_result_read_cli(Some(7), false, 300.0), 0);
+        assert_eq!(pane_result_read_cli(Some(7), false, 300.0, None), 1);
+        assert_eq!(pane_result_read_cli(Some(8), false, 300.0, None), 2);
+        assert_eq!(pane_result_read_cli(Some(7), false, 300.0, None), 0);
 
         handle.join().expect("listener thread");
     }

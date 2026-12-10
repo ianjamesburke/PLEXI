@@ -1741,16 +1741,23 @@ fn main() -> eframe::Result {
                             pane_id_flag,
                             wait,
                             timeout,
+                            turn,
                         } => match cmd {
                             Some(PaneResultCmd::Read {
                                 pane_id,
                                 pane_id_flag,
                                 wait,
                                 timeout,
+                                turn,
                             }) => {
                                 let target = pane_id.or(pane_id_flag);
                                 let resolved = resolve_opt_pane(target.as_ref());
-                                cli::trace::exit(cli::pane_result_read_cli(resolved, wait, timeout))
+                                cli::trace::exit(cli::pane_result_read_cli(
+                                    resolved,
+                                    wait,
+                                    timeout,
+                                    turn.map(|turn| turn as usize),
+                                ))
                             }
                             Some(PaneResultCmd::Wait {
                                 pane_id,
@@ -1759,13 +1766,18 @@ fn main() -> eframe::Result {
                             }) => {
                                 let target = pane_id.or(pane_id_flag);
                                 let resolved = resolve_opt_pane(target.as_ref());
-                                cli::trace::exit(cli::pane_result_read_cli(resolved, true, timeout))
+                                cli::trace::exit(cli::pane_result_read_cli(
+                                    resolved, true, timeout, None,
+                                ))
                             }
                             None => {
                                 let target = pane_id.or(pane_id_flag);
                                 let resolved = resolve_opt_pane(target.as_ref());
                                 cli::trace::exit(cli::pane_result_read_cli(
-                                    resolved, wait, timeout,
+                                    resolved,
+                                    wait,
+                                    timeout,
+                                    turn.map(|turn| turn as usize),
                                 ));
                             }
                         },

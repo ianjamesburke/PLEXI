@@ -578,13 +578,14 @@ Validate and commit a pane's structured JSON result once (`plexi pane result wri
 
 ### `pane_result_read`
 
-Read a pane's validated structured result (`plexi pane result <id>`, stint 0666). When `wait` is false, returns the c...
+Read a pane's validated structured result (`plexi pane result <id>`, stint 0666). Replies `{"turn": N, "result": <jso...
 
 | Field | Type | Required |
 |-------|------|----------|
 | `pane_id` | `integer` | yes |
 | `response_file` | `string` | yes |
 | `timeout_secs` | `number` | no |
+| `turn` | `integer?` | no |
 | `wait` | `boolean` | no |
 
 ### `agent_call`

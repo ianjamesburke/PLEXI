@@ -47,6 +47,10 @@ pub(super) enum PendingSessionCommand {
 
 impl AssistantView {
     pub(super) fn start_pi_turn(&mut self, turn_id: &str, prompt: String) {
+        self.pending_commands.push(ViewCommand::AssistantTurnStarted {
+            pane_id: None,
+            turn_id: turn_id.to_string(),
+        });
         let result = self.send_pi_prompt(turn_id, prompt);
         if let Err(error) = result {
             self.finish_pi_turn(TurnResult::Failed(error));

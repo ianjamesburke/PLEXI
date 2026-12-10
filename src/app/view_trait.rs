@@ -41,6 +41,11 @@ pub struct ChildCallBinding<'a> {
 
 /// Commands a plugin can issue back to the system.
 pub enum ViewCommand {
+    /// The Assistant sent a prompt to Pi: a turn began (stint 2094).
+    AssistantTurnStarted {
+        pane_id: Option<u64>,
+        turn_id: String,
+    },
     AssistantTurnResult {
         pane_id: Option<u64>,
         turn_id: String,
@@ -309,6 +314,7 @@ impl ViewCommand {
             Self::ExposeTools { .. } => "ExposeTools",
             Self::ToolResult { .. } => "ToolResult",
             Self::PluginEventRequest { .. } => "PluginEventRequest",
+            Self::AssistantTurnStarted { .. } => "AssistantTurnStarted",
             Self::AssistantTurnResult { .. } => "AssistantTurnResult",
             Self::AssistantHostTool { .. } => "AssistantHostTool",
             Self::SpawnView { .. } => "SpawnView",

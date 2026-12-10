@@ -1,6 +1,6 @@
 use super::*;
 
-fn apply(h: &mut HostHarness, pane: u64, payload: &str) {
+pub(super) fn apply(h: &mut HostHarness, pane: u64, payload: &str) {
     let report = crate::program_status::parse_report(payload.as_bytes()).expect("report");
     h.app.windows[0]
         .panes

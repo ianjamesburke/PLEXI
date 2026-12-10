@@ -2017,7 +2017,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Read a pane's validated structured result (`plexi pane result <id>`, stint 0666).\nWhen `wait` is false, returns the committed JSON object immediately or writes a\ntyped error (`\"no_result_yet\"` vs `\"invalid_result\"`) to `<response_file>.err`.\nWhen `wait` is true, blocks until a valid result is committed or `timeout_secs`\nexpires.",
+          "description": "Read a pane's validated structured result (`plexi pane result <id>`, stint 0666).\nReplies `{\"turn\": N, \"result\": <json>}`: the latest turn's result, or turn\n`turn` when given (stint 2094). When `wait` is false, replies immediately or\nwrites a typed error (`\"no_result_yet\"` vs `\"invalid_result\"`) to\n`<response_file>.err`. When `wait` is true, blocks until the current turn\ncommits a valid result or `timeout_secs` expires.",
           "properties": {
             "pane_id": {
               "format": "uint64",
@@ -2031,6 +2031,15 @@
               "default": 0.0,
               "format": "double",
               "type": "number"
+            },
+            "turn": {
+              "default": null,
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "type": {
               "const": "pane_result_read",

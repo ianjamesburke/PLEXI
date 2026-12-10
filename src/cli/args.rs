@@ -2631,22 +2631,27 @@ pub enum PaneCmd {
     /// Read a pane's validated structured result.
     ///
     /// Spawners declare the JSON Schema at spawn (`plexi pane new --result-schema <schema>`).
-    /// The agent returns its structured JSON once via
-    /// `plexi agent done --result <json>`: the host validates it against the
+    /// The agent returns its structured JSON once per turn via
+    /// `plexi agent done --result <json>`; a second `agent done` in the same
+    /// turn is refused with `result_already_set`. A turn begins when the agent
+    /// takes its next prompt after a committed result. The host validates it against the
     /// declared schema synchronously and rejects malformed or schema-violating
     /// payloads back to the agent (exit 1 with the validation error) so the
     /// agent can self-correct before any consumer sees it.
     ///
     /// Reading via `plexi pane result <id>` (or `plexi pane result read <id>`)
-    /// prints the validated JSON object to stdout and exits 0, or exits 2 with
+    /// prints the latest turn's validated JSON object to stdout, `turn <N>` on
+    /// stderr, and exits 0; `--turn <N>` reads an earlier turn. Exits 2 with
     /// `error_code: "no_result_yet"` when no result has been written yet (or on
     /// `--wait` timeout), or exits 1 with `error_code: "invalid_result"` when
     /// the last attempted write was rejected and no valid result has been
     /// committed yet. An agent that exited without `agent done` has no result:
     /// exits 1 with `error_code: "exited_unreported"` and prints its final
     /// output on stderr as unvalidated.
-    /// With `--wait`, exits 1 with `error_code: "pane_ended"` when the pane
-    /// closed or its process ended without a result.
+    /// With `--wait`, waits for the current turn's result: a turn still running
+    /// is not answered with an earlier turn's. Exits 1 with
+    /// `error_code: "pane_ended"` when the pane closed or its process ended
+    /// without a result.
     #[command(args_conflicts_with_subcommands = true)]
     Result {
         #[command(subcommand)]
@@ -2663,6 +2668,9 @@ pub enum PaneCmd {
         /// Seconds to wait when `--wait` is set before exiting 2.
         #[arg(long, default_value_t = 300.0)]
         timeout: f64,
+        /// Read turn N's result instead of the latest (turns count from 1).
+        #[arg(long, conflicts_with = "wait", value_parser = clap::value_parser!(u64).range(1..))]
+        turn: Option<u64>,
     },
 }
 
@@ -2670,7 +2678,8 @@ pub enum PaneCmd {
 pub enum PaneResultCmd {
     /// Read a pane's validated structured result as JSON.
     ///
-    /// Exits 0 and prints the validated JSON object when committed, exits 2
+    /// Exits 0 and prints the latest turn's validated JSON object (`turn <N>`
+    /// on stderr; `--turn <N>` for an earlier turn) when committed, exits 2
     /// (`no_result_yet` or `--wait` `timeout`) when no result has been written
     /// yet, or exits 1 (`invalid_result`) when the last write was rejected by
     /// schema validation and not yet corrected, or (`exited_unreported`) when
@@ -2690,11 +2699,16 @@ pub enum PaneResultCmd {
         /// Seconds to wait when `--wait` is set before exiting 2.
         #[arg(long, default_value_t = 300.0)]
         timeout: f64,
+        /// Read turn N's result instead of the latest (turns count from 1).
+        #[arg(long, conflicts_with = "wait", value_parser = clap::value_parser!(u64).range(1..))]
+        turn: Option<u64>,
     },
     /// Block host-side until a pane commits a valid structured result, then print it.
     ///
-    /// Equivalent to `plexi pane result <id> --wait`. Exits 0 with the validated
-    /// JSON object, 2 on timeout, 1 on error.
+    /// Equivalent to `plexi pane result <id> --wait`. Waits for the current
+    /// turn: started while the agent works on a follow-up, it returns that
+    /// turn's result, not the earlier one. Exits 0 with the validated JSON
+    /// object (`turn <N>` on stderr), 2 on timeout, 1 on error.
     ///
     /// Agent spawn returns immediately. Wait in bounded slices with
     /// `plexi pane result wait <pane_id> --timeout 300`, well under your tool
@@ -3473,6 +3487,8 @@ pub enum AgentCmd {
     /// Validates `--result` against the pane's `result_schema` (when present), writes
     /// the `completed` and `summary` pane slots, and transitions the pane to `Idle` so
     /// an ephemeral run can exit `0` and trigger sub-context auto-collapse.
+    /// One result per turn: after a follow-up prompt the agent can report again;
+    /// a second `agent done` in the same turn is refused with `result_already_set`.
     ///
     /// Example: plexi agent done --result '{"status":"pass"}' --summary "Auth audit complete"
     Done {

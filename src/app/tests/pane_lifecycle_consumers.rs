@@ -572,7 +572,7 @@ fn a_result_sent_before_the_exit_is_not_lost_to_it() {
     let ctx = h.app.ctx.clone();
     h.app.service_pending_result_waits(&ctx);
     let read: Value = serde_json::from_str(&crate::testing::reply::text(&reply)).unwrap();
-    assert_eq!(read, json!({"verdict":"PASS"}));
+    assert_eq!(read, json!({"turn": 1, "result": {"verdict":"PASS"}}));
 }
 
 /// A fire-and-forget sender may exit on the acknowledgement, so its request is
@@ -603,5 +603,41 @@ fn a_report_is_queued_before_it_is_acknowledged() {
         Some(&[999_999]),
         &mut ack,
     );
-    assert_eq!(ack.1, [true], "one acknowledgement, after the request was queued");
+    assert_eq!(
+        ack.1,
+        [true],
+        "one acknowledgement, after the request was queued"
+    );
+}
+
+/// Each opened result turn is one `turn_started` record; a second prompt
+/// signal for the same turn publishes nothing (stint 2094).
+#[test]
+fn turn_started_is_published_once_per_opened_turn() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    let done = |h: &mut HostHarness| {
+        h.inject_ipc(
+            serde_json::from_value(json!({"type":"agent_done","pane_id":pane,
+                "result":"{}","response_file":crate::testing::reply::expect("done")}))
+            .unwrap(),
+        );
+        h.hidden_frame();
+    };
+    report(&mut h, pane, "working", "UserPromptSubmit");
+    done(&mut h);
+    report(&mut h, pane, "working", "UserPromptSubmit");
+    report(&mut h, pane, "working", "UserPromptSubmit");
+    let started: Vec<Value> = crate::host::plugin_timeline::global()
+        .lock()
+        .unwrap()
+        .events()
+        .iter()
+        .filter(|e| e.resource_id == pane.to_string())
+        .filter_map(|e| e.payload.clone())
+        .filter(|p| p["kind"] == "turn_started")
+        .collect();
+    assert_eq!(started.len(), 1, "{started:?}");
+    assert_eq!(started[0]["turn"], 2);
+    assert_eq!(started[0]["provenance"]["raw_event"], "UserPromptSubmit");
 }
