@@ -195,6 +195,17 @@ pub(crate) struct ActionModal<'a> {
     destructive_synthetic: Option<bool>,
     /// See [`Self::banner`].
     banner: bool,
+    /// See [`Self::footer`].
+    footer: Option<&'a mut dyn FnMut(&mut egui::Ui)>,
+    /// See [`Self::leading`].
+    leading: Option<Leading<'a>>,
+}
+
+/// A control at the start of the button row (stint 2038): its one-line
+/// width, and what draws it, returning its members for the layout report.
+pub(crate) struct Leading<'a> {
+    pub(crate) measure: &'a dyn Fn(&egui::Ui) -> f32,
+    pub(crate) draw: &'a mut dyn FnMut(&mut egui::Ui) -> Vec<super::layout_report::Action>,
 }
 
 /// Memory slot holding the egui ids of a modal's actions from last frame, so
@@ -221,7 +232,23 @@ impl<'a> ActionModal<'a> {
             consent_input: None,
             destructive_synthetic: None,
             banner: false,
+            footer: None,
+            leading: None,
         }
+    }
+
+    /// Content pinned above the button row: the row and it stay on screen
+    /// while a long body scrolls.
+    pub(crate) fn footer(mut self, footer: &'a mut dyn FnMut(&mut egui::Ui)) -> Self {
+        self.footer = Some(footer);
+        self
+    }
+
+    /// A control at the start of the button row; it moves above the buttons
+    /// when the row is too narrow for both.
+    pub(crate) fn leading(mut self, leading: Leading<'a>) -> Self {
+        self.leading = Some(leading);
+        self
     }
 
     /// A non-blocking dialog (stint 1560): it sits at the bottom of the
@@ -300,7 +327,7 @@ impl<'a> ActionModal<'a> {
     }
 
     fn show_inner(
-        self,
+        mut self,
         ctx: &egui::Context,
         colors: &Colors,
         field: Option<DialogField<'_>>,
@@ -446,31 +473,44 @@ impl<'a> ActionModal<'a> {
         }
 
         let mut action_ids: Vec<(String, egui::Id)> = Vec::new();
-        let response = shell.show(ctx, colors, |ui| {
-            add_body(ui);
-            if let Some(field) = field {
-                field.show(ui, self.id, colors);
-            }
-            ui.add_space(style::SPACE_MD + style::SPACE_SM);
-            let row = ButtonRow {
-                modal: self.id,
-                actions: self.actions,
-                colors,
-                // A guarded dialog's buttons take Tab focus only inside a
-                // focus trap (stint 1493); elsewhere a focused button would
-                // take egui's Space/Enter click, which no guard sees (stints
-                // 1498, 1513).
-                focusable: trap_key.is_some()
-                    || (self.consent_input.is_none() && self.destructive_synthetic.is_none()),
-                // A consent dialog draws its approving actions disabled until
-                // it arms (stint 1498).
-                consent: self.consent_input,
-                surface: None,
-            };
-            if let Some(id) = row.show(ui, &mut action_ids).selected {
-                selected = Some(id);
-            }
-        });
+        let mut footer = self.footer.take();
+        let leading = self.leading.take();
+        let response = shell.show_with_footer(
+            ctx,
+            colors,
+            |ui| {
+                add_body(ui);
+                if let Some(field) = field {
+                    field.show(ui, self.id, colors);
+                }
+            },
+            |ui| {
+                ui.add_space(style::SPACE_MD + style::SPACE_SM);
+                if let Some(footer) = footer.as_mut() {
+                    footer(ui);
+                    ui.add_space(style::SPACE_MD);
+                }
+                let row = ButtonRow {
+                    modal: self.id,
+                    actions: self.actions,
+                    colors,
+                    // A guarded dialog's buttons take Tab focus only inside a
+                    // focus trap (stint 1493); elsewhere a focused button would
+                    // take egui's Space/Enter click, which no guard sees (stints
+                    // 1498, 1513).
+                    focusable: trap_key.is_some()
+                        || (self.consent_input.is_none() && self.destructive_synthetic.is_none()),
+                    // A consent dialog draws its approving actions disabled until
+                    // it arms (stint 1498).
+                    consent: self.consent_input,
+                    surface: None,
+                    leading,
+                };
+                if let Some(id) = row.show(ui, &mut action_ids).selected {
+                    selected = Some(id);
+                }
+            },
+        );
         if let Some(key) = trap_key {
             let mut ids: Vec<egui::Id> = action_ids.iter().map(|(_, id)| *id).collect();
             if let Some(field_id) = field_id {
@@ -604,6 +644,7 @@ struct ButtonRow<'a, 'c> {
     consent: Option<crate::broker::consent::ConsentInput>,
     /// The fill the row sits on, when it is not the modal shell's.
     surface: Option<egui::Color32>,
+    leading: Option<Leading<'a>>,
 }
 
 /// What a [`ButtonRow`] drew: the clicked action and each action's report.
@@ -630,6 +671,7 @@ pub(crate) fn action_row<'a>(
         focusable: true,
         consent: None,
         surface: Some(surface),
+        leading: None,
     }
     .show(ui, &mut Vec::new());
     (outcome.selected, outcome.actions)
@@ -644,6 +686,7 @@ impl<'a> ButtonRow<'a, '_> {
             focusable,
             consent,
             surface,
+            mut leading,
         } = self;
         let hints: Vec<String> = actions
             .iter()
@@ -657,6 +700,9 @@ impl<'a> ButtonRow<'a, '_> {
         let needed =
             widths.iter().sum::<f32>() + style::SPACE_SM * widths.len().saturating_sub(1) as f32;
         let stacked = needed > ui.available_width();
+        let leading_inline = leading
+            .as_ref()
+            .is_some_and(|l| needed + style::SPACE_MD + (l.measure)(ui) <= ui.available_width());
         if stacked {
             static STACKED: std::sync::Once = std::sync::Once::new();
             STACKED.call_once(|| log::info!("ui: stacking confirm buttons, row does not fit"));
@@ -664,7 +710,16 @@ impl<'a> ButtonRow<'a, '_> {
         let capture = super::layout_report::Capture::begin(ui.painter(), "modal_action");
         let mut selected = None;
         let mut reports = Vec::new();
+        let mut leading_members = Vec::new();
         let start = ui.cursor().min;
+        if let Some(leading) = leading.as_mut().filter(|_| !leading_inline) {
+            static ABOVE: std::sync::Once = std::sync::Once::new();
+            ABOVE
+                .call_once(|| log::info!("ui: button row leading control moved above the buttons"));
+            let members = ui.horizontal(|ui| (leading.draw)(ui)).inner;
+            reports.extend(members);
+            ui.add_space(style::SPACE_SM);
+        }
         let mut add = |ui: &mut egui::Ui, action: &'a DialogAction<'a>, hint: &str| {
             let enabled = consent.is_none_or(|input| action.refuses || input.armed);
             let mut button = confirm_button(action, hint, colors, surface).focusable(focusable);
@@ -710,9 +765,18 @@ impl<'a> ButtonRow<'a, '_> {
                     for (action, hint) in actions.iter().zip(&hints) {
                         add(ui, action, hint);
                     }
+                    if let Some(leading) = leading.as_mut().filter(|_| leading_inline) {
+                        let members = ui
+                            .with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                (leading.draw)(ui)
+                            })
+                            .inner;
+                        leading_members = members;
+                    }
                 },
             );
         }
+        reports.extend(leading_members);
         let rect = egui::Rect::from_min_max(start, ui.min_rect().max);
         let backdrop = surface.unwrap_or(colors.bg_sidebar);
         capture.finish(ui.painter(), rect, backdrop, reports.clone(), vec![]);

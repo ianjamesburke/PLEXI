@@ -228,11 +228,70 @@ fn dropdown_scene_factory(_: &Path, _: &[String], _: u64) -> Box<dyn crate::app:
         selected: "Development",
     })
 }
+/// One permission modal gallery ask, named by the first argument, drawn
+/// over its pane (stint 2038). Records the last choice for tests.
+pub(crate) struct PermissionModalFixture {
+    pub(crate) fixture: crate::ui::permission::GalleryAsk,
+    pub(crate) picked: usize,
+    pub(crate) choice: Option<crate::ui::permission::PermissionChoice>,
+}
+
+impl crate::app::view_trait::View for PermissionModalFixture {
+    fn type_id(&self) -> &'static str {
+        "permission-modal-fixture"
+    }
+    fn display_name(&self) -> String {
+        self.fixture.label.into()
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &crate::app::view_trait::ViewRenderContext<'_>,
+    ) {
+        let input = crate::broker::consent::ConsentInput {
+            armed: true,
+            synthetic: false,
+        };
+        if self.choice.is_some() {
+            return;
+        }
+        self.choice = crate::ui::permission::PermissionModal::new(
+            "permission_modal_fixture",
+            &self.fixture.requester,
+            self.fixture.reason,
+            &self.fixture.ask,
+            input,
+        )
+        .show(ui.ctx(), ctx.colors, &mut self.picked);
+    }
+}
+
+fn permission_modal_factory(
+    _: &Path,
+    args: &[String],
+    _: u64,
+) -> Box<dyn crate::app::view_trait::View> {
+    let key = args.first().map_or("plugin-first-open", String::as_str);
+    let fixture = crate::ui::permission::gallery_asks()
+        .into_iter()
+        .find(|fixture| fixture.key == key)
+        .unwrap_or_else(|| panic!("no permission gallery ask {key:?}"));
+    Box::new(PermissionModalFixture {
+        fixture,
+        picked: 0,
+        choice: None,
+    })
+}
+
 const HARNESS_BUILTIN_FACTORIES: &[(&str, HarnessBuiltinFactory)] = &[
     ("assistant", assistant_harness_factory),
     ("button-gallery-fixture", button_gallery_factory),
     ("descriptor-dropdown-fixture", descriptor_dropdown_factory),
     ("kit-dropdown-fixture", dropdown_scene_factory),
+    ("permission-modal-fixture", permission_modal_factory),
 ];
 
 fn harness_builtin_factory(
@@ -1604,6 +1663,7 @@ mod tests {
     mod palette_widgets;
     mod pane_chrome;
     mod pane_selection;
+    mod permission;
     mod plugin_views;
     mod scale_and_shortcuts;
     mod sidebar;

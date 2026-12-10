@@ -436,6 +436,17 @@
       ]
     },
     {
+      "id": "src/ui/permission.rs",
+      "fixture": {
+        "file": "tests/scenes/permission-modal.toml"
+      },
+      "additional_fixtures": [
+        {"file": "src/ui_tests/tests/permission.rs", "test": "enter_allows_the_narrowest_lifetime_and_l_moves_it"}
+      ],
+      "states": "Every gallery ask (six mockup asks plus folder trust) at 800x600 and 1280x800 in Dusk and Dawn; a Run of five commands with tags; hostile requester strings.",
+      "minimum": "The footer (picker, Allow, Deny) is pinned and stays on screen at 800x600 while the scope rows scroll; the picker moves above the buttons when the row is too narrow."
+    },
+    {
       "id": "src/ui/picker.rs",
       "fixture": {
         "file": "src/ui_tests/tests/palette.rs",
@@ -531,6 +542,14 @@
     {
       "id": "src/ui/shortcuts.rs",
       "gap": "Unresolved: shortcuts has no registered full layout-report matrix. Existing local tests are not a whole-surface geometry/contrast guarantee; register a seeded fixture before claiming coverage."
+    },
+    {
+      "id": "src/ui/segmented.rs",
+      "fixture": {
+        "file": "tests/scenes/permission-modal.toml"
+      },
+      "states": "Two- and three-choice lifetime pickers and the single-choice caption, Dusk and Dawn.",
+      "minimum": "Each member is a BUTTON_H_MD Ghost KitButton; a single choice draws as a caption."
     },
     {
       "id": "src/ui/sidebar.rs",

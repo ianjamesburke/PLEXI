@@ -197,12 +197,15 @@ impl<'ast> Visit<'ast> for Visitor<'_, 'ast> {
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         let method = node.method.to_string();
-        let shown_shell =
-            if self.test_depth == 0 && matches!(method.as_str(), "show" | "show_scroll_body") {
-                self.shell_of(&node.receiver)
-            } else {
-                None
-            };
+        let shown_shell = if self.test_depth == 0
+            && matches!(
+                method.as_str(),
+                "show" | "show_scroll_body" | "show_with_footer"
+            ) {
+            self.shell_of(&node.receiver)
+        } else {
+            None
+        };
         if let Some(call) = shown_shell {
             self.shown.insert(std::ptr::from_ref(call));
             let controls = match node.args.last() {

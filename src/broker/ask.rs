@@ -531,6 +531,12 @@ impl Scope {
     pub fn line(&self) -> String {
         format!("{} {}", self.verb(), self.object())
     }
+
+    /// Whether allowing it can change something or send something off this
+    /// computer: the modal's amber dot. A tool no verb describes counts.
+    pub fn alters(&self) -> bool {
+        !matches!(self, Self::Read { .. } | Self::Timer)
+    }
 }
 
 impl Target {
@@ -545,7 +551,7 @@ impl Target {
 }
 
 impl Fact {
-    fn line(&self) -> String {
+    pub fn line(&self) -> String {
         let count = |count: &Option<usize>, one: &str, many: &str| match count {
             Some(1) => format!("1 {one}"),
             Some(n) => format!("{n} {many}"),
@@ -596,7 +602,9 @@ fn arg(text: &str) -> String {
     }
 }
 
-fn argv(argv: &[String]) -> String {
+/// Arguments as one line, each escaped and quoted when its bounds would
+/// otherwise be unclear.
+pub fn argv(argv: &[String]) -> String {
     argv.iter()
         .map(|item| arg(item))
         .collect::<Vec<_>>()

@@ -990,6 +990,7 @@ fn screenshot_ui_kit_adoption() {
                         UiGalleryPreview {
                             mode: UiGalleryDataMode::WorstCase,
                             narrow: true,
+                            permission: None,
                         },
                     )
                 });

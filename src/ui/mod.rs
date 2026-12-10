@@ -21,6 +21,7 @@ pub mod markdown;
 #[cfg(test)]
 mod modal_kit_guard_tests;
 pub mod overlay;
+pub(crate) mod permission;
 pub(crate) mod pane_header;
 pub(crate) mod picker;
 pub(crate) mod command_toast;
@@ -33,6 +34,7 @@ mod state_matrix_tests;
 pub mod row;
 pub(crate) mod scope_switcher;
 pub mod search_bar;
+pub(crate) mod segmented;
 pub mod shortcuts;
 pub mod sidebar;
 pub mod sidebar_row;
