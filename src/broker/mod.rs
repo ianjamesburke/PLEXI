@@ -9,6 +9,7 @@
 //! capability path. Event streams, undo, model routing enforcement, and the
 //! `/permissions` UI surface come later; their target types exist as data only.
 
+pub mod ask;
 pub mod custody;
 pub mod gate;
 pub(crate) mod caller;
@@ -1800,6 +1801,9 @@ pub(crate) fn assert_plugin_only_on_disk(profile: &Path) {
 
 #[cfg(test)]
 pub(crate) mod admission_matrix;
+
+#[cfg(test)]
+mod ask_tests;
 
 #[cfg(test)]
 mod cli_operation_tests;

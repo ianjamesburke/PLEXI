@@ -4752,7 +4752,16 @@ impl PlexiApp {
                                 "waiting_on_you": self
                                     .attention_queue
                                     .approval_wait_for_pane(*pane_id)
-                                    .map(|bar| serde_json::json!({"id": bar.id, "summary": bar.summary})),
+                                    .map(|bar| {
+                                        // The scopes and lifetimes the decision overlay shows (stint 2038).
+                                        let mut wait = serde_json::to_value(&bar.ask)
+                                            .ok()
+                                            .filter(serde_json::Value::is_object)
+                                            .unwrap_or_else(|| serde_json::json!({}));
+                                        wait["id"] = bar.id.clone().into();
+                                        wait["summary"] = bar.summary.clone().into();
+                                        wait
+                                    }),
                             })
                         } else if let Some(term) = pane.as_terminal() {
                             let title = term.name.clone().unwrap_or_else(|| "terminal".to_string());

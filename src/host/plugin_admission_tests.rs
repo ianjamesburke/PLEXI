@@ -178,7 +178,10 @@ fn a_workspace_plugin_whose_id_cannot_name_a_slot_starts_after_trust() {
     let manifest = dir.join("manifest.toml");
     let text = std::fs::read_to_string(&manifest).unwrap();
     std::fs::write(&manifest, text.replace("\"long", &format!("\"{id}"))).unwrap();
-    assert_eq!(rig.load().get(&id).map(|p| p.plugin_dir.clone()), Some(dir.clone()));
+    assert_eq!(
+        rig.load().get(&id).map(|p| p.plugin_dir.clone()),
+        Some(dir.clone())
+    );
 
     let error = rig.start(&dir).unwrap_err();
     assert!(error.contains("are not trusted"), "{error}");
@@ -354,6 +357,40 @@ fn host_launches_from_untrusted_folders_are_refused_and_ask() {
         .filter(|pending| pending.tool == TRUST_FOLDER_TOOL)
         .collect();
     assert_eq!(asks.len(), 2, "one ask per folder: {asks:?}");
+    // The allow trusts the folder, so the ask names every plugin in it, not
+    // the one that asked (review of #3579).
+    for ask in &asks {
+        let text = ask.ask.lines().join("\n");
+        let folder = ask.workspace_root.display().to_string();
+        assert!(
+            text.contains(&format!(
+                "Load every plugin in {folder}, including later changes"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("(name is self-declared) asked to load from there."),
+            "{text}"
+        );
+    }
+}
+
+/// An installed copy's allow covers its id, including later edits or
+/// reinstalls, and its ask says so.
+#[test]
+fn an_installed_plugin_ask_names_the_id_and_its_later_reinstalls() {
+    let subject = Subject::Copy {
+        id: "probe".into(),
+        dir: PathBuf::from("/profile/plugins/probe"),
+    };
+    let text = subject
+        .ask(Path::new("/profile/plugins"))
+        .lines()
+        .join("\n");
+    assert_eq!(
+        text,
+        "Load plugin probe from /profile/plugins, including later edits or reinstalls of it"
+    );
 }
 
 /// Remove every `__pycache__` folder and `.pyc` under `dir`, as the packager's

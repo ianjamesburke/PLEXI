@@ -3593,18 +3593,18 @@ impl HeadlessBackend {
                     fs_write: vec!["workspace/.stint".into()],
                     net_hosts: Vec::new(),
                 };
-                let workspace = std::path::Path::new("/Users/demo/projects/plexi");
-                let disclosure = crate::host::cli_ops::service::Disclosure {
-                    plugin_id: "stint-board",
+                let argv: Vec<std::ffi::OsString> =
+                    ["set", "--priority=p1", "--", "1175"].map(Into::into).to_vec();
+                let ask = crate::host::cli_ops::service::Disclosure {
                     operation_id: "task.set_priority",
                     mode: authority.mode,
-                    workspace,
                     executable: std::path::Path::new("/Users/demo/.cargo/bin/stint"),
                     executable_sha256: "9f2c41ab07e35d1c8a6e",
+                    argv: &argv,
                     authority: &authority,
                     changed_since_approval: false,
                 }
-                .text();
+                .ask();
                 let admitted = monitor.admit_cli_operation(crate::broker::gate::AdmitRequest {
                     call_id: "scene-cli-operation",
                     tool: "cli.op.mutate",
@@ -3613,7 +3613,7 @@ impl HeadlessBackend {
                     actor_scope: crate::broker::ActorScope::User,
                     trust_origin: "host", workspace_root: &profile, package_id: "scene-package",
                     instance_id: 0, context_id, target_type: crate::broker::TargetType::CliOperation,
-                }, &disclosure);
+                }, &ask);
                 let crate::broker::gate::Admission::Required { pending_request_id } = admitted
                 else {
                     return Err(SceneError::new(

@@ -239,6 +239,18 @@ fn assistant_pi_cross_context_socket_consent() {
         let monitor = PermissionMonitor::for_profile(harness.profile_dir()).unwrap();
         let pending = monitor.host_records().pending();
         assert_eq!(pending.len(), 1, "{pending:?}");
+        // The ask names the target's context by name, as alpha's did.
+        let target = harness
+            .app
+            .windows
+            .iter()
+            .find(|window| window.panes.contains_key(&foreign))
+            .unwrap()
+            .context_id;
+        let name = harness.app.context_name_for(target);
+        assert!(!name.is_empty());
+        let text = pending[0].ask.lines().join("\n");
+        assert!(text.contains(&format!("In context {name} (#{target}).")), "{text}");
         let request = &pending[0].pending_request_id;
         assert_eq!(inspect(harness, foreign)["error_code"], "approval_required");
         assert_eq!(monitor.host_records().pending().len(), 1);

@@ -49,7 +49,7 @@ fn secret_get_from_a_pane_files_a_click_approval_not_a_value() {
     let get = serde_json::json!({"type":"secret_get","name":"API_KEY_0788","workspace_root":root});
     let peer = crate::broker::caller::PeerWitness::for_live_pids(&[pid]);
     let (client, pending) = live_secret(&mut h, get.clone(), &peer);
-    assert!(!pending.input_summary.contains(canary));
+    assert!(!pending.ask.lines().join("\n").contains(canary));
     assert_eq!(pending.actor_id, format!("pane:{term}"));
     assert_eq!(pending.tool, crate::workspace::secrets::SECRET_GET_TOOL);
 

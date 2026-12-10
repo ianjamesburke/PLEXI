@@ -987,7 +987,7 @@ mod list_tests {
         for (cwd, workspace) in [(child.as_path(), Some(root.as_path())), (plain.path(), None)] {
             let frame = serde_json::json!({"type":"secret_list","cwd":cwd,"global":false});
             let (client, ask) = live_secret(&mut h, frame, &peer);
-            let summary = ask.input_summary;
+            let summary = ask.ask.lines().join("\n");
             monitor
                 .approve_pending(&ask.pending_request_id, ApprovalChoice::Deny)
                 .unwrap();
@@ -1356,8 +1356,8 @@ mod list_tests {
         );
         let (client, card) = live_secret(&mut h, wire.clone(), &peer);
         assert_eq!(card.actor_id, format!("pane:{pane}"));
-        assert!(card.input_summary.contains("REQUIRED"));
-        assert!(card.input_summary.contains("build"));
+        assert!(card.ask.lines().join("\n").contains("REQUIRED"));
+        assert!(card.ask.lines().join("\n").contains("build"));
         assert!(monitor
             .approve_pending(&card.pending_request_id, ApprovalChoice::Session)
             .is_err());
@@ -1375,7 +1375,7 @@ mod list_tests {
             .unwrap();
         let outside = PeerWitness::for_live_pids(&[std::process::id()]);
         let (client, granted) = live_secret(&mut h, wire.clone(), &outside);
-        assert!(granted.input_summary.contains("REQUIRED"));
+        assert!(granted.ask.lines().join("\n").contains("REQUIRED"));
         let (denied, other) = live_secret(&mut h, wire.clone(), &outside);
         assert_eq!(other.resource_id, granted.resource_id);
         assert_ne!(other.pending_request_id, granted.pending_request_id);
@@ -1400,7 +1400,7 @@ mod list_tests {
         let (_, logs, _) = super::worker_test::join();
         let canary = "terminal-canary";
         assert!(!logs.join("\n").contains(canary));
-        assert!(!granted.input_summary.contains(canary));
+        assert!(!granted.ask.lines().join("\n").contains(canary));
         assert!(!std::fs::read_to_string(h.profile_dir().join("permission-audit.jsonl"))
             .unwrap()
             .contains(canary));

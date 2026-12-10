@@ -174,10 +174,10 @@ impl PermissionMonitor {
         &self,
         folder: &Path,
         id: &str,
-        disclosure: &str,
+        ask: &super::ask::Ask,
     ) -> FolderAsk {
         let input = input(id);
-        match self.admit_disclosed(request(folder, &input), disclosure) {
+        match self.admit_asked(request(folder, &input), ask) {
             Admission::Proceed { .. } => FolderAsk::Approved,
             Admission::Denied { .. } => FolderAsk::Denied,
             Admission::Required { pending_request_id } => FolderAsk::Waiting(pending_request_id),
@@ -234,7 +234,7 @@ impl PermissionMonitor {
     #[cfg(test)]
     pub(crate) fn allow_secret_folder_for_test(&self, folder: &Path, id: &str) {
         let folder = crate::platform::path::canonical_or_self(folder);
-        if let FolderAsk::Waiting(pending) = self.ask_secret_folder(&folder, id, "test") {
+        if let FolderAsk::Waiting(pending) = self.ask_secret_folder(&folder, id, &super::ask::Ask::default()) {
             self.approve_pending(&pending, super::gate::ApprovalChoice::Always)
                 .expect("allow recorded");
         }

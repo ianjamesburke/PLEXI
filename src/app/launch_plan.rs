@@ -3203,7 +3203,7 @@ mod tests {
         assert!(!launch_observed(&mut h, &launch).env.contains_key(secret));
         let asks = folder_asks(&h);
         assert_eq!(asks.len(), 1, "one ask per folder and id: {asks:?}");
-        assert!(asks[0].input_summary.contains("no longer there"), "{asks:?}");
+        assert!(asks[0].ask.lines().join("\n").contains("no longer there"), "{asks:?}");
         monitor_of(&h)
             .approve_pending(
                 &asks[0].pending_request_id,
@@ -3344,7 +3344,7 @@ mod tests {
             && !line.contains(TERMINAL_SECRET_FIXTURE_VALUE)));
         let asks = folder_asks(&h);
         assert_eq!(asks.len(), 1);
-        assert!(!asks[0].input_summary.contains(secret), "counts, not names");
+        assert!(!asks[0].ask.lines().join("\n").contains(secret), "counts, not names");
         monitor_of(&h)
             .approve_pending(
                 &asks[0].pending_request_id,

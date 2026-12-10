@@ -284,11 +284,11 @@ pub(crate) fn gate(monitor: Option<&Arc<PermissionMonitor>>, request: &Request<'
     };
     // A full pane files no ask that nothing waits on.
     let full = request.waiting >= MAX_PARKED;
-    let decision = with_admit_request(request, pane_id, context_id, |req, disclosure| {
+    let decision = with_admit_request(request, pane_id, context_id, |req, ask| {
         if full {
             monitor.admit_plugin_use_unasked(req)
         } else {
-            Some(monitor.admit_plugin_use(req, disclosure))
+            Some(monitor.admit_plugin_use(req, ask))
         }
     });
     let Some(decision) = decision else {
@@ -357,21 +357,17 @@ pub(crate) fn implicit(
     Ok(())
 }
 
-/// The exact broker request and disclosure for `request` from pane `pane_id`
+/// The exact broker request and typed ask for `request` from pane `pane_id`
 /// in `context_id`, handed to `admit`.
 fn with_admit_request<T>(
     request: &Request<'_>,
     pane_id: u64,
     context_id: u64,
-    admit: impl FnOnce(AdmitRequest<'_>, &str) -> T,
+    admit: impl FnOnce(AdmitRequest<'_>, &crate::broker::ask::Ask) -> T,
 ) -> T {
     let input = request.input_json();
-    let disclosure = describe(
-        request.plugin_id,
-        request.capability,
-        request.host_scope().as_deref(),
-    )
-    .join(" ");
+    let ask =
+        crate::broker::ask::Ask::capability(request.capability, request.host_scope().as_deref());
     admit(
         AdmitRequest {
             call_id: request.call_id,
@@ -386,7 +382,7 @@ fn with_admit_request<T>(
             instance_id: pane_id,
             target_type: TargetType::Capability,
         },
-        &disclosure,
+        &ask,
     )
 }
 
@@ -399,8 +395,8 @@ pub(crate) fn admit_request(
     pane_id: u64,
     context_id: u64,
 ) -> crate::broker::gate::Admission {
-    with_admit_request(request, pane_id, context_id, |req, disclosure| {
-        monitor.admit_plugin_capability(req, disclosure)
+    with_admit_request(request, pane_id, context_id, |req, ask| {
+        monitor.admit_plugin_capability(req, ask)
     })
 }
 
@@ -585,8 +581,7 @@ impl PaneConsent {
     }
 }
 
-/// The words of an ask, shared by the in-pane prompt and the broker's
-/// disclosure. Every interpolated value is escaped.
+/// The words of the in-pane prompt. Every interpolated value is escaped.
 fn describe(plugin_id: &str, capability: &str, host_scope: Option<&str>) -> Vec<String> {
     let plugin = guest_text::shown(plugin_id);
     let mut lines = vec![format!("{plugin} requests:")];

@@ -1843,7 +1843,7 @@ fn install_yes_probe() {
                             instance_id: 4,
                             target_type: TargetType::Capability,
                         },
-                        "install --yes probe",
+                        &crate::broker::ask::Ask::default(),
                     ))
                 }
                 _ => {

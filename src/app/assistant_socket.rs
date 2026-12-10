@@ -161,23 +161,37 @@ impl PlexiApp {
             args.remove("operation_id");
             args.remove("generated_operation_id");
         }
-        let name = crate::host::guest_text::shown(&self.context_name_for(target_context));
         let resource = target.map_or_else(
             || format!("context:{target_context}"),
             |id| format!("context:{target_context}/pane:{id}"),
         );
-        let target_label = target.map_or_else(
-            || format!("context {name} (#{target_context})"),
-            |id| format!("pane #{id} in {name} (context #{target_context})"),
+        let place = target.map_or(
+            crate::broker::ask::Target::Context(target_context),
+            crate::broker::ask::Target::Pane,
         );
-        let mut disclosure = format!("{action}\n{target_label}");
-        if let Some(text) = arguments
-            .get("text")
-            .or_else(|| arguments.get("command"))
-            .and_then(|value| value.as_str())
-        {
-            disclosure.push_str(&format!("\n\n{}", crate::host::guest_text::shown(text)));
-        }
+        let mut ask = crate::broker::ask::Ask::new(vec![if read {
+            crate::broker::ask::Scope::Read { target: place }
+        } else {
+            let mut args = vec![match place {
+                crate::broker::ask::Target::Pane(id) => ("pane".to_string(), id.to_string()),
+                _ => ("context".to_string(), target_context.to_string()),
+            }];
+            if let Some(text) = arguments
+                .get("text")
+                .or_else(|| arguments.get("command"))
+                .and_then(|value| value.as_str())
+            {
+                args.push(("text".to_string(), text.to_string()));
+            }
+            crate::broker::ask::Scope::Use {
+                tool: action.to_string(),
+                args,
+            }
+        }]);
+        ask.facts.push(crate::broker::ask::Fact::InContext {
+            id: target_context,
+            name: self.context_name_for(target_context),
+        });
         let arguments = json!({
             "resource": resource,
             "pane": target,
@@ -208,7 +222,7 @@ impl PlexiApp {
             instance_id: pane.visible_pane,
             target_type: TargetType::HostTool,
         };
-        match monitor.admit_disclosed_use(request, posture, &disclosure) {
+        match monitor.admit_asked_use(request, posture, &ask) {
             UseDecision::Required { pending_request_id } => Err(Refusal {
                 code: "approval_required",
                 message: format!("Approve the cross-context request in Plexi, then retry ({pending_request_id})."),

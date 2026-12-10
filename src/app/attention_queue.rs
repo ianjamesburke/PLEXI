@@ -165,6 +165,8 @@ pub struct QueueBar {
     pub created_at_ms: u64,
     pub locked: bool,
     pub source: QueueSource,
+    /// A broker approval's typed scopes and offered lifetimes (stint 2038).
+    pub ask: Option<crate::broker::ask::Ask>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +193,9 @@ pub struct DecisionOverlayState {
     pub hint: Option<(String, Instant)>,
     pub stale_notice: Option<(String, Instant)>,
     pub source: QueueSource,
+    /// The scopes an approval would allow, as data: never parsed back out of
+    /// `command_text` (stint 2038).
+    pub ask: Option<crate::broker::ask::Ask>,
     grouped: Option<GroupedQuestionDraft>,
 }
 
@@ -254,6 +259,7 @@ impl DecisionOverlayState {
             hint: None,
             stale_notice: None,
             source: bar.source.clone(),
+            ask: bar.ask.clone(),
             grouped: None,
         }
     }
@@ -632,6 +638,7 @@ impl PlexiApp {
         let command_text = command_text.into();
         let (context_id, pane_name, context_path) = self.describe_pane_for_queue(pane_id);
         self.enqueue_attention_bar(QueueBar {
+            ask: None,
             id: id.clone(),
             category: QueueCategory::Ask,
             pane_id,
@@ -661,6 +668,7 @@ impl PlexiApp {
         let summary = summary.into();
         let (context_id, pane_name, context_path) = self.describe_pane_for_queue(pane_id);
         self.enqueue_attention_bar(QueueBar {
+            ask: None,
             id: id.clone(),
             category,
             pane_id,
@@ -870,15 +878,27 @@ impl PlexiApp {
             let is_outside_dashboard_read = pending.tool
                 == <crate::broker::permit::ReadDashboard as crate::broker::permit::Operation>::NAME
                 && pending.actor_id == crate::broker::principal::EXTERNAL_ID;
-            let cmd_text = if is_cli_operation || is_plugin_admission || is_secret_folder || is_secret {
-                // The summary is already a full sentence naming plugin, workspace,
-                // program and ambient authority; a tool-name prefix adds nothing.
-                pending.input_summary.clone()
-            } else if pending.input_summary.is_empty() || pending.input_summary == "{}" {
-                pending.tool.clone()
-            } else {
-                format!("{} — {}", pending.tool, pending.input_summary)
+            // Who asks and where, host-derived, then the scopes. The person's
+            // own asks (a folder's secrets) need no header.
+            let actor_type = match &pending.owner {
+                crate::broker::principal::RecordOwner::Actor { actor_type, .. } => Some(*actor_type),
+                _ => None,
             };
+            let plugin = actor_type == Some(crate::broker::ActorType::Plugin);
+            let header = (actor_type != Some(crate::broker::ActorType::User)).then(|| format!(
+                "{}{} in {}",
+                self.approval_actor_label(&pending.owner),
+                if plugin { " (plugin name is self-declared)" } else { "" },
+                crate::host::guest_text::escape_untrusted(
+                    &pending.workspace_root.display().to_string(),
+                    false
+                ),
+            ));
+            let cmd_text = header
+                .into_iter()
+                .chain(pending.ask.lines())
+            .collect::<Vec<_>>()
+            .join("\n");
             seen_ids.insert(req_id.clone());
             bars.push(QueueBar {
                 id: req_id.clone(),
@@ -898,7 +918,14 @@ impl PlexiApp {
                         pending.tool.replace("__", " / ")
                     )
                 } else if is_secret {
-                    pending.input_summary.clone()
+                    format!(
+                        "{} wants: {}",
+                        pending.ask.caller().map_or_else(
+                            || self.approval_actor_label(&pending.owner),
+                            |caller| crate::host::guest_text::escape_untrusted(caller, false)
+                        ),
+                        pending.ask.summary()
+                    )
                 } else if is_cli_operation {
                     format!(
                         "{} wants to run a program on this computer",
@@ -960,6 +987,7 @@ impl PlexiApp {
                 created_at_ms: created_ms,
                 locked: false,
                 source: QueueSource::BrokerPending { request_id: req_id },
+                ask: Some(pending.ask),
             });
         }
 
@@ -1083,6 +1111,7 @@ impl PlexiApp {
             }
             seen_ids.insert(item.id.clone());
             bars.push(QueueBar {
+                ask: None,
                 id: item.id.clone(),
                 category,
                 pane_id,
@@ -1213,6 +1242,7 @@ impl PlexiApp {
             };
             seen_ids.insert(bar_id.clone());
             bars.push(QueueBar {
+                ask: None,
                 id: bar_id,
                 category,
                 pane_id,
@@ -1251,6 +1281,7 @@ impl PlexiApp {
                 .unwrap_or_else(|| format!("{} ({})", ev.child_agent, ev.status));
             seen_ids.insert(bar_id.clone());
             bars.push(QueueBar {
+                ask: None,
                 id: bar_id,
                 category,
                 pane_id: res_pane_id,
@@ -1346,6 +1377,7 @@ impl PlexiApp {
                 .unwrap_or_else(|| format!("{} {}", ag.agent, cat.label()));
             seen_ids.insert(bar_id.clone());
             bars.push(QueueBar {
+                ask: None,
                 id: bar_id,
                 category: cat,
                 pane_id: pid,
@@ -7554,6 +7586,7 @@ mod tests {
         let mut h = HostHarness::new();
         h.app.attention_queue.synthetic_items = (0..count)
             .map(|i| QueueBar {
+                ask: None,
                 id: format!("row-{i}"),
                 category: QueueCategory::Done,
                 pane_id: 0,
@@ -8120,5 +8153,52 @@ mod tests {
             body["error"].as_str().unwrap().contains("not filed"),
             "{body}"
         );
+    }
+
+    /// Stint 2038: typed scopes reach the overlay model as data. A card with
+    /// one Run of four commands, one Connect and one Timer shows exactly those
+    /// scopes, each argv argument its own element, nothing truncated.
+    #[test]
+    fn typed_scopes_reach_the_overlay_model_with_each_argument_separate() {
+        let mut h = crate::testing::HostHarness::new();
+        h.add_focused_terminal();
+        let ws = tempfile::tempdir().unwrap();
+        let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+        let fixture = crate::broker::ask::run_fixture();
+        let admitted = monitor.admit_cli_operation(
+            crate::broker::gate::AdmitRequest {
+                call_id: "call-2038",
+                tool: "cli.op.mutate",
+                input_json: r#"{"cli_operation_id":"task.set","binding":"task.set#b","values":{}}"#,
+                principal: &crate::broker::principal::Principal::plugin("board", None),
+                actor_scope: crate::broker::ActorScope::User,
+                trust_origin: "host",
+                workspace_root: ws.path(),
+                context_id: 0,
+                package_id: "pkg",
+                instance_id: 0,
+                target_type: crate::broker::TargetType::CliOperation,
+            },
+            &fixture,
+        );
+        let crate::broker::gate::Admission::Required { pending_request_id } = admitted else {
+            panic!("expected an ask");
+        };
+        h.app.sync_attention_queue();
+        assert!(h.app.open_decision_overlay_for_ask(&pending_request_id));
+        let overlay = h.app.attention_queue.decision_overlay.as_ref().unwrap();
+        let ask = overlay.ask.as_ref().expect("the overlay receives typed scopes");
+        assert_eq!(ask.scopes, fixture.scopes);
+        let crate::broker::ask::Scope::Run { commands, .. } = &ask.scopes[0] else {
+            panic!("{:?}", ask.scopes);
+        };
+        assert_eq!(commands.len(), 4);
+        assert_eq!(commands[0].argv, ["set", "--priority=p1", "--", "task one"]);
+        for command in commands {
+            for arg in &command.argv {
+                assert!(overlay.command_text.contains(arg.as_str()), "{arg} cut from the overlay");
+            }
+        }
+        assert_eq!(ask.lifetimes[0], crate::broker::ask::Lifetime::Once);
     }
 }

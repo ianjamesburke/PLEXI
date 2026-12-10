@@ -51,7 +51,12 @@ impl Call {
                 instance_id: self.pane,
                 target_type: TargetType::CliOperation,
             },
-            "Board wants to run task.set",
+            &super::ask::Ask::new(vec![super::ask::Scope::Run {
+                program: "stint".into(),
+                resolved: None,
+                commands: Vec::new(),
+                declares: None,
+            }]),
         )
     }
 }
@@ -84,7 +89,7 @@ fn monitor() -> (
 }
 
 #[test]
-fn unapproved_operation_asks_and_shows_the_disclosure() {
+fn unapproved_operation_asks_and_shows_the_typed_ask() {
     let (_p, ws, monitor) = monitor();
     let call = Call::new(ws.path());
     let id = pending(call.admit(&monitor));
@@ -93,7 +98,15 @@ fn unapproved_operation_asks_and_shows_the_disclosure() {
         .pending_id(&id)
         .expect("pending is listed");
     assert_eq!(view.tool, "cli.op.mutate");
-    assert_eq!(view.input_summary, "Board wants to run task.set");
+    assert_eq!(view.ask.summary(), "Run stint");
+    assert_eq!(
+        view.ask.lifetimes,
+        [
+            crate::broker::ask::Lifetime::Once,
+            crate::broker::ask::Lifetime::Session,
+            crate::broker::ask::Lifetime::Days30
+        ]
+    );
     assert_eq!(view.resource_id.as_deref(), Some("task.set#bind-1"));
 }
 
