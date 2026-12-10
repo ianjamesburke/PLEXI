@@ -321,3 +321,37 @@ fn agent_results_are_write_once_per_turn_and_readable_by_turn() {
     let err: serde_json::Value = serde_json::from_slice(&err).unwrap();
     assert_eq!(err["error_code"], "no_result_yet");
 }
+
+/// An agent that reports state only through OSC 7501 (Pi) opens turn 2 when it
+/// next goes working after a committed result (stint 2094).
+#[test]
+fn program_status_working_after_a_commit_opens_the_next_turn() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    super::program_status_agent::apply(&mut h, pane, "state=working:app=pi");
+    assert_eq!(agent_done(&mut h, pane, r#"{"n":1}"#)["ok"], true);
+    assert_eq!(
+        agent_done(&mut h, pane, r#"{"n":9}"#)["error_code"],
+        "result_already_set"
+    );
+    // A permission prompt answered mid-turn resumes the same turn.
+    super::program_status_agent::apply(&mut h, pane, "state=blocked:kind=permission");
+    super::program_status_agent::apply(&mut h, pane, "state=working");
+    assert_eq!(
+        agent_done(&mut h, pane, r#"{"n":9}"#)["error_code"],
+        "result_already_set"
+    );
+    super::program_status_agent::apply(&mut h, pane, "state=done");
+    super::program_status_agent::apply(&mut h, pane, "state=working");
+    let turn_two = agent_done(&mut h, pane, r#"{"n":2}"#);
+    assert_eq!(turn_two["ok"], true, "{turn_two}");
+    assert_eq!(
+        agent_done(&mut h, pane, r#"{"n":9}"#)["error_code"],
+        "result_already_set"
+    );
+    let latest = read_result(&mut h, pane, false, None);
+    assert_eq!(
+        crate::testing::reply::json(&latest),
+        serde_json::json!({"turn": 2, "result": {"n": 2}})
+    );
+}

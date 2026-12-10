@@ -994,6 +994,7 @@ impl PlexiApp {
             raw_result.len(),
             summary_str.len()
         );
+        self.sync_result_turn(*pane_id);
         let pane_alive = self.find_pane_in_any_window(*pane_id).is_some();
         if !pane_alive && !self.pane_results.contains_key(pane_id) {
             return serde_json::json!({
@@ -2546,6 +2547,7 @@ impl PlexiApp {
                     "pane_ipc: kind=pane_result_write pane_id={pane_id} bytes={}",
                     payload.len()
                 );
+                self.sync_result_turn(*pane_id);
                 let pane_alive = self.find_pane_in_any_window(*pane_id).is_some();
                 if !pane_alive && !self.pane_results.contains_key(pane_id) {
                     log::warn!("pane_result: write rejected — pane {pane_id} not found");
@@ -2625,6 +2627,7 @@ impl PlexiApp {
                     );
                     return;
                 }
+                self.sync_result_turn(*pane_id);
                 if self.child_result_events.contains_key(pane_id) {
                     self.mark_child_result_delivered(*pane_id);
                 }

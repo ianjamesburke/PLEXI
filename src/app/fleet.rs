@@ -204,15 +204,26 @@ impl PlexiApp {
         }
     }
 
-    /// A prompt started a turn: the pane's last completion describes earlier
-    /// work. Its result stays readable; the new turn may commit its own.
-    pub(crate) fn end_agent_completion(&mut self, pane_id: u64) {
-        if let Some(results) = self.pane_results.get_mut(&pane_id) {
+    /// Open a result turn if the pane's agent went working since the last look
+    /// (`TerminalPane::turn_begun`, set by any state source). Every result
+    /// read and write calls this first.
+    pub(crate) fn sync_result_turn(&mut self, pane_id: u64) {
+        let begun = self
+            .windows
+            .iter_mut()
+            .find_map(|w| w.panes.get_mut(&pane_id)?.terminal_incarnation_mut())
+            .is_some_and(|t| std::mem::take(&mut t.turn_begun));
+        if let Some(results) = self.pane_results.get_mut(&pane_id).filter(|_| begun) {
             if results.begin_turn() {
                 let turn = results.latest().map_or(0, |(turn, _)| turn) + 1;
                 log::info!("pane_result: turn opened pane_id={pane_id} turn={turn}");
             }
         }
+    }
+
+    /// A prompt started a turn: the pane's last completion describes earlier
+    /// work. Its result stays readable.
+    pub(crate) fn end_agent_completion(&mut self, pane_id: u64) {
         let Some(t) = self
             .windows
             .iter_mut()
