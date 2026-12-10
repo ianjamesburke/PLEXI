@@ -1426,6 +1426,7 @@ fn screenshot_attention_queue_long_list_scrolled() {
     h.with_app_mut(|app| {
         app.attention_queue.synthetic_items = (0..40)
             .map(|i| QueueBar {
+                ask: None,
                 id: format!("fixture-{i}"),
                 category: QueueCategory::Done,
                 pane_id: 0,

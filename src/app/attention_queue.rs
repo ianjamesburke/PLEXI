@@ -7586,6 +7586,7 @@ mod tests {
         let mut h = HostHarness::new();
         h.app.attention_queue.synthetic_items = (0..count)
             .map(|i| QueueBar {
+                ask: None,
                 id: format!("row-{i}"),
                 category: QueueCategory::Done,
                 pane_id: 0,
