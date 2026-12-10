@@ -3517,6 +3517,12 @@ pub enum AgentCmd {
     /// expires, with nothing on stdout (with `--json`, the host's timeout reply): run the same wait
     /// again. No answer from the host at all is an error, exit 1.
     ///
+    /// Returns early, before every child finished, in two cases. Exit 3 (`status: question`): a
+    /// child ran `agent ask`; prints `#<pane> asks: <question>`. Answer it, then wait again.
+    /// Exit 4 (`status: child_state`): a child failed, stalled or exited without `agent done`;
+    /// prints `#<pane> [<state>]: <detail>`. A failed child may still resume. Each question or
+    /// state answers one wait; wait again for the results.
+    ///
     /// Example: plexi agent wait 42 43 --timeout 300
     Wait {
         /// Child pane IDs or names to wait for

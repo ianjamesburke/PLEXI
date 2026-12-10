@@ -48,6 +48,16 @@ pub(crate) const MAX_WAIT_TIMEOUT_SECS: f64 = 86_400.0;
 use super::PlexiApp;
 use plexi_protocol::AgentState;
 
+/// A child state its parent was told of (stint 2203): `failed`, `stalled` or
+/// `exited_unreported`. It reports the state only; a failed child may resume.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ChildNotice {
+    pub state: &'static str,
+    pub detail: Option<String>,
+    /// Handed to an `agent wait`; a notice answers one wait only.
+    pub waited: bool,
+}
+
 /// No PTY event for this long means the pane has finished redrawing and is
 /// ready to receive Enter. The window is also measured from the moment the
 /// text was typed — see [`submit_settled`].
@@ -531,6 +541,23 @@ impl PlexiApp {
             .is_some_and(|agent| agent.state == AgentState::Idle)
     }
 
+    /// A done or failed agent whose harness still holds the PTY foreground:
+    /// it waits at its prompt and takes a typed turn. A bare shell does not.
+    pub(crate) fn agent_rests_at_prompt(&self, pane_id: u64) -> bool {
+        self.windows
+            .iter()
+            .find_map(|win| win.panes.get(&pane_id))
+            .and_then(crate::host::pane::Pane::as_terminal)
+            .is_some_and(|t| {
+                !t.exited
+                    && t.activity == Some(AgentState::Working)
+                    && matches!(
+                        t.effective_agent_state().0,
+                        AgentState::Completed | AgentState::Failed
+                    )
+            })
+    }
+
     fn unsupported_interpreter_boot(
         &self,
         pane_id: u64,
@@ -764,6 +791,8 @@ impl PlexiApp {
     pub(crate) fn mark_panes_closed(&mut self, pane_ids: &[u64]) {
         for pane_id in pane_ids {
             self.pane_results.entry(*pane_id).or_default().pane_closed = true;
+            self.child_questions.remove(pane_id);
+            self.child_notices.remove(pane_id);
         }
     }
 
@@ -1803,6 +1832,107 @@ impl PlexiApp {
         self.complete_agent_waits();
     }
 
+    /// Stint 2203: tell each child's real parent, once per change, when the
+    /// child turns failed, stalled or exited without `agent done`. A child
+    /// that recovers drops its notice, so a later failure is told again.
+    /// Returns when the next idle child would stall, for the repaint.
+    pub(crate) fn notify_parents_of_child_states(&mut self) -> Option<Duration> {
+        if self.child_notices.is_empty()
+            && !self
+                .windows
+                .iter()
+                .flat_map(|w| w.panes.values())
+                .any(|p| p.as_terminal().is_some_and(|t| t.parent_pane_id.is_some()))
+        {
+            return None;
+        }
+        let stalled_after = self
+            .config
+            .agents
+            .as_ref()
+            .and_then(|a| a.stalled_after_secs)
+            .unwrap_or(120);
+        let now = crate::platform::clock::now_secs();
+        let mut next_stall: Option<u64> = None;
+        let mut changes = Vec::new();
+        for mut input in self.agent_inputs_with_needs_you(&[], false) {
+            let Some(parent) = input.parent_pane_id else {
+                continue;
+            };
+            let exit = self
+                .windows
+                .iter()
+                .find_map(|w| w.panes.get(&input.pane_id))
+                .and_then(crate::host::pane::Pane::as_terminal)
+                .filter(|t| t.exited)
+                .map(|t| t.exit_status);
+            // Unseen marks the person's view; a parent hears a stall regardless.
+            input.done_unseen = false;
+            let display = input.display_state(now, stalled_after, true);
+            let state = match (exit, display) {
+                _ if input.state == AgentState::Completed => None,
+                // The process is gone: it either failed or ended unreported.
+                (Some(status), _) if status.is_some_and(|s| s.is_failure()) => Some("failed"),
+                (Some(_), _) => Some("exited_unreported"),
+                (None, crate::agent::fleet::DisplayState::Failed) => Some("failed"),
+                (None, crate::agent::fleet::DisplayState::Stalled) => Some("stalled"),
+                (None, crate::agent::fleet::DisplayState::ExitedUnreported) => {
+                    Some("exited_unreported")
+                }
+                (None, _) => {
+                    if input.ephemeral && input.state == AgentState::Idle {
+                        let due = (input.since + stalled_after + 1).saturating_sub(now);
+                        next_stall = Some(next_stall.map_or(due, |n| n.min(due)));
+                    }
+                    None
+                }
+            };
+            let told = self.child_notices.get(&input.pane_id).map(|n| n.state);
+            if told != state {
+                changes.push((input.pane_id, parent, input.role, state, input.failure_detail));
+            }
+        }
+        for (child, parent, agent, state, detail) in changes {
+            let Some(state) = state else {
+                self.child_notices.remove(&child);
+                log::info!("child_notice: child={child} recovered; notice cleared");
+                continue;
+            };
+            self.child_notices.insert(
+                child,
+                ChildNotice { state, detail: detail.clone(), waited: false },
+            );
+            if !self.pane_exists(parent) {
+                log::info!("child_notice: child={child} state={state}; parent_pane={parent} gone");
+                continue;
+            }
+            let payload = format!(
+                "[Plexi child state] {agent} (#{child}): {state}{}",
+                detail.map(|d| format!(": {d}")).unwrap_or_default()
+            );
+            let (id, woke) = self.enqueue_pane_message(parent, Some(child), payload);
+            log::info!(
+                "child_notice: id={id} child={child} state={state} delivered to parent_pane={parent} recv_woke={woke}"
+            );
+        }
+        self.complete_agent_waits();
+        next_stall.map(Duration::from_secs)
+    }
+
+    /// Notices from `pane_ids` not yet handed to a wait, for children with no result.
+    fn open_child_notices(&self, pane_ids: &[u64]) -> Vec<Value> {
+        pane_ids
+            .iter()
+            .filter(|cid| !self.child_result_events.contains_key(cid))
+            .filter_map(|cid| {
+                let notice = self.child_notices.get(cid).filter(|n| !n.waited)?;
+                Some(serde_json::json!({
+                    "pane_id": cid, "state": notice.state, "detail": notice.detail,
+                }))
+            })
+            .collect()
+    }
+
     /// Questions from `pane_ids` still open: asked, not yet handed to a wait,
     /// and the child is still blocked on them with no result.
     fn open_child_questions(&self, pane_ids: &[u64]) -> Vec<Value> {
@@ -1887,6 +2017,26 @@ impl PlexiApp {
                     }
                 }
                 self.mark_agent_seen(cid);
+            }
+        }
+        let (told, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_agent_waits)
+            .into_iter()
+            .partition(|w| !self.open_child_notices(&w.pane_ids).is_empty());
+        self.pending_agent_waits = waiting;
+        for wait in told {
+            let children = self.open_child_notices(&wait.pane_ids);
+            if !crate::rpc::write_json_response(
+                &wait.response_file,
+                serde_json::json!({ "ok": true, "status": "child_state", "children": children }),
+            ) {
+                log::info!("agent_wait: panes={:?} child state not delivered; kept", wait.pane_ids);
+                continue;
+            }
+            log::info!("agent_wait: panes={:?} returned {} child state(s)", wait.pane_ids, children.len());
+            for cid in &wait.pane_ids {
+                if let Some(notice) = self.child_notices.get_mut(cid) {
+                    notice.waited = true;
+                }
             }
         }
         for parent in parents {

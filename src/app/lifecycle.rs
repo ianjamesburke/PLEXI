@@ -2378,8 +2378,9 @@ impl PlexiApp {
                     self.enqueue_pane_message(*pane_id, from_pane_id, payload.clone());
                 let mut woke = false;
                 if *submit && !delivered_to_waiter {
-                    let can_wake =
-                        self.agent_reports_idle(*pane_id) && !self.submit_in_flight(*pane_id);
+                    let can_wake = (self.agent_reports_idle(*pane_id)
+                        || self.agent_rests_at_prompt(*pane_id))
+                        && !self.submit_in_flight(*pane_id);
                     if can_wake {
                         if let Some(term) = self.windows[win_idx]
                             .panes
@@ -7464,6 +7465,8 @@ impl PlexiApp {
                 term.observe_screen_change(now);
             }
         }
+        // The parent hears of an exit before an ephemeral pane is closed.
+        self.notify_parents_of_child_states();
         for pane_id in panes_to_close {
             self.close_pane_by_id(pane_id);
         }

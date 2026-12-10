@@ -361,6 +361,8 @@ pub struct PlexiApp {
     pub(crate) child_result_events: HashMap<PaneId, crate::workspace::QueuedChildResult>,
     /// A child's `agent ask` question not yet handed to an `agent wait` (stint 2183).
     pub(crate) child_questions: HashMap<PaneId, String>,
+    /// A child's failed, stalled or unreported-exit state its parent was told of (stint 2203).
+    pub(crate) child_notices: HashMap<PaneId, crate::app::pane_wait::ChildNotice>,
     pub(crate) child_parent_panes: HashMap<PaneId, PaneId>,
     pub(crate) pulled_child_results: std::collections::HashSet<PaneId>,
     pub(crate) delivered_child_batches: HashMap<PaneId, Vec<String>>,
@@ -2023,6 +2025,7 @@ impl PlexiApp {
                     pending_agent_waits: Vec::new(),
                     child_result_events: HashMap::new(),
                     child_questions: HashMap::new(),
+                    child_notices: HashMap::new(),
                     child_parent_panes: Default::default(),
                     pulled_child_results: std::collections::HashSet::new(),
                     delivered_child_batches: HashMap::new(),
@@ -2324,6 +2327,7 @@ impl PlexiApp {
             pending_agent_waits: Vec::new(),
             child_result_events: HashMap::new(),
             child_questions: HashMap::new(),
+            child_notices: HashMap::new(),
             child_parent_panes: Default::default(),
             pulled_child_results: std::collections::HashSet::new(),
             delivered_child_batches: HashMap::new(),
@@ -3318,6 +3322,7 @@ impl PlexiApp {
             pending_agent_waits: Vec::new(),
             child_result_events: HashMap::new(),
             child_questions: HashMap::new(),
+            child_notices: HashMap::new(),
             child_parent_panes: Default::default(),
             pulled_child_results: std::collections::HashSet::new(),
             delivered_child_batches: HashMap::new(),

@@ -955,6 +955,8 @@ Blocks until every specified child pane has reported completion (or exited/faile
 
 Exits 0 when every child reported `completed`, 1 when any child failed or exited without `agent done`, or on error; results print on both. Exits 2 when the host's `--timeout` expires, with nothing on stdout (with `--json`, the host's timeout reply): run the same wait again. No answer from the host at all is an error, exit 1.
 
+Returns early, before every child finished, in two cases. Exit 3 (`status: question`): a child ran `agent ask`; prints `#<pane> asks: <question>`. Answer it, then wait again. Exit 4 (`status: child_state`): a child failed, stalled or exited without `agent done`; prints `#<pane> [<state>]: <detail>`. A failed child may still resume. Each question or state answers one wait; wait again for the results.
+
 Example: plexi agent wait 42 43 --timeout 300
 
 | Flag / Arg | Type | Required | Description |

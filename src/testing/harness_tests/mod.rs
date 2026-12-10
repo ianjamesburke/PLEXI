@@ -44,6 +44,7 @@ mod terminal_resize_debounce_tests;
 
 mod agent_activity_tests;
 mod agent_ask;
+mod child_notices;
 mod agent_mesh_gate_tests;
 mod agent_pane_restore_tests;
 mod agent_rollup_tests;
