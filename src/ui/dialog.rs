@@ -413,10 +413,15 @@ impl<'a> ActionModal<'a> {
                 !activation
             });
         });
+        // A modal drawn for a surface reads keys only while that surface owns
+        // input: the input buffer is shared by every pane (stint 2185).
+        let owns_keys = trap_key.is_none_or(|key| {
+            crate::app::input_owner::published_frame_owner_holds(ctx, key).unwrap_or(true)
+        });
         // Only a modal that traps focus explicitly routes Enter or Space to
         // the focused action.
         let mut selected = focused_action
-            .filter(|_| trap_key.is_some())
+            .filter(|_| trap_key.is_some() && owns_keys)
             .filter(|action| {
                 if guarded_destructive(action) {
                     take_fresh_activation(ctx)
@@ -435,21 +440,26 @@ impl<'a> ActionModal<'a> {
                 );
                 action.id
             });
-        if selected.is_none() {
-            selected = self
-                .actions
-                .iter()
-                .find(|action| {
-                    action
-                        .shortcut
-                        .iter()
-                        .chain(&action.alternate)
-                        .any(|shortcut| action_shortcut(action, *shortcut).pressed(ctx))
-                })
-                .map(|action| action.id);
+        let mut pressed_keys = None;
+        if selected.is_none() && owns_keys {
+            selected = self.actions.iter().find_map(|action| {
+                action
+                    .shortcut
+                    .iter()
+                    .chain(&action.alternate)
+                    .find(|shortcut| action_shortcut(action, **shortcut).pressed(ctx))
+                    .map(|shortcut| {
+                        pressed_keys = Some((shortcut.keys, action.id));
+                        action.id
+                    })
+            });
         }
 
-        if selected.is_none() && self.default_action.is_some() && default_shortcut.pressed(ctx) {
+        if selected.is_none()
+            && owns_keys
+            && self.default_action.is_some()
+            && default_shortcut.pressed(ctx)
+        {
             selected = self.default_action;
         }
 
@@ -574,6 +584,9 @@ impl<'a> ActionModal<'a> {
                 );
                 selected = None;
             }
+        }
+        if let Some((keys, id)) = pressed_keys.filter(|(_, id)| selected == Some(*id)) {
+            log::info!("ui: modal {} key {} chose {id}", self.id, keys.join("+"));
         }
         DialogResponse {
             selected,
