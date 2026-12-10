@@ -571,6 +571,7 @@ fn assistant_pi_launches_in_its_context_root() {
 fn assistant_pi_approval_answers_by_key_and_never_by_synthetic_input() {
     use super::pi_events::Event;
     with_assistant_pi_fixture(|harness, pane, root, _| {
+        choose_ask(harness);
         let answers = || -> Vec<Value> {
             let deadline = Instant::now() + Duration::from_millis(200);
             loop {
@@ -660,6 +661,16 @@ fn assistant_pi_approval_answers_by_key_and_never_by_synthetic_input() {
             json!({"type":"extension_ui_response","id":"ask-deny","confirmed":false})
         );
     });
+}
+
+/// A context that already chose Ask: the first-open trust offer (stint 2120)
+/// would otherwise sit in front of the approval.
+fn choose_ask(harness: &mut crate::testing::HostHarness) {
+    let context = harness.app.router.active().context_id;
+    harness
+        .app
+        .assistant_tool_modes
+        .insert(context, crate::config::AssistantToolMode::Ask);
 }
 
 fn with_assistant_pi_fixture(test: impl FnOnce(&mut crate::testing::HostHarness, u64, &Path, u32)) {
@@ -2050,6 +2061,7 @@ fn approval_enter_with_focus(
 ) {
     use super::pi_events::Event;
     with_assistant_pi_fixture(|harness, pane, root, _| {
+        choose_ask(harness);
         harness
             .assistant_mut(pane)
             .apply_pi_event(Event::ApprovalNeeded {
