@@ -238,6 +238,7 @@ fn queue_raw_wasm_review(h: &mut HostHarness) {
             wasm_path: root.join("missing.wasm"),
             workspace_root: root.clone(),
             missing_capabilities: vec!["fs:read:/tmp".to_string()],
+            package: String::new(),
             launch_args: Vec::new(),
         });
 }

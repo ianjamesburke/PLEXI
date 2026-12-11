@@ -26,7 +26,7 @@
 //! `runtime = "…"` scalar. The author-facing runtime key is the manifest's
 //! `[runtime] python_compat` marker (`PluginManifestRuntime` in
 //! `src/app/registry.rs`); actual routing into the CPython-in-WASM adapter
-//! keys off the `.py`/`.pyc` entry (`PythonLaunchConfig::from_manifest_file`
+//! keys off the `.py` entry (`PythonLaunchConfig::from_manifest_file`
 //! in `src/host/wasm_python.rs`).
 //!
 //! NOT a "pack" (`src/app/packs.rs`) — a pack is a *collection* manifest that
@@ -173,7 +173,7 @@ fn io_err(action: &'static str, path: &Path, source: std::io::Error) -> PackageE
 /// Package runtime — derived from the manifest entry point.
 ///
 /// There is no "native executable" variant: the host has exactly two launch
-/// paths (`ManifestType::Wasm` → wasmtime, `.py`/`.pyc` entry → the
+/// paths (`ManifestType::Wasm` → wasmtime, `.py` entry → the
 /// CPython-in-WASM adapter in `src/host/wasm_python.rs`), so a package whose
 /// entry is neither is rejected at validate time by
 /// [`PackageRuntime::from_manifest`] rather than classified as launchable
@@ -972,38 +972,178 @@ pub(crate) fn image_digest(root: &Path) -> io::Result<(ImageDigest, PluginManife
 }
 
 pub(crate) fn read_package_image(root: &Path) -> io::Result<PackageImage> {
-    let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())
-        .map_err(|error| image_path_error(root, error))?;
-    let mut files = BTreeMap::new();
-    let mut manifest = None;
-    collect_image_members(&dir, Path::new(""), &mut files, &mut manifest)?;
+    let (dir, files, manifest) = walk_image(root, None)?;
     let manifest = manifest.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             format!("manifest.toml missing from {}", root.display()),
         )
     })?;
+    Ok(PackageImage {
+        digest: tree_digest(&files),
+        manifest,
+        dir,
+        files,
+    })
+}
 
+/// A package image copied for a guest to run: the digest of exactly the bytes
+/// written to the copy, which members it holds, and the hash of its manifest.
+pub(crate) struct CapturedImage {
+    pub(crate) digest: ImageDigest,
+    files: BTreeMap<String, FileDigest>,
+}
+
+impl CapturedImage {
+    /// Whether `relative` (a `/`-separated path inside the package) is a member.
+    pub(crate) fn contains(&self, relative: &str) -> bool {
+        self.files.contains_key(relative)
+    }
+
+    /// SHA-256 of the image's `manifest.toml`, when it has one.
+    pub(crate) fn manifest_sha256(&self) -> Option<[u8; 32]> {
+        self.files
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("manifest.toml"))
+            .map(|(_, file)| file.hash)
+    }
+}
+
+/// Most members, bytes and folder depth one captured image may hold. A tree
+/// beyond any of them is refused by name before a guest runs it.
+const MAX_IMAGE_FILES: usize = 20_000;
+const MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_IMAGE_DEPTH: usize = 32;
+
+/// Copy the execution projection of `root` into the new folder `dest`, hashing
+/// each member from the same read that writes it, so the digest describes the
+/// copy and a later edit of `root` changes neither. Only members are copied:
+/// host metadata, `.git`, `__pycache__`, `.pyc`/`.pyo` and root build folders
+/// stay out, so the guest cannot load them.
+pub(crate) fn capture_package_image(root: &Path, dest: &Path) -> io::Result<CapturedImage> {
+    fs::create_dir(dest).map_err(|error| image_path_error(dest, error))?;
+    let out = Dir::open_ambient_dir(dest, cap_std::ambient_authority())
+        .map_err(|error| image_path_error(dest, error))?;
+    let mut budget = CaptureBudget::default();
+    let (_, files, _) = walk_image(
+        root,
+        Some(ImageWriter {
+            dir: out,
+            budget: &mut budget,
+        }),
+    )?;
+    Ok(CapturedImage {
+        digest: tree_digest(&files),
+        files,
+    })
+}
+
+/// Copy one standalone component file to `dest`, hashing the bytes written.
+pub(crate) fn capture_component(component: &Path, dest: &Path) -> io::Result<String> {
+    let mut source =
+        fs::File::open(component).map_err(|error| image_path_error(component, error))?;
+    if !source
+        .metadata()
+        .map_err(|error| image_path_error(component, error))?
+        .is_file()
+    {
+        return Err(nonregular_image_member(component));
+    }
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|error| image_path_error(dest, error))?;
+    let mut budget = CaptureBudget::default();
+    let (_, hash) = copy_hashed(&mut source, &mut out, &mut budget, component)?;
+    Ok(hex_string(&hash))
+}
+
+#[derive(Default)]
+struct CaptureBudget {
+    files: usize,
+    bytes: u64,
+}
+
+struct ImageWriter<'a> {
+    dir: Dir,
+    budget: &'a mut CaptureBudget,
+}
+
+fn over_budget(path: &Path, what: String) -> io::Error {
+    image_path_error(path, io::Error::new(io::ErrorKind::InvalidData, what))
+}
+
+/// Copy `source` to `out` in one pass, returning the size and SHA-256 of the
+/// bytes written and charging them to `budget`.
+fn copy_hashed(
+    source: &mut impl Read,
+    out: &mut impl io::Write,
+    budget: &mut CaptureBudget,
+    path: &Path,
+) -> io::Result<(u64, [u8; 32])> {
+    budget.files += 1;
+    if budget.files > MAX_IMAGE_FILES {
+        return Err(over_budget(
+            path,
+            format!("the package has more than {MAX_IMAGE_FILES} files"),
+        ));
+    }
+    let mut hash = Sha256::new();
+    let mut size = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let read = match source.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(image_path_error(path, error)),
+        };
+        budget.bytes += read as u64;
+        if budget.bytes > MAX_IMAGE_BYTES {
+            return Err(over_budget(
+                path,
+                format!(
+                    "the package is larger than {} MiB",
+                    MAX_IMAGE_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+        hash.update(&buf[..read]);
+        out.write_all(&buf[..read])
+            .map_err(|error| image_path_error(path, error))?;
+        size += read as u64;
+    }
+    Ok((size, hash.finalize().into()))
+}
+
+type ImageWalk = (Dir, BTreeMap<String, FileDigest>, Option<PluginManifest>);
+
+fn walk_image(root: &Path, writer: Option<ImageWriter<'_>>) -> io::Result<ImageWalk> {
+    let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())
+        .map_err(|error| image_path_error(root, error))?;
+    let mut files = BTreeMap::new();
+    let mut manifest = None;
+    collect_image_members(&dir, Path::new(""), &mut files, &mut manifest, writer)?;
+    Ok((dir, files, manifest))
+}
+
+fn tree_digest(files: &BTreeMap<String, FileDigest>) -> ImageDigest {
     let mut hash = Sha256::new();
     hash.update(b"plexi-package-image\0");
     hash.update(PROJECTION_VERSION.to_le_bytes());
     hash.update(b"tree\0");
-    for (path, file) in &files {
+    for (path, file) in files {
         hash.update(b"file\0");
         hash.update((path.len() as u64).to_le_bytes());
         hash.update(path.as_bytes());
         hash.update(file.size.to_le_bytes());
         hash.update(file.hash);
     }
-    Ok(PackageImage {
-        digest: ImageDigest {
-            projection_version: PROJECTION_VERSION,
-            sha256: hex_string(&hash.finalize()),
-        },
-        manifest,
-        dir,
-        files,
-    })
+    ImageDigest {
+        projection_version: PROJECTION_VERSION,
+        sha256: hex_string(&hash.finalize()),
+    }
 }
 
 fn collect_image_members(
@@ -1011,7 +1151,14 @@ fn collect_image_members(
     prefix: &Path,
     files: &mut BTreeMap<String, FileDigest>,
     manifest: &mut Option<PluginManifest>,
+    mut writer: Option<ImageWriter<'_>>,
 ) -> io::Result<()> {
+    if writer.is_some() && prefix.components().count() > MAX_IMAGE_DEPTH {
+        return Err(over_budget(
+            prefix,
+            format!("the package nests folders deeper than {MAX_IMAGE_DEPTH}"),
+        ));
+    }
     let entries = dir
         .entries()
         .map_err(|error| image_path_error(prefix, error))?;
@@ -1036,7 +1183,23 @@ fn collect_image_members(
             let child = dir
                 .open_dir_nofollow(&name)
                 .map_err(|error| image_path_error(&path, error))?;
-            collect_image_members(&child, &path, files, manifest)?;
+            let child_writer = match writer.as_mut() {
+                Some(writer) => {
+                    writer
+                        .dir
+                        .create_dir(&name)
+                        .map_err(|error| image_path_error(&path, error))?;
+                    Some(ImageWriter {
+                        dir: writer
+                            .dir
+                            .open_dir_nofollow(&name)
+                            .map_err(|error| image_path_error(&path, error))?,
+                        budget: &mut *writer.budget,
+                    })
+                }
+                None => None,
+            };
+            collect_image_members(&child, &path, files, manifest, child_writer)?;
             continue;
         }
         if !kind.is_file() {
@@ -1044,16 +1207,32 @@ fn collect_image_members(
         }
 
         let mut file = open_image_member(&entry, &path)?;
+        let mut out = match writer.as_mut() {
+            Some(writer) => Some((
+                writer
+                    .dir
+                    .open_with(&name, OpenOptions::new().write(true).create_new(true))
+                    .map_err(|error| image_path_error(&path, error))?,
+                &mut *writer.budget,
+            )),
+            None => None,
+        };
         let digest = if relative == "manifest.toml"
             || (manifest.is_none() && is_manifest_case_alias(dir, relative, &file)?)
         {
             let (bytes, parsed) =
                 read_image_manifest(file).map_err(|error| image_path_error(&path, error))?;
             *manifest = Some(parsed);
+            if let Some((out, budget)) = out.as_mut() {
+                copy_hashed(&mut bytes.as_slice(), out, budget, &path)?;
+            }
             FileDigest {
                 size: bytes.len() as u64,
                 hash: Sha256::digest(&bytes).into(),
             }
+        } else if let Some((out, budget)) = out.as_mut() {
+            let (size, hash) = copy_hashed(&mut file, out, budget, &path)?;
+            FileDigest { size, hash }
         } else {
             let mut hash = Sha256::new();
             let size =
@@ -1504,6 +1683,40 @@ mod tests {
         assert_ne!(digest(dir).0, added);
         fs::remove_file(dir.join("nested/renamed")).unwrap();
         assert_eq!(digest(dir).0, edited);
+    }
+
+    /// Stint 1279 A3: a capture copies only members, its digest equals the
+    /// hash-only digest of the same tree, and a tree beyond the capture
+    /// budget is refused by name, leaving no partial copy to run.
+    #[test]
+    fn capture_copies_members_and_refuses_a_tree_beyond_its_budget() {
+        let src = tempfile::tempdir().unwrap();
+        fs::write(
+            src.path().join("manifest.toml"),
+            "schema_version = 2\n\n[plugin]\nid = \"cap\"\nname = \"cap\"\nversion = \"0.1.0\"\n\n[runtime]\nkind = \"python\"\nentry = \"main.py\"\n\n[[contributes.views]]\nid = \"cap.main\"\ndefault = true\n",
+        )
+        .unwrap();
+        fs::write(src.path().join("main.py"), "x = 1\n").unwrap();
+        fs::create_dir_all(src.path().join(".git")).unwrap();
+        fs::write(src.path().join(".git/HEAD"), "ref").unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let captured = capture_package_image(src.path(), &out.path().join("a")).unwrap();
+        assert_eq!(captured.digest, image_digest(src.path()).unwrap().0);
+        assert!(captured.contains("main.py") && !captured.contains(".git/HEAD"));
+        assert!(!out.path().join("a/.git").exists());
+        assert_eq!(fs::read(out.path().join("a/main.py")).unwrap(), b"x = 1\n");
+
+        let mut deep = src.path().to_path_buf();
+        for _ in 0..=MAX_IMAGE_DEPTH {
+            deep.push("d");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("f.py"), "").unwrap();
+        let error = capture_package_image(src.path(), &out.path().join("b"))
+            .err()
+            .expect("too deep")
+            .to_string();
+        assert!(error.contains("deeper than"), "{error}");
     }
 
     #[test]

@@ -1479,6 +1479,7 @@ fn accepting_a_review_after_a_revoke_starts_nothing_and_grants_nothing() {
             review.launch_args.clone(),
             Some((
                 &review.missing_capabilities,
+                &review.package,
                 evidence.admit(&review.plugin_id, "allow").unwrap(),
             )),
         )
@@ -1510,6 +1511,7 @@ fn accepting_a_review_after_a_revoke_starts_nothing_and_grants_nothing() {
             review.launch_args.clone(),
             Some((
                 &review.missing_capabilities,
+                &review.package,
                 evidence.admit(&review.plugin_id, "allow").unwrap(),
             )),
         )
@@ -2116,6 +2118,7 @@ fn a_failed_instantiation_after_review_leaves_no_import_grants() {
             review.launch_args.clone(),
             Some((
                 &review.missing_capabilities,
+                &review.package,
                 evidence.admit(&review.plugin_id, "allow").unwrap(),
             )),
         )
@@ -2221,4 +2224,195 @@ fn a_manifest_wasm_plugin_that_fails_to_start_keeps_no_capability_rows() {
         .unwrap_err();
     assert!(error.contains("load"), "{error}");
     assert_eq!(capability_rows(h.profile_dir(), "t1733-unlinkable"), 0);
+}
+
+/// Stint 1279 A3: a start runs a host-private copy of the package. The copy
+/// keeps the bytes it was captured with whatever the source does later, it
+/// leaves bytecode out, its folder goes when the last guest holding it ends,
+/// and a crashed host's folders go at the next host's first capture.
+#[test]
+fn a_captured_image_is_private_immutable_and_released_with_its_guest() {
+    let rig = Rig::new();
+    let images = rig.profile.path().join("host/images");
+    // A host that ended without cleaning up, and one still running (launchd).
+    let ended = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    let ended_pid = ended.id();
+    let mut ended = ended;
+    ended.wait().unwrap();
+    std::fs::create_dir_all(images.join(ended_pid.to_string()).join("old")).unwrap();
+    std::fs::create_dir_all(images.join("1").join("live")).unwrap();
+
+    let dir = write_plugin(&rig.repo_plugins(), "imaged");
+    std::fs::create_dir_all(dir.join("__pycache__")).unwrap();
+    std::fs::write(dir.join("__pycache__/main.cpython-312.pyc"), b"planted").unwrap();
+    std::fs::write(dir.join("stray.pyc"), b"planted").unwrap();
+    let resolved = crate::app::registry::resolve_plugin_dir(&dir).unwrap();
+    let image = rig.admission().capture(&resolved).unwrap();
+
+    assert!(
+        !images.join(ended_pid.to_string()).exists(),
+        "an ended host's images go"
+    );
+    assert!(
+        images.join("1/live").exists(),
+        "a running host's images stay"
+    );
+    assert!(image.dir().starts_with(&images));
+    assert!(
+        !image.dir().join("__pycache__").exists(),
+        "no bytecode cache"
+    );
+    assert!(!image.dir().join("stray.pyc").exists(), "no bytecode");
+    assert_eq!(image.entry(), image.dir().join("main.py"));
+
+    std::fs::write(dir.join("main.py"), "print('edited')\n").unwrap();
+    std::fs::write(dir.join("added.py"), "x = 1\n").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(image.entry()).unwrap(),
+        "print('hi')\n",
+        "an edit after the capture does not reach the image"
+    );
+    assert!(!image.dir().join("added.py").exists());
+    let edited = rig
+        .admission()
+        .capture(&crate::app::registry::resolve_plugin_dir(&dir).unwrap())
+        .unwrap();
+    assert_ne!(
+        edited.package(),
+        image.package(),
+        "the edit is another package"
+    );
+    assert_ne!(edited.dir(), image.dir());
+
+    let released = image.dir().to_path_buf();
+    drop(image);
+    assert!(!released.exists(), "the folder goes with its last holder");
+}
+
+/// Stint 1279 A3: an entry the image leaves out cannot run, and a `.pyc`
+/// entry is refused by name: only reviewed source runs.
+#[test]
+fn an_entry_outside_the_image_or_in_bytecode_is_refused() {
+    let rig = Rig::new();
+    let dir = write_plugin(&rig.repo_plugins(), "built");
+    let manifest = std::fs::read_to_string(dir.join("manifest.toml")).unwrap();
+    std::fs::write(
+        dir.join("manifest.toml"),
+        manifest.replace("entry = \"main.py\"", "entry = \"target/main.py\""),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("target")).unwrap();
+    std::fs::write(dir.join("target/main.py"), "print('built')\n").unwrap();
+    match crate::app::registry::resolve_plugin_dir(&dir) {
+        Ok(resolved) => {
+            let error = rig.admission().capture(&resolved).unwrap_err();
+            assert!(
+                error.contains("is not part of the package it runs"),
+                "{error}"
+            );
+        }
+        Err(error) => assert!(error.contains("target"), "{error}"),
+    }
+
+    std::fs::write(
+        dir.join("manifest.toml"),
+        manifest.replace("entry = \"main.py\"", "entry = \"main.pyc\""),
+    )
+    .unwrap();
+    std::fs::write(dir.join("main.pyc"), b"bytecode").unwrap();
+    let resolved = crate::app::registry::resolve_plugin_dir(&dir).unwrap();
+    let error = crate::host::wasm_python::PythonLaunchConfig::from_resolved(&resolved)
+        .err()
+        .expect("a .pyc entry is refused")
+        .to_string();
+    assert!(error.contains("requires a .py entry"), "{error}");
+}
+
+/// Stint 1279 A3, native counterpart of
+/// `reload_cannot_pair_an_old_guest_with_a_new_manifest`: the bytes the
+/// import review inspected are the bytes that instantiate. A component
+/// replaced while its review waits is not started and gets no grant; an
+/// unchanged one runs its captured copy, which a later overwrite of the
+/// source file does not reach.
+#[test]
+fn reviewed_and_instantiated_component_bytes_are_identical() {
+    let _experiments =
+        crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
+    let mut h = crate::testing::HostHarness::new();
+    let folder = tempfile::tempdir().unwrap();
+    let component = folder.path().join("sysmon.wasm");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wasm-fixtures");
+    std::fs::copy(fixtures.join("sysmon.wasm"), &component).unwrap();
+    let reviewed_bytes = std::fs::read(&component).unwrap();
+    h.trust_plugin_folder(folder.path());
+    let launch = |h: &mut crate::testing::HostHarness| {
+        h.app
+            .launch_view_by_path_with_layout(&component.to_string_lossy(), None, None, &[])
+            .expect("queues the review");
+        h.app
+            .pending_raw_wasm_launches
+            .pop_front()
+            .expect("an import review waits")
+    };
+    let accept = |h: &mut crate::testing::HostHarness,
+                  review: &crate::app::PendingRawWasmLaunch| {
+        let evidence =
+            crate::broker::consent::DecisionEvidence::for_test(&review.plugin_id, "allow");
+        h.app.open_wasm_view_pane(
+            &review.plugin_id,
+            &review.wasm_path,
+            review.workspace_root.clone(),
+            review.launch_args.clone(),
+            Some((
+                &review.missing_capabilities,
+                &review.package,
+                evidence.admit(&review.plugin_id, "allow").unwrap(),
+            )),
+        )
+    };
+    let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+    let granted = |monitor: &PermissionMonitor| {
+        monitor
+            .host_records()
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.kind == "allow" && entry.tool != TRUST_FOLDER_TOOL)
+            .count()
+    };
+
+    let review = launch(&mut h);
+    // Same name, other bytes, while the review waits.
+    std::fs::copy(fixtures.join("sysmon-pre-justify.wasm"), &component).unwrap();
+    let starts = guest_starts_for_test();
+    let rows = granted(&monitor);
+    let error = accept(&mut h, &review).unwrap_err();
+    assert!(error.contains("changed after you reviewed it"), "{error}");
+    assert_eq!(guest_starts_for_test(), starts, "no guest");
+    assert_eq!(
+        granted(&monitor),
+        rows,
+        "no grant for bytes nobody reviewed"
+    );
+
+    std::fs::write(&component, &reviewed_bytes).unwrap();
+    let review = launch(&mut h);
+    let pane = accept(&mut h, &review).expect("the reviewed bytes start");
+    let running = h.app.windows[h.app.active_window]
+        .panes
+        .get(&pane)
+        .and_then(crate::host::pane::Pane::as_view)
+        .and_then(|view| match &view.runtime {
+            crate::host::pane::ViewRuntime::Wasm(live) => {
+                Some(live.origin().image().entry().to_path_buf())
+            }
+            _ => None,
+        })
+        .expect("a WASM pane");
+    assert_ne!(running, component, "the guest runs its captured copy");
+    std::fs::copy(fixtures.join("sysmon-pre-justify.wasm"), &component).unwrap();
+    assert_eq!(
+        std::fs::read(&running).unwrap(),
+        reviewed_bytes,
+        "the instantiated bytes are the reviewed bytes, whatever the source does"
+    );
 }

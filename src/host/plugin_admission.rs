@@ -20,8 +20,10 @@
 //! The load allow is NOT content binding: later edits, reinstalls, `.pyc` files
 //! and lazy imports run under it. Capability grants are: each start carries the
 //! host-derived [`GuestOrigin::package`], and a remembered allow answers only the
-//! package it was given to (stint 1279 A2b). Binding to the bytes a guest
-//! executes needs an immutable execution tree; stints 1279 A3 and 1293 own that.
+//! package it was given to (stint 1279 A2b). The guest runs a [`PluginImage`]:
+//! a host-private copy of the package captured at its start, from the same
+//! bytes the package digest hashes, so an edit, a lazy import or a `.pyc`
+//! placed after the start runs nothing unreviewed (stint 1279 A3).
 //!
 //! Every install source passes [`admit_install_source`]: bundled (`local:`)
 //! sources and local folders install; git, marketplace and package-file
@@ -29,6 +31,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::app::registry::{ManifestType, PluginRegistry, RegistrySource, ResolvedPlugin};
 use crate::broker::gate::{AdmitRequest, PermissionMonitor, PluginStartDecision};
@@ -318,6 +321,7 @@ pub(crate) struct GuestOrigin {
     basis: Basis,
     command_handlers: BTreeMap<String, String>,
     package: String,
+    image: Arc<PluginImage>,
 }
 
 impl GuestOrigin {
@@ -336,6 +340,12 @@ impl GuestOrigin {
     /// capabilities bind it, so another tree or an edit is another principal.
     pub(crate) fn package(&self) -> &str {
         &self.package
+    }
+
+    /// The captured image this guest runs. Its folder lives as long as the
+    /// guest's origin does.
+    pub(crate) fn image(&self) -> &PluginImage {
+        &self.image
     }
 
     /// Command IDs and handlers from the manifest admitted for this start.
@@ -388,6 +398,10 @@ impl AdmittedPlugin<'_> {
     }
     pub(crate) fn entry(&self) -> &Path {
         &self.origin.entry
+    }
+    /// The captured image this start runs.
+    pub(crate) fn image(&self) -> &PluginImage {
+        &self.origin.image
     }
     /// Why this start was admitted, for tests that assert the basis.
     #[cfg(test)]
@@ -521,44 +535,219 @@ impl Subject {
     }
 }
 
-/// The package a start runs, derived by the host and never by the package:
-/// the digest of its execution image (a standalone component's own bytes) and
-/// its canonical root. Two trees, or one tree before and after an edit, are
-/// different packages even when they declare one id. A tree the image walk
-/// refuses (a link, a special file) is refused here, naming the path.
+/// The package a start of `plugin` runs, derived by the host and never by the
+/// package: the digest of the image a start captures (a standalone
+/// component's own bytes) and its canonical root. Two trees, or one tree
+/// before and after an edit, are different packages even when they declare
+/// one id. For fixtures that store a grant before the start they test; a
+/// start reads [`PluginImage::package`] from its own capture.
+#[cfg(test)]
 pub(crate) fn package_key(plugin: &ResolvedPlugin) -> Result<String, Refusal> {
-    let refuse = |error: String| Refusal::NotAPlugin {
+    capture_image(&images_dir(&crate::config::config_dir()), plugin)
+        .map(|image| image.package.clone())
+}
+
+fn component_key(sha256: &str, entry: &Path) -> String {
+    format!("component:{sha256}@{}", entry.display())
+}
+
+fn tree_key(image: &crate::app::package::ImageDigest, root: &Path) -> String {
+    format!(
+        "image-v{}:{}@{}",
+        image.projection_version,
+        image.sha256,
+        root.display()
+    )
+}
+
+/// The package image one guest runs (stint 1279 A3): a host-private copy of
+/// the package's members (a standalone component's file), captured when the
+/// guest starts. The digest in [`Self::package`] is of the bytes written to
+/// the copy, so the copy is exactly what grants bind. The folder is removed
+/// when the last guest holding it ends; a crashed host's folders are removed
+/// by the next host's first capture.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PluginImage {
+    dir: PathBuf,
+    entry: PathBuf,
+    source_entry: PathBuf,
+    package: String,
+}
+
+impl PluginImage {
+    /// The image folder: what a Python guest mounts as `/app`.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+    /// The entry file inside the image: what a WASM guest instantiates.
+    pub(crate) fn entry(&self) -> &Path {
+        &self.entry
+    }
+    /// The host-derived package of these bytes (see [`package_key`]).
+    pub(crate) fn package(&self) -> &str {
+        &self.package
+    }
+}
+
+impl Drop for PluginImage {
+    fn drop(&mut self) {
+        match std::fs::remove_dir_all(&self.dir) {
+            Ok(()) => log::info!("plugin_admission: released image {}", self.dir.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => log::error!(
+                "plugin_admission: could not remove image {}: {error}",
+                self.dir.display()
+            ),
+        }
+    }
+}
+
+/// The folder holding captured images in the profile at `profile_dir`.
+fn images_dir(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("host").join("images")
+}
+
+/// A fresh, not yet created image path in this process's folder under
+/// `images`. The first capture a process makes there removes the folders of
+/// hosts that are no longer running.
+fn image_slot(images: &Path) -> std::io::Result<PathBuf> {
+    static SWEPT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let own = images.join(std::process::id().to_string());
+    std::fs::create_dir_all(&own)?;
+    let mut swept = SWEPT.lock().unwrap_or_else(|error| error.into_inner());
+    if !swept.iter().any(|done| done == images) {
+        swept.push(images.to_path_buf());
+        drop(swept);
+        sweep_abandoned_images(images);
+    }
+    Ok(own.join(uuid::Uuid::new_v4().simple().to_string()))
+}
+
+/// Remove the image folders of every host process that is no longer running.
+/// A live process's folder is never touched; a reused pid only delays removal.
+fn sweep_abandoned_images(images: &Path) {
+    let entries = match std::fs::read_dir(images) {
+        Ok(entries) => entries,
+        Err(error) => {
+            log::error!(
+                "plugin_admission: cannot list images in {}: {error}",
+                images.display()
+            );
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == std::process::id() || process_alive(pid) {
+            continue;
+        }
+        match std::fs::remove_dir_all(entry.path()) {
+            Ok(()) => log::info!(
+                "plugin_admission: removed abandoned images of ended host {pid} at {}",
+                entry.path().display()
+            ),
+            Err(error) => log::error!(
+                "plugin_admission: could not remove abandoned images at {}: {error}",
+                entry.path().display()
+            ),
+        }
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 only probes whether `pid` exists; it delivers nothing.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Copy `plugin` into a new image under `images` and derive its package from
+/// the bytes copied. Refuses an entry the image leaves out (a `.pyc`, a file
+/// under `target/` or `__pycache__`) and a manifest that changed since
+/// `plugin` was resolved, so the declarations in hand are the image's own.
+fn capture_image(images: &Path, plugin: &ResolvedPlugin) -> Result<PluginImage, Refusal> {
+    let refuse = |error: String| {
+        Refusal::NotAPlugin {
         id: plugin.owner.clone(),
         dir: plugin.root.clone(),
-        error: format!("its files could not be read to identify it: {error}"),
+        error: format!("its files could not be captured to run: {error}"),
+    }
     };
-    let key = if plugin.standalone {
-        let digest = crate::app::package::sha256_file(&plugin.entry)
+    let dir = image_slot(images).map_err(|error| {
+        refuse(format!(
+            "cannot create an image in {}: {error}",
+            images.display()
+        ))
+    })?;
+    // Built before the copy so a failed copy is removed with it.
+    let mut image = PluginImage {
+        dir,
+        entry: PathBuf::new(),
+        source_entry: plugin.entry.clone(),
+        package: String::new(),
+    };
+    if plugin.standalone {
+        std::fs::create_dir(&image.dir).map_err(|error| refuse(error.to_string()))?;
+        let name = plugin
+            .entry
+            .file_name()
+            .ok_or_else(|| refuse("the component has no file name".to_string()))?;
+        image.entry = image.dir.join(name);
+        let digest = crate::app::package::capture_component(&plugin.entry, &image.entry)
             .map_err(|error| refuse(error.to_string()))?;
-        format!("component:{digest}@{}", plugin.entry.display())
+        image.package = component_key(&digest, &plugin.entry);
     } else {
-        let (image, _) = crate::app::package::image_digest(&plugin.root)
+        let captured = crate::app::package::capture_package_image(&plugin.root, &image.dir)
             .map_err(|error| refuse(error.to_string()))?;
-        format!(
-            "image-v{}:{}@{}",
-            image.projection_version,
-            image.sha256,
-            plugin.root.display()
-        )
-    };
+        let relative = plugin
+            .entry
+            .strip_prefix(&plugin.root)
+            .ok()
+            .and_then(Path::to_str)
+            .filter(|relative| captured.contains(relative))
+            .ok_or_else(|| {
+                refuse(format!(
+                    "its entry {} is not part of the package it runs: bytecode (.pyc), \
+                     __pycache__, .git and root build folders such as target/ are left out; \
+                     point the manifest entry at source inside the plugin folder",
+                    plugin.entry.display()
+                ))
+            })?;
+        if let Some(installed) = &plugin.installed {
+            if captured.manifest_sha256() != Some(installed.manifest_sha256) {
+                return Err(refuse(
+                    "its manifest.toml changed while it was starting; open it again".to_string(),
+                ));
+            }
+        }
+        image.entry = image.dir.join(relative);
+        image.package = tree_key(&captured.digest, &plugin.root);
+    }
     log::info!(
-        "plugin_admission: package {} = {}",
+        "plugin_admission: captured {} from {} into {} as {}",
         shown(&plugin.owner),
-        shown(&key)
+        plugin.root.display(),
+        image.dir.display(),
+        shown(&image.package)
     );
-    Ok(key)
+    Ok(image)
 }
 
 /// Mint the permit for a decided start. Private to this module: no other code
 /// can produce an [`AdmittedPlugin`].
 fn mint<'start>(
     plugin: &ResolvedPlugin,
-    package: String,
+    image: Arc<PluginImage>,
     basis: Basis,
     commit: Option<std::sync::MutexGuard<'start, ()>>,
 ) -> AdmittedPlugin<'start> {
@@ -576,7 +765,8 @@ fn mint<'start>(
             entry: plugin.entry.clone(),
             basis,
             command_handlers,
-            package,
+            package: image.package.clone(),
+            image,
         },
         _commit: commit,
     }
@@ -623,8 +813,40 @@ impl PluginAdmission {
         workspace_root: &Path,
         start: impl FnOnce(AdmittedPlugin<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
+        let image = self.capture(plugin)?;
+        self.start_captured(plugin, image, workspace_root, start)
+    }
+
+    /// Capture `plugin` into a new image in this profile, for a start that
+    /// must inspect the bytes it will run before deciding (a WASM component's
+    /// imports). Pass the image to [`Self::start_captured`].
+    pub(crate) fn capture(&self, plugin: &ResolvedPlugin) -> Result<Arc<PluginImage>, String> {
+        capture_image(&images_dir(&self.profile_dir), plugin)
+            .map(Arc::new)
+            .map_err(|refusal| {
+                log::info!("plugin_admission: refused: {refusal}");
+                refusal.to_string()
+            })
+    }
+
+    /// [`Self::start_live_plugin`] for an image already captured from
+    /// `plugin`: the guest runs exactly those bytes.
+    pub(crate) fn start_captured<T>(
+        &self,
+        plugin: &ResolvedPlugin,
+        image: Arc<PluginImage>,
+        workspace_root: &Path,
+        start: impl FnOnce(AdmittedPlugin<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if image.source_entry != plugin.entry {
+            return Err(format!(
+                "the image of {} was captured from another plugin ({})",
+                plugin.entry.display(),
+                image.source_entry.display()
+            ));
+        }
         let plugins = self.plugins_folder();
-        let subject = Self::subject_for(plugin, &plugins).and_then(|subject| {
+        let subject = Self::subject_for(plugin, &image, &plugins).and_then(|subject| {
             if subject.is_none() {
                 return Ok(None);
             }
@@ -691,10 +913,9 @@ impl PluginAdmission {
                 })
             }
         });
-        let subject = subject.and_then(|subject| Ok((subject, package_key(plugin)?)));
-        let (subject, package) = match subject {
-            Ok((Some(subject), package)) => (subject, package),
-            Ok((None, package)) => return start(mint(plugin, package, Basis::Bundled, None)),
+        let subject = match subject {
+            Ok(Some(subject)) => subject,
+            Ok(None) => return start(mint(plugin, image, Basis::Bundled, None)),
             Err(refusal) => {
                 log::info!("plugin_admission: refused: {refusal}");
                 return Err(refusal.to_string());
@@ -717,7 +938,7 @@ impl PluginAdmission {
             monitor.begin_plugin_start(subject.admit_request(&plugins, &principal), &subject.ask(&plugins));
         match decision {
             PluginStartDecision::Allowed(guard) => {
-                start(mint(plugin, package, basis, Some(guard)))
+                start(mint(plugin, image, basis, Some(guard)))
             }
             PluginStartDecision::Required { pending_request_id } => {
                 let refusal = subject.waiting();
@@ -737,7 +958,11 @@ impl PluginAdmission {
     /// What `plugin` needs: nothing (`None`: a verified bundle), the profile
     /// Allow for its id (a profile install root), or trust for the folder
     /// holding it (anywhere else).
-    fn subject_for(plugin: &ResolvedPlugin, plugins: &Path) -> Result<Option<Subject>, Refusal> {
+    fn subject_for(
+        plugin: &ResolvedPlugin,
+        image: &PluginImage,
+        plugins: &Path,
+    ) -> Result<Option<Subject>, Refusal> {
         if !plugin.root.starts_with(plugins) {
             return Ok(Some(Subject::Folder {
                 id: plugin.owner.clone(),
@@ -758,6 +983,9 @@ impl PluginAdmission {
             let at_its_root = plugin.root.file_name() == Some(std::ffi::OsStr::new(&plugin.owner));
             if at_its_root
                 && crate::cli::install_host::matches_bundled_plugin(&plugin.owner, &plugin.root)
+                // The copy that runs must match too, or a swap after the
+                // capture would run under the bundled basis.
+                && crate::cli::install_host::matches_bundled_plugin(&plugin.owner, &image.dir)
             {
                 return Ok(None);
             }
@@ -810,6 +1038,17 @@ impl GuestOrigin {
         entry: &Path,
         basis: Basis,
     ) -> Self {
+        let fixture = ResolvedPlugin {
+            owner: owner.to_string(),
+            kind,
+            root: root.to_path_buf(),
+            entry: entry.to_path_buf(),
+            // A test component runs alone, never its fixture folder.
+            standalone: kind == ManifestType::Wasm,
+            installed: None,
+        };
+        let image = capture_image(&images_dir(&crate::config::config_dir()), &fixture)
+            .unwrap_or_else(|refusal| panic!("capture the test fixture: {refusal}"));
         Self {
             owner: owner.to_string(),
             kind,
@@ -818,6 +1057,7 @@ impl GuestOrigin {
             basis,
             command_handlers: BTreeMap::new(),
             package: test_package(owner),
+            image: Arc::new(image),
         }
     }
 }

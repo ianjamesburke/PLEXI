@@ -78,12 +78,15 @@ by opening the view or running `plexi plugin test`.
 ## Execution and permissions
 
 Python plugins opened in panes run in CPython-in-WASM, inside a Wasmtime store.
-The host routes `.py` and `.pyc` entries to this adapter and does not fall back
-to a native subprocess when the WASM bundle is missing. Rust WASM components
+The host routes `.py` entries to this adapter and does not fall back to a
+native subprocess when the WASM bundle is missing. Rust WASM components
 use the component runtime. Both paths gate host APIs through capabilities.
 
-The Python guest receives read-only mounts for its plugin directory, the SDK,
-and the Python standard library. Host filesystem access, network requests,
+The Python guest receives read-only mounts for a copy of its plugin directory
+taken when it starts, the SDK, and the Python standard library. The copy leaves
+out `.pyc` files, `__pycache__`, `.git` and root build folders such as
+`target/`, so an edit after the start, or bytecode placed beside the source,
+does not run until the plugin reloads. Host filesystem access, network requests,
 and secrets go through the host APIs and their grants. Declaring a capability
 in the manifest requests access; it does not grant access by itself.
 
