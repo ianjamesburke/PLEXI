@@ -2790,6 +2790,15 @@ impl PaneOrigin<'_> {
             Self::Guest(origin) => origin.owns_declared_id(),
         }
     }
+
+    /// Whether this pane's running generation is the bundled Permissions
+    /// plugin. Read at each use, so a reload answers for the new guest.
+    pub(crate) fn is_permissions_ui(self) -> bool {
+        match self {
+            Self::Builtin => false,
+            Self::Guest(origin) => crate::host::wasm_python::is_permissions_ui(origin),
+        }
+    }
 }
 
 pub enum ViewRuntime {

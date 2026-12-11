@@ -1275,7 +1275,9 @@ impl PlexiApp {
             .iter()
             .find_map(|window| window.panes.get(&pane_id).and_then(|pane| pane.as_view()));
         let app = app?;
-        if app.manifest_id == "permissions" {
+        // The verified role, never the declared id: a plugin naming itself
+        // `permissions` is not the approval surface (stint 1279 A3b).
+        if app.runtime.origin().is_permissions_ui() {
             return Some(
                 self.oldest_pending_id()
                     .unwrap_or_else(|| "permissions".to_string()),

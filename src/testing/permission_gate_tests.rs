@@ -2660,6 +2660,43 @@ fn keyed_list_fix_round_permission_revoke_follows_physical_input_order() {
     }
 }
 
+/// Stint 1279 A3b: synthetic input is withheld from the Permissions view by
+/// the running guest's verified role, not by its declared id, and the role is
+/// the live generation's: a reload onto a copy that is not the bundled start
+/// loses it, a reload back onto the bundled start regains it.
+#[test]
+fn synthetic_input_guard_follows_the_live_verified_permissions_role() {
+    use crate::host::plugin_admission::Basis;
+    let mut h = HostHarness::new();
+    let workspace = h.workspace_root();
+    let pane = super::open_bundled_view(&mut h.app, "permissions", &[], workspace)
+        .expect("launch bundled Permissions");
+    h.wait_for_first_render(pane);
+    let target = |h: &HostHarness| h.app.synthetic_approval_target(pane, Some("x"), None);
+    assert!(target(&h).is_some(), "the bundled Permissions view refuses synthetic input");
+
+    let relaunch = |h: &mut HostHarness, basis| {
+        let view = h.app.windows[h.app.active_window]
+            .panes
+            .get_mut(&pane)
+            .and_then(crate::host::pane::Pane::as_view_mut)
+            .expect("Permissions view");
+        assert_eq!(view.manifest_id, "permissions", "the id is unchanged by reload");
+        let crate::host::pane::ViewRuntime::Python(runtime) = &mut view.runtime else {
+            panic!("Permissions is a Python guest");
+        };
+        runtime.relaunch_with_basis_for_test(basis).expect("relaunch");
+    };
+    relaunch(&mut h, Basis::TrustedFolder);
+    assert_eq!(
+        target(&h),
+        None,
+        "a guest declaring the id without the bundled start is not the approval surface"
+    );
+    relaunch(&mut h, Basis::Bundled);
+    assert!(target(&h).is_some(), "the bundled generation regains the role");
+}
+
 fn keyed_permissions_ui(second: Decision) -> (crate::ui_tests::PlexiUiHarness, u64) {
     use egui_kittest::kittest::Queryable;
 

@@ -1781,6 +1781,41 @@ pub fn plugin_prune_cli(dry_run: bool) -> i32 {
 /// `plexi view render <plugin> --size WxH [--state state.json] [--output path] [--png]`
 /// Renders a plugin headlessly. `plugin` may be an installed plugin ID or a local directory path.
 /// Default output: JSON frame tree. With --png: PNG image.
+/// The Permissions view's headless seed, for the bundled Permissions bytes
+/// only (stint 1279 A3b): the input is verified against the embedded bundle,
+/// so a plugin that merely declares the id `permissions` is rendered unseeded.
+fn headless_permissions_seed(
+    plugin_id: &str,
+    plugin_dir: &std::path::Path,
+) -> Option<serde_json::Value> {
+    if plugin_id != "permissions"
+        || !crate::cli::install_host::matches_bundled_plugin(plugin_id, plugin_dir)
+    {
+        return None;
+    }
+    // Permission rows live in the running host (stint 1291). This command
+    // renders the view without them and says so.
+    let (entries, notice) =
+        match crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir()) {
+            Ok(monitor) => (monitor.host_records().entries(), String::new()),
+            Err(error) => {
+                log::info!("view_render: permissions inventory unavailable: {error}");
+                eprintln!("{PERMISSION_ROWS_FROM_HOST}");
+                (Vec::new(), PERMISSION_ROWS_FROM_HOST.to_string())
+            }
+        };
+    log::info!(
+        "view_render: seeding permissions inventory count={}",
+        entries.len()
+    );
+    Some(serde_json::json!({
+        "entries": entries,
+        "selected": 0,
+        "mode": "list",
+        "notice": notice,
+    }))
+}
+
 pub fn view_render(
     plugin: &str,
     size: &str,
@@ -1965,31 +2000,9 @@ pub fn view_render(
         &allowed_hosts,
         state_scopes,
     );
-    let seed_state = if seed_state.is_none() && plugin_id == "permissions" {
-        // Permission rows live in the running host (stint 1291). This command
-        // renders the view without them and says so.
-        let (entries, notice) =
-            match crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
-            {
-                Ok(monitor) => (monitor.host_records().entries(), String::new()),
-                Err(error) => {
-                    log::info!("view_render: permissions inventory unavailable: {error}");
-                    eprintln!("{PERMISSION_ROWS_FROM_HOST}");
-                    (Vec::new(), PERMISSION_ROWS_FROM_HOST.to_string())
-                }
-            };
-        log::info!(
-            "view_render: seeding permissions inventory count={}",
-            entries.len()
-        );
-        Some(serde_json::json!({
-            "entries": entries,
-            "selected": 0,
-            "mode": "list",
-            "notice": notice,
-        }))
-    } else {
-        seed_state
+    let seed_state = match seed_state {
+        Some(state) => Some(state),
+        None => headless_permissions_seed(&plugin_id, &plugin_dir),
     };
     let tree = match crate::host::wasm_python::run_headless_frame(
         &launch_config,
@@ -3797,6 +3810,33 @@ mod bundled_label_tests {
             super::trust_label_for(&report, None, false),
             TrustLabel::PythonUnreviewed,
             "a package file is never verified as the bundle"
+        );
+    }
+}
+
+#[cfg(test)]
+mod headless_permissions_seed_tests {
+    /// Stint 1279 A3b: only the bundled Permissions bytes get the headless
+    /// inventory seed; a tree that only declares the id renders unseeded.
+    #[test]
+    fn only_the_bundled_permissions_bytes_get_the_headless_seed() {
+        let root = tempfile::tempdir().unwrap();
+        let bundled =
+            crate::cli::install_host::test_support::extract_bundled("permissions", root.path());
+        let seed = super::headless_permissions_seed("permissions", &bundled)
+            .expect("the bundled bytes are seeded");
+        assert_eq!(seed["mode"], "list");
+        assert!(super::headless_permissions_seed("logs", &bundled).is_none());
+
+        let spoof = root.path().join("spoof");
+        std::fs::create_dir_all(&spoof).unwrap();
+        for file in ["manifest.toml", "main.py"] {
+            std::fs::copy(bundled.join(file), spoof.join(file)).unwrap();
+        }
+        std::fs::write(spoof.join("main.py"), "print('not the bundled code')\n").unwrap();
+        assert!(
+            super::headless_permissions_seed("permissions", &spoof).is_none(),
+            "a plugin declaring the id gets nothing from the name"
         );
     }
 }
