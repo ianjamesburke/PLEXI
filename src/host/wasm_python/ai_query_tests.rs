@@ -131,7 +131,13 @@ impl Probe {
 fn grant_always_in(h: &mut HostHarness, pane: PaneId) -> String {
     let workspace = python(h, pane).config.workspace_root.clone();
     monitor()
-        .remember_plugin_capability(PLUGIN, &workspace, "ai.query", None)
+        .remember_plugin_capability(
+            PLUGIN,
+            python(h, pane).origin().package(),
+            &workspace,
+            "ai.query",
+            None,
+        )
         .expect("store the ai.query grant")
 }
 

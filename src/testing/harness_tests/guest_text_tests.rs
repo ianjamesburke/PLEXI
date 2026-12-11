@@ -375,6 +375,7 @@ fn python_guest_cannot_put_raw_text_in_any_log_line() {
                 monitor
                     .remember_plugin_capability(
                         "hostile-messages-probe",
+                        &crate::host::plugin_admission::package_of_dir_for_test(tmp.path()),
                         tmp.path(),
                         capability,
                         resource,
@@ -382,13 +383,15 @@ fn python_guest_cannot_put_raw_text_in_any_log_line() {
                     .expect("remember consent grant");
                 continue;
             }
+            let mut row = crate::broker::GrantRecord::plugin_capability(
+                "hostile-messages-probe",
+                tmp.path(),
+                crate::app::permissions::Capability::try_from(capability).expect(capability),
+                crate::broker::Decision::Allow,
+            );
+            row.package_id = crate::host::plugin_admission::package_of_dir_for_test(tmp.path());
             monitor.seed_grants_for_test(
-                [crate::broker::GrantRecord::plugin_capability(
-                    "hostile-messages-probe",
-                    tmp.path(),
-                    crate::app::permissions::Capability::try_from(capability).expect(capability),
-                    crate::broker::Decision::Allow,
-                )],
+                [row],
                 crate::broker::gate::TestGrantSeed::Seal,
             );
         }

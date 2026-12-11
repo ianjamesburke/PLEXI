@@ -2253,6 +2253,7 @@ mod tests {
         assert!(can_subscribe());
         svc.monitor().materialize_wasm_sets(
             &PluginInstance::new("durability-probe", None),
+            "",
             workspace,
             &["probe".to_string()].into(),
         );

@@ -124,9 +124,10 @@ fn raw_wasm_review_tab_then_space_allows_nothing() {
     let monitor =
         crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
             .expect("profile permission monitor");
+    let package = crate::host::plugin_admission::package_of_component_for_test(&fixture);
     for cap in &caps {
         assert_eq!(
-            monitor.capability_decision(&plugin, &root, cap),
+            monitor.capability_decision(&plugin, &package, &root, cap),
             None,
             "a grant was written for {cap}"
         );
@@ -555,6 +556,7 @@ fn wasm_path_launch_opens_wasm_pane_after_review() {
                     .admit("test", "grant")
                     .expect("the fixture evidence covers itself"),
                 plugin_id,
+                &crate::host::plugin_admission::package_of_component_for_test(&fixture),
                 workspace_root,
                 &capability_id,
                 crate::broker::Decision::Allow,

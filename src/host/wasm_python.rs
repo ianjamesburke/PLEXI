@@ -4647,6 +4647,7 @@ impl LivePythonPane {
     ) -> consent::Request<'a> {
         consent::Request {
             plugin_id: &self.plugin_id,
+            package: self.origin.package(),
             owner: self.pane_owner,
             workspace_root: &self.config.workspace_root,
             declared: &self.config.declared_capabilities,
@@ -4668,6 +4669,7 @@ impl LivePythonPane {
                 monitor
                     .remember_plugin_capability(
                         &self.plugin_id,
+                        self.origin.package(),
                         &self.config.workspace_root,
                         capability,
                         resource,
@@ -7350,7 +7352,8 @@ impl LivePythonPane {
             &self.config.plugin_dir,
             &self.config.entry,
             self.origin.basis(),
-        );
+        )
+        .with_package_for_test(self.origin.package());
         self.relaunch(admitted)
     }
 
@@ -15186,6 +15189,7 @@ default = true
                 let hosts = vec!["api.test".to_string()];
                 let request = consent::Request {
                     plugin_id: PLUGIN,
+                    package: &crate::host::plugin_admission::test_package(PLUGIN),
                     owner: Some((4, 9)),
                     workspace_root: ws,
                     declared: &declared,
@@ -15218,6 +15222,7 @@ default = true
                     Some(&monitor),
                     &consent::Request {
                         plugin_id: PLUGIN,
+                        package: &crate::host::plugin_admission::test_package(PLUGIN),
                         owner: Some((4, 9)),
                         workspace_root: ws,
                         declared: &declared,
@@ -15355,6 +15360,7 @@ default = true
             std::collections::HashSet::from([crate::app::permissions::Capability::LogsRead]);
         monitor.materialize_plugin_permissions(
             &PluginInstance::new(plugin_id.as_str(), None),
+            "",
             app.path(),
             &declared,
             Vec::new(),

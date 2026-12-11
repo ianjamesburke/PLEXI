@@ -612,6 +612,7 @@ fn build_python_runtime(
     let (permissions, mints) = plan_plugin_permissions_in_profile(
         profile_dir,
         admitted.owner(),
+        admitted.package(),
         &workspace_root,
         &config.declared_capabilities,
         config.allowed_hosts.clone(),
@@ -686,6 +687,7 @@ fn check_saved_owner(
 fn record_reviewed_wasm_imports(
     decision: crate::broker::consent::CoveredDecision<'_>,
     plugin_id: &str,
+    package: &str,
     workspace_root: &Path,
     imports: &[String],
 ) -> Result<(), String> {
@@ -695,6 +697,7 @@ fn record_reviewed_wasm_imports(
         if let Err(error) = monitor.grant_capability_id(
             decision,
             plugin_id,
+            package,
             workspace_root,
             capability,
             crate::broker::Decision::Allow,
@@ -860,6 +863,7 @@ pub(crate) fn restore_view_pane_in_profile(
             // import under that id is touched (stint 1398).
             let resolved = crate::app::registry::resolve_component(wasm_path)?;
             check_saved_owner(manifest_id, &resolved)?;
+            let package = component_package(&resolved)?;
             match resolved.installed.as_ref() {
                 Some(installed) if installed.manifest.manifest_type == ManifestType::Wasm => {
                     // Mint non-sensitive manifest capabilities before the WASM
@@ -868,6 +872,7 @@ pub(crate) fn restore_view_pane_in_profile(
                     wasm_manifest_permissions(
                         profile_dir,
                         manifest_id,
+                        &package,
                         &workspace_root,
                         &installed.manifest.capabilities.capabilities,
                         installed.manifest.capabilities.allowed_hosts.clone(),
@@ -892,7 +897,13 @@ pub(crate) fn restore_view_pane_in_profile(
             let declared: std::collections::HashSet<String> =
                 required_caps.iter().cloned().collect();
             let (remembered_grants, remembered_blocks) =
-                gate_wasm_sets_in_profile(profile_dir, manifest_id, &workspace_root, &declared);
+                gate_wasm_sets_in_profile(
+                    profile_dir,
+                    manifest_id,
+                    &package,
+                    &workspace_root,
+                    &declared,
+                );
             let missing: Vec<String> = required_caps
                 .iter()
                 .filter(|cap| !remembered_grants.contains(*cap))
@@ -1324,8 +1335,9 @@ impl PlexiApp {
             .map_err(|e| format!("inspect {}: {e}", wasm_path.display()))?;
         let required_caps = required_grants.capability_ids();
         let declared: std::collections::HashSet<String> = required_caps.iter().cloned().collect();
+        let package = component_package(&resolved)?;
         let (remembered_grants, remembered_blocks) =
-            gate_wasm_sets(plugin_id, workspace_root, &declared);
+            gate_wasm_sets(plugin_id, &package, workspace_root, &declared);
         let missing: Vec<String> = required_caps
             .iter()
             .filter(|cap| !remembered_grants.contains(*cap) && !reviewed_imports.contains(cap))
@@ -1352,7 +1364,13 @@ impl PlexiApp {
                     let Some((imports, decision)) = reviewed else {
                         return Ok(());
                     };
-                    record_reviewed_wasm_imports(decision, plugin_id, workspace_root, imports)
+                    record_reviewed_wasm_imports(
+                        decision,
+                        plugin_id,
+                        &package,
+                        workspace_root,
+                        imports,
+                    )
                 })
                 .map_err(|e| format!("load {}: {e}", wasm_path.display()))
             },
@@ -1472,8 +1490,9 @@ impl PlexiApp {
             .map_err(|e| format!("inspect {}: {e}", wasm_path.display()))?;
         let required_caps = required_grants.capability_ids();
         let declared: HashSet<String> = required_caps.iter().cloned().collect();
+        let package = component_package(&crate::app::registry::resolve_component(wasm_path)?)?;
         let (remembered_grants, remembered_blocks) =
-            gate_wasm_sets(plugin_id, &workspace_root, &declared);
+            gate_wasm_sets(plugin_id, &package, &workspace_root, &declared);
 
         let blocked: Vec<String> = required_caps
             .iter()
@@ -1690,6 +1709,7 @@ impl PlexiApp {
                     let (mut permissions, mut mints) = wasm_manifest_permissions(
                         &config_dir,
                         &plugin_id,
+                        admitted.package(),
                         workspace_root,
                         &installed.manifest.capabilities.capabilities,
                         installed.manifest.capabilities.allowed_hosts.clone(),
@@ -1703,6 +1723,7 @@ impl PlexiApp {
                         .map_err(|error| error.to_string())?;
                     let (mut remembered_grants, remembered_blocks, mint) = monitor.plan_wasm_sets(
                         &crate::broker::principal::PluginInstance::new(&plugin_id, None),
+                        admitted.package(),
                         workspace_root,
                         &wasm_declared,
                     );
@@ -4978,6 +4999,7 @@ impl PendingMints {
 fn wasm_manifest_permissions(
     profile_dir: &std::path::Path,
     plugin_id: &str,
+    package: &str,
     workspace_root: &std::path::Path,
     capability_strings: &[String],
     allowed_hosts: Vec<String>,
@@ -4988,6 +5010,7 @@ fn wasm_manifest_permissions(
         .map_err(|error| error.to_string())?;
     let (mut permissions, mint) = monitor.plan_plugin_permissions(
         &crate::broker::principal::PluginInstance::new(plugin_id, None),
+        package,
         workspace_root,
         &declared,
         allowed_hosts,
@@ -5005,6 +5028,7 @@ fn wasm_manifest_permissions(
 fn plan_plugin_permissions_in_profile(
     profile_dir: &std::path::Path,
     plugin_id: &str,
+    package: &str,
     workspace_root: &std::path::Path,
     capability_strings: &[String],
     allowed_hosts: Vec<String>,
@@ -5022,6 +5046,7 @@ fn plan_plugin_permissions_in_profile(
         Ok(monitor) => {
             let (permissions, mint) = monitor.plan_plugin_permissions(
                 &crate::broker::principal::PluginInstance::new(plugin_id, None),
+                package,
                 workspace_root,
                 &declared,
                 allowed_hosts,
@@ -5075,8 +5100,15 @@ fn wasm_pane_monitor(
         .ok()
 }
 
+/// The package a component review or raw launch reads grants for, derived
+/// as its start derives it (stint 1279 A2b).
+fn component_package(resolved: &crate::app::registry::ResolvedPlugin) -> Result<String, String> {
+    crate::host::plugin_admission::package_key(resolved).map_err(|refusal| refusal.to_string())
+}
+
 fn gate_wasm_sets(
     plugin_id: &str,
+    package: &str,
     workspace_root: &std::path::Path,
     declared: &std::collections::HashSet<String>,
 ) -> (
@@ -5086,6 +5118,7 @@ fn gate_wasm_sets(
     gate_wasm_sets_in_profile(
         &crate::config::config_dir(),
         plugin_id,
+        package,
         workspace_root,
         declared,
     )
@@ -5094,6 +5127,7 @@ fn gate_wasm_sets(
 fn gate_wasm_sets_in_profile(
     profile_dir: &std::path::Path,
     plugin_id: &str,
+    package: &str,
     workspace_root: &std::path::Path,
     declared: &std::collections::HashSet<String>,
 ) -> (
@@ -5103,6 +5137,7 @@ fn gate_wasm_sets_in_profile(
     match crate::broker::gate::PermissionMonitor::for_profile(profile_dir) {
         Ok(monitor) => monitor.materialize_wasm_sets(
             &crate::broker::principal::PluginInstance::new(plugin_id, None),
+            package,
             workspace_root,
             declared,
         ),
@@ -5670,6 +5705,7 @@ default = true
         let error = wasm_manifest_permissions(
             h.profile_dir(),
             "com.plexi.timer-only",
+            "",
             &h.workspace_root(),
             &["timer".to_string(), "unknown-timer-cap".to_string()],
             Vec::new(),

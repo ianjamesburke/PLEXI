@@ -625,8 +625,26 @@ pub(crate) fn seed_plugin_capability(
     capability_id: &str,
     state: GrantState,
 ) {
+    let package = crate::host::plugin_admission::test_package(plugin_id);
+    seed_package_capability(monitor, plugin_id, &package, ws, capability_id, state);
+}
+
+/// [`seed_plugin_capability`] for a guest started from `package`.
+pub(crate) fn seed_package_capability(
+    monitor: &PermissionMonitor,
+    plugin_id: &str,
+    package: &str,
+    ws: &Path,
+    capability_id: &str,
+    state: GrantState,
+) {
     let row = |decision| {
-        GrantRecord::capability_id(plugin_id, ws, capability_id, decision, GrantSource::User)
+        let mut row =
+            GrantRecord::capability_id(plugin_id, ws, capability_id, decision, GrantSource::User);
+        if decision == Decision::Allow {
+            row.package_id = package.to_string();
+        }
+        row
     };
     let mut record = match state {
         GrantState::None | GrantState::ManifestOnly => return,
@@ -1579,6 +1597,7 @@ fn wasm_file_write_admission_matrix() -> wasmtime::Result<()> {
         // The launch's link-time check, as `open_wasm_view_pane` runs it.
         let (granted, blocked) = monitor.materialize_wasm_sets(
             &super::principal::PluginInstance::new(PLUGIN, None),
+            &crate::host::plugin_admission::test_package(PLUGIN),
             &ws,
             &declared,
         );
@@ -1850,6 +1869,7 @@ fn install_yes_probe() {
                     let declared = std::iter::once(probe.to_string()).collect();
                     let (granted, blocked) = monitor.materialize_wasm_sets(
                         &super::principal::PluginInstance::new(id.as_str(), None),
+                        &crate::host::plugin_admission::test_package(id.as_str()),
                         &cwd,
                         &declared,
                     );
@@ -1969,8 +1989,6 @@ const fn unreachable_cell(
     }
 }
 
-const EDITED: &str = "ask: changed since approved; the edited tree inherits no grant (slice 7/B)";
-const REINSTALLED: &str = "ask: a different package inherits no grant (slices A1, 7/B)";
 const WIRE: &str = "the launch takes the caller's authorized root; the claimed workspace's grant does not apply (workspace derivation slice after A2b)";
 const PATH_ID: &str =
     "ask: a path copy may run as a separate principal with no inherited grant (slice A2b)";
@@ -1981,6 +1999,8 @@ use Probe as P;
 use Reached as X;
 
 /// The provenance matrix: every runtime x id kind x probe x content.
+/// A remembered allow binds the package it was given to (slice A2b): every
+/// non-bundled `Changed` cell that reaches its effect asks again.
 /// Non-bundled `ShadowedId`: the local tree wins discovery and live admission
 /// refuses it (`IdOwned`); neither tree starts. Wider shadowing refusal is A2b
 /// (stints 2089, 2100).
@@ -1988,15 +2008,15 @@ use Reached as X;
 pub(crate) const PROVENANCE: &[ProvenanceCell] = &[
     // ── Python, installed (non-bundled) id ──
     measured(R::Python, false, P::Installed, Same, X::Completed, None),
-    measured(R::Python, false, P::Installed, Changed, X::Completed, Some(EDITED)),
+    measured(R::Python, false, P::Installed, Changed, X::Ask, None),
     measured(R::Python, false, P::Reinstalled, Same, X::Completed, None),
-    measured(R::Python, false, P::Reinstalled, Changed, X::Completed, Some(REINSTALLED)),
+    measured(R::Python, false, P::Reinstalled, Changed, X::Ask, None),
     measured(R::Python, false, P::ShadowedId, Same, X::LaunchRefused, None),
     measured(R::Python, false, P::ShadowedId, Changed, X::LaunchRefused, None),
     measured(R::Python, false, P::PathLaunchedId, Same, X::LaunchRefused, Some(PATH_ID)),
     measured(R::Python, false, P::PathLaunchedId, Changed, X::LaunchRefused, Some(PATH_ID)),
     measured(R::Python, false, P::WireClaimedWorkspace, Same, X::Completed, Some(WIRE)),
-    measured(R::Python, false, P::WireClaimedWorkspace, Changed, X::Completed, Some(WIRE)),
+    measured(R::Python, false, P::WireClaimedWorkspace, Changed, X::Ask, None),
     // ── Python, bundled id (existing refusals are negative controls) ──
     unreachable_cell(R::Python, true, P::Installed, Same, BUNDLED_FIXED),
     measured(R::Python, true, P::Installed, Changed, X::LaunchRefused, None),
@@ -2010,15 +2030,15 @@ pub(crate) const PROVENANCE: &[ProvenanceCell] = &[
     measured(R::Python, true, P::WireClaimedWorkspace, Changed, X::LaunchRefused, None),
     // ── Native WASM, installed (non-bundled) id ──
     measured(R::Wasm, false, P::Installed, Same, X::Completed, None),
-    measured(R::Wasm, false, P::Installed, Changed, X::Completed, Some(EDITED)),
+    measured(R::Wasm, false, P::Installed, Changed, X::Ask, None),
     measured(R::Wasm, false, P::Reinstalled, Same, X::Completed, None),
-    measured(R::Wasm, false, P::Reinstalled, Changed, X::Completed, Some(REINSTALLED)),
+    measured(R::Wasm, false, P::Reinstalled, Changed, X::Ask, None),
     measured(R::Wasm, false, P::ShadowedId, Same, X::LaunchRefused, None),
     measured(R::Wasm, false, P::ShadowedId, Changed, X::LaunchRefused, None),
     measured(R::Wasm, false, P::PathLaunchedId, Same, X::LaunchRefused, Some(PATH_ID)),
     measured(R::Wasm, false, P::PathLaunchedId, Changed, X::LaunchRefused, Some(PATH_ID)),
     measured(R::Wasm, false, P::WireClaimedWorkspace, Same, X::Completed, Some(WIRE)),
-    measured(R::Wasm, false, P::WireClaimedWorkspace, Changed, X::Completed, Some(WIRE)),
+    measured(R::Wasm, false, P::WireClaimedWorkspace, Changed, X::Ask, None),
     // ── Native WASM, bundled id ──
     unreachable_cell(R::Wasm, true, P::Installed, Same, "no bundled plugin is a native WASM component"),
     measured(R::Wasm, true, P::Installed, Changed, X::LaunchRefused, None),
@@ -2646,7 +2666,7 @@ fn drive_provenance(runtime: Runtime, bundled: bool, probe: Probe, content: Cont
                 match runtime {
                     Runtime::Python => {
                         monitor
-                            .remember_plugin_capability(id, &granted, "fs.read", None)
+                            .remember_plugin_capability(id, "", &granted, "fs.read", None)
                             .unwrap();
                     }
                     _ => seed_plugin_capability(
@@ -2733,9 +2753,10 @@ fn drive_provenance(runtime: Runtime, bundled: bool, probe: Probe, content: Cont
                 h.app.close_pane_by_id(pane);
                 h.run_frames(1);
             }
-            seed_plugin_capability(
+            seed_package_capability(
                 &monitor,
                 PROBE_ID,
+                &crate::host::plugin_admission::package_of_dir_for_test(&slot),
                 &granted,
                 &format!("fs:write:{}", granted.display()),
                 GrantState::Remembered,
@@ -2961,7 +2982,7 @@ fn in_pane_path_open_after_uninstall_does_not_inherit_the_old_grant() {
     crate::host::plugin_admission::PluginAdmission::current().allow_copy_for_test(PROBE_ID, &slot);
     h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(&plugins);
 
-    seed_remembered_python_read(&h, &workspace);
+    seed_remembered_python_read(&h, &workspace, &slot);
     let owner = open_by_id(&mut h, PROBE_ID, &workspace).expect("installed owner opens");
     assert_runs(&mut h, owner, &slot, Same);
     assert_eq!(python_read(&mut h, owner, 1, Same), Reached::Completed);
@@ -2981,9 +3002,9 @@ fn in_pane_path_open_beside_a_nested_owner_does_not_inherit_its_grant() {
     let local = crate::app::registry::workspace_plugins_dir(nested.path());
     let owner_root = write_probe(Runtime::Python, &local, PROBE_ID, PROBE_ID, Same);
     h.trust_plugin_folder(&local);
-    seed_remembered_python_read(&h, &workspace);
+    seed_remembered_python_read(&h, &workspace, &owner_root);
     // Keep the old outer grant and a grant in the owner's discovery workspace.
-    seed_remembered_python_read(&h, &nested.path().canonicalize().unwrap());
+    seed_remembered_python_read(&h, &nested.path().canonicalize().unwrap(), &owner_root);
     let owner = new_pane(&mut h, |h| {
         h.app
             .launch_discovered_app(
@@ -3003,11 +3024,13 @@ fn in_pane_path_open_beside_a_nested_owner_does_not_inherit_its_grant() {
     assert_in_pane_path_copy_asks(&mut h, &copy);
 }
 
-fn seed_remembered_python_read(h: &crate::testing::HostHarness, workspace: &Path) {
+/// The read grant "Always allow" stores for the owner tree at `owner`.
+fn seed_remembered_python_read(h: &crate::testing::HostHarness, workspace: &Path, owner: &Path) {
     std::fs::write(workspace.join("probe.bin"), GRANTED_BYTES).unwrap();
     let monitor = PermissionMonitor::for_profile(h.profile_dir()).unwrap();
+    let package = crate::host::plugin_admission::package_of_dir_for_test(owner);
     monitor
-        .remember_plugin_capability(PROBE_ID, workspace, "fs.read", None)
+        .remember_plugin_capability(PROBE_ID, &package, workspace, "fs.read", None)
         .unwrap();
 }
 
@@ -3108,7 +3131,7 @@ fn wire_claimed_workspace_cannot_serve_a_look_alike() {
     .canonicalize()
     .unwrap();
     PluginAdmission::current().allow_copy_for_test(PROBE_ID, &owner);
-    seed_remembered_python_read(&h, &granted_root);
+    seed_remembered_python_read(&h, &granted_root, &owner);
 
     let checkout = tempfile::tempdir().unwrap();
     let copy = write_probe(Runtime::Python, checkout.path(), "dev", PROBE_ID, Changed)
@@ -3131,7 +3154,7 @@ fn outside_pane_path_copy_beside_a_workspace_owner_is_refused() {
     let local = crate::app::registry::workspace_plugins_dir(&workspace);
     let owner = write_probe(Runtime::Python, &local, PROBE_ID, PROBE_ID, Same);
     h.trust_plugin_folder(&local);
-    seed_remembered_python_read(&h, &workspace);
+    seed_remembered_python_read(&h, &workspace, &owner);
     let pane = open_by_id(&mut h, PROBE_ID, &workspace).expect("the workspace owner opens");
     assert_runs(&mut h, pane, &owner, Same);
     assert_eq!(python_read(&mut h, pane, 1, Same), Reached::Completed);
@@ -3171,4 +3194,181 @@ fn assert_in_pane_path_copy_asks(h: &mut crate::testing::HostHarness, copy: &Pat
     let (win, _) = h.app.find_pane_in_any_window(pane).unwrap();
     let view = h.app.windows[win].panes[&pane].as_view().unwrap();
     assert_eq!(view.workspace_root, copy);
+}
+
+// ── Grant rows bind the package (stint 1279 slice A2b) ───────────────────────
+
+/// Settle the pending `fs.read` ask the way a desktop click does.
+fn decide_read_ask(choice: ApprovalChoice) {
+    let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+    let pending = monitor
+        .host_records()
+        .pending()
+        .into_iter()
+        .find(|pending| pending.tool == "fs.read")
+        .expect("the fs.read ask");
+    monitor
+        .approve_pending(&pending.pending_request_id, choice)
+        .unwrap();
+}
+
+/// Wait until the relaunched guest has replaced the old guest's title.
+fn settle_reload(h: &mut crate::testing::HostHarness, pane: PaneId) {
+    use crate::host::pane::ViewRuntime;
+    for _ in 0..600 {
+        h.run_frames(1);
+        let ViewRuntime::Python(guest) = view_runtime(h, pane) else {
+            panic!("pane {pane} is not a Python guest");
+        };
+        if guest.has_pending_capability_prompt() || !guest.display_name().starts_with("same ") {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the relaunched guest of pane {pane} never reported");
+}
+
+/// A tree opened by path from a pane, with the bytes its read returns in its
+/// own folder (the workspace a path open gets).
+fn open_dev_tree(h: &mut crate::testing::HostHarness, parent: &Path) -> (PaneId, std::path::PathBuf) {
+    let dir = write_probe(Runtime::Python, parent, "dev", PROBE_ID, Same);
+    std::fs::write(dir.join("probe.bin"), GRANTED_BYTES).unwrap();
+    h.trust_plugin_folder(parent);
+    let pane = open_from_pane(h, &dir).expect("the dev tree opens");
+    assert_runs(h, pane, &dir, Same);
+    (pane, dir)
+}
+
+#[test]
+fn editing_a_dev_plugin_asks_again_after_reload() {
+    let mut h = crate::testing::HostHarness::new();
+    let checkout = tempfile::tempdir().unwrap();
+    let (pane, dir) = open_dev_tree(&mut h, checkout.path());
+    assert_eq!(python_read(&mut h, pane, 1, Same), Reached::Ask);
+    decide_read_ask(ApprovalChoice::Always);
+    assert_eq!(python_read(&mut h, pane, 1, Same), Reached::Completed);
+
+    edit_in_place(Runtime::Python, &dir);
+    assert!(h.app.reload_view_pane(pane, "a2b edit"));
+    settle_reload(&mut h, pane);
+    assert_runs(&mut h, pane, &dir, Changed);
+    assert_eq!(
+        python_read(&mut h, pane, 1, Changed),
+        Reached::Ask,
+        "the edited tree used the grant given to the code before the edit"
+    );
+}
+
+#[test]
+fn a_denial_survives_an_edit_of_the_denied_plugin() {
+    let mut h = crate::testing::HostHarness::new();
+    let checkout = tempfile::tempdir().unwrap();
+    let (pane, dir) = open_dev_tree(&mut h, checkout.path());
+    assert_eq!(python_read(&mut h, pane, 1, Same), Reached::Ask);
+    decide_read_ask(ApprovalChoice::DenyAlways);
+    assert_eq!(python_read(&mut h, pane, 2, Same), Reached::Deny);
+
+    edit_in_place(Runtime::Python, &dir);
+    assert!(h.app.reload_view_pane(pane, "a2b edit"));
+    settle_reload(&mut h, pane);
+    assert_runs(&mut h, pane, &dir, Changed);
+    assert_eq!(
+        python_read(&mut h, pane, 1, Changed),
+        Reached::Deny,
+        "an edit shook off the standing denial"
+    );
+}
+
+/// Stint 2089: two trees no profile or workspace registry owns, one id, the
+/// same bytes, launched from outside a pane into one workspace.
+#[test]
+fn two_unregistered_trees_with_one_id_do_not_share_grants() {
+    let mut h = crate::testing::HostHarness::new();
+    let granted = tempfile::tempdir().unwrap();
+    let granted_root = granted.path().canonicalize().unwrap();
+    std::fs::write(granted_root.join("probe.bin"), GRANTED_BYTES).unwrap();
+    let (first_parent, second_parent) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let first = write_probe(Runtime::Python, first_parent.path(), "a", PROBE_ID, Same);
+    let second = write_probe(Runtime::Python, second_parent.path(), "b", PROBE_ID, Same);
+    h.trust_plugin_folder(first_parent.path());
+    h.trust_plugin_folder(second_parent.path());
+
+    let pane = open_over_wire(&mut h, &first, Some(&granted_root)).expect("the first tree opens");
+    assert_eq!(python_read(&mut h, pane, 1, Same), Reached::Ask);
+    decide_read_ask(ApprovalChoice::Always);
+    assert_eq!(python_read(&mut h, pane, 1, Same), Reached::Completed);
+    h.app.close_pane_by_id(pane);
+    h.run_frames(1);
+
+    let pane = open_over_wire(&mut h, &second, Some(&granted_root)).expect("the second tree opens");
+    assert_runs(&mut h, pane, &second, Same);
+    assert_eq!(
+        python_read(&mut h, pane, 1, Same),
+        Reached::Ask,
+        "a second tree declaring the id used the first tree's grant"
+    );
+}
+
+/// Stint 2100: after uninstall, the old install's rows stay, and a tree
+/// declaring the id opened into that workspace from outside a pane is a new
+/// package.
+#[test]
+fn a_tree_opened_after_uninstall_does_not_inherit_the_old_install_grant() {
+    let mut h = crate::testing::HostHarness::new();
+    let workspace = h.workspace_root().canonicalize().unwrap();
+    std::fs::write(workspace.join("probe.bin"), GRANTED_BYTES).unwrap();
+    let plugins = h.profile_dir().join("plugins");
+    let checkout = tempfile::tempdir().unwrap();
+    let source = write_probe(Runtime::Python, checkout.path(), "src", PROBE_ID, Same);
+    assert_eq!(install(&source), 0);
+    let slot = plugins.join(PROBE_ID);
+    crate::host::plugin_admission::PluginAdmission::current().allow_copy_for_test(PROBE_ID, &slot);
+    h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(&plugins);
+    let owner = open_by_id(&mut h, PROBE_ID, &workspace).expect("the install opens");
+    assert_eq!(python_read(&mut h, owner, 1, Same), Reached::Ask);
+    decide_read_ask(ApprovalChoice::Always);
+    assert_eq!(python_read(&mut h, owner, 1, Same), Reached::Completed);
+    h.app.close_pane_by_id(owner);
+    h.run_frames(1);
+    crate::cli::install_host::uninstall_one(PROBE_ID, &plugins).unwrap();
+
+    let copy = write_probe(Runtime::Python, checkout.path(), "dev", PROBE_ID, Same);
+    h.trust_plugin_folder(checkout.path());
+    let pane = open_over_wire(&mut h, &copy, Some(&workspace)).expect("the copy opens");
+    assert_runs(&mut h, pane, &copy, Same);
+    assert_eq!(
+        python_read(&mut h, pane, 1, Same),
+        Reached::Ask,
+        "the copy inherited the uninstalled plugin's grant"
+    );
+}
+
+/// Ids differing only in case are different principals in the grant store
+/// (macOS folds them only for the `plugins/<id>` slot).
+#[test]
+fn case_variant_ids_do_not_share_grants() {
+    let mut h = crate::testing::HostHarness::new();
+    let granted = tempfile::tempdir().unwrap();
+    let granted_root = granted.path().canonicalize().unwrap();
+    std::fs::write(granted_root.join("probe.bin"), GRANTED_BYTES).unwrap();
+    let (lower_parent, upper_parent) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let lower = write_probe(Runtime::Python, lower_parent.path(), "a", PROBE_ID, Same);
+    let upper_id = PROBE_ID.to_uppercase();
+    let upper = write_probe(Runtime::Python, upper_parent.path(), "b", &upper_id, Same);
+    h.trust_plugin_folder(lower_parent.path());
+    h.trust_plugin_folder(upper_parent.path());
+
+    let pane = open_over_wire(&mut h, &lower, Some(&granted_root)).expect("the lower id opens");
+    assert_eq!(python_read(&mut h, pane, 1, Same), Reached::Ask);
+    decide_read_ask(ApprovalChoice::Always);
+    assert_eq!(python_read(&mut h, pane, 1, Same), Reached::Completed);
+    h.app.close_pane_by_id(pane);
+    h.run_frames(1);
+
+    let pane = open_over_wire(&mut h, &upper, Some(&granted_root)).expect("the upper id opens");
+    assert_eq!(
+        python_read(&mut h, pane, 1, Same),
+        Reached::Ask,
+        "a case-variant id used the other id's grant"
+    );
 }

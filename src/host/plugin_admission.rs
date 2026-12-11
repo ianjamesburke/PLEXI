@@ -17,9 +17,11 @@
 //!   component's own folder). Folder trust cannot override a bundled id, an
 //!   occupied profile slot, or a different owner discovered in the workspace.
 //!
-//! The allow is NOT content binding: later edits, reinstalls, `.pyc` files and
-//! lazy imports run under it. Binding to the bytes a guest executes needs an
-//! immutable execution tree; stints 1279 and 1293 own that.
+//! The load allow is NOT content binding: later edits, reinstalls, `.pyc` files
+//! and lazy imports run under it. Capability grants are: each start carries the
+//! host-derived [`GuestOrigin::package`], and a remembered allow answers only the
+//! package it was given to (stint 1279 A2b). Binding to the bytes a guest
+//! executes needs an immutable execution tree; stints 1279 A3 and 1293 own that.
 //!
 //! Every install source passes [`admit_install_source`]: bundled (`local:`)
 //! sources and local folders install; git, marketplace and package-file
@@ -315,6 +317,7 @@ pub(crate) struct GuestOrigin {
     entry: PathBuf,
     basis: Basis,
     command_handlers: BTreeMap<String, String>,
+    package: String,
 }
 
 impl GuestOrigin {
@@ -326,6 +329,13 @@ impl GuestOrigin {
     }
     pub(crate) fn entry(&self) -> &Path {
         &self.entry
+    }
+
+    /// The host-derived package this guest was started from: its image digest
+    /// and canonical root (see [`package_key`]). Grant rows for plugin
+    /// capabilities bind it, so another tree or an edit is another principal.
+    pub(crate) fn package(&self) -> &str {
+        &self.package
     }
 
     /// Command IDs and handlers from the manifest admitted for this start.
@@ -366,6 +376,9 @@ pub(crate) struct AdmittedPlugin<'start> {
 impl AdmittedPlugin<'_> {
     pub(crate) fn owner(&self) -> &str {
         &self.origin.owner
+    }
+    pub(crate) fn package(&self) -> &str {
+        &self.origin.package
     }
     pub(crate) fn kind(&self) -> ManifestType {
         self.origin.kind
@@ -508,10 +521,44 @@ impl Subject {
     }
 }
 
+/// The package a start runs, derived by the host and never by the package:
+/// the digest of its execution image (a standalone component's own bytes) and
+/// its canonical root. Two trees, or one tree before and after an edit, are
+/// different packages even when they declare one id. A tree the image walk
+/// refuses (a link, a special file) is refused here, naming the path.
+pub(crate) fn package_key(plugin: &ResolvedPlugin) -> Result<String, Refusal> {
+    let refuse = |error: String| Refusal::NotAPlugin {
+        id: plugin.owner.clone(),
+        dir: plugin.root.clone(),
+        error: format!("its files could not be read to identify it: {error}"),
+    };
+    let key = if plugin.standalone {
+        let digest = crate::app::package::sha256_file(&plugin.entry)
+            .map_err(|error| refuse(error.to_string()))?;
+        format!("component:{digest}@{}", plugin.entry.display())
+    } else {
+        let (image, _) = crate::app::package::image_digest(&plugin.root)
+            .map_err(|error| refuse(error.to_string()))?;
+        format!(
+            "image-v{}:{}@{}",
+            image.projection_version,
+            image.sha256,
+            plugin.root.display()
+        )
+    };
+    log::info!(
+        "plugin_admission: package {} = {}",
+        shown(&plugin.owner),
+        shown(&key)
+    );
+    Ok(key)
+}
+
 /// Mint the permit for a decided start. Private to this module: no other code
 /// can produce an [`AdmittedPlugin`].
 fn mint<'start>(
     plugin: &ResolvedPlugin,
+    package: String,
     basis: Basis,
     commit: Option<std::sync::MutexGuard<'start, ()>>,
 ) -> AdmittedPlugin<'start> {
@@ -529,6 +576,7 @@ fn mint<'start>(
             entry: plugin.entry.clone(),
             basis,
             command_handlers,
+            package,
         },
         _commit: commit,
     }
@@ -643,9 +691,10 @@ impl PluginAdmission {
                 })
             }
         });
-        let subject = match subject {
-            Ok(Some(subject)) => subject,
-            Ok(None) => return start(mint(plugin, Basis::Bundled, None)),
+        let subject = subject.and_then(|subject| Ok((subject, package_key(plugin)?)));
+        let (subject, package) = match subject {
+            Ok((Some(subject), package)) => (subject, package),
+            Ok((None, package)) => return start(mint(plugin, package, Basis::Bundled, None)),
             Err(refusal) => {
                 log::info!("plugin_admission: refused: {refusal}");
                 return Err(refusal.to_string());
@@ -667,7 +716,9 @@ impl PluginAdmission {
         let decision =
             monitor.begin_plugin_start(subject.admit_request(&plugins, &principal), &subject.ask(&plugins));
         match decision {
-            PluginStartDecision::Allowed(guard) => start(mint(plugin, basis, Some(guard))),
+            PluginStartDecision::Allowed(guard) => {
+                start(mint(plugin, package, basis, Some(guard)))
+            }
             PluginStartDecision::Required { pending_request_id } => {
                 let refusal = subject.waiting();
                 log::info!("plugin_admission: refused, asked {pending_request_id}: {refusal}");
@@ -741,6 +792,12 @@ impl AdmittedPlugin<'static> {
             _commit: None,
         }
     }
+
+    /// This permit started from `package` (a relaunch of an unedited tree).
+    pub(crate) fn with_package_for_test(mut self, package: &str) -> Self {
+        self.origin.package = package.to_string();
+        self
+    }
 }
 
 #[cfg(test)]
@@ -760,8 +817,31 @@ impl GuestOrigin {
             entry: entry.to_path_buf(),
             basis,
             command_handlers: BTreeMap::new(),
+            package: test_package(owner),
         }
     }
+}
+
+/// The package a guest built by a test outside any route carries. A real
+/// start derives [`package_key`] instead.
+#[cfg(test)]
+pub(crate) fn test_package(owner: &str) -> String {
+    format!("test-package:{owner}")
+}
+
+/// The package a real start of the plugin at `dir` derives, for fixtures that
+/// store a grant before the launch they test.
+#[cfg(test)]
+pub(crate) fn package_of_dir_for_test(dir: &Path) -> String {
+    let resolved = crate::app::registry::resolve_plugin_dir(dir).expect("a plugin");
+    package_key(&resolved).expect("its package")
+}
+
+/// The package a real start of the component at `path` derives.
+#[cfg(test)]
+pub(crate) fn package_of_component_for_test(path: &Path) -> String {
+    let resolved = crate::app::registry::resolve_component(path).expect("a component");
+    package_key(&resolved).expect("its package")
 }
 
 #[cfg(test)]
