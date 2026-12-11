@@ -377,14 +377,11 @@ fn read_stream_to_end(
     }
 }
 
-/// A secret invocation has exactly one reply on its original connection.
-pub(crate) fn read_secret_reply(
-    token: &str,
-    stream: IpcStream,
-    timeout: Duration,
-) -> Result<String, PollError> {
+/// A secret invocation has exactly one reply on its original connection. The
+/// host holds the request while this caller is connected, so there is no deadline.
+pub(crate) fn read_secret_reply(token: &str, stream: IpcStream) -> Result<String, PollError> {
     drop(take_client_stream(token));
-    let bytes = read_stream_to_end(stream, Some(timeout))?.unwrap_or_default();
+    let bytes = read_stream_to_end(stream, None)?.unwrap_or_default();
     String::from_utf8(bytes).map_err(|error| {
         let _discard = zeroize::Zeroizing::new(error.into_bytes());
         PollError::Unreadable(std::io::Error::new(

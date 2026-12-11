@@ -2196,8 +2196,6 @@ pub fn pane_action_cli(pane_id: u64, action: &str, args: &[String], mode: Output
 /// Host deadline for a CLI tool call. Strictly below the CLI's poll window so
 /// the caller always sees the host's typed timeout, never a client timeout.
 pub(crate) const APP_CALL_HOST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-pub(crate) const APP_CALL_APPROVAL_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(120);
 
 /// `plexi plugin call <plugin_id> <tool> [--input JSON]` — invoke a plugin tool through
 /// the host's tool dispatcher and print its JSON output on stdout.
@@ -2237,19 +2235,12 @@ pub fn plugin_call_cli(
             payload["call_credential"] = serde_json::json!(credential);
         }
     }
-    let content = match super::request_with(
-        payload,
-        "app-call-response",
-        "plugin call",
-        APP_CALL_HOST_TIMEOUT
-            + std::time::Duration::from_secs(5)
-            + if wait_approved {
-                APP_CALL_APPROVAL_TIMEOUT
-            } else {
-                std::time::Duration::ZERO
-            },
-        mode,
-    ) {
+    // An approval waits as long as this caller does; Ctrl-C ends it (stint 1951).
+    let window = (!wait_approved).then(|| APP_CALL_HOST_TIMEOUT + std::time::Duration::from_secs(5));
+    let content = match super::send_request_connected(payload, "app-call-response", "plugin call")
+        .and_then(|(response_file, _stream)| {
+            super::poll_reply(&response_file, window).payload_or_report("plugin call", mode)
+        }) {
         Ok(content) => content,
         Err(code) => return code,
     };

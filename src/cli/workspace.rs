@@ -259,7 +259,6 @@ fn receive_secret<T>(
     }
     let (token, stream) = super::send_request_connected(payload, "secret-response", label)
         .map_err(|_| no_secret_reply(label))?;
-    let timeout = crate::workspace::secrets::APPROVAL_TIMEOUT + Duration::from_secs(10);
     let reply = std::thread::scope(|scope| {
         let (done, timer) = std::sync::mpsc::channel::<()>();
         scope.spawn(move || {
@@ -269,7 +268,8 @@ fn receive_secret<T>(
                 eprintln!("Waiting for approval in the Plexi window (Needs you)...");
             }
         });
-        let body = crate::rpc::read_secret_reply(&token, stream, timeout);
+        // Waits as long as the host keeps the request; Ctrl-C ends it (stint 1951).
+        let body = crate::rpc::read_secret_reply(&token, stream);
         drop(done);
         body
     });
@@ -295,7 +295,6 @@ fn send_secret(op: &str, name: &str, payload: Value) -> Result<Value, i32> {
         {
             match refusal.fields["reason"].as_str() {
                 Some("denied") => eprintln!("Request denied"),
-                Some("expired") => eprintln!("Approval expired"),
                 Some("revoked") => eprintln!("Caller revoked"),
                 _ => return Err(refusal.report(OutputMode::Text)),
             }

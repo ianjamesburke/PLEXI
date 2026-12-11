@@ -534,6 +534,45 @@ fn relaunch_retires_the_old_guests_cli_operation_asks() {
     }
 }
 
+/// Stint 1951. The guest is the operation's caller: when it exits while its
+/// operation waits, the ask closes as requester gone, a late approval fails
+/// and nothing runs.
+#[test]
+fn a_guest_that_exits_retires_its_waiting_operation_ask() {
+    let mut e2e = E2e::new(true);
+    let pane = e2e.launch(ECHO_PLAN);
+    let ask = e2e.wait_for_approval(pane, false);
+    e2e.h
+        .app
+        .windows
+        .iter()
+        .find_map(|w| w.panes.get(&pane))
+        .and_then(Pane::as_view)
+        .and_then(|p| match &p.runtime {
+            ViewRuntime::Python(py) => Some(py),
+            _ => None,
+        })
+        .expect("python pane")
+        .stop_guest_for_test();
+    e2e.until(pane, false, "the exited guest's ask to close", |_, _| {
+        E2e::monitor().host_records().pending_id(&ask).is_none()
+    });
+    let monitor = E2e::monitor();
+    assert_eq!(
+        monitor
+            .host_records()
+            .question(&ask)
+            .and_then(|r| r.resolution),
+        Some(NeedsYouResolution::Retired)
+    );
+    assert!(
+        monitor.approve_pending(&ask, ApprovalChoice::Once).is_err(),
+        "a late click mints nothing"
+    );
+    e2e.h.run_frames(10);
+    assert!(e2e.launches().is_empty(), "nothing ran");
+}
+
 /// `plexi pane state` for `pane` as an outside caller sees it.
 fn pane_state(h: &mut HostHarness, pane: u64) -> serde_json::Value {
     let peer = crate::broker::caller::PeerWitness::capture(std::process::id());

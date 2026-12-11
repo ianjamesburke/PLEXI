@@ -250,7 +250,7 @@ class CliOperationResult:
     ``package_invalid``, ``invalid_argument``, ``flag_like_argument``,
     ``executable_missing``, ``executable_mismatch``,
     ``executable_not_self_contained``, ``denied``,
-    ``approval_timeout``, ``audit_failed``, ``launch_failed``, ``timeout``,
+    ``audit_failed``, ``launch_failed``, ``timeout``,
     ``output_too_large``, ``cancelled``, ``nonzero_exit`` or ``bad_output``;
     ``error`` is a human-readable message. For ``nonzero_exit``, ``exit_code`` is
     set, ``stderr`` holds a bounded tail, and ``data`` holds the program's stdout

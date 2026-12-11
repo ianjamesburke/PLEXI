@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -26,8 +26,6 @@ use super::exec::{
 pub const MAX_OUTSTANDING_PER_PANE: usize = 2;
 /// Programs running at once across every pane.
 pub const MAX_RUNNING_GLOBAL: usize = 8;
-/// How long an approval request waits for a human before the call fails.
-pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 const STDERR_IN_ERROR: usize = 512;
 const MAX_REQUEST_ID_LEN: usize = 128;
 
@@ -46,7 +44,6 @@ pub mod code {
     pub const EXECUTABLE_MISSING: &str = "executable_missing";
     pub const EXECUTABLE_MISMATCH: &str = "executable_mismatch";
     pub const DENIED: &str = "denied";
-    pub const APPROVAL_TIMEOUT: &str = "approval_timeout";
     pub const AUDIT_FAILED: &str = "audit_failed";
     pub const LAUNCH_FAILED: &str = "launch_failed";
     pub const TIMEOUT: &str = "timeout";
@@ -77,7 +74,6 @@ pub struct Env<'a> {
     pub wake: &'a Wake,
     pub enabled: bool,
     pub experiment_message: &'a str,
-    pub approval_timeout: Duration,
 }
 
 struct Admitted {
@@ -131,10 +127,8 @@ impl Drop for RunningSlot {
 }
 
 enum Stage {
-    Parked {
-        pending_id: String,
-        deadline: Instant,
-    },
+    /// Waits for the person while its guest lives; no clock ends it (stint 1951).
+    Parked { pending_id: String },
     Running(Box<Running>),
 }
 
@@ -302,10 +296,7 @@ impl CliOpService {
                     request_id: request_id.to_string(),
                     operation_id: operation_id.to_string(),
                     values,
-                    stage: Stage::Parked {
-                        pending_id,
-                        deadline: Instant::now() + env.approval_timeout,
-                    },
+                    stage: Stage::Parked { pending_id },
                 });
                 Vec::new()
             }
@@ -352,15 +343,15 @@ impl CliOpService {
     }
 
     /// Forget every request: the guest that issued them is gone (its runtime
-    /// was relaunched). Running operations are killed with their entries, and
-    /// every parked ask is retired.
-    pub fn retire(&mut self, who: &PaneIdentity, env: &Env<'_>) {
+    /// was relaunched or exited). Running operations are killed with their
+    /// entries, and every parked ask is retired.
+    pub fn retire(&mut self, who: &PaneIdentity, env: &Env<'_>, reason: &str) {
         let entries = std::mem::take(&mut self.entries);
-        self.retire_asks(who, env, entries, "runtime relaunched");
+        self.retire_asks(who, env, entries, reason);
     }
 
     /// The one exit for entries whose request will never be decided (cancel,
-    /// approval timeout, relaunch): retire each parked entry's broker ask, so
+    /// relaunch, guest exit): retire each parked entry's broker ask, so
     /// no entry leaves an approvable ask behind. An ask another remaining
     /// entry still waits on stays open: the broker files one ask for identical
     /// requests from one pane.
@@ -396,15 +387,11 @@ impl CliOpService {
     /// Advance parked and running requests. Safe to call every pass.
     pub fn poll(&mut self, who: &PaneIdentity, env: &Env<'_>) -> Vec<Value> {
         let mut replies = Vec::new();
-        let mut timed_out = Vec::new();
         let mut index = 0;
         while index < self.entries.len() {
             let finished = match &self.entries[index].stage {
                 Stage::Running(running) => running.op.try_outcome().map(Resolved::Outcome),
-                Stage::Parked {
-                    pending_id,
-                    deadline,
-                } => match env
+                Stage::Parked { pending_id } => match env
                     .monitor
                     .records_for(&crate::broker::principal::Principal::plugin_in_pane(
                         &who.plugin_id,
@@ -416,7 +403,6 @@ impl CliOpService {
                         Some(Resolved::Denied)
                     }
                     Some(_) => Some(Resolved::Decided),
-                    None if Instant::now() >= *deadline => Some(Resolved::TimedOut),
                     None => None,
                 },
             };
@@ -443,15 +429,6 @@ impl CliOpService {
                     code::DENIED,
                     "the approval was denied",
                 )),
-                Resolved::TimedOut => {
-                    replies.push(failure(
-                        &entry.request_id,
-                        &entry.operation_id,
-                        code::APPROVAL_TIMEOUT,
-                        "no decision was made in time",
-                    ));
-                    timed_out.push(entry);
-                }
                 Resolved::Decided => {
                     // The decision changes grants, not facts: re-derive every
                     // binding from the package and executable as they are now,
@@ -467,10 +444,7 @@ impl CliOpService {
                             replies.push(reply);
                             None
                         }
-                        Ok(Step::Park(pending_id)) => Some(Stage::Parked {
-                            pending_id,
-                            deadline: Instant::now() + env.approval_timeout,
-                        }),
+                        Ok(Step::Park(pending_id)) => Some(Stage::Parked { pending_id }),
                         Ok(Step::Run(running)) => Some(Stage::Running(running)),
                     };
                     if let Some(stage) = next {
@@ -480,7 +454,6 @@ impl CliOpService {
                 }
             }
         }
-        self.retire_asks(who, env, timed_out, "approval timed out");
         replies
     }
 
@@ -782,7 +755,6 @@ enum Step {
 enum Resolved {
     Outcome(Outcome),
     Denied,
-    TimedOut,
     Decided,
 }
 
