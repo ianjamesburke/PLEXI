@@ -47,8 +47,6 @@ mod store;
 #[cfg(any(test, target_os = "linux"))]
 mod user_store;
 
-pub(crate) const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-
 #[cfg(target_os = "macos")]
 mod index;
 

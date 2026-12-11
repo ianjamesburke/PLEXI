@@ -416,17 +416,24 @@ enum AdmissionStopped {
     ClientGone,
     Caller(AdmittedScopeError),
     PeerRevoked,
-    Expired,
     Denied,
 }
 
 impl AdmissionStopped {
+    /// The caller went away: its stream closed, its process exited or its
+    /// pane closed. Its ask closes as `requester_gone` (stint 1951).
+    fn requester_gone(self) -> bool {
+        matches!(
+            self,
+            Self::ClientGone | Self::PeerRevoked | Self::Caller(AdmittedScopeError::Revoked { .. })
+        )
+    }
+
     fn body(self, message: Option<&str>) -> serde_json::Value {
         let reason = match self {
             Self::ClientGone => "client_gone",
             Self::Caller(error) => return caller_denial(error),
             Self::PeerRevoked => "revoked",
-            Self::Expired => "expired",
             Self::Denied => "denied",
         };
         let mut body = serde_json::json!({"status":"denied","reason":reason});
@@ -469,12 +476,9 @@ impl FolderWait<'_> {
         };
         log::info!("{}: parked on folder ask pending={pending}", self.tool);
         self.repaint.request_repaint();
-        let deadline = std::time::Instant::now() + crate::workspace::secrets::APPROVAL_TIMEOUT;
         let token = self.reply_path.to_string_lossy();
         loop {
-            if let Some(stopped) =
-                wait_stopped(&token, self.subject, self.peer, deadline, false)
-            {
+            if let Some(stopped) = wait_stopped(&token, self.subject, self.peer, false) {
                 return stop(stopped);
             }
             match self.monitor.approval_resolution(&pending) {
@@ -486,24 +490,24 @@ impl FolderWait<'_> {
     }
 }
 
-/// Why a parked request should stop waiting, if it should.
+/// Why a parked request should stop waiting, if it should. Only its caller
+/// leaving ends the wait; no clock does (stint 1951).
 fn wait_stopped(
     token: &str,
     subject: &Subject,
     peer: Option<PeerHop>,
-    deadline: std::time::Instant,
     _claim: bool,
 ) -> Option<AdmissionStopped> {
     #[cfg(test)]
-    let deadline = worker_test::deadline(deadline, _claim);
+    if let Some(stopped) = worker_test::stop(_claim) {
+        return Some(stopped);
+    }
     if crate::rpc::ReplyRegistry::connected(token) != Some(true) {
         Some(AdmissionStopped::ClientGone)
     } else if let Err(error) = subject.current() {
         Some(AdmissionStopped::Caller(error))
     } else if peer.is_some_and(|peer| !peer.is_live()) {
         Some(AdmissionStopped::PeerRevoked)
-    } else if std::time::Instant::now() >= deadline {
-        Some(AdmissionStopped::Expired)
     } else {
         None
     }
@@ -564,10 +568,9 @@ impl SecretRequest {
 
     fn admit(&self, monitor: &PermissionMonitor, req: AdmitRequest<'_>) -> Option<UseDecision> {
         let tool = req.tool;
-        let deadline = std::time::Instant::now() + crate::workspace::secrets::APPROVAL_TIMEOUT;
         let posture = self.posture.as_ref();
         // Keep the same host call ID from filing through claim. The click
-        // reserves its Once until this worker checks the connection and deadline.
+        // reserves its Once until this worker checks the caller is still there.
         let records = monitor.records_for(req.principal);
         let pending = match monitor.admit_with_posture(req, posture) {
             Admission::Denied { .. } => return Some(UseDecision::Denied),
@@ -582,7 +585,7 @@ impl SecretRequest {
             }
         };
         let token = self.reply_path.to_string_lossy();
-        let stopped = |claim: bool| wait_stopped(&token, &self.subject, self.peer, deadline, claim);
+        let stopped = |claim: bool| wait_stopped(&token, &self.subject, self.peer, claim);
         let reason = loop {
             if let Some(reason) = stopped(false) {
                 break reason;
@@ -620,6 +623,10 @@ impl SecretRequest {
         };
         log::info!("{tool}: {reason:?} pending={pending:?}");
         if let Some(id) = pending {
+            if reason.requester_gone() {
+                records.retire_pending(std::slice::from_ref(&id));
+            }
+            // Also spends a Once whose click won the race with the stop.
             if let Err(error) = records.withdraw_live_ask(&id) {
                 log::error!("{tool}: withdraw {id}: {error}");
             }
@@ -785,7 +792,6 @@ fn unexpected_wait(monitor: &PermissionMonitor) -> FolderGate<'_> {
 mod worker_test {
     use std::{cell::RefCell, path::PathBuf, thread::JoinHandle};
 
-    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     type Evidence = (usize, Vec<String>, usize);
@@ -793,8 +799,7 @@ mod worker_test {
     pub(super) enum Timing {
         #[default]
         Normal,
-        Deadline(Arc<Mutex<Instant>>),
-        ExpireAtClaim,
+        RevokeAtClaim,
         DropClientAfterClaimCheck(Option<crate::platform::ipc::IpcStream>),
         PauseAfterAsk(std::sync::mpsc::Receiver<()>),
         PauseAfterInventoryScan {
@@ -840,18 +845,17 @@ mod worker_test {
         });
     }
 
-    pub(super) fn deadline(real: Instant, claim: bool) -> Instant {
+    pub(super) fn stop(claim: bool) -> Option<super::AdmissionStopped> {
         TIMING.with_borrow_mut(|mode| match mode {
             Timing::PauseAfterAsk(resume) if !claim => {
                 resume
                     .recv_timeout(std::time::Duration::from_secs(10))
                     .unwrap();
                 *mode = Timing::Normal;
-                real
+                None
             }
-            Timing::Deadline(time) => real.min(*time.lock().unwrap()),
-            Timing::ExpireAtClaim if claim => Instant::now(),
-            _ => real,
+            Timing::RevokeAtClaim if claim => Some(super::AdmissionStopped::PeerRevoked),
+            _ => None,
         })
     }
 
@@ -3008,22 +3012,33 @@ mod cli_tests {
             .all(|r| !r.target_id.starts_with("secret.")));
     }
 
+    /// Stint 1951: no clock ends an outside caller's wait; the person's
+    /// click, however late, releases the value to the still-waiting caller.
     #[test]
-    fn deadline_wins_at_claim_and_lost_reply_reports_unknown_write() {
+    fn an_outside_get_stays_approvable_while_its_caller_waits() {
         let mut f = Fixture::new(None);
-        let deadline = std::sync::Arc::new(std::sync::Mutex::new(
-            Instant::now() + crate::workspace::secrets::APPROVAL_TIMEOUT,
-        ));
-        TIMING.replace(Timing::Deadline(deadline.clone()));
-        let (child, a) = f.set("set", "expired-canary");
-        *deadline.lock().unwrap() = Instant::now();
-        // Cancellation can already have closed the card before this late click.
-        let _late_click = f.monitor.approve_pending(&a, ApprovalChoice::Once);
-        assert!(String::from_utf8(finish(child, 1).stderr)
-            .unwrap()
-            .contains("Approval expired"));
-        assert_eq!(join().0, 0);
-        assert_no_secret_grant(&f.monitor);
+        let account = secrets::keychain_user_name(&f.name);
+        secrets::system_store(crate::broker::custody::TEST_HOST)
+            .set(&account, "late-value")
+            .unwrap();
+        let path = crate::config::config_dir().join("cli-stdout");
+        let child = f
+            .command("get")
+            .stdout(File::create(&path).unwrap())
+            .spawn()
+            .unwrap();
+        let ask = f.accept(None);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(f.monitor.host_records().pending_id(&ask).is_some());
+        f.decide(&ask, ApprovalChoice::Once);
+        finish(child, 0);
+        let stdout = fs::read_to_string(&path).unwrap();
+        assert_eq!(stdout.lines().last(), Some("late-value"));
+    }
+
+    #[test]
+    fn lost_reply_reports_unknown_write() {
+        let mut f = Fixture::new(None);
         TIMING.replace(Timing::DropReply);
         let (child, b) = f.set("set", "written-canary");
         f.decide(&b, ApprovalChoice::Once);
@@ -3048,7 +3063,7 @@ mod cli_tests {
             (client, ask.pending_request_id)
         };
         let (a, first) = start();
-        TIMING.replace(Timing::ExpireAtClaim);
+        TIMING.replace(Timing::RevokeAtClaim);
         let (b, second) = start();
         drop(a); // Process is still live. Only A's connection is gone.
         until(|| monitor.host_records().pending_id(&first).is_none());
@@ -3059,7 +3074,7 @@ mod cli_tests {
             .approve_pending(&second, ApprovalChoice::Once)
             .unwrap();
         let reply: serde_json::Value = serde_json::from_reader(b).unwrap();
-        assert_eq!(reply["reason"], "expired");
+        assert_eq!(reply["reason"], "revoked");
         assert_no_secret_grant(&monitor);
         assert_eq!(join().0, 0);
         assert_eq!(join().0, 0);
@@ -3081,6 +3096,14 @@ mod cli_tests {
                     "running 1 test"
                 );
                 until(|| f.monitor.host_records().open().is_empty());
+                // Stint 1951: the card closes as requester gone.
+                assert_eq!(
+                    f.monitor
+                        .host_records()
+                        .question(&ask)
+                        .and_then(|r| r.resolution),
+                    Some(crate::broker::gate::NeedsYouResolution::Retired)
+                );
                 assert!(f
                     .monitor
                     .approve_pending(&ask, ApprovalChoice::Once)

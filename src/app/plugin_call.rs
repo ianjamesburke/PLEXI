@@ -24,7 +24,6 @@ struct WaitingApproval {
     /// A pane caller's grant as it was admitted: closing, replacing or
     /// re-scoping the pane while it waits cancels the call (Codex 3290 r1).
     authority: Option<crate::host::plugin_timeline::AdmittedScope>,
-    timeout: std::time::Duration,
 }
 
 impl crate::plexi_ai::tool_dispatch::PermissionPresenter for WaitingApproval {
@@ -37,29 +36,32 @@ impl crate::plexi_ai::tool_dispatch::PermissionPresenter for WaitingApproval {
         _resource: &str,
     ) -> Result<crate::plexi_ai::tool_dispatch::PresentedChoice, String> {
         let records = self.monitor.records_for(&self.principal);
-        let started = std::time::Instant::now();
         log::info!("plugin_call: waiting for desktop approval pending={pending_id}");
+        // The ask lives while its caller waits; no clock ends it (stint 1951).
         loop {
-            let expired = started.elapsed() >= self.timeout;
             let stale = self
                 .authority
                 .as_ref()
                 .and_then(|authority| authority.current().err());
-            if expired || stale.is_some() || !self.peer.is_live() {
-                // Only cancel this request. A late click cannot restart this worker.
-                if let Err(error) = records.cancel(pending_id) {
-                    log::info!("plugin_call: cancellation pending={pending_id}: {error}");
-                }
+            if stale.is_some() || !self.peer.is_live() {
                 use crate::host::plugin_timeline::AdmittedScopeError;
-                let error = match (expired, stale) {
-                    (true, _) => "approval_timeout: request was not executed".into(),
-                    (false, Some(AdmittedScopeError::Revoked { .. })) => {
+                // Only end this request. A late click cannot restart this worker.
+                let ids = [pending_id.to_owned()];
+                let error = match stale {
+                    Some(AdmittedScopeError::Revoked { .. }) => {
+                        records.retire_pending(&ids);
                         "caller_revoked: request was not executed".into()
                     }
-                    (false, Some(error @ AdmittedScopeError::ScopeChanged { .. })) => {
+                    Some(error @ AdmittedScopeError::ScopeChanged { .. }) => {
+                        if let Err(error) = records.cancel(pending_id) {
+                            log::info!("plugin_call: cancellation pending={pending_id}: {error}");
+                        }
                         format!("{}: {}", error.reason(), error.request_error())
                     }
-                    (false, None) => "caller_exited: request was not executed".into(),
+                    None => {
+                        records.retire_pending(&ids);
+                        "caller_exited: request was not executed".into()
+                    }
                 };
                 log::info!("plugin_call: {error} pending={pending_id}");
                 return Err(error);
@@ -914,7 +916,6 @@ impl PlexiApp {
                 monitor: std::sync::Arc::clone(&monitor),
                 peer,
                 authority: admitted_scope,
-                timeout: crate::cli::plugin::APP_CALL_APPROVAL_TIMEOUT,
             }));
         }
         let namespaced = match dispatcher.select_plugin_tool(&plugin_id, &tool, target_pane_id) {
@@ -1397,69 +1398,127 @@ pub(crate) fn is_approval_action(action: &str) -> bool {
 #[cfg(test)]
 mod tests {
 
+    fn probe_ask(
+        monitor: &crate::broker::gate::PermissionMonitor,
+        workspace: &std::path::Path,
+        call_id: &str,
+        input_json: &str,
+    ) -> String {
+        use crate::broker::gate::{Admission, AdmitRequest};
+        match monitor.admit(AdmitRequest {
+            call_id,
+            tool: "probe.add",
+            input_json,
+            principal: &crate::broker::principal::Principal::agent("agent:waiter")
+                .expect("named agent"),
+            actor_scope: crate::broker::ActorScope::User,
+            trust_origin: "host",
+            workspace_root: workspace,
+            context_id: 1,
+            package_id: "probe",
+            instance_id: 1,
+            target_type: crate::broker::TargetType::PluginConnector,
+        }) {
+            Admission::Required { pending_request_id } => pending_request_id,
+            _ => panic!("expected pending request"),
+        }
+    }
+
+    /// Stint 1951: no clock ends the wait while the caller is live; the
+    /// person's click, however late, is what the call gets.
     #[test]
-    fn waiting_approval_timeout_and_dead_caller_cancel_only_the_pending_call() {
-        use crate::broker::gate::{Admission, AdmitRequest, ApprovalChoice, PermissionMonitor};
-        use crate::broker::{ActorScope, TargetType};
+    fn waiting_approval_has_no_deadline_while_the_caller_lives() {
+        use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
         use crate::plexi_ai::tool_dispatch::PermissionPresenter;
+        let monitor = PermissionMonitor::ephemeral();
+        let workspace = tempfile::tempdir().unwrap();
+        let pending = probe_ask(&monitor, workspace.path(), "waited", "{}");
+        let waiter = super::WaitingApproval {
+            principal: crate::broker::principal::Principal::agent("agent:waiter").unwrap(),
+            monitor: monitor.clone(),
+            peer: crate::broker::caller::PeerHop {
+                pid: std::process::id(),
+                start: crate::platform::process::process_info(std::process::id())
+                    .unwrap()
+                    .start,
+            },
+            authority: None,
+        };
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let id = pending.clone();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(
+                waiter
+                    .present(&id, "probe.add", "{}", "agent:waiter", "")
+                    .map(|choice| choice.choice),
+            );
+        });
+        assert!(
+            done.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "the wait ended with its caller still live"
+        );
+        assert!(monitor.host_records().pending_id(&pending).is_some());
+        monitor
+            .approve_pending(&pending, ApprovalChoice::Once)
+            .unwrap();
+        assert_eq!(
+            done.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok(ApprovalChoice::Once)
+        );
+    }
+
+    #[test]
+    fn a_dead_caller_retires_only_its_pending_call() {
         use crate::broker::caller::PeerHop;
+        use crate::broker::gate::{ApprovalChoice, NeedsYouResolution, PermissionMonitor};
         use crate::platform::process::ProcStart;
+        use crate::plexi_ai::tool_dispatch::PermissionPresenter;
         let me = PeerHop {
             pid: std::process::id(),
             start: crate::platform::process::process_info(std::process::id())
                 .unwrap()
                 .start,
         };
-        for (peer, timeout, reason) in [
-            (me, std::time::Duration::ZERO, "approval_timeout"),
-            (
-                PeerHop { pid: 0, start: me.start },
-                std::time::Duration::from_secs(1),
-                "caller_exited",
-            ),
+        for peer in [
+            PeerHop {
+                pid: 0,
+                start: me.start,
+            },
             // A live pid at another start time is a reused pid: the asker
             // is gone (stint 1285).
-            (
-                PeerHop { pid: me.pid, start: ProcStart::for_test(0) },
-                std::time::Duration::from_secs(1),
-                "caller_exited",
-            ),
+            PeerHop {
+                pid: me.pid,
+                start: ProcStart::for_test(0),
+            },
         ] {
             let monitor = PermissionMonitor::ephemeral();
             let workspace = tempfile::tempdir().unwrap();
-            let ask = |call_id, input_json| match monitor.admit(AdmitRequest {
-                call_id,
-                tool: "probe.add",
-                input_json,
-                principal: &crate::broker::principal::Principal::agent("agent:waiter")
-                    .expect("named agent"),
-                actor_scope: ActorScope::User,
-                trust_origin: "host",
-                workspace_root: workspace.path(),
-                context_id: 1,
-                package_id: "probe",
-                instance_id: 1,
-                target_type: TargetType::PluginConnector,
-            }) {
-                Admission::Required { pending_request_id } => pending_request_id,
-                _ => panic!("expected pending request"),
-            };
-            let pending = ask("waited", "{}");
-            let unrelated = ask("other", r#"{"other":true}"#);
+            let pending = probe_ask(&monitor, workspace.path(), "waited", "{}");
+            let unrelated = probe_ask(&monitor, workspace.path(), "other", r#"{"other":true}"#);
             let waiter = super::WaitingApproval {
                 principal: crate::broker::principal::Principal::agent("agent:waiter").unwrap(),
                 monitor: monitor.clone(),
                 peer,
                 authority: None,
-                timeout,
             };
             let error = waiter
                 .present(&pending, "probe.add", "{}", "agent:waiter", "")
                 .unwrap_err();
-            assert!(error.contains(reason), "{error}");
+            assert!(error.contains("caller_exited"), "{error}");
             assert_eq!(
                 monitor.approval_resolution(&pending),
                 Some(ApprovalChoice::Deny)
+            );
+            // Stint 1951: the card closes as requester gone, not as a denial.
+            assert!(monitor.host_records().pending_id(&pending).is_none());
+            assert_eq!(
+                monitor
+                    .host_records()
+                    .question(&pending)
+                    .and_then(|r| r.resolution),
+                Some(NeedsYouResolution::Retired)
             );
             assert!(
                 monitor
@@ -1514,7 +1573,6 @@ mod tests {
             monitor: monitor.clone(),
             peer: me,
             authority: Some(admitted),
-            timeout: std::time::Duration::from_secs(5),
         };
         let error = waiter
             .present(&pending_request_id, "probe.add", "{}", "pane", "")

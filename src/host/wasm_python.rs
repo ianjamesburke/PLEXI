@@ -3496,6 +3496,12 @@ impl LivePythonPane {
         self.held_intake.is_some()
     }
 
+    /// Test hook: end the guest as an exit would, leaving its pane open.
+    #[cfg(test)]
+    pub(crate) fn stop_guest_for_test(&self) {
+        self.runtime.send(&json!({"type": "shutdown"})).unwrap();
+    }
+
     /// Test hook: report this guest failed, as a fatal error would.
     #[cfg(test)]
     pub(crate) fn fail_for_test(&mut self, error: &str) {
@@ -6129,7 +6135,6 @@ impl LivePythonPane {
             wake: &wake,
             enabled,
             experiment_message: &message,
-            approval_timeout: crate::host::cli_ops::service::APPROVAL_TIMEOUT,
         };
         f(&mut self.cli_ops, &who, &env)
     }
@@ -6158,6 +6163,16 @@ impl LivePythonPane {
     /// is serviced from `App::logic` and `background_tick` alike.
     fn poll_cli_operations(&mut self) {
         if !self.cli_ops.has_work() {
+            return;
+        }
+        // The guest is the caller: once it exits, its asks have nobody
+        // waiting and close as `requester_gone` (stint 1951).
+        if self.runtime.is_finished() {
+            log::info!(
+                "cli_ops: plugin={} guest exited with operations outstanding",
+                self.plugin_id
+            );
+            self.with_cli_service(|service, who, env| service.retire(who, env, "guest exited"));
             return;
         }
         let replies = self.with_cli_service(|service, who, env| service.poll(who, env));
@@ -7463,7 +7478,9 @@ impl LivePythonPane {
         // Every entry that leaves the service retires its ask, so an empty
         // service owns no open ask.
         if self.cli_ops.has_work() {
-            self.with_cli_service(|service, who, env| service.retire(who, env));
+            self.with_cli_service(|service, who, env| {
+                service.retire(who, env, "runtime relaunched")
+            });
         }
         self.retire_consent_asks();
         // The old guest's pipe registrations end with it; the host retires

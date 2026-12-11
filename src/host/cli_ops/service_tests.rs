@@ -238,7 +238,6 @@ struct Rig {
     service: CliOpService,
     who: PaneIdentity,
     enabled: bool,
-    approval_timeout: Duration,
     _profile_guard: Option<crate::config::TestProfileDirGuard>,
 }
 
@@ -277,7 +276,6 @@ impl Rig {
             service: CliOpService::default(),
             who,
             enabled: true,
-            approval_timeout: Duration::from_secs(60),
             _profile_guard: None,
         }
     }
@@ -327,7 +325,6 @@ impl Rig {
             wake: &w,
             enabled: self.enabled,
             experiment_message: message_text,
-            approval_timeout: self.approval_timeout,
         };
         f(&mut self.service, &self.who, &env)
     }
@@ -355,7 +352,7 @@ impl Rig {
 
     /// What a runtime relaunch does to the pane's service.
     fn retire(&mut self) {
-        self.with_env(|service, who, env| service.retire(who, env));
+        self.with_env(|service, who, env| service.retire(who, env, "test"));
     }
 
     /// The asked operation is no longer approvable: its ask is gone, it is
@@ -650,20 +647,24 @@ fn closing_the_plugin_kills_every_process() {
     }
 }
 
+/// Stint 1951: no clock ends a parked operation while its guest waits; only
+/// a decision or the guest going away does.
 #[test]
-fn an_unanswered_approval_times_out_without_launching() {
+fn an_unanswered_approval_waits_for_the_person_however_long() {
     let mut rig = Rig::new();
-    rig.approval_timeout = Duration::from_millis(50);
     assert!(rig
         .submit("slow", "fixture.echo", json!({"word": "x"}))
         .is_empty());
     let asked = rig.pending()[0].pending_request_id.clone();
-    std::thread::sleep(Duration::from_millis(80));
-    let reply = rig.replies(1).remove(0);
-    assert_eq!(code_of(&reply), "approval_timeout");
-    // Stint 1622: the ask times out with the request.
-    rig.assert_retired(&asked);
+    for _ in 0..20 {
+        assert!(rig.poll().is_empty(), "a parked operation never times out");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(rig.pending()[0].pending_request_id, asked);
     rig.assert_not_launched();
+    rig.decide(ApprovalChoice::Once);
+    let reply = rig.replies(1).remove(0);
+    assert_eq!(reply["ok"], true, "{reply}");
 }
 
 // ---- Done-When 2: zero-launch negatives ----
