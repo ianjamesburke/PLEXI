@@ -239,16 +239,6 @@ impl ConsentGuard {
         self.last_shown_pass = None;
     }
 
-    /// The surface no longer shows a request.
-    pub(crate) fn clear(&mut self) {
-        *self = Self::default();
-    }
-
-    /// Require a second, deliberate input after another arm interval.
-    pub(crate) fn rearm(&mut self, now: Instant) {
-        self.since = Some(now);
-    }
-
     /// Evidence for one decision, only when this guard is showing exactly
     /// the request being decided and its input is admitted: real input, and
     /// for an approval, armed. The one way to get a [`DecisionEvidence`].
@@ -283,12 +273,6 @@ impl ConsentGuard {
             request_id: target.to_string(),
             choice: choice.to_string(),
         })
-    }
-
-    /// Test hook: the request appeared at `since`.
-    #[cfg(test)]
-    pub(crate) fn set_since(&mut self, since: Instant) {
-        self.since = Some(since);
     }
 
     /// Test hook: the request appeared `ago` before now.

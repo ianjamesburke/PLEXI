@@ -410,8 +410,40 @@ impl PlexiApp {
                 }
             }
         }
-
+        self.settle_agent_done_bar(bar);
         dest
+    }
+
+    /// Opening an agent-finished row is reading it: its notice closes and the
+    /// agent counts as seen.
+    fn settle_agent_done_bar(&mut self, bar: &QueueBar) {
+        let QueueSource::NeedsYou { request_id, .. } = &bar.source else {
+            return;
+        };
+        let monitor = match PermissionMonitor::for_profile(&crate::config::config_dir()) {
+            Ok(monitor) => monitor,
+            Err(error) => {
+                log::error!("attention: result item {request_id} left open: {error}");
+                return;
+            }
+        };
+        let Some(record) = monitor
+            .host_records()
+            .question(request_id)
+            .filter(|record| record.kind == NeedsYouKind::AgentDone)
+        else {
+            return;
+        };
+        if let Some(owner) = record.actor.pane() {
+            if self.pane_principal(owner.number()).as_ref() == Some(owner) {
+                self.mark_agent_seen(owner.number());
+            }
+        }
+        match monitor.close_agent_done_item(request_id) {
+            Ok(_) => log::info!("attention: closed agent result item {request_id} on open"),
+            Err(error) => log::info!("attention: result item {request_id} left open: {error}"),
+        }
+        self.sync_attention_queue();
     }
 
     /// `Cmd+Alt+B`:

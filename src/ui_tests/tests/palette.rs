@@ -1365,44 +1365,6 @@ fn palette_closing_chord_retires_its_release_claim() {
     );
 }
 
-/// Stint 1391 review round 4: Focus Approval lifts an actionable approval
-/// above the open palette. An Enter in the same delivery is not the
-/// palette's: no row runs and the request stays pending.
-#[test]
-fn palette_enter_after_focus_approval_runs_no_row() {
-    let mut h = palette_harness();
-    let monitor =
-        crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
-    let id = monitor
-        .file_needs_you(crate::broker::gate::NeedsYouFile {
-            kind: crate::broker::gate::NeedsYouKind::Question,
-            actor: crate::broker::principal::RecordOwner::Host("codex".into()),
-            resource: "pane:1".into(),
-            summary: "Continue?".into(),
-            expires_at: None,
-            run_tag: None,
-        })
-        .unwrap();
-    reopen_palette(&mut h);
-    let mut focus_approval = egui::Modifiers::COMMAND;
-    focus_approval.alt = true;
-    deliver(&mut h, vec![press(egui::Key::P, focus_approval), enter()]);
-    h.run_steps(3);
-    assert_eq!(
-        h.with_app(|app| app.focus_stack.top().as_ref().copied()),
-        Some(FocusKind::ApprovalBanner),
-        "the approval took focus"
-    );
-    assert!(palette_activations().is_empty(), "no palette row ran");
-    assert!(
-        monitor
-            .host_records()
-            .question(&id)
-            .is_some_and(|record| record.resolution.is_none()),
-        "the request is still pending"
-    );
-}
-
 /// Stint 1391: Cmd+P opens on the Commands stop with today's rows and
 /// the first row selected; Tab and Shift+Tab keep the query. Enter runs the selected row.
 // layout-surface: src/ui/picker.rs

@@ -215,7 +215,6 @@ Each value is a string like `"cmd+p"` or `"cmd+shift+w"`.
 | `open_quick_note` | Capture a note in the current context |
 | `open_agents` | Review tasks, workers and blocking reasons |
 | `next_blocked_agent` | Focus the next agent that needs attention |
-| `focus_approval` | Focus the permission banner for a keyboard decision |
 | `toggle_attention_queue` | Open or close the attention queue list |
 | `zoom_in` | Wrap selected panes, enter a portal, or toggle pane zoom |
 | `show_actions` | Show actions |
@@ -456,7 +455,6 @@ open_in_plexi = true
 # select_pane_right = "cmd+shift+l"
 # open_agents = "cmd+alt+a"
 # next_blocked_agent = "cmd+alt+b"
-# focus_approval = "cmd+alt+p"
 # toggle_command_palette = "cmd+p"
 # open_config            = "cmd+comma"
 # close_context          = "cmd+shift+w"

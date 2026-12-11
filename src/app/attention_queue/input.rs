@@ -3,6 +3,26 @@
 use super::*;
 
 impl PlexiApp {
+    /// Called before host bindings and pane dispatch on every input frame.
+    pub(crate) fn suppress_decision_key_repeats(&mut self, input: &mut PlexiInput) {
+        input.suppress_held_keys(&mut self.attention_queue.held_decision_keys);
+    }
+
+    /// The OS can swallow a key-up while another app has focus.
+    pub(crate) fn release_decision_keys_on_focus_loss(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(false))) {
+            self.attention_queue.held_decision_keys.clear();
+        }
+    }
+
+    pub(super) fn hold_decision_key_until_release(&mut self, key: Key) {
+        // A press and release can arrive together. The overlay consumes both,
+        // so there will be no later release to clear the hold in that case.
+        if self.ctx.input(|input| input.key_down(key)) {
+            self.attention_queue.held_decision_keys.insert(key);
+        }
+    }
+
     /// Acknowledge every open integrity record sharing the notice's resource,
     /// so a restart loop cannot leave duplicates behind.
     pub(super) fn acknowledge_notice(&mut self, notice_id: &str) {

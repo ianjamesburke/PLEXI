@@ -63,7 +63,6 @@ pub enum Action {
     OpenFileBrowser,
     OpenAgents,
     NextBlockedAgent,
-    FocusApproval,
     /// Open the quick note plugin (full pane, no terminal split).
     OpenQuickNote,
     /// Open config file in the text editor.
@@ -940,7 +939,6 @@ mod tests {
             "close_selected_panes",
             "context_zoom_out",
             "decrease_font_size",
-            "focus_approval",
             "focus_history_forward",
             "force_reload_view",
             "increase_font_size",
@@ -1227,20 +1225,6 @@ mod tests {
         assert!(!table
             .iter()
             .any(|e| (e.modifiers, e.key) == (cmd_shift(), egui::Key::A)));
-        assert_eq!(b.focus_approval, (cmd_alt(), egui::Key::P));
-        assert_eq!(
-            table
-                .iter()
-                .filter(|e| (e.modifiers, e.key) == b.focus_approval)
-                .count(),
-            1
-        );
-        let approval: crate::config::KeybindingsConfig =
-            toml::from_str("focus_approval = \"cmd+alt+g\"").unwrap();
-        assert_eq!(
-            build_key_bindings(Some(&approval)).focus_approval,
-            (cmd_alt(), egui::Key::G)
-        );
         assert_eq!(b.next_blocked_agent, (cmd_alt(), egui::Key::B));
         let overrides: crate::config::KeybindingsConfig =
             toml::from_str("next_blocked_agent = \"cmd+alt+g\"").unwrap();
@@ -1484,31 +1468,19 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn linux_ctrl_chords_fire_focus_approval_and_command_palette_without_leaking() {
+    fn linux_ctrl_chord_fires_command_palette_without_leaking() {
         let table = build_binding_table(&KeyBindings::default());
         let ctx = egui::Context::default();
 
-        for (mods, key, expected) in [
-            (
-                egui::Modifiers {
-                    ctrl: true,
-                    command: true,
-                    alt: true,
-                    ..egui::Modifiers::NONE
-                },
-                egui::Key::P,
-                Action::FocusApproval,
-            ),
-            (
-                egui::Modifiers {
-                    ctrl: true,
-                    command: true,
-                    ..egui::Modifiers::NONE
-                },
-                egui::Key::P,
-                Action::ToggleCommandPalette,
-            ),
-        ] {
+        for (mods, key, expected) in [(
+            egui::Modifiers {
+                ctrl: true,
+                command: true,
+                ..egui::Modifiers::NONE
+            },
+            egui::Key::P,
+            Action::ToggleCommandPalette,
+        )] {
             let mut raw = egui::RawInput {
                 modifiers: mods,
                 ..Default::default()

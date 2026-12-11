@@ -53,7 +53,6 @@ impl FocusSegmentReason {
 /// `src/app/input_router.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum FocusKind {
-    ApprovalBanner,
     ConfirmClose,
     UnsavedChanges,
     CommandPalette,
@@ -100,7 +99,6 @@ impl FocusKind {
     /// Stable name for logging and test assertions.
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::ApprovalBanner => "ApprovalBanner",
             Self::ConfirmClose => "ConfirmClose",
             Self::UnsavedChanges => "UnsavedChanges",
             Self::CommandPalette => "CommandPalette",
@@ -127,7 +125,6 @@ impl FocusKind {
     /// frame's keyboard/render dispatch should call.
     pub(crate) fn owner(self) -> Option<&'static dyn FocusOwner> {
         Some(match self {
-            Self::ApprovalBanner => &ApprovalBannerOwner,
             Self::ConfirmClose => &ConfirmCloseOwner,
             Self::UnsavedChanges => &UnsavedChangesOwner,
             Self::CommandPalette => &CommandPaletteOwner,
@@ -220,7 +217,6 @@ focus_owner_tokens! {
     Changelog => ChangelogOwner { key: changelog_handle_key, draw: draw_changelog_overlay },
     Shortcuts => ShortcutsOwner { key: shortcuts_handle_key, draw: draw_shortcuts_overlay },
     ActionsMenu => ActionsMenuOwner { key: actions_menu_handle_key, draw: draw_actions_menu },
-    ApprovalBanner => ApprovalBannerOwner { key: approval_handle_key, draw: approval_focus_draw },
     ConfirmClose => ConfirmCloseOwner { key: confirm_close_handle_key, draw: draw_confirm_close },
     RenamePane => RenamePaneOwner { key: rename_pane_handle_key, draw: draw_rename_pane_overlay },
     ContextRename => ContextRenameOwner { key: context_rename_handle_key, draw: draw_rename_context_overlay },

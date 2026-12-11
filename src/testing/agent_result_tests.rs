@@ -344,3 +344,196 @@ fn a_repeat_without_a_terminal_keeps_the_saved_output() {
     let saved = w.h.app.pane_results[&w.pane].unvalidated.clone();
     assert_eq!(saved.unwrap()["text"], "last words");
 }
+
+/// Stint 1950: moved from the deleted approval keyboard module; the bell's
+/// Done row replaces its keyboard step.
+#[test]
+fn human_started_agent_done_surfaces_persists_opens_from_the_bell_and_survives_close() {
+    let mut h = HostHarness::new();
+    let root = h.workspace_root();
+    h.app.set_context_root(root.clone(), None);
+    let (pane_id, _) = h
+        .app
+        .spawn_agent_worker_pane(
+            "researcher",
+            "pi",
+            "sleep 30",
+            "Audit auth",
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+    if let Some((wi, _)) = h.app.find_pane_in_any_window(pane_id) {
+        if let Some(crate::host::pane::Pane::Terminal(t)) =
+            h.app.windows[wi].panes.get_mut(&pane_id)
+        {
+            t.spawned_by = Some("human".to_string());
+            t.agent_session_id = Some("sess-0962".to_string());
+            t.initial_cwd = Some(root.clone());
+        }
+    }
+    h.app.agent_attention.pending_os.clear();
+
+    let done_reply = crate::testing::reply::expect("done");
+    h.inject_ipc(plexi_protocol::HostRequest::AgentDone {
+        pane_id,
+        result: Some("{\"answer\":\"42\"}".into()),
+        summary: Some("Audit complete".into()),
+        response_file: done_reply.clone(),
+    });
+    h.hidden_frame();
+
+    let reply: serde_json::Value =
+        serde_json::from_str(&crate::testing::reply::read_to_string(&done_reply).unwrap()).unwrap();
+    assert_eq!(reply["ok"], true);
+    let md_path = std::path::PathBuf::from(reply["result_path"].as_str().unwrap());
+    let json_path = std::path::PathBuf::from(reply["json_path"].as_str().unwrap());
+    assert!(md_path.exists(), "RESULT.md must be persisted on disk");
+    assert!(json_path.exists(), "result.json must be persisted on disk");
+    assert!(std::fs::read_to_string(&md_path)
+        .unwrap()
+        .contains("Audit complete"));
+
+    // OS notification queued for human-started completed agent.
+    h.app.agent_attention.reports.remove(&pane_id);
+    h.app.report_agent_attention(
+        pane_id,
+        &plexi_protocol::AgentState::Completed,
+        Some("Audit complete"),
+    );
+    assert!(
+        h.app
+            .agent_attention
+            .pending_os
+            .iter()
+            .any(|(id, state, _)| {
+                id.number() == pane_id && *state == plexi_protocol::AgentState::Completed
+            }),
+        "human-started agent done must queue an OS notification"
+    );
+
+    // AgentDone NeedsYou item is open with "<agent> done: <summary>".
+    let monitor =
+        crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+    let open = monitor.host_records().open();
+    let done_item = open
+        .iter()
+        .find(|r| r.kind == crate::broker::gate::NeedsYouKind::AgentDone)
+        .expect("human-started agent done must file a NeedsYouKind::AgentDone item");
+    assert_eq!(done_item.summary, "researcher done: Audit complete");
+
+    // Agent state remains Completed (not overridden to NeedsYou).
+    let agent_input = h
+        .app
+        .agent_inputs()
+        .into_iter()
+        .find(|a| a.pane_id == pane_id)
+        .unwrap();
+    assert_eq!(agent_input.state, plexi_protocol::AgentState::Completed);
+
+    // Stint 1950: opening the bell's Done row closes the notice and marks the agent seen.
+    h.app.sync_attention_queue();
+    let bar = h
+        .app
+        .attention_queue
+        .items
+        .iter()
+        .find(|bar| bar.id == done_item.id)
+        .expect("the bell lists the agent-done row")
+        .clone();
+    h.app.activate_attention_bar(&bar);
+    assert!(
+        monitor
+            .host_records()
+            .open()
+            .iter()
+            .all(|r| r.id != done_item.id),
+        "opening the done row settles its AgentDone item"
+    );
+    assert!(
+        h.app
+            .windows
+            .iter()
+            .find_map(|w| w.panes.get(&pane_id))
+            .and_then(|p| p.as_terminal())
+            .is_some_and(|t| t.fleet_seen),
+        "opening the done row marks the agent seen"
+    );
+
+    // Close the pane and verify `read_persisted_agent_result_in` still resolves by pane_id, session_id, role, and latest.
+    h.app.close_pane_by_id(pane_id);
+    for selector in [
+        None,
+        Some(pane_id.to_string()),
+        Some("sess-0962".to_string()),
+        Some("researcher".to_string()),
+    ] {
+        let (_, _, persisted) = crate::cli::agent::read_persisted_agent_result_in(
+            selector.as_deref(),
+            Some(&root),
+            &crate::config::config_dir(),
+        )
+        .expect("persisted result must remain readable after pane close");
+        assert_eq!(persisted["summary"], "Audit complete");
+        assert_eq!(persisted["result"]["answer"], "42");
+    }
+
+    // Verify a child agent with a parent agent does NOT file a human AgentDone item.
+    let (parent, _) = h
+        .app
+        .spawn_agent_worker_pane(
+            "lead",
+            "pi",
+            "sleep 30",
+            "Lead task",
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+    let (child, _) = h
+        .app
+        .spawn_agent_worker_pane(
+            "worker",
+            "pi",
+            "sleep 30",
+            "Subtask",
+            None,
+            true,
+            Some(parent),
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+    let child_reply = crate::testing::reply::expect("child_done");
+    h.inject_ipc(plexi_protocol::HostRequest::AgentDone {
+        pane_id: child,
+        result: Some("{\"sub\":1}".into()),
+        summary: Some("Child done".into()),
+        response_file: child_reply.clone(),
+    });
+    h.hidden_frame();
+    assert!(
+        monitor
+            .host_records()
+            .open()
+            .iter()
+            .all(|r| r.kind != crate::broker::gate::NeedsYouKind::AgentDone
+                || r.id == done_item.id),
+        "child agent with parent agent must not file a human AgentDone attention item"
+    );
+}

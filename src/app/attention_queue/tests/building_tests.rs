@@ -55,9 +55,18 @@ fn a_pane_owner_is_offered_a_pane_lifetime_allow() {
             .options
     };
     let keys = |id: &str| -> Vec<&str> { options(id).iter().map(|o| o.key.as_str()).collect() };
-    assert_eq!(keys(&asks[0]), ["allow_once", "allow_session", "deny"]);
-    assert_eq!(keys(&asks[1]), ["allow_once", "allow_session", "deny"]);
-    assert_eq!(keys(&asks[2]), ["allow_once", "allow_always", "deny"]);
+    assert_eq!(
+        keys(&asks[0]),
+        ["allow_once", "allow_session", "deny", "deny_always"]
+    );
+    assert_eq!(
+        keys(&asks[1]),
+        ["allow_once", "allow_session", "deny", "deny_always"]
+    );
+    assert_eq!(
+        keys(&asks[2]),
+        ["allow_once", "allow_always", "deny", "deny_always"]
+    );
     let pane_send_label = &options(&asks[1])[1].label;
     assert!(
         pane_send_label.contains("any text to any pane"),

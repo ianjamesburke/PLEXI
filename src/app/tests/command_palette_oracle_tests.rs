@@ -86,7 +86,7 @@ enum Item {
     ScrimClick,
     /// Cmd+B, a Normal host chord: never acts while the palette owns input.
     Sidebar,
-    /// Cmd+Option+P, a different global chord than the palette's own.
+    /// Cmd+Option+P, a chord that is not the palette's own.
     CmdOptP,
     /// Cmd+P: opens a closed palette, closes an open one.
     CmdP,
