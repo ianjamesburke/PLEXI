@@ -345,10 +345,10 @@ fn a_repeat_without_a_terminal_keeps_the_saved_output() {
     assert_eq!(saved.unwrap()["text"], "last words");
 }
 
-/// Stint 1950: moved from the deleted approval keyboard module; its
-/// keyboard step is gone, the bell opens a Done row's result.
+/// Stint 1950: moved from the deleted approval keyboard module; the bell's
+/// Done row replaces its keyboard step.
 #[test]
-fn human_started_agent_done_surfaces_persists_and_survives_close() {
+fn human_started_agent_done_surfaces_persists_opens_from_the_bell_and_survives_close() {
     let mut h = HostHarness::new();
     let root = h.workspace_root();
     h.app.set_context_root(root.clone(), None);
@@ -436,6 +436,35 @@ fn human_started_agent_done_surfaces_persists_and_survives_close() {
         .find(|a| a.pane_id == pane_id)
         .unwrap();
     assert_eq!(agent_input.state, plexi_protocol::AgentState::Completed);
+
+    // Stint 1950: opening the bell's Done row closes the notice and marks the agent seen.
+    h.app.sync_attention_queue();
+    let bar = h
+        .app
+        .attention_queue
+        .items
+        .iter()
+        .find(|bar| bar.id == done_item.id)
+        .expect("the bell lists the agent-done row")
+        .clone();
+    h.app.activate_attention_bar(&bar);
+    assert!(
+        monitor
+            .host_records()
+            .open()
+            .iter()
+            .all(|r| r.id != done_item.id),
+        "opening the done row settles its AgentDone item"
+    );
+    assert!(
+        h.app
+            .windows
+            .iter()
+            .find_map(|w| w.panes.get(&pane_id))
+            .and_then(|p| p.as_terminal())
+            .is_some_and(|t| t.fleet_seen),
+        "opening the done row marks the agent seen"
+    );
 
     // Close the pane and verify `read_persisted_agent_result_in` still resolves by pane_id, session_id, role, and latest.
     h.app.close_pane_by_id(pane_id);

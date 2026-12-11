@@ -221,6 +221,7 @@ impl PlexiApp {
                     "allow_always" => ApprovalChoice::Always,
                     "allow_session" => ApprovalChoice::Session,
                     "deny" => ApprovalChoice::Deny,
+                    "deny_always" => ApprovalChoice::DenyAlways,
                     _ => ApprovalChoice::Once,
                 };
                 let decided = self
@@ -228,7 +229,7 @@ impl PlexiApp {
                         &overlay.ask_id,
                         request_id,
                         &format!("{choice:?}"),
-                        choice == ApprovalChoice::Deny,
+                        matches!(choice, ApprovalChoice::Deny | ApprovalChoice::DenyAlways),
                     )
                     .map_err(DecisionFailure::from)
                     .and_then(|evidence| {

@@ -530,8 +530,8 @@ fn seeded_broker_decision_overlay_renders_for_visual_review() {
     f.h.run_frames(3);
     assert_eq!(
         f.h.app.approval_buttons.len(),
-        3,
-        "overlay shows the three decision rows"
+        4,
+        "overlay shows the four decision rows"
     );
     let path = std::env::temp_dir().join("plexi-1174-decision-overlay.png");
     f.h.render_png(&path)
@@ -641,6 +641,12 @@ fn synthetic_ingress_cannot_decide_but_physical_click_can_for_every_option() {
         (0, "allow_once", egui::Key::Num1, ApprovalChoice::Once),
         (1, "allow_always", egui::Key::Num2, ApprovalChoice::Always),
         (2, "deny", egui::Key::Num3, ApprovalChoice::Deny),
+        (
+            3,
+            "deny_always",
+            egui::Key::Num4,
+            ApprovalChoice::DenyAlways,
+        ),
     ] {
         let mut f = BrokerDecision::new();
         assert_option(&f, idx, key);
@@ -648,6 +654,70 @@ fn synthetic_ingress_cannot_decide_but_physical_click_can_for_every_option() {
         f.physical_click(idx);
         f.assert_decided(choice);
     }
+}
+
+impl BrokerDecision {
+    /// The same protected read as a new call, after the first was decided.
+    fn next_identical_read(&self) -> ReadResult {
+        use crate::broker::gate::AdmitRequest;
+        crate::workspace::secrets::read_pane_secret_with(
+            &self.monitor,
+            &self.store,
+            &self.actor,
+            crate::workspace::secrets::ReadTarget {
+                name: "CANARY",
+                scope: &self.scope,
+                global_root: self.root.path(),
+            },
+            None,
+            |req| {
+                Some(self.monitor.admit_for_use(
+                    AdmitRequest {
+                        call_id: "next-call",
+                        ..req
+                    },
+                    None,
+                ))
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .result
+    }
+}
+
+/// Stint 1950: the bell offers Always deny on a gate ask, as the deleted
+/// Shift+A did. It stores a durable denial, so the next identical request
+/// is refused without asking; a plain Deny asks again.
+#[test]
+fn always_deny_from_the_bell_refuses_the_next_identical_request() {
+    use crate::broker::gate::ApprovalChoice;
+    let mut f = BrokerDecision::new();
+    assert_option(&f, 2, "deny");
+    f.physical_key(egui::Key::Num3);
+    f.assert_decided(ApprovalChoice::Deny);
+    assert!(
+        matches!(
+            f.next_identical_read(),
+            ReadResult::PermissionRequired { .. }
+        ),
+        "control: a plain Deny asks again"
+    );
+
+    let mut f = BrokerDecision::new();
+    assert_option(&f, 3, "deny_always");
+    f.physical_key(egui::Key::Num4);
+    f.assert_decided(ApprovalChoice::DenyAlways);
+    let open_before = f.monitor.host_records().pending().len();
+    assert!(
+        matches!(f.next_identical_read(), ReadResult::Denied),
+        "Always deny refuses the next identical request"
+    );
+    assert_eq!(
+        f.monitor.host_records().pending().len(),
+        open_before,
+        "nothing asks again"
+    );
 }
 
 fn report_attention(h: &mut HostHarness, pane_id: u64) {

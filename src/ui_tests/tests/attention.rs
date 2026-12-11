@@ -277,7 +277,7 @@ fn unapproved_secret_folder_ask_names_the_other_folder_and_counts() {
         let selected = labels[overlay.selected_idx].clone();
         (labels, selected)
     });
-    assert_eq!(options, ["Deny", "Allow"]);
+    assert_eq!(options, ["Deny", "Allow", "Always deny"]);
     assert_eq!(selected, "Deny", "a reflexive Enter hands nothing over");
     for (_, text) in &texts {
         for hidden in ["STRIPE_KEY", "DATABASE_URL", "SENTRY_DSN", "ask-canary"] {

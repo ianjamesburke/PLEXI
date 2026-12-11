@@ -453,6 +453,15 @@ impl PlexiApp {
                             }
                             Some(option)
                         })
+                        .chain(
+                            ApprovalChoice::DenyAlways
+                                .allowed_for(&pending.owner)
+                                .then(|| QueueOption {
+                                    key: "deny_always".to_string(),
+                                    label: "Always deny".to_string(),
+                                    recommended: false,
+                                }),
+                        )
                         .collect()
                 },
                 created_at_ms: created_ms,
