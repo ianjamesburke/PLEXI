@@ -1019,17 +1019,32 @@ const MAX_IMAGE_DEPTH: usize = 32;
 /// each member from the same read that writes it, so the digest describes the
 /// copy and a later edit of `root` changes neither. Only members are copied:
 /// host metadata, `.git`, `__pycache__`, `.pyc`/`.pyo` and root build folders
-/// stay out, so the guest cannot load them.
-pub(crate) fn capture_package_image(root: &Path, dest: &Path) -> io::Result<CapturedImage> {
+/// stay out, so the guest cannot load them. `profile` is the host profile and
+/// `store` the folder holding every image inside it: the walk never enters
+/// either, so the copy never copies itself or host state.
+pub(crate) fn capture_package_image(
+    root: &Path,
+    dest: &Path,
+    profile: &Path,
+    store: &Path,
+) -> io::Result<CapturedImage> {
     fs::create_dir(dest).map_err(|error| image_path_error(dest, error))?;
     let out = Dir::open_ambient_dir(dest, cap_std::ambient_authority())
         .map_err(|error| image_path_error(dest, error))?;
+    use std::os::unix::fs::MetadataExt as _;
+    let id = |path: &Path| {
+        fs::metadata(path)
+            .map(|meta| (meta.dev(), meta.ino()))
+            .map_err(|error| image_path_error(path, error))
+    };
+    let skip = [id(profile)?, id(store)?];
     let mut budget = CaptureBudget::default();
     let (_, files, _) = walk_image(
         root,
         Some(ImageWriter {
             dir: out,
             budget: &mut budget,
+            skip,
         }),
     )?;
     Ok(CapturedImage {
@@ -1068,6 +1083,8 @@ struct CaptureBudget {
 struct ImageWriter<'a> {
     dir: Dir,
     budget: &'a mut CaptureBudget,
+    /// Device and inode of the folders never walked into.
+    skip: [(u64, u64); 2],
 }
 
 fn over_budget(path: &Path, what: String) -> io::Error {
@@ -1185,6 +1202,12 @@ fn collect_image_members(
                 .map_err(|error| image_path_error(&path, error))?;
             let child_writer = match writer.as_mut() {
                 Some(writer) => {
+                    let meta = child
+                        .dir_metadata()
+                        .map_err(|error| image_path_error(&path, error))?;
+                    if writer.skip.contains(&(meta.dev(), meta.ino())) {
+                        continue;
+                    }
                     writer
                         .dir
                         .create_dir(&name)
@@ -1195,6 +1218,7 @@ fn collect_image_members(
                             .open_dir_nofollow(&name)
                             .map_err(|error| image_path_error(&path, error))?,
                         budget: &mut *writer.budget,
+                        skip: writer.skip,
                     })
                 }
                 None => None,
@@ -1700,7 +1724,9 @@ mod tests {
         fs::create_dir_all(src.path().join(".git")).unwrap();
         fs::write(src.path().join(".git/HEAD"), "ref").unwrap();
         let out = tempfile::tempdir().unwrap();
-        let captured = capture_package_image(src.path(), &out.path().join("a")).unwrap();
+        let captured =
+            capture_package_image(src.path(), &out.path().join("a"), out.path(), out.path())
+                .unwrap();
         assert_eq!(captured.digest, image_digest(src.path()).unwrap().0);
         assert!(captured.contains("main.py") && !captured.contains(".git/HEAD"));
         assert!(!out.path().join("a/.git").exists());
@@ -1712,7 +1738,7 @@ mod tests {
         }
         fs::create_dir_all(&deep).unwrap();
         fs::write(deep.join("f.py"), "").unwrap();
-        let error = capture_package_image(src.path(), &out.path().join("b"))
+        let error = capture_package_image(src.path(), &out.path().join("b"), out.path(), out.path())
             .err()
             .expect("too deep")
             .to_string();

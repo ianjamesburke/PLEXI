@@ -543,7 +543,7 @@ impl Subject {
 /// start reads [`PluginImage::package`] from its own capture.
 #[cfg(test)]
 pub(crate) fn package_key(plugin: &ResolvedPlugin) -> Result<String, Refusal> {
-    capture_image(&images_dir(&crate::config::config_dir()), plugin)
+    capture_image(&crate::config::config_dir(), plugin)
         .map(|image| image.package.clone())
 }
 
@@ -675,7 +675,8 @@ fn process_alive(pid: u32) -> bool {
 /// the bytes copied. Refuses an entry the image leaves out (a `.pyc`, a file
 /// under `target/` or `__pycache__`) and a manifest that changed since
 /// `plugin` was resolved, so the declarations in hand are the image's own.
-fn capture_image(images: &Path, plugin: &ResolvedPlugin) -> Result<PluginImage, Refusal> {
+fn capture_image(profile_dir: &Path, plugin: &ResolvedPlugin) -> Result<PluginImage, Refusal> {
+    let images = &images_dir(profile_dir);
     let refuse = |error: String| {
         Refusal::NotAPlugin {
         id: plugin.owner.clone(),
@@ -707,7 +708,10 @@ fn capture_image(images: &Path, plugin: &ResolvedPlugin) -> Result<PluginImage, 
             .map_err(|error| refuse(error.to_string()))?;
         image.package = component_key(&digest, &plugin.entry);
     } else {
-        let captured = crate::app::package::capture_package_image(&plugin.root, &image.dir)
+        // The host profile (images included) is never package content, even
+        // when a plugin folder holds it.
+        let captured =
+            crate::app::package::capture_package_image(&plugin.root, &image.dir, profile_dir, images)
             .map_err(|error| refuse(error.to_string()))?;
         let relative = plugin
             .entry
@@ -821,7 +825,7 @@ impl PluginAdmission {
     /// must inspect the bytes it will run before deciding (a WASM component's
     /// imports). Pass the image to [`Self::start_captured`].
     pub(crate) fn capture(&self, plugin: &ResolvedPlugin) -> Result<Arc<PluginImage>, String> {
-        capture_image(&images_dir(&self.profile_dir), plugin)
+        capture_image(&self.profile_dir, plugin)
             .map(Arc::new)
             .map_err(|refusal| {
                 log::info!("plugin_admission: refused: {refusal}");
@@ -1047,8 +1051,23 @@ impl GuestOrigin {
             standalone: kind == ManifestType::Wasm,
             installed: None,
         };
-        let image = capture_image(&images_dir(&crate::config::config_dir()), &fixture)
-            .unwrap_or_else(|refusal| panic!("capture the test fixture: {refusal}"));
+        let profile = crate::config::config_dir();
+        // A fixture whose entry lies outside its root tests the runtime's own
+        // refusal, so its image holds the root alone.
+        let image = if !fixture.standalone && !entry.starts_with(root) {
+            let dir = image_slot(&images_dir(&profile)).expect("an image slot");
+            crate::app::package::capture_package_image(root, &dir, &profile, &images_dir(&profile))
+                .expect("capture the test fixture");
+            PluginImage {
+                dir,
+                entry: entry.to_path_buf(),
+                source_entry: entry.to_path_buf(),
+                package: test_package(owner),
+            }
+        } else {
+            capture_image(&profile, &fixture)
+                .unwrap_or_else(|refusal| panic!("capture the test fixture: {refusal}"))
+        };
         Self {
             owner: owner.to_string(),
             kind,
