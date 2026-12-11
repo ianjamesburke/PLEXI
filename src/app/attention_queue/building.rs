@@ -192,6 +192,32 @@ impl PlexiApp {
         (ctx_id, pane_name, ctx_path)
     }
 
+    /// "<top agent> › … › <name>" for a pane inside an agent tree; `name`
+    /// alone for a pane nobody spawned (stint 2205).
+    fn queue_tree_label(&self, pane_id: u64, name: &str) -> String {
+        let mut chain = vec![name.to_string()];
+        let mut cur = pane_id;
+        // The guard stops a corrupt parent cycle.
+        while let Some(parent) = self.find_parent_pane_id(cur).filter(|_| chain.len() < 16) {
+            let (_, _, live_name, _) = self.resolve_queue_item_origin(Some(parent), None);
+            let name = if self.find_pane_in_any_window(parent).is_some() {
+                live_name
+            } else {
+                self.fleet_history
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|r| r.pane_id == parent)
+                    .and_then(|r| r.pane_name.clone())
+                    .unwrap_or(live_name)
+            };
+            chain.push(name);
+            cur = parent;
+        }
+        chain.reverse();
+        chain.join(" › ")
+    }
+
     pub fn context_breadcrumb_string(&self, context_id: u64) -> String {
         let mut chain = Vec::new();
         let mut cur = Some(context_id);
@@ -235,6 +261,8 @@ impl PlexiApp {
 
         let mut bars: Vec<QueueBar> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
+        // Child results and state a live parent agent hears: not the person's.
+        let mut routed: Vec<(String, u64)> = Vec::new();
 
         // 1. Synthetic / explicitly queued items.
         for item in &self.attention_queue.synthetic_items {
@@ -710,6 +738,10 @@ impl PlexiApp {
             if self.attention_queue.dismissed_ids.contains(&bar_id) || seen_ids.contains(&bar_id) {
                 continue;
             }
+            if let Some(parent) = self.live_agent_parent(res_pane_id) {
+                routed.push((bar_id, parent));
+                continue;
+            }
             let (context_id, pane_name, context_path) = self.describe_pane_for_queue(res_pane_id);
             let category = if ev.status.eq_ignore_ascii_case("failed")
                 || ev.status.eq_ignore_ascii_case("error")
@@ -806,6 +838,13 @@ impl PlexiApp {
                 _ => continue,
             };
             let bar_id = format!("{prefix}-{pid}");
+            // A permission prompt needs the person; a child's state is its parent's.
+            if cat != QueueCategory::Ask {
+                if let Some(parent) = self.live_agent_parent(pid) {
+                    routed.push((bar_id, parent));
+                    continue;
+                }
+            }
             if self.attention_queue.answered_ask_ids.contains(&bar_id)
                 || self.attention_queue.dismissed_ids.contains(&bar_id)
                 || seen_ids.contains(&bar_id)
@@ -833,6 +872,22 @@ impl PlexiApp {
                 locked: false,
                 source: QueueSource::AgentState { pane_id: pid },
             });
+        }
+
+        let mut routed_ids = HashSet::new();
+        for (id, parent) in routed {
+            if !self.attention_queue.routed_to_parent.contains(&id) {
+                log::info!("attention: {id} routed to parent_pane={parent}, not the queue");
+            }
+            routed_ids.insert(id);
+        }
+        self.attention_queue.routed_to_parent = routed_ids;
+
+        // A row from inside an agent tree names the tree it comes from.
+        for bar in &mut bars {
+            if bar.pane_id != 0 {
+                bar.pane_name = self.queue_tree_label(bar.pane_id, &bar.pane_name);
+            }
         }
 
         // Sort by (category, created_at_ms) — oldest first within each category (R37).
