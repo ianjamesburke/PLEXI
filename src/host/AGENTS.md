@@ -144,13 +144,11 @@ An experiment owns its storage in its own versioned location and never writes co
 - **Thread data through arguments:** Pass explicit parameters instead of mutating global focus/active state.
 - **Login shell probes:** Host-spawned probes must be setsid-isolated (no controlling TTY, stdin=/dev/null, capture stdio). Use `run_login_shell_probe` in `src/host/env.rs`.
 
-## Approval keyboard ownership
+## Desktop approval decisions
 
-Permission-banner keyboard ownership lives in `src/app/approval_keyboard.rs` and
-uses the existing focus stack. Route desktop decisions through
+The bell's decision overlay is the one person decision path. Route desktop decisions through
 `PermissionMonitor::approve_pending`; its decision lock rejects duplicate answers
-before grant or ledger mutation. Keybinding behavior is documented in
-`docs/CONFIG.md`; never route pane-injected keys into desktop approvals.
+before grant or ledger mutation. Never route pane-injected keys into desktop approvals.
 
 ## Inter-Pane Communication
 
