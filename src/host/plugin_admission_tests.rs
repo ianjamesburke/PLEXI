@@ -543,7 +543,7 @@ fn path_open_of_an_installed_id_is_refused() {
     std::fs::write(&state, saved).unwrap();
     PermissionMonitor::for_profile(h.profile_dir())
         .unwrap()
-        .remember_plugin_capability("foo", &workspace, "fs.read", None)
+        .remember_plugin_capability("foo", "", &workspace, "fs.read", None)
         .unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
     let copy = write_capable_plugin(elsewhere.path(), "foo", "")
@@ -584,7 +584,7 @@ fn a_copy_using_a_workspace_owners_grant_scope_is_refused() {
     assert_eq!(guest_origin(&h, owner_pane).root(), owner);
     PermissionMonitor::for_profile(h.profile_dir())
         .unwrap()
-        .remember_plugin_capability("foo", &workspace, "fs.read", None)
+        .remember_plugin_capability("foo", "", &workspace, "fs.read", None)
         .unwrap();
 
     let elsewhere = tempfile::tempdir().unwrap();

@@ -69,6 +69,7 @@ fn launch_http_probe(h: &mut HostHarness, dir: &std::path::Path, allowed_hosts: 
         monitor
             .remember_plugin_capability(
                 "http-fetch-probe",
+                &crate::host::plugin_admission::package_of_dir_for_test(dir),
                 dir,
                 "net.http",
                 crate::host::wasm_python::consent_grant_resource("net.http", &hosts)

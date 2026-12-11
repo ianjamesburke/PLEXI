@@ -2909,6 +2909,9 @@ fn preapprove_process_scene_grants(plugin_dir: &Path, grants: &[String]) -> Resu
         .map_err(|error| format!("{}: {error}", plugin_dir.display()))?;
     let monitor = crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
         .map_err(|error| format!("open the test profile's grant store: {error}"))?;
+    let package = crate::app::registry::resolve_plugin_dir(plugin_dir).and_then(|resolved| {
+        crate::host::plugin_admission::package_key(&resolved).map_err(|r| r.to_string())
+    })?;
     for capability_id in grants {
         if !manifest
             .plugin
@@ -2932,6 +2935,7 @@ fn preapprove_process_scene_grants(plugin_dir: &Path, grants: &[String]) -> Resu
                 monitor
                     .remember_plugin_capability(
                         &manifest.plugin.id,
+                        &package,
                         plugin_dir,
                         capability_id,
                         resource_id,
@@ -2943,6 +2947,7 @@ fn preapprove_process_scene_grants(plugin_dir: &Path, grants: &[String]) -> Resu
                 .admit("scene", "grant")
                 .expect("the fixture evidence covers itself"),
                 &manifest.plugin.id,
+                &package,
                 plugin_dir,
                 capability_id,
                 crate::broker::Decision::Allow,
@@ -2975,6 +2980,10 @@ fn preapprove_wasm_scene_grants(wasm_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("inspect {}: {e}", wasm_path.display()))?;
     let config_dir = crate::config::config_dir();
     let monitor = crate::broker::gate::PermissionMonitor::for_profile(&config_dir).unwrap();
+    let package = crate::app::registry::resolve_component(wasm_path)
+        .and_then(|resolved| {
+            crate::host::plugin_admission::package_key(&resolved).map_err(|r| r.to_string())
+        })?;
     // Link-time host-interface grants (state/pipes/gpu/audio) come from the
     // component's imports. `fs.pick` is not an import — it gates the picker
     // effect at runtime — so preapprove it unconditionally: a scene never opens
@@ -2992,6 +3001,7 @@ fn preapprove_wasm_scene_grants(wasm_path: &Path) -> Result<(), String> {
                 .admit("scene", "grant")
                 .expect("the fixture evidence covers itself"),
             plugin_id,
+            &package,
             &workspace_root,
             &capability_id,
             crate::broker::Decision::Allow,

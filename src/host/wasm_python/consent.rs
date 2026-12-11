@@ -205,6 +205,11 @@ pub(crate) enum Gate {
 /// One guest request for a consent capability, as the host knows it.
 pub(crate) struct Request<'a> {
     pub plugin_id: &'a str,
+    /// The host-derived package the pane runs ([`GuestOrigin::package`]):
+    /// a remembered allow answers only this package (stint 1279 A2b).
+    ///
+    /// [`GuestOrigin::package`]: crate::host::plugin_admission::GuestOrigin::package
+    pub package: &'a str,
     /// Host-stamped `(pane_id, context_id)`; `None` until `set_pipe_owner`.
     pub owner: Option<(u64, u64)>,
     pub workspace_root: &'a Path,
@@ -347,6 +352,7 @@ pub(crate) fn implicit(
     let monitor = monitor.ok_or(Refusal::NotHost)?;
     if monitor.withholds_capability(
         request.plugin_id,
+        request.package,
         request.workspace_root,
         request.capability,
     ) {
@@ -378,7 +384,7 @@ fn with_admit_request<T>(
             trust_origin: "host",
             workspace_root: request.workspace_root,
             context_id,
-            package_id: "",
+            package_id: request.package,
             instance_id: pane_id,
             target_type: TargetType::Capability,
         },

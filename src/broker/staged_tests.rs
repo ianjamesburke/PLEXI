@@ -236,6 +236,7 @@ impl Bench {
         self.monitor.grant_capability_id(
             evidence.admit(id, "click").unwrap(),
             "probe",
+            "",
             &self.ws,
             id,
             decision,
@@ -461,6 +462,7 @@ fn admitted_beyond(bench: &Bench, live: &[GrantRecord], reference: &[GrantRecord
                 stored_capability_decision(
                     rows,
                     row.actor.id(),
+                    &row.package_id,
                     row.workspace_root.as_deref().unwrap(),
                     &row.target_id,
                     now,
@@ -535,6 +537,7 @@ fn cases() -> Vec<Case> {
         ("manifest mint", Widening, NOT_SAVED, |b| {
             let (_, _, mint) = b.monitor.plan_wasm_sets(
                 &PluginInstance::new("minted", None),
+                "",
                 &b.ws,
                 &["timer".to_owned()].into(),
             );
@@ -542,7 +545,7 @@ fn cases() -> Vec<Case> {
         }),
         ("remembered capability", Widening, NOT_SAVED, |b| {
             b.monitor
-                .remember_plugin_capability("probe", &b.ws, "net.http", Some("*".into()))
+                .remember_plugin_capability("probe", "", &b.ws, "net.http", Some("*".into()))
                 .map(|_| ())
         }),
         ("assistant: new allow", Widening, NOT_SAVED, |b| {

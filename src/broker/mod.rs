@@ -569,7 +569,16 @@ impl GrantRecord {
             grant_id: grant_id.to_string(),
             args_fingerprint: binding.args_fingerprint.clone(),
             session_id: binding.session_id.clone(),
-            package_id: binding.package_id.clone(),
+            // A plugin capability block is stored id-wide, as before binding,
+            // so a build that predates binding still reads it (stint 1279 A2b).
+            package_id: if decision != Decision::Allow
+                && binding.actor.kind() == ActorType::Plugin
+                && binding.target_type == TargetType::Capability
+            {
+                String::new()
+            } else {
+                binding.package_id.clone()
+            },
             instance_id: binding.instance_id,
             context_id: binding.context_id,
             trust_origin: binding.trust_origin.clone(),
@@ -595,6 +604,20 @@ impl GrantRecord {
             && self.target_type == TargetType::Capability
             && self.binding_schema >= 1
             && self.duration == GrantDuration::Always
+    }
+
+    /// Whether this row's package answers a request from `package`. A plugin
+    /// capability allow answers only the package it was given to, so another
+    /// tree declaring the id, or an edit, asks again; an empty (pre-binding)
+    /// allow answers no package. A plugin capability denial or explicit ask
+    /// is a block on the id in its workspace and answers every package: an
+    /// edit cannot shake it off (stint 1279 A2b). Every other row compares
+    /// the package exactly.
+    pub(crate) fn binds_package(&self, package: &str) -> bool {
+        self.package_id == package
+            || (self.actor.kind() == ActorType::Plugin
+                && self.target_type == TargetType::Capability
+                && self.decision != Decision::Allow)
     }
 
     /// True when this record answers the given request.
@@ -674,7 +697,7 @@ impl GrantRecord {
             self.target_type,
             TargetType::CliOperation | TargetType::Package
         ) && !self.plugin_wide();
-        if self.package_id != req.package_id
+        if !self.binds_package(&req.package_id)
             || (pane_bound
                 && (self.instance_id != req.instance_id || self.context_id != req.context_id))
         {
@@ -1692,7 +1715,7 @@ fn insert_row(rows: &mut Vec<GrantRecord>, record: GrantRecord) {
                 && r.resource_scope == record.resource_scope
                 && r.resource_id == record.resource_id
                 && r.args_fingerprint == record.args_fingerprint
-                && r.package_id == record.package_id
+                && (r.package_id == record.package_id || plugin_block_involved(r, &record))
                 && r.instance_id == record.instance_id
                 && r.context_id == record.context_id
                 && r.source == record.source)
@@ -1700,11 +1723,24 @@ fn insert_row(rows: &mut Vec<GrantRecord>, record: GrantRecord) {
     rows.push(record);
 }
 
-/// Replace every capability row for this plugin, workspace, and id, whatever
-/// its source. A human click and an auto-grant are one row.
+/// Whether two otherwise equal plugin capability rows replace each other
+/// whatever their packages: a block covers every package of the id, so a new
+/// block replaces any allow and a new allow replaces the block (stint 1279 A2b).
+fn plugin_block_involved(old: &GrantRecord, new: &GrantRecord) -> bool {
+    new.actor.kind() == ActorType::Plugin
+        && new.target_type == TargetType::Capability
+        && (old.decision != Decision::Allow || new.decision != Decision::Allow)
+}
+
+/// Store one capability decision for this plugin, workspace, and id, whatever
+/// its source: a human click and an auto-grant are one row. An allow binds
+/// `package` and replaces that package's rows, pre-binding allows and every
+/// block on the id; other packages keep their allows. A denial or ask blocks
+/// the id for every package, so it replaces every row (stint 1279 A2b).
 fn upsert_capability_row(
     rows: &mut Vec<GrantRecord>,
     plugin_id: &str,
+    package: &str,
     workspace_root: &Path,
     capability_id: &str,
     decision: Decision,
@@ -1716,10 +1752,17 @@ fn upsert_capability_row(
             && record.actor.id() == plugin_id
             && record.target_type == TargetType::Capability
             && record.target_id == capability_id
-            && record.workspace_root.as_deref() == Some(ws.as_path()))
+            && record.workspace_root.as_deref() == Some(ws.as_path())
+            && (decision != Decision::Allow
+                || record.decision != Decision::Allow
+                || record.package_id.is_empty()
+                || record.package_id == package))
     });
-    let record =
+    let mut record =
         GrantRecord::capability_id(plugin_id, workspace_root, capability_id, decision, source);
+    if decision == Decision::Allow {
+        record.package_id = package.to_string();
+    }
     rows.push(record);
 }
 
@@ -2638,6 +2681,7 @@ mod tests {
             std::collections::HashSet::from([Capability::Timer, Capability::PermissionsManage]);
         let perms = monitor.materialize_plugin_permissions(
             &principal::PluginInstance::new("sample", None),
+            "",
             ws.path(),
             &declared,
             Vec::new(),
@@ -2651,6 +2695,7 @@ mod tests {
             .all(|entry| entry.id != "cap:sample:permissions.manage"));
         let again = monitor.materialize_plugin_permissions(
             &principal::PluginInstance::new("sample", None),
+            "",
             ws.path(),
             &declared,
             Vec::new(),

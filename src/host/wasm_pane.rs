@@ -888,6 +888,7 @@ impl WasmPane {
         match monitor.grant_capability_id(
             covered,
             self.app.plugin_id(),
+            self.app.origin().package(),
             &self.permission_workspace_root,
             capability_id,
             decision,
@@ -1585,6 +1586,7 @@ impl WasmPane {
         let stored = self.monitor.as_ref().and_then(|monitor| {
             monitor.capability_decision(
                 self.app.plugin_id(),
+                self.app.origin().package(),
                 &self.permission_workspace_root,
                 capability_id,
             )
@@ -4851,6 +4853,7 @@ mod tests {
             };
             let (granted, blocked) = monitor.materialize_wasm_sets(
                 &crate::broker::principal::PluginInstance::new(PLUGIN, None),
+                &crate::host::plugin_admission::test_package(PLUGIN),
                 ws,
                 &declared,
             );
@@ -4921,6 +4924,7 @@ mod tests {
         let wasm_asks = |monitor: &Arc<PermissionMonitor>| {
             let (granted, blocked) = monitor.materialize_wasm_sets(
                 &crate::broker::principal::PluginInstance::new(PLUGIN, None),
+                &crate::host::plugin_admission::test_package(PLUGIN),
                 ws.path(),
                 &HashSet::from(["ai.query".to_string()]),
             );
@@ -5021,9 +5025,10 @@ mod tests {
             Some(cap)
         );
         let restarted = PermissionMonitor::reload_for_test(profile.path());
-        assert_eq!(restarted.capability_decision(plugin, ws.path(), cap), None);
+        assert_eq!(restarted.capability_decision(plugin, &crate::host::plugin_admission::test_package(plugin), ws.path(), cap), None);
         let (granted, _) = restarted.materialize_wasm_sets(
             &crate::broker::principal::PluginInstance::new(plugin, None),
+            &crate::host::plugin_admission::test_package(plugin),
             ws.path(),
             &HashSet::from([cap.to_string()]),
         );

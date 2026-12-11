@@ -625,6 +625,7 @@ pub struct PermissionEntry {
 #[must_use = "commit the mint once the guest has started, or drop it to write nothing"]
 pub struct CapabilityMint {
     plugin: super::principal::PluginInstance,
+    package: String,
     workspace_root: std::path::PathBuf,
     capability_ids: Vec<String>,
 }
@@ -6110,6 +6111,7 @@ impl PermissionMonitor {
         &self,
         _decision: CoveredDecision<'_>,
         plugin_id: &str,
+        package: &str,
         workspace_root: &Path,
         capability_id: &str,
         decision: Decision,
@@ -6119,6 +6121,7 @@ impl PermissionMonitor {
             upsert_capability_row(
                 rows,
                 plugin_id,
+                package,
                 workspace_root,
                 capability_id,
                 decision,
@@ -6142,6 +6145,7 @@ impl PermissionMonitor {
     pub fn remember_plugin_capability(
         &self,
         plugin_id: &str,
+        package: &str,
         workspace_root: &Path,
         capability_id: &str,
         resource_id: Option<String>,
@@ -6158,7 +6162,7 @@ impl PermissionMonitor {
             resource_id,
             args_fingerprint: String::new(),
             session_id: None,
-            package_id: String::new(),
+            package_id: package.to_string(),
             instance_id: None,
             context_id: None,
             call_id: String::new(),
@@ -6189,12 +6193,13 @@ impl PermissionMonitor {
     pub fn materialize_plugin_permissions(
         &self,
         plugin: &super::principal::PluginInstance,
+        package: &str,
         workspace_root: &Path,
         declared: &std::collections::HashSet<crate::app::permissions::Capability>,
         allowed_hosts: Vec<String>,
     ) -> crate::app::permissions::PluginPermissions {
         let (permissions, mint) =
-            self.plan_plugin_permissions(plugin, workspace_root, declared, allowed_hosts);
+            self.plan_plugin_permissions(plugin, package, workspace_root, declared, allowed_hosts);
         if let Err(error) = self.commit_capability_mint(mint) {
             log::error!("permission_monitor: {error}");
         }
@@ -6209,6 +6214,7 @@ impl PermissionMonitor {
     pub fn plan_plugin_permissions(
         &self,
         plugin: &super::principal::PluginInstance,
+        package: &str,
         workspace_root: &Path,
         declared: &std::collections::HashSet<crate::app::permissions::Capability>,
         allowed_hosts: Vec<String>,
@@ -6217,7 +6223,8 @@ impl PermissionMonitor {
             .iter()
             .map(|cap| cap.as_str().to_string())
             .collect();
-        let (granted, blocked, mint) = self.plan_capability_ids(plugin, workspace_root, &ids);
+        let (granted, blocked, mint) =
+            self.plan_capability_ids(plugin, package, workspace_root, &ids);
         let mut capabilities = std::collections::HashSet::new();
         let mut blocked_caps = std::collections::HashSet::new();
         for id in granted {
@@ -6243,13 +6250,15 @@ impl PermissionMonitor {
     pub fn materialize_wasm_sets(
         &self,
         plugin: &super::principal::PluginInstance,
+        package: &str,
         workspace_root: &Path,
         declared: &std::collections::HashSet<String>,
     ) -> (
         std::collections::HashSet<String>,
         std::collections::HashSet<String>,
     ) {
-        let (granted, blocked, mint) = self.plan_wasm_sets(plugin, workspace_root, declared);
+        let (granted, blocked, mint) =
+            self.plan_wasm_sets(plugin, package, workspace_root, declared);
         if let Err(error) = self.commit_capability_mint(mint) {
             log::error!("permission_monitor: {error}");
         }
@@ -6261,6 +6270,7 @@ impl PermissionMonitor {
     pub fn plan_wasm_sets(
         &self,
         plugin: &super::principal::PluginInstance,
+        package: &str,
         workspace_root: &Path,
         declared: &std::collections::HashSet<String>,
     ) -> (
@@ -6269,7 +6279,8 @@ impl PermissionMonitor {
         CapabilityMint,
     ) {
         let ids: Vec<String> = declared.iter().cloned().collect();
-        let (granted, blocked, mint) = self.plan_capability_ids(plugin, workspace_root, &ids);
+        let (granted, blocked, mint) =
+            self.plan_capability_ids(plugin, package, workspace_root, &ids);
         (
             granted.into_iter().collect(),
             blocked.into_iter().collect(),
@@ -6283,27 +6294,36 @@ impl PermissionMonitor {
     pub(crate) fn withholds_capability(
         &self,
         plugin_id: &str,
+        package: &str,
         workspace_root: &Path,
         capability_id: &str,
     ) -> bool {
         matches!(
-            self.capability_decision(plugin_id, workspace_root, capability_id),
+            self.capability_decision(plugin_id, package, workspace_root, capability_id),
             Some(Decision::Deny | Decision::Ask)
         )
     }
 
-    /// The standing decision on `capability_id` for a plugin in its
-    /// workspace, read from the live store at the moment of use: the launch
+    /// The standing decision on `capability_id` for a plugin's `package` in
+    /// its workspace, read from the live store at the moment of use: the launch
     /// rule, so a revoke or reset reaches an open pane (stint 1238 slice 5).
     pub(crate) fn capability_decision(
         &self,
         plugin_id: &str,
+        package: &str,
         workspace_root: &Path,
         capability_id: &str,
     ) -> Option<Decision> {
         let ws = crate::platform::path::canonical_or_self(workspace_root);
         let now = self.now_secs();
-        stored_capability_decision(self.store().records(), plugin_id, &ws, capability_id, now)
+        stored_capability_decision(
+            self.store().records(),
+            plugin_id,
+            package,
+            &ws,
+            capability_id,
+            now,
+        )
     }
 
     /// Every standing plugin capability row as `(plugin_id, workspace,
@@ -6337,10 +6357,12 @@ impl PermissionMonitor {
     pub fn commit_capability_mint(&self, mint: CapabilityMint) -> Result<(), String> {
         let principal = super::principal::Principal::Plugin(mint.plugin.clone());
         let plugin_id = mint.plugin.plugin_id.as_str();
+        let package = mint.package.as_str();
         let ws = crate::platform::path::canonical_or_self(&mint.workspace_root);
         let now = self.now_secs();
         let undecided = |rows: &[GrantRecord], capability_id: &str| {
-            stored_capability_decision(rows, plugin_id, &ws, capability_id, now).is_none()
+            stored_capability_decision(rows, plugin_id, package, &ws, capability_id, now)
+                .is_none()
         };
         {
             let store = self.store();
@@ -6360,6 +6382,7 @@ impl PermissionMonitor {
                         upsert_capability_row(
                             rows,
                             plugin_id,
+                            package,
                             &mint.workspace_root,
                             capability_id,
                             Decision::Allow,
@@ -6398,6 +6421,7 @@ impl PermissionMonitor {
     fn plan_capability_ids(
         &self,
         plugin: &super::principal::PluginInstance,
+        package: &str,
         workspace_root: &Path,
         declared: &[String],
     ) -> (
@@ -6425,12 +6449,20 @@ impl PermissionMonitor {
         let mut blocked = std::collections::HashSet::new();
         let mut mint = CapabilityMint {
             plugin: plugin.clone(),
+            package: package.to_string(),
             workspace_root: workspace_root.to_path_buf(),
             capability_ids: Vec::new(),
         };
         let store = self.store();
         for capability_id in declared {
-            match stored_capability_decision(store.records(), plugin_id, &ws, capability_id, now) {
+            match stored_capability_decision(
+                store.records(),
+                plugin_id,
+                package,
+                &ws,
+                capability_id,
+                now,
+            ) {
                 Some(Decision::Deny) => {
                     trace(capability_id, "deny", "launch_row");
                     blocked.insert(capability_id.clone());
@@ -6462,6 +6494,7 @@ impl PermissionMonitor {
                     && !declared_set.contains(record.target_id.as_str())
                     && record.expires_at.is_none_or(|expires| now < expires)
                     && (record.binding_schema < 1 || record.decision == Decision::Deny)
+                    && record.binds_package(package)
             })
             .map(|record| (record.target_id.clone(), record.decision))
             .collect();
@@ -6838,9 +6871,21 @@ impl PermissionMonitor {
                 error,
             };
         }
-        let persist = Persist::for_rows(std::slice::from_ref(&allow));
+        // A plugin capability denial blocks the id for every package, and an
+        // allow answers only the package it was given to, which this row does
+        // not name: allowing lifts the denial, and the next use asks for the
+        // running package (stint 1279 A2b).
+        let lift_only =
+            record.actor.kind() == ActorType::Plugin && record.target_type == TargetType::Capability;
+        let persist = if lift_only {
+            Persist::Always
+        } else {
+            Persist::for_rows(std::slice::from_ref(&allow))
+        };
         let ((), saved) = self.commit_held(store, "allow_entry", persist, |rows| {
-            insert_row(rows, allow);
+            if !lift_only {
+                insert_row(rows, allow);
+            }
             rows.retain(|row| row.grant_id != id);
         });
         if let Err(unsaved) = saved {
@@ -6859,12 +6904,19 @@ impl PermissionMonitor {
             resource_id: record.resource_id.unwrap_or_default(),
             args_fingerprint: String::new(),
             operation_id: String::new(),
-            decision: "allow_until".to_string(),
+            decision: if lift_only { "deny_lifted" } else { "allow_until" }.to_string(),
             revision_before: id.to_string(),
             revision_after: grant_id.clone(),
         });
-        log::info!("permission_monitor: allowed {id} as {grant_id}");
         // The denial's id is gone now that the swap is saved.
+        if lift_only {
+            log::info!("permission_monitor: lifted plugin capability denial {id}; next use asks");
+            self.note_retire_due("denial lifted");
+            return PermissionMutation::Applied {
+                entry_id: id.to_string(),
+            };
+        }
+        log::info!("permission_monitor: allowed {id} as {grant_id}");
         self.note_retire_due("denial replaced by allow");
         PermissionMutation::Applied { entry_id: grant_id }
     }
@@ -7516,6 +7568,7 @@ pub(crate) fn declared_capability_needs_click(capability_id: &str) -> bool {
 pub(super) fn stored_capability_decision(
     rows: &[GrantRecord],
     plugin_id: &str,
+    package: &str,
     workspace: &Path,
     capability_id: &str,
     now: i64,
@@ -7529,6 +7582,7 @@ pub(super) fn stored_capability_decision(
             || record.target_type != TargetType::Capability
             || record.target_id != capability_id
             || record.workspace_root.as_deref() != Some(workspace)
+            || !record.binds_package(package)
         {
             continue;
         }
@@ -10463,6 +10517,7 @@ mod tests {
             .grant_capability_id(
                 evidence.admit("unrelated", "allow").unwrap(),
                 "unrelated",
+                "",
                 ws.path(),
                 "timer",
                 Decision::Allow,
@@ -11716,7 +11771,7 @@ mod tests {
             write_legacy_permissions(dir, dir);
             let monitor = PermissionMonitor::open_profile(dir).unwrap();
             assert!(monitor.store().records().is_empty());
-            assert_eq!(monitor.capability_decision("sample", dir, "fs.write"), None);
+            assert_eq!(monitor.capability_decision("sample", "", dir, "fs.write"), None);
             assert!(!dir.join("permissions.toml").exists());
             assert!(dir_names(dir)
                 .iter()
@@ -12511,6 +12566,7 @@ mod tests {
             stored_capability_decision(
                 monitor.store().records(),
                 plugin,
+                "",
                 &workspace,
                 capability,
                 monitor.now_secs(),
@@ -12523,6 +12579,7 @@ mod tests {
             .grant_capability_id(
                 evidence.admit(capability, "allow").unwrap(),
                 plugin,
+                "",
                 &workspace,
                 capability,
                 Decision::Allow,
@@ -12536,6 +12593,41 @@ mod tests {
         );
     }
 
+    /// Stint 1279 A2b: an allow answers only the package it was given to; a
+    /// pre-binding allow answers none; a denial, old or new, answers every
+    /// package; and a click for one package keeps another package's allow.
+    #[test]
+    fn capability_rows_bind_the_package_and_denials_cover_every_package() {
+        let monitor = PermissionMonitor::ephemeral();
+        let ws = tempfile::tempdir().unwrap();
+        let ws = ws.path().canonicalize().unwrap();
+        let decision = |cap: &str, package: &str| monitor.capability_decision("p", package, &ws, cap);
+        let grant = |cap: &str, package: &str, decision: Decision| {
+            let evidence = DecisionEvidence::for_test(cap, "click");
+            monitor
+                .grant_capability_id(evidence.admit(cap, "click").unwrap(), "p", package, &ws, cap, decision)
+                .unwrap();
+        };
+        grant("clipboard.write", "pkg-a", Decision::Allow);
+        assert_eq!(decision("clipboard.write", "pkg-a"), Some(Decision::Allow));
+        assert_eq!(decision("clipboard.write", "pkg-b"), None, "another package inherits nothing");
+        grant("clipboard.write", "pkg-b", Decision::Allow);
+        assert_eq!(decision("clipboard.write", "pkg-a"), Some(Decision::Allow), "a's allow stays");
+
+        monitor.store().record(GrantRecord::capability_id(
+            "p", &ws, "net.http", Decision::Allow, GrantSource::User,
+        ));
+        assert_eq!(decision("net.http", "pkg-a"), None, "a pre-binding allow answers no package");
+
+        grant("clipboard.write", "pkg-a", Decision::Deny);
+        assert_eq!(decision("clipboard.write", "pkg-a"), Some(Decision::Deny));
+        assert_eq!(decision("clipboard.write", "pkg-c"), Some(Decision::Deny), "a denial covers the id");
+        monitor.store().record(GrantRecord::capability_id(
+            "p", &ws, "fs.read", Decision::Deny, GrantSource::User,
+        ));
+        assert_eq!(decision("fs.read", "pkg-a"), Some(Decision::Deny), "a pre-binding denial stands");
+    }
+
     #[test]
     fn commit_capability_mint_publishes_nothing_after_a_failed_save() {
         let _key = crate::broker::host_key::ExclusiveHostKey::acquire();
@@ -12547,11 +12639,12 @@ mod tests {
         let capability = crate::app::permissions::Capability::Timer;
         let plugin = super::super::principal::PluginInstance::new("manifest-save-failure", None);
         let (_, mint) =
-            monitor.plan_plugin_permissions(&plugin, &workspace, &[capability].into(), Vec::new());
+            monitor.plan_plugin_permissions(&plugin, "", &workspace, &[capability].into(), Vec::new());
         let decision = || {
             stored_capability_decision(
                 monitor.store().records(),
                 &plugin.plugin_id,
+                "",
                 &workspace,
                 capability.as_str(),
                 monitor.now_secs(),

@@ -551,7 +551,7 @@ fn one_keypress_resolves_one_ask() {
 /// "Always deny" is stored; the refusal names the command that allows it, and
 /// allowing it there is seen by the running plugin's next request.
 #[test]
-fn always_deny_names_the_allow_command_and_allowing_applies_live() {
+fn always_deny_names_the_allow_command_and_allowing_lifts_it_live() {
     let capture = crate::testing::test_log::capture();
     let (port, server) = loopback_server();
     let dir = tempfile::tempdir().expect("plugin dir");
@@ -596,7 +596,12 @@ fn always_deny_names_the_allow_command_and_allowing_applies_live() {
             crate::broker::gate::ResolveSurface::Desktop,
         )
         .expect("the desktop approves");
+    // The denial named no package, so allowing lifts it and the next use asks
+    // for the running package (stint 1279 A2b).
     guest_fetch(&mut h, pane, port, "/z");
+    wait_for_prompt(&mut h, pane, "net.http");
+    assert!(hits(&server).is_empty(), "lifting the denial grants nothing by itself");
+    press_on_prompt(&mut h, pane, egui::Key::Enter, true);
     wait_until(&mut h, "the allowed request", |_| !hits(&server).is_empty());
     assert_eq!(hits(&server), vec!["/z"]);
 }
@@ -979,8 +984,10 @@ fn two_racing_uses_of_one_once_row_admit_exactly_one() {
     for round in 0..100 {
         let monitor = PermissionMonitor::ephemeral();
         let message = json!({"type": "file_read", "path": "a.txt"});
+        let package = crate::host::plugin_admission::test_package(PLUGIN);
         let request = |call_id| consent::Request {
             plugin_id: PLUGIN,
+            package: &package,
             owner: Some((4, 9)),
             workspace_root: ws.path(),
             declared: &declared,
@@ -1028,8 +1035,10 @@ fn a_revoke_between_admission_and_effect_stops_the_effect() {
     let message = json!({"type": "file_read", "path": "a.txt"});
     for choice in [ApprovalChoice::Once, ApprovalChoice::Always] {
         let monitor = PermissionMonitor::ephemeral();
+        let package = crate::host::plugin_admission::test_package(PLUGIN);
         let request = |call_id| consent::Request {
             plugin_id: PLUGIN,
+            package: &package,
             owner: Some((4, 9)),
             workspace_root: ws.path(),
             declared: &declared,
@@ -1067,7 +1076,7 @@ fn a_grant_for_another_package_does_not_answer_a_read() {
     let pane = open_idle(&mut h, dir.path(), "fs.read");
     let root = python(&mut h, pane).config.workspace_root.clone();
     monitor()
-        .remember_plugin_capability(PLUGIN, &root, "fs.read", None)
+        .remember_plugin_capability(PLUGIN, &crate::host::plugin_admission::package_of_dir_for_test(&root), &root, "fs.read", None)
         .expect("remember");
     guest_read(&mut h, pane, "a.txt");
     assert_eq!(wait_for_title(&mut h, pane, "read:"), "read:alpha");
@@ -1281,7 +1290,7 @@ fn admit_then_revoke(
 ) -> consent::Admitted {
     let root = python(h, pane).config.workspace_root.clone();
     monitor()
-        .remember_plugin_capability(PLUGIN, &root, capability, resource.map(str::to_string))
+        .remember_plugin_capability(PLUGIN, &crate::host::plugin_admission::package_of_dir_for_test(&root), &root, capability, resource.map(str::to_string))
         .expect("remember");
     let admitted = python(h, pane)
         .consent_gate(capability, message, &mut None)
@@ -1394,7 +1403,7 @@ fn a_revoke_waits_for_the_write_it_could_not_stop() {
     let root = python(&mut h, pane).config.workspace_root.clone();
     let live = &monitor();
     let grant_id = &live
-        .remember_plugin_capability(PLUGIN, &root, "fs.write", None)
+        .remember_plugin_capability(PLUGIN, &crate::host::plugin_admission::package_of_dir_for_test(&root), &root, "fs.write", None)
         .expect("remember");
     let message = json!({
         "type": "file_write",
@@ -1511,7 +1520,7 @@ fn a_full_pane_still_runs_an_allowed_effect() {
     assert_eq!(wait_for_title(&mut h, pane, "refused"), "refused");
 
     monitor()
-        .remember_plugin_capability(PLUGIN, &root, "net.http", Some("*".to_string()))
+        .remember_plugin_capability(PLUGIN, &crate::host::plugin_admission::package_of_dir_for_test(&root), &root, "net.http", Some("*".to_string()))
         .expect("remember");
     guest_fetch(&mut h, pane, port, "/allowed");
     assert_eq!(
@@ -1638,7 +1647,7 @@ fn following_the_log_is_one_recorded_admission() {
     let root = python(&mut h, pane).config.workspace_root.clone();
     let remember = || {
         monitor()
-            .remember_plugin_capability(PLUGIN, &root, "logs.read", None)
+            .remember_plugin_capability(PLUGIN, &crate::host::plugin_admission::package_of_dir_for_test(&root), &root, "logs.read", None)
             .expect("remember")
     };
     let grant = remember();
@@ -2022,7 +2031,7 @@ fn a_pane_command_is_handed_over_once_and_only_while_allowed() {
 
         let root = python(&mut h, pane).config.workspace_root.clone();
         monitor()
-            .remember_plugin_capability(PLUGIN, &root, capability, None)
+            .remember_plugin_capability(PLUGIN, &crate::host::plugin_admission::package_of_dir_for_test(&root), &root, capability, None)
             .expect("remember");
         python(&mut h, pane).handle_message(message);
         assert!(!python(&mut h, pane).has_pending_capability_prompt());
@@ -2042,7 +2051,7 @@ fn a_notification_is_refused_as_undeclared() {
     let pane = open_idle(&mut h, dir.path(), PANE_CAPABILITIES);
     let root = python(&mut h, pane).config.workspace_root.clone();
     monitor()
-        .remember_plugin_capability(PLUGIN, &root, "notify", None)
+        .remember_plugin_capability(PLUGIN, &crate::host::plugin_admission::package_of_dir_for_test(&root), &root, "notify", None)
         .expect("remember");
     python(&mut h, pane).handle_message(
         json!({"type": "show_notification", "notify_id": "n", "title": "t", "body": "b"}),
@@ -2379,7 +2388,7 @@ fn an_open_revoked_before_its_dispatch_is_refused() {
     let (a, b) = pipe_pair(&mut h, dir.path(), other.path());
     let root = python(&mut h, a).config.workspace_root.clone();
     monitor()
-        .remember_plugin_capability(PLUGIN, &root, "pipe.open", None)
+        .remember_plugin_capability(PLUGIN, &crate::host::plugin_admission::package_of_dir_for_test(&root), &root, "pipe.open", None)
         .expect("remember");
     pipe_open(&mut h, a, b, "r1");
     revoke_allow("pipe.open");
