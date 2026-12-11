@@ -654,6 +654,10 @@ pub struct InstalledPlugin {
     /// tooling distinguish an explicit `scopes = ["global"]` from the
     /// implicit default.
     pub state_declared: bool,
+    /// SHA-256 of the manifest bytes this entry was parsed from. A start
+    /// compares it with the captured image's manifest, so the declarations
+    /// in hand are the ones the guest's image carries (stint 1279 A3).
+    pub manifest_sha256: [u8; 32],
 }
 
 /// A plugin directory the scan found but did not load: its manifest failed
@@ -1049,6 +1053,7 @@ impl PluginRegistry {
             workspace_root: None,
             state_scopes,
             state_declared,
+            manifest_sha256: <sha2::Sha256 as sha2::Digest>::digest(manifest_str.as_bytes()).into(),
         })
     }
 

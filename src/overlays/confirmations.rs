@@ -482,7 +482,7 @@ impl PlexiApp {
                 &review.wasm_path,
                 review.workspace_root,
                 review.launch_args,
-                Some((&review.missing_capabilities, decision)),
+                Some((&review.missing_capabilities, &review.package, decision)),
             ) {
                 log::warn!(
                     "raw_wasm_review: approved launch failed for plugin_id={} path={}: {err}",

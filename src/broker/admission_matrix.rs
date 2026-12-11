@@ -1524,8 +1524,11 @@ def view():
         wait_for_title(&mut pane, "ready");
         pane
     };
+    // Profiles live beside the plugin folder, not in it: a start copies the
+    // folder it runs (stint 1279 A3).
+    let profiles = tempfile::tempdir().expect("profiles");
     for (state, cell) in STATES.into_iter().zip(PY_CONSENT) {
-        let profile = ws.join(format!("profile-{state:?}"));
+        let profile = profiles.path().join(format!("profile-{state:?}"));
         std::fs::create_dir_all(&profile).unwrap();
         let _profile = crate::config::set_test_profile_dir(profile.clone());
         let monitor = PermissionMonitor::for_profile(&profile).unwrap();

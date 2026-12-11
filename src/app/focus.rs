@@ -323,6 +323,9 @@ pub(crate) struct PendingRawWasmLaunch {
     pub workspace_root: PathBuf,
     /// The imports the person reviews; recorded only inside an admitted start.
     pub missing_capabilities: Vec<String>,
+    /// The package of the bytes the person reviews. The start refuses a
+    /// component whose captured bytes are another package (stint 1279 A3).
+    pub package: String,
     pub launch_args: Vec<String>,
 }
 

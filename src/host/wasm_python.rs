@@ -622,7 +622,10 @@ pub enum WasmPythonError {
     /// report, headline first (`fatal_error::GuestError::report`).
     #[error("{0}")]
     PluginRaised(String),
-    #[error("runtime.python_compat requires a .py or .pyc entry, got '{entry}'")]
+    #[error(
+        "runtime.python_compat requires a .py entry, got '{entry}'; bytecode cannot be \
+         reviewed, so point the entry at the source file"
+    )]
     InvalidEntry { entry: String },
     /// The manifest entry is missing or resolves outside the plugin folder,
     /// as `registry::resolve_entry` decides for every route (stint 1398).
@@ -735,7 +738,9 @@ impl PythonLaunchConfig {
             });
         }
         let entry = &installed.manifest.entry;
-        if !(entry.ends_with(".py") || entry.ends_with(".pyc")) {
+        // A `.pyc` entry is refused, as packaging refuses it: the image
+        // leaves bytecode out, so only reviewed source runs (stint 1279 A3).
+        if !entry.ends_with(".py") {
             return Err(WasmPythonError::InvalidEntry {
                 entry: entry.clone(),
             });
@@ -889,12 +894,17 @@ pub struct WasmPythonRuntime {
 }
 
 impl WasmPythonRuntime {
+    /// A headless guest (`plexi view render`, fixtures): it holds no grants,
+    /// so it mounts the plugin folder itself rather than a captured image.
     pub fn launch(config: &PythonLaunchConfig) -> Result<Self, WasmPythonError> {
-        Self::launch_with_stdout(config, DrainableOutput::default())
+        Self::launch_with_stdout(config, &config.plugin_dir, DrainableOutput::default())
     }
 
+    /// Start the interpreter with `app_dir` mounted read-only as `/app`. A
+    /// live guest passes its captured image, never the plugin folder.
     fn launch_with_stdout(
         config: &PythonLaunchConfig,
+        app_dir: &Path,
         stdout: DrainableOutput,
     ) -> Result<Self, WasmPythonError> {
         let bundle = resolve_default_cpython_bundle()?;
@@ -923,7 +933,7 @@ impl WasmPythonRuntime {
         let thread_stdin = stdin.clone();
         let thread_stdout = stdout.clone();
         let thread_stderr = stderr.clone();
-        let plugin_dir = config.plugin_dir.clone();
+        let plugin_dir = app_dir.to_path_buf();
         // The entry runs beneath /app at its path inside the plugin folder, so a
         // nested entry runs the exact file that was resolved (stint 1398).
         let entry_name = config
@@ -972,6 +982,9 @@ impl WasmPythonRuntime {
                     .stdout(thread_stdout)
                     .stderr(thread_stderr)
                     .env("PYTHONPATH", "/sdk:/app")
+                    // `/app` is read-only and holds no bytecode: only reviewed
+                    // source runs, and nothing tries to cache it there.
+                    .env("PYTHONDONTWRITEBYTECODE", "1")
                     // Names the prefix the stdlib is mounted under, so CPython
                     // does not search for it and warn "Could not find platform
                     // dependent libraries <exec_prefix>" on every boot.
@@ -3316,8 +3329,11 @@ impl LivePythonPane {
         let (ai_tx, ai_rx) = std::sync::mpsc::channel();
         let (mcp_tx, mcp_rx) = crate::host::mcp_client::inbound_channel();
         let (picker_tx, picker_rx) = std::sync::mpsc::channel();
-        let runtime =
-            WasmPythonRuntime::launch_with_stdout(&config, DrainableOutput::live_stdout())?;
+        let runtime = WasmPythonRuntime::launch_with_stdout(
+            &config,
+            origin.image().dir(),
+            DrainableOutput::live_stdout(),
+        )?;
         drop(start);
         let repaint: RepaintHook = Arc::new(Mutex::new(None));
         let (state_save_tx, state_save_rx) = crate::app::ui_mailbox::UiMailbox::channel(
@@ -7354,16 +7370,27 @@ impl LivePythonPane {
             self.origin.basis(),
         )
         .with_package_for_test(self.origin.package());
-        self.relaunch(admitted)
+        let declarations = self.config.clone();
+        self.relaunch(admitted, declarations)
     }
 
     /// Restart this pane's guest from its files. The permit must name this
     /// pane's own plugin and root; the entry comes from it, so an edited
-    /// manifest entry runs the file that was just resolved.
+    /// manifest entry runs the file that was just resolved. `declared` is the
+    /// launch config planned from the same manifest the permit's image holds:
+    /// the new guest gets its capabilities and hosts, never the old guest's
+    /// (stint 1279 A3). Launch-time fields (folders, args, theme) stay.
     pub(crate) fn relaunch(
         &mut self,
         admitted: crate::host::plugin_admission::AdmittedPlugin<'_>,
+        declared: PythonLaunchConfig,
     ) -> Result<(), WasmPythonError> {
+        if declared.state_scopes != self.config.state_scopes {
+            return Err(WasmPythonError::Entry(format!(
+                "plugin '{}' changed its [state] scopes; close the pane and open it again",
+                self.plugin_id
+            )));
+        }
         if admitted.kind() != crate::app::registry::ManifestType::Python
             || admitted.owner() != self.origin.owner()
             || admitted.root() != self.origin.root()
@@ -7377,21 +7404,31 @@ impl LivePythonPane {
         }
         let start = admitted.commit();
         let origin = start.origin.clone();
-        self.config.module_name = origin
+        // Applied only once the new guest runs: a failed start keeps the old
+        // guest with its own declarations.
+        let mut config = self.config.clone();
+        config.module_name = origin
             .entry()
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("main")
             .to_string();
-        self.config.entry = origin.entry().to_path_buf();
+        config.entry = origin.entry().to_path_buf();
+        config.declared_capabilities = declared.declared_capabilities;
+        config.capabilities = declared.capabilities;
+        config.allowed_hosts = declared.allowed_hosts;
         // Drop the old decoder (closes its stdout, joins the thread) before the
         // old runtime is replaced, then bind a fresh decoder to the new
         // runtime's stdout. The shared repaint hook carries over so the new
         // decoder can wake the paint loop immediately; the published wake
         // schedule is cleared with the frame scheduler it describes, so the
         // fresh decoder wakes for the relaunched plugin's first frames.
-        let mut runtime =
-            WasmPythonRuntime::launch_with_stdout(&self.config, DrainableOutput::live_stdout())?;
+        let mut runtime = WasmPythonRuntime::launch_with_stdout(
+            &config,
+            origin.image().dir(),
+            DrainableOutput::live_stdout(),
+        )?;
+        self.config = config;
         if let Some((pane_id, _)) = self.pane_owner {
             runtime.set_pane_id(pane_id);
         }
@@ -7418,6 +7455,10 @@ impl LivePythonPane {
         // the pipes themselves and tells their peers (stint 1681).
         self.pipes.close_all();
         self.pipe_permits.clear();
+        // A pick the old guest opened answers nobody: a fresh channel drops
+        // its outcome, and the paths it picked are not the new guest's.
+        (self.picker_tx, self.picker_rx) = std::sync::mpsc::channel();
+        self.granted_fs_roots.clear();
         // Commands the old guest queued but the host has not drained would be
         // stamped as the new guest's at drain time; they have no requester
         // left, so they are dropped here, where the guest is replaced.
@@ -10112,6 +10153,10 @@ mod consent_tests;
 #[cfg(test)]
 #[path = "wasm_python/ai_query_tests.rs"]
 mod ai_query_tests;
+
+#[cfg(test)]
+#[path = "wasm_python/image_tests.rs"]
+mod image_tests;
 
 #[cfg(test)]
 mod tests {
@@ -15620,7 +15665,7 @@ default = true
         );
 
         // Re-admitted as a folder copy: trust does not survive the reload.
-        pane.relaunch(permit(Basis::TrustedFolder))
+        pane.relaunch(permit(Basis::TrustedFolder), pane.config.clone())
             .expect("relaunch as a folder copy");
         assert_eq!(pane.permission_ui(), PermissionUiTrust::Untrusted);
         assert!(seeded_entry_ids(&pane).is_empty());
@@ -15629,7 +15674,7 @@ default = true
         assert_eq!(rows(&monitor), before, "a folder copy cannot decide");
 
         // Re-admitted as the bundled copy: trust returns with the new guest.
-        pane.relaunch(permit(Basis::Bundled))
+        pane.relaunch(permit(Basis::Bundled), pane.config.clone())
             .expect("relaunch bundled");
         assert_eq!(
             pane.permission_ui(),

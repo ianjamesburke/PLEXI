@@ -609,17 +609,35 @@ fn build_python_runtime(
     ),
     String,
 > {
+    let (permissions, mints) =
+        plan_python_capabilities(&admitted, &mut config, profile_dir, &workspace_root);
+    config.workspace_root = workspace_root;
+    config.context_root = context_root;
+    config.launch_args = launch_args;
+    config.theme = theme.to_theme_map();
+    let runtime = crate::host::wasm_python::LivePythonPane::launch(admitted, config)
+        .map_err(|error| error.to_string())?;
+    mints.commit();
+    Ok((runtime, permissions))
+}
+
+/// Plan `config`'s launch set for the start `admitted` from the capabilities
+/// its manifest declares. Rows the plan mints are written by the caller once
+/// the guest runs (stint 1733).
+fn plan_python_capabilities(
+    admitted: &crate::host::plugin_admission::AdmittedPlugin<'_>,
+    config: &mut crate::host::wasm_python::PythonLaunchConfig,
+    profile_dir: &Path,
+    workspace_root: &Path,
+) -> (crate::app::permissions::PluginPermissions, PendingMints) {
     let (permissions, mints) = plan_plugin_permissions_in_profile(
         profile_dir,
         admitted.owner(),
         admitted.package(),
-        &workspace_root,
+        workspace_root,
         &config.declared_capabilities,
         config.allowed_hosts.clone(),
     );
-    config.workspace_root = workspace_root;
-    config.context_root = context_root;
-    config.launch_args = launch_args;
     config.capabilities = permissions
         .capabilities
         .iter()
@@ -627,11 +645,7 @@ fn build_python_runtime(
         .map(|capability| capability.as_str().to_string())
         .collect();
     config.allowed_hosts = permissions.allowed_hosts.clone();
-    config.theme = theme.to_theme_map();
-    let runtime = crate::host::wasm_python::LivePythonPane::launch(admitted, config)
-        .map_err(|error| error.to_string())?;
-    mints.commit();
-    Ok((runtime, permissions))
+    (permissions, mints)
 }
 
 /// The Python launch config for `resolved`, from the manifest its resolver
@@ -863,7 +877,10 @@ pub(crate) fn restore_view_pane_in_profile(
             // import under that id is touched (stint 1398).
             let resolved = crate::app::registry::resolve_component(wasm_path)?;
             check_saved_owner(manifest_id, &resolved)?;
-            let package = component_package(&resolved)?;
+            // One capture is inspected, keyed and run (stint 1279 A3).
+            let admission = profile_admission(profile_dir);
+            let image = admission.capture(&resolved)?;
+            let package = image.package().to_string();
             match resolved.installed.as_ref() {
                 Some(installed) if installed.manifest.manifest_type == ManifestType::Wasm => {
                     // Mint non-sensitive manifest capabilities before the WASM
@@ -891,7 +908,7 @@ pub(crate) fn restore_view_pane_in_profile(
                     );
                 }
             }
-            let required_grants = WasmView::inspect_required_grants(wasm_path)
+            let required_grants = WasmView::inspect_required_grants(image.entry())
                 .map_err(|e| format!("inspect {}: {e}", wasm_path.display()))?;
             let required_caps = required_grants.capability_ids();
             let declared: std::collections::HashSet<String> =
@@ -918,8 +935,9 @@ pub(crate) fn restore_view_pane_in_profile(
             // An installed plugin re-addresses the state a fresh launch uses
             // (stint 0678); a bare component starts in memory, as it does
             // when first opened.
-            let (app, snapshot) = profile_admission(profile_dir).start_live_plugin(
+            let (app, snapshot) = admission.start_captured(
                 &resolved,
+                image,
                 &workspace_root,
                 |admitted| {
                     let mut store = match &resolved.installed {
@@ -1284,7 +1302,7 @@ impl PlexiApp {
         wasm_path: &std::path::Path,
         workspace_root: PathBuf,
         launch_args: Vec<String>,
-        reviewed: Option<(&[String], crate::broker::consent::CoveredDecision<'_>)>,
+        reviewed: Option<(&[String], &str, crate::broker::consent::CoveredDecision<'_>)>,
     ) -> Result<PaneId, String> {
         self.require_plugin(plugin_id)?;
         let mut store = crate::host::wasm_state::StateStore::ephemeral();
@@ -1307,10 +1325,10 @@ impl PlexiApp {
         plugin_id: &str,
         wasm_path: &std::path::Path,
         workspace_root: &std::path::Path,
-        reviewed: Option<(&[String], crate::broker::consent::CoveredDecision<'_>)>,
+        reviewed: Option<(&[String], &str, crate::broker::consent::CoveredDecision<'_>)>,
         store: crate::host::wasm_state::StateStore,
     ) -> Result<LoadedWasm, String> {
-        let reviewed_imports = reviewed.map_or(&[][..], |(imports, _)| imports);
+        let reviewed_imports = reviewed.map_or(&[][..], |(imports, _, _)| imports);
         use crate::host::wasm_view::WasmView;
 
         require_wasm_experiment()?;
@@ -1331,11 +1349,28 @@ impl PlexiApp {
                 crate::host::guest_text::shown(plugin_id)
             ));
         }
-        let required_grants = WasmView::inspect_required_grants(wasm_path)
+        // The bytes inspected here are the bytes that run, and the ones the
+        // person reviewed: a component replaced since its review is refused
+        // (stint 1279 A3).
+        let admission = crate::host::plugin_admission::PluginAdmission::current();
+        let image = admission.capture(&resolved)?;
+        let package = image.package().to_string();
+        if let Some((_, reviewed_package, _)) = reviewed {
+            if reviewed_package != package {
+                log::info!(
+                    "raw_wasm_review: {} changed since its review; not started",
+                    wasm_path.display()
+                );
+                return Err(format!(
+                    "{} changed after you reviewed it; open it again to review what it is now",
+                    wasm_path.display()
+                ));
+            }
+        }
+        let required_grants = WasmView::inspect_required_grants(image.entry())
             .map_err(|e| format!("inspect {}: {e}", wasm_path.display()))?;
         let required_caps = required_grants.capability_ids();
         let declared: std::collections::HashSet<String> = required_caps.iter().cloned().collect();
-        let package = component_package(&resolved)?;
         let (remembered_grants, remembered_blocks) =
             gate_wasm_sets(plugin_id, &package, workspace_root, &declared);
         let missing: Vec<String> = required_caps
@@ -1353,15 +1388,16 @@ impl PlexiApp {
                 missing.join(", ")
             ));
         }
-        let app = crate::host::plugin_admission::PluginAdmission::current().start_live_plugin(
+        let app = admission.start_captured(
             &resolved,
+            image,
             workspace_root,
             |admitted| {
                 // The reviewed imports are recorded only once the component
                 // has instantiated, before the start releases the admission
                 // lock: a failed load leaves no grants (stint 1733).
                 WasmView::load_with_grants_then(admitted, store, required_grants, || {
-                    let Some((imports, decision)) = reviewed else {
+                    let Some((imports, _, decision)) = reviewed else {
                         return Ok(());
                     };
                     record_reviewed_wasm_imports(
@@ -1486,11 +1522,16 @@ impl PlexiApp {
         launch_args: Vec<String>,
     ) -> Result<(), String> {
         self.require_plugin(plugin_id)?;
-        let required_grants = crate::host::wasm_view::WasmView::inspect_required_grants(wasm_path)
-            .map_err(|e| format!("inspect {}: {e}", wasm_path.display()))?;
+        // The review shows, and its approval binds, these captured bytes.
+        let image = crate::host::plugin_admission::PluginAdmission::current()
+            .capture(&crate::app::registry::resolve_component(wasm_path)?)?;
+        let required_grants =
+            crate::host::wasm_view::WasmView::inspect_required_grants(image.entry())
+                .map_err(|e| format!("inspect {}: {e}", wasm_path.display()))?;
         let required_caps = required_grants.capability_ids();
         let declared: HashSet<String> = required_caps.iter().cloned().collect();
-        let package = component_package(&crate::app::registry::resolve_component(wasm_path)?)?;
+        let package = image.package().to_string();
+        drop(image);
         let (remembered_grants, remembered_blocks) =
             gate_wasm_sets(plugin_id, &package, &workspace_root, &declared);
 
@@ -1538,6 +1579,7 @@ impl PlexiApp {
                     wasm_path: wasm_path.to_path_buf(),
                     workspace_root,
                     missing_capabilities: missing,
+                    package,
                     launch_args,
                 });
         }
@@ -1796,20 +1838,34 @@ impl PlexiApp {
         // Edits in a trusted folder never ask again (stint 1398). A refusal
         // keeps the running incarnation.
         let relaunched = match &mut view_pane.runtime {
+            // The new guest's declarations come from the manifest its image
+            // holds, planned afresh: a reload never pairs new code with the
+            // old guest's capability list (stint 1279 A3).
             ViewRuntime::Python(runtime) => crate::app::registry::resolve_plugin_dir(
                 runtime.origin().root(),
             )
             .and_then(|resolved| {
+                let mut declared = python_launch_config(&resolved)?;
+                let workspace_root = &view_pane.workspace_root;
                 crate::host::plugin_admission::PluginAdmission::current().start_live_plugin(
                     &resolved,
-                    &view_pane.workspace_root,
+                    workspace_root,
                     |admitted| {
+                        let (permissions, mints) = plan_python_capabilities(
+                            &admitted,
+                            &mut declared,
+                            &crate::config::config_dir(),
+                            workspace_root,
+                        );
                         runtime
-                            .relaunch(admitted)
-                            .map_err(|error| error.to_string())
+                            .relaunch(admitted, declared)
+                            .map_err(|error| error.to_string())?;
+                        mints.commit();
+                        Ok(permissions)
                     },
                 )
-            }),
+            })
+            .map(|permissions| view_pane.permissions = permissions),
             ViewRuntime::Wasm(runtime) => {
                 Self::reload_native_wasm(runtime, &view_pane.workspace_root).map(
                     |(mut live, permissions)| {
@@ -5098,12 +5154,6 @@ fn wasm_pane_monitor(
             log::error!("wasm capability: pane has no permission monitor: {error}");
         })
         .ok()
-}
-
-/// The package a component review or raw launch reads grants for, derived
-/// as its start derives it (stint 1279 A2b).
-fn component_package(resolved: &crate::app::registry::ResolvedPlugin) -> Result<String, String> {
-    crate::host::plugin_admission::package_key(resolved).map_err(|refusal| refusal.to_string())
 }
 
 fn gate_wasm_sets(

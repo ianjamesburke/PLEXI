@@ -986,7 +986,9 @@ impl WasmView {
                 "plugin '{plugin_id}' was admitted as a Python plugin, not a WASM component"
             )));
         }
-        let (engine, component) = Self::engine_and_component(admitted.entry())?;
+        // The captured image's bytes, not the source file: what was reviewed
+        // and keyed is what instantiates (stint 1279 A3).
+        let (engine, component) = Self::engine_and_component(admitted.image().entry())?;
         log::info!("plugin::{plugin_id}: manifest wasm grants {grants:?}");
         let start = admitted.commit();
         let view = Self::instantiate(start.origin.clone(), &engine, &component, &grants, state)?;
