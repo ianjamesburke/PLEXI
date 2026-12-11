@@ -3004,10 +3004,16 @@ const PERMISSION_BRIDGE_NOT_HOST_NOTICE: &str =
 /// plugin folder; not the SDK or stdlib, which ship with the host). Stint 1279
 /// swaps this predicate for a binding to the bytes the guest runs.
 fn permission_ui_trust(origin: &crate::host::plugin_admission::GuestOrigin) -> PermissionUiTrust {
-    if origin.owner() == PERMISSIONS_UI_BUNDLE && origin.is_bundled() {
+    if is_permissions_ui(origin) {
         return PermissionUiTrust::BundledPermissionsUi;
     }
     PermissionUiTrust::Untrusted
+}
+
+/// The verified Permissions role of a running guest (stint 1279 A3b): the
+/// one place the host asks "is this pane the Permissions plugin".
+pub(crate) fn is_permissions_ui(origin: &crate::host::plugin_admission::GuestOrigin) -> bool {
+    origin.owner() == PERMISSIONS_UI_BUNDLE && origin.is_bundled()
 }
 
 /// A refused bridge message: names only, never the payload. Both fields are
@@ -7362,12 +7368,21 @@ impl LivePythonPane {
     /// of the runtime. Compiled out of non-test builds.
     #[cfg(test)]
     pub(crate) fn relaunch_for_test(&mut self) -> Result<(), WasmPythonError> {
+        self.relaunch_with_basis_for_test(self.origin.basis())
+    }
+
+    /// [`Self::relaunch_for_test`] whose new guest starts on `basis`.
+    #[cfg(test)]
+    pub(crate) fn relaunch_with_basis_for_test(
+        &mut self,
+        basis: crate::host::plugin_admission::Basis,
+    ) -> Result<(), WasmPythonError> {
         let admitted = crate::host::plugin_admission::AdmittedPlugin::with_basis_for_test(
             &self.plugin_id,
             crate::app::registry::ManifestType::Python,
             &self.config.plugin_dir,
             &self.config.entry,
-            self.origin.basis(),
+            basis,
         )
         .with_package_for_test(self.origin.package());
         let declarations = self.config.clone();
