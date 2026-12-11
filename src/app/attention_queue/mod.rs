@@ -14,7 +14,6 @@
 //!    2–4 options (starred recommendation when present). Sends at most one verdict.
 
 use super::claude_question;
-use crate::app::approval_keyboard::choice_index_for_key;
 use crate::app::input_router::PlexiInput;
 use crate::app::view_trait::KeyDisposition;
 use crate::app::PlexiApp;
@@ -423,6 +422,12 @@ pub struct AttentionQueueState {
     pub decision_overlay: Option<DecisionOverlayState>,
     /// Armed for the ask the overlay shows; issues its decision's evidence.
     pub decision_guard: crate::broker::consent::ConsentGuard,
+    /// Last decision failure `(ask_id, reason)`: the overlay shows it and
+    /// keeps the ask open and actionable.
+    pub decision_error: Option<(String, DecisionFailure)>,
+    /// Decision keys stay host-owned after the overlay closes until their
+    /// key-up, so OS auto-repeat never reaches the pane beneath.
+    held_decision_keys: HashSet<egui::Key>,
     /// Transient status hint in the path bar (e.g. `Cmd+Alt+B` with no asks, or `Esc` hint).
     pub transient_hint: Option<(String, Instant)>,
     /// Monotonic counter for ordering arrivals when timestamps tie.
@@ -432,6 +437,23 @@ pub struct AttentionQueueState {
     pub seen_notice_ids: HashSet<String>,
     /// Row ids a live parent agent receives instead of the person (stint 2205).
     routed_to_parent: HashSet<String>,
+}
+
+/// Digit keys `1`-`9` map to choice indexes `0..9`.
+fn choice_index_for_key(key: Key) -> Option<usize> {
+    [
+        Key::Num1,
+        Key::Num2,
+        Key::Num3,
+        Key::Num4,
+        Key::Num5,
+        Key::Num6,
+        Key::Num7,
+        Key::Num8,
+        Key::Num9,
+    ]
+    .iter()
+    .position(|k| *k == key)
 }
 
 impl AttentionQueueState {

@@ -3758,17 +3758,6 @@ impl PermissionMonitor {
         })
     }
 
-    /// Close an agent-finished notice once its result was opened. It grants
-    /// nothing, so it takes no evidence; any other kind is refused.
-    pub(crate) fn close_agent_done_item(&self, id: &str) -> Result<NeedsYouReceipt, String> {
-        if self.needs_you_of(id).map(|row| row.kind) != Some(NeedsYouKind::AgentDone) {
-            return Err(format!("{id} is not an agent result notice"));
-        }
-        let result = self.resolve_needs_you_locked(id, true, None);
-        self.drain_retirements();
-        result
-    }
-
     /// A test standing in for a desktop decision on this item.
     #[cfg(test)]
     fn resolve_needs_you_for_test(

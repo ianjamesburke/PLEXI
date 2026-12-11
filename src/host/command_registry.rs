@@ -16,8 +16,6 @@ macro_rules! commands {
             Show("Open Agents pane", "Review tasks, workers and blocking reasons", "agents fleet team task workers blocked status", Host, None; 21);
         next_blocked_agent []: default (cmd_alt(), egui::Key::B) => Action::NextBlockedAgent, Global, true, true;
             Show("Focus next blocked agent", "Focus the next agent that needs attention", "next blocked agent focus needs attention", Host, None);
-        focus_approval []: default (cmd_alt(), egui::Key::P) => Action::FocusApproval, Global, true, true;
-            Show("Focus oldest approval", "Focus the permission banner for a keyboard decision", "attention approval permission keyboard allow deny", Host, None; 20);
         toggle_attention_queue []: default (cmd(), egui::Key::I) => Action::ToggleAttentionQueue, Global, true, true;
             Show("Review notifications", "Open or close the attention queue list", "review notifications notification attention queue alerts inbox pending", Host, None; 23);
         zoom_in []: default (cmd(), egui::Key::Enter) => Action::ZoomIn, Global, true, true;

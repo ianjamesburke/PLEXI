@@ -59,8 +59,8 @@ impl PlexiApp {
     /// Test hook: the refusal or failure the overlay is showing.
     #[cfg(test)]
     pub(crate) fn decision_overlay_error_for_test(&self) -> Option<String> {
-        self.approval_keyboard
-            .last_error
+        self.attention_queue
+            .decision_error
             .as_ref()
             .map(|(_, error)| error.to_string())
     }
@@ -156,7 +156,7 @@ impl PlexiApp {
             });
         match result {
             Ok(()) => {
-                self.approval_keyboard.last_error = None;
+                self.attention_queue.decision_error = None;
                 self.attention_queue.answered_ask_ids.insert(id);
                 self.attention_queue.decision_overlay = None;
                 self.sync_attention_queue_layer();
@@ -164,7 +164,7 @@ impl PlexiApp {
                 true
             }
             Err(error) => {
-                self.approval_keyboard.last_error = Some((id, error));
+                self.attention_queue.decision_error = Some((id, error));
                 false
             }
         }
@@ -212,7 +212,7 @@ impl PlexiApp {
                     Ok(monitor) => monitor,
                     Err(error) => {
                         log::error!("decision_overlay: {error}");
-                        self.approval_keyboard.last_error =
+                        self.attention_queue.decision_error =
                             Some((request_id.clone(), error.to_string().into()));
                         return false;
                     }
@@ -237,7 +237,7 @@ impl PlexiApp {
                             .map_err(DecisionFailure::from)
                     });
                 match decided {
-                    Ok(()) => self.approval_keyboard.last_error = None,
+                    Ok(()) => self.attention_queue.decision_error = None,
                     Err(error) => {
                         // #2886: a failed decision must be visible and retryable.
                         // Keep the overlay open and show the error inside it.
@@ -245,7 +245,7 @@ impl PlexiApp {
                             "decision_overlay: decide {request_id} option={} failed: {error}",
                             option.key
                         );
-                        self.approval_keyboard.last_error = Some((request_id.clone(), error));
+                        self.attention_queue.decision_error = Some((request_id.clone(), error));
                         self.attention_queue
                             .answered_ask_ids
                             .remove(&overlay.ask_id);
@@ -293,12 +293,12 @@ impl PlexiApp {
                             .map_err(DecisionFailure::from)
                     };
                     match result {
-                        Ok(()) => self.approval_keyboard.last_error = None,
+                        Ok(()) => self.attention_queue.decision_error = None,
                         Err(error) => {
                             log::info!(
                                 "decision_overlay: needs_you decision failed id={request_id}; retaining overlay for review: {error}"
                             );
-                            self.approval_keyboard.last_error = Some((request_id.clone(), error));
+                            self.attention_queue.decision_error = Some((request_id.clone(), error));
                             self.attention_queue
                                 .answered_ask_ids
                                 .remove(&overlay.ask_id);
@@ -326,7 +326,7 @@ impl PlexiApp {
                     self.attention_queue
                         .answered_ask_ids
                         .remove(&overlay.ask_id);
-                    self.approval_keyboard.last_error = Some((overlay.ask_id.clone(), "The action may already have happened. Check the recipient before taking further action.".into()));
+                    self.attention_queue.decision_error = Some((overlay.ask_id.clone(), "The action may already have happened. Check the recipient before taking further action.".into()));
                     return false;
                 }
                 if let Some(pos) = self
@@ -340,7 +340,7 @@ impl PlexiApp {
                         self.attention_queue
                             .answered_ask_ids
                             .remove(&overlay.ask_id);
-                        self.approval_keyboard.last_error = Some((
+                        self.attention_queue.decision_error = Some((
                             overlay.ask_id.clone(),
                             format!("Could not record this decision; no action was sent: {error}")
                                 .into(),
@@ -387,7 +387,7 @@ impl PlexiApp {
                             },
                             crate::app::notifications::NotifyDelivery::Delivered => "The response was delivered.",
                         };
-                        self.approval_keyboard.last_error =
+                        self.attention_queue.decision_error =
                             Some((overlay.ask_id.clone(), message.into()));
                         log::warn!("decision_overlay: notification response failed id={notify_id}; outcome={delivered:?}", notify_id = crate::host::guest_text::shown(notify_id));
                         return false;
@@ -397,7 +397,7 @@ impl PlexiApp {
                     self.attention_queue
                         .answered_ask_ids
                         .remove(&overlay.ask_id);
-                    self.approval_keyboard.last_error = Some((
+                    self.attention_queue.decision_error = Some((
                         overlay.ask_id.clone(),
                         "This request is no longer available.".into(),
                     ));

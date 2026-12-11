@@ -316,7 +316,7 @@ impl PlexiApp {
                             .show(ui, |ui| {
                                 ui.set_width(modal_w);
 
-                                if let Some((err_id, err_msg)) = &self.approval_keyboard.last_error
+                                if let Some((err_id, err_msg)) = &self.attention_queue.decision_error
                                 {
                                     if err_id == &overlay.ask_id {
                                         let (line, color) = if err_msg.is_wait() {

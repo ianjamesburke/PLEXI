@@ -923,8 +923,8 @@ fn permission_with_unknown_outcome_does_not_report_success() {
     );
     assert!(h
         .app
-        .approval_keyboard
-        .last_error
+        .attention_queue
+        .decision_error
         .as_ref()
         .unwrap()
         .1
@@ -994,7 +994,7 @@ fn failed_notification_response_is_not_reported_as_delivered() {
         .pending_notifications
         .iter()
         .any(|n| n.notify_id == "broken-response" && n.delivery_unknown));
-    assert!(h.app.approval_keyboard.last_error.is_some());
+    assert!(h.app.attention_queue.decision_error.is_some());
 }
 
 #[test]
@@ -1209,8 +1209,8 @@ fn notification_does_not_execute_when_attempt_cannot_be_persisted() {
         .any(|n| n.notify_id == "persist-failure" && !n.delivery_unknown));
     assert!(h
         .app
-        .approval_keyboard
-        .last_error
+        .attention_queue
+        .decision_error
         .as_ref()
         .unwrap()
         .1
@@ -1263,7 +1263,7 @@ fn notification_decision_is_serviced_in_hidden_logic() {
         crate::testing::reply::answered(&path),
         "pending={:?} error={:?} overlay={:?}",
         h.app.attention_queue.pending_notification_decision,
-        h.app.approval_keyboard.last_error,
+        h.app.attention_queue.decision_error,
         h.app
             .attention_queue
             .decision_overlay
@@ -1504,7 +1504,7 @@ fn removed_notification_cannot_receive_a_verdict() {
     assert!(h.app.open_decision_overlay_for_ask("notify-stale"));
     h.app.pending_notifications.clear();
     assert!(!h.app.pick_decision_overlay_option(0));
-    let (error_id, message) = h.app.approval_keyboard.last_error.as_ref().unwrap();
+    let (error_id, message) = h.app.attention_queue.decision_error.as_ref().unwrap();
     assert_eq!(error_id, "notify-stale");
     assert!(
         message.to_string().contains("no longer available"),
@@ -1609,7 +1609,7 @@ fn needs_you_failed_audit_is_retryable(with_choices: bool) {
             .ask_id,
         id
     );
-    let (error_id, message) = h.app.approval_keyboard.last_error.as_ref().unwrap();
+    let (error_id, message) = h.app.attention_queue.decision_error.as_ref().unwrap();
     assert_eq!(error_id, &id);
     assert!(
         message.to_string().contains("audit"),
@@ -1643,7 +1643,7 @@ fn needs_you_failed_audit_is_retryable(with_choices: bool) {
             Some("Alpha")
         );
     }
-    assert!(h.app.approval_keyboard.last_error.is_none());
+    assert!(h.app.attention_queue.decision_error.is_none());
     assert!(h.app.attention_queue.decision_overlay.is_none());
     assert_eq!(
         monitor
@@ -1677,4 +1677,110 @@ fn needs_you_resolve_failed_audit_remains_retryable() {
 #[test]
 fn needs_you_answer_failed_audit_remains_retryable() {
     needs_you_failed_audit_is_retryable(true);
+}
+
+fn file_needs_you(
+    monitor: &PermissionMonitor,
+    kind: NeedsYouKind,
+    pane_id: u64,
+    choices: &[&str],
+) -> String {
+    monitor
+        .file_needs_you_with_details(
+            NeedsYouFile {
+                kind,
+                actor: crate::broker::principal::RecordOwner::Pane(
+                    crate::broker::principal::PanePrincipal::for_test(pane_id),
+                ),
+                resource: format!("pane:{pane_id}"),
+                summary: format!("{} ask", kind.as_str()),
+                expires_at: None,
+                run_tag: Some(format!("run-{}", kind.as_str())),
+            },
+            Some(crate::broker::gate::NeedsYouDetails {
+                choices: choices.iter().map(|c| c.to_string()).collect(),
+                pane_id: Some(pane_id),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+}
+
+/// Stint 1950: Cmd+Alt+P no longer enters an invisible approval mode. With a
+/// request pending, the old chord then `a` decides nothing and `a` is typed
+/// into the focused pane.
+#[test]
+fn old_approval_chord_then_a_decides_nothing_and_reaches_the_pane() {
+    let mut h = HostHarness::new();
+    let pane_id = h.add_focused_terminal();
+    let monitor = PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
+    let id = file_needs_you(&monitor, NeedsYouKind::PermissionRequest, pane_id, &[]);
+    h.app.sync_attention_queue();
+    h.terminal_backend(pane_id).enable_input_tap();
+    h.frame(crate::app::key_str_to_egui_raw_input("cmd+alt+p").unwrap());
+    h.run_frames(2);
+    h.terminal_backend(pane_id).take_input_tap();
+    h.frame(crate::app::key_str_to_egui_raw_input("a").unwrap());
+    h.run_frames(1);
+    assert_eq!(h.terminal_backend(pane_id).take_input_tap(), b"a");
+    assert!(
+        monitor
+            .host_records()
+            .question(&id)
+            .is_some_and(|record| record.resolution.is_none()),
+        "the request is still pending"
+    );
+}
+
+/// Stint 1950: every Needs-you kind the deleted keyboard mode decided is
+/// decided from the bell's Decision Overlay. Gate approvals are covered by
+/// the `BrokerDecision` tests above; an optionless blocked run by
+/// `blocked_run_without_choices_opens_pane_without_resolving_record`.
+#[test]
+fn every_needs_you_kind_is_decided_from_the_bell() {
+    use crate::release::ReleaseFeature;
+    let cases: [(NeedsYouKind, &[&str], Option<&str>); 5] = [
+        (NeedsYouKind::PermissionRequest, &[], None),
+        (NeedsYouKind::PermissionChange, &[], None),
+        (NeedsYouKind::PolicyChange, &[], None),
+        (
+            NeedsYouKind::Question,
+            &["Proceed", "Abort"],
+            Some("Proceed"),
+        ),
+        (NeedsYouKind::BlockedRun, &["Retry"], Some("Retry")),
+    ];
+    for (kind, choices, answer) in cases {
+        let mut h = HostHarness::new();
+        let pane_id = h.add_focused_terminal();
+        let dir = crate::config::config_dir();
+        let monitor = PermissionMonitor::for_profile(&dir).unwrap();
+        let id = if kind == NeedsYouKind::PolicyChange {
+            let crate::broker::gate::PolicyRequest::NeedsYou(id) = monitor.request_experiment(
+                ReleaseFeature::Ledger,
+                true,
+                crate::broker::principal::RecordOwner::Host("pane-7".into()),
+            ) else {
+                panic!("enable must file a request");
+            };
+            id
+        } else {
+            file_needs_you(&monitor, kind, pane_id, choices)
+        };
+        h.app.sync_attention_queue();
+        assert!(h.app.open_decision_overlay_for_ask(&id), "{kind:?} opens");
+        h.app.arm_decision_overlay_for_test();
+        // A hand-filed permission ask resolves with an unknown outcome: nothing
+        // stands behind it to apply. The record's resolution is the decision.
+        h.app.pick_decision_overlay_option(0);
+        let record = monitor.host_records().question(&id).unwrap();
+        assert!(record.resolution.is_some(), "{kind:?} resolved");
+        assert_eq!(record.answer.as_deref(), answer, "{kind:?}");
+        if kind == NeedsYouKind::PolicyChange {
+            assert!(crate::broker::host_policy::enabled(
+                &dir,
+                ReleaseFeature::Ledger
+            ));
+        }
+    }
 }

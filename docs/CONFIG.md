@@ -127,14 +127,6 @@ top-level `ui_scale` (0.6-2.0, default 1.0; out-of-range values are clamped).
 `increase_font_size` (Cmd+=) / `decrease_font_size` (Cmd+-) adjust the focused
 pane's text size independently of global interface scale.
 
-`focus_approval` defaults to Cmd+Alt+P and focuses the oldest pending permission
-banner. After its dimmed hint arms, `a` allows once, `d` denies, and Escape leaves
-the request pending and returns keyboard focus. Typing in a pane never decides a
-request. Shift+A opens confirmation for the banner's **Always deny** choice;
-Enter confirms after a fresh arm delay, and Escape leaves it pending. Session
-approval has no default decision key. See `ApprovalKeyboard` in
-`src/app/approval_keyboard.rs` for the delay and focus contract.
-
 Pane selection uses Cmd+Shift+H/J/K/L, or Cmd+Shift+click on a pane (again to
 take it out), to extend from the focused pane. The first pane remains the anchor. Cmd+Enter wraps two or
 more selected panes into a child context and enters it; with fewer selected, it

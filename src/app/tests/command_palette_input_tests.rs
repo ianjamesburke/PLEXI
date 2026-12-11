@@ -613,7 +613,7 @@ fn command_palette_normal_chord_waits_for_no_close() {
     deliver(&mut h, vec![native_cmd(Key::P, Modifiers::ALT)]);
     assert!(
         h.app.command_palette_open(),
-        "Cmd+Option+P is another global chord, not the palette's"
+        "Cmd+Option+P is not the palette's chord"
     );
     let sidebar = h.app.sidebar_visible;
     deliver(

@@ -4,7 +4,6 @@ pub(crate) mod agent_open;
 mod agent_tools;
 pub mod agents_dashboard_view;
 pub(crate) mod agents_view;
-pub(crate) mod approval_keyboard;
 pub(crate) mod assistant_host_tools;
 pub mod attention_queue;
 pub(crate) mod claude_question;
@@ -726,7 +725,6 @@ pub struct PlexiApp {
     pub zoom: zoom::ZoomState,
     pub attention_queue: attention_queue::AttentionQueueState,
     claude_questions: claude_question::ClaudeQuestions,
-    approval_keyboard: approval_keyboard::ApprovalKeyboard,
     /// Consent input guards for the event-consent, raw WASM review and
     /// keychain recovery dialogs (stints 1498, 1560); the capability prompt
     /// keeps its own on its pane.
@@ -2162,7 +2160,6 @@ impl PlexiApp {
                     zoom: zoom::ZoomState::default(),
                     attention_queue: attention_queue::AttentionQueueState::default(),
                     claude_questions: Default::default(),
-                    approval_keyboard: Default::default(),
                     event_consent_guard: Default::default(),
                     raw_wasm_review_guard: Default::default(),
                     keychain_recovery_guard: Default::default(),
@@ -2461,7 +2458,6 @@ impl PlexiApp {
             zoom: zoom::ZoomState::default(),
             attention_queue: attention_queue::AttentionQueueState::default(),
             claude_questions: Default::default(),
-            approval_keyboard: Default::default(),
             event_consent_guard: Default::default(),
             raw_wasm_review_guard: Default::default(),
             keychain_recovery_guard: Default::default(),
@@ -3447,7 +3443,6 @@ impl PlexiApp {
             zoom: zoom::ZoomState::default(),
             attention_queue: attention_queue::AttentionQueueState::default(),
             claude_questions: Default::default(),
-            approval_keyboard: Default::default(),
             event_consent_guard: Default::default(),
             raw_wasm_review_guard: Default::default(),
             keychain_recovery_guard: Default::default(),
@@ -4211,12 +4206,6 @@ impl eframe::App for PlexiApp {
                 self.frame_diag_window = Some((std::time::Instant::now(), 0));
             }
         }
-        if self.approval_keyboard.id.is_some()
-            && (ctx.input(|input| input.pointer.any_pressed() || !input.focused)
-                || !self.approval_banner_on_top())
-        {
-            self.leave_approval();
-        }
         // Unified overlay dispatch: each overlay owns its complete keyboard
         // contract via a `*_handle_key` method that returns `Consumed`, preventing
         // `dispatch_plugin_key_events` and `poll_actions` from seeing those events.
@@ -4315,7 +4304,7 @@ impl eframe::App for PlexiApp {
             egui::Popup::close_all(ctx);
             log::info!("ui: Escape dismissed native popup before pane key dispatch");
         }
-        self.suppress_approval_decision_repeats(&mut router_input);
+        self.suppress_decision_key_repeats(&mut router_input);
         let mut shortcut_actions = keys::poll_actions(
             &mut router_input,
             filtered_bindings.as_deref().unwrap_or(&self.binding_table),
@@ -5129,9 +5118,6 @@ impl PlexiApp {
             }
             Action::NextBlockedAgent => {
                 self.summon_decision_overlay();
-            }
-            Action::FocusApproval => {
-                self.focus_approval();
             }
             Action::OpenAgents => self.open_agents_pane(),
             Action::OpenFileBrowser => {
