@@ -128,7 +128,9 @@ impl Drop for RunningSlot {
 
 enum Stage {
     /// Waits for the person while its guest lives; no clock ends it (stint 1951).
-    Parked { pending_id: String },
+    Parked {
+        pending_id: String,
+    },
     Running(Box<Running>),
 }
 

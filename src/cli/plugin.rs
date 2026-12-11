@@ -2236,7 +2236,8 @@ pub fn plugin_call_cli(
         }
     }
     // An approval waits as long as this caller does; Ctrl-C ends it (stint 1951).
-    let window = (!wait_approved).then(|| APP_CALL_HOST_TIMEOUT + std::time::Duration::from_secs(5));
+    let window =
+        (!wait_approved).then(|| APP_CALL_HOST_TIMEOUT + std::time::Duration::from_secs(5));
     let content = match super::send_request_connected(payload, "app-call-response", "plugin call")
         .and_then(|(response_file, _stream)| {
             super::poll_reply(&response_file, window).payload_or_report("plugin call", mode)

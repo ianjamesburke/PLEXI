@@ -6168,7 +6168,10 @@ impl LivePythonPane {
         // The guest is the caller: once it exits, its asks have nobody
         // waiting and close as `requester_gone` (stint 1951).
         if self.runtime.is_finished() {
-            log::info!("cli_ops: plugin={} guest exited with operations outstanding", self.plugin_id);
+            log::info!(
+                "cli_ops: plugin={} guest exited with operations outstanding",
+                self.plugin_id
+            );
             self.with_cli_service(|service, who, env| service.retire(who, env, "guest exited"));
             return;
         }
@@ -7475,7 +7478,9 @@ impl LivePythonPane {
         // Every entry that leaves the service retires its ask, so an empty
         // service owns no open ask.
         if self.cli_ops.has_work() {
-            self.with_cli_service(|service, who, env| service.retire(who, env, "runtime relaunched"));
+            self.with_cli_service(|service, who, env| {
+                service.retire(who, env, "runtime relaunched")
+            });
         }
         self.retire_consent_asks();
         // The old guest's pipe registrations end with it; the host retires

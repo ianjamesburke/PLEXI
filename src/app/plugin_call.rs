@@ -1454,7 +1454,8 @@ mod tests {
             );
         });
         assert!(
-            done.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            done.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
             "the wait ended with its caller still live"
         );
         assert!(monitor.host_records().pending_id(&pending).is_some());
@@ -1462,17 +1463,18 @@ mod tests {
             .approve_pending(&pending, ApprovalChoice::Once)
             .unwrap();
         assert_eq!(
-            done.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            done.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
             Ok(ApprovalChoice::Once)
         );
     }
 
     #[test]
     fn a_dead_caller_retires_only_its_pending_call() {
-        use crate::broker::gate::{ApprovalChoice, NeedsYouResolution, PermissionMonitor};
-        use crate::plexi_ai::tool_dispatch::PermissionPresenter;
         use crate::broker::caller::PeerHop;
+        use crate::broker::gate::{ApprovalChoice, NeedsYouResolution, PermissionMonitor};
         use crate::platform::process::ProcStart;
+        use crate::plexi_ai::tool_dispatch::PermissionPresenter;
         let me = PeerHop {
             pid: std::process::id(),
             start: crate::platform::process::process_info(std::process::id())
@@ -1480,10 +1482,16 @@ mod tests {
                 .start,
         };
         for peer in [
-            PeerHop { pid: 0, start: me.start },
+            PeerHop {
+                pid: 0,
+                start: me.start,
+            },
             // A live pid at another start time is a reused pid: the asker
             // is gone (stint 1285).
-            PeerHop { pid: me.pid, start: ProcStart::for_test(0) },
+            PeerHop {
+                pid: me.pid,
+                start: ProcStart::for_test(0),
+            },
         ] {
             let monitor = PermissionMonitor::ephemeral();
             let workspace = tempfile::tempdir().unwrap();
