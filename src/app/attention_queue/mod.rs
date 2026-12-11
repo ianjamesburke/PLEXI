@@ -430,6 +430,8 @@ pub struct AttentionQueueState {
     /// Notice ids shown to the person (overlay or list opened). Once they are
     /// no longer on screen, they are acknowledged and cleared.
     pub seen_notice_ids: HashSet<String>,
+    /// Row ids a live parent agent receives instead of the person (stint 2205).
+    routed_to_parent: HashSet<String>,
 }
 
 impl AttentionQueueState {

@@ -748,6 +748,99 @@ fn add_attention_result_terminal(
     pane_id
 }
 
+/// Stint 2205: a live lead hears its worker; Ian sees only what needs him.
+/// A dead lead's worker result and a live lead's worker permission ask are
+/// rows named with their tree.
+#[test]
+fn screenshot_attention_queue_rows_name_their_agent_tree() {
+    let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
+    h.step();
+    h.with_app_mut(|app| {
+        fn agent(
+            app: &mut PlexiApp,
+            name: &str,
+            parent: Option<PaneId>,
+            state: plexi_protocol::AgentState,
+        ) -> PaneId {
+            let id = add_attention_result_terminal(
+                app,
+                Some(("claude", name)),
+                parent,
+                parent.map(|p| format!("pane:{p}")).as_deref(),
+            );
+            set_attention_agent_state(app, id, state);
+            if let Some(term) = app
+                .windows
+                .iter_mut()
+                .find_map(|w| w.panes.get_mut(&id))
+                .and_then(|p| p.as_terminal_mut())
+            {
+                term.name = Some(name.into());
+            }
+            id
+        }
+        use plexi_protocol::AgentState::{Failed, Idle, NeedsYou, Working};
+        let dead_lead = agent(app, "stint-lead", None, Failed);
+        let orphan = agent(app, "stint-worker", Some(dead_lead), Working);
+        let live_lead = agent(app, "chief", None, Idle);
+        let heard = agent(app, "tester", Some(live_lead), Working);
+        let asker = agent(app, "reviewer", Some(live_lead), NeedsYou);
+        // Every pane in the tree, so the frame keeps them all.
+        let window = &mut app.windows[app.active_window];
+        let tiles = [dead_lead, orphan, live_lead, heard, asker]
+            .iter()
+            .filter_map(|id| window.tree.tiles.find_pane(id))
+            .collect();
+        window.tree.root = Some(window.tree.tiles.insert_horizontal_tile(tiles));
+        for (child, parent, summary) in [
+            (orphan, dead_lead, "Opened the PR; lead was gone"),
+            (heard, live_lead, "Tests pass; told the chief"),
+        ] {
+            app.record_child_agent_result(
+                Some(parent),
+                crate::workspace::QueuedChildResult {
+                    child_pane_id: child,
+                    child_agent: "stint-worker".to_string(),
+                    status: "completed".to_string(),
+                    summary: Some(summary.to_string()),
+                    result_json: "{}".to_string(),
+                    finished_at_epoch_secs: 1_000,
+                },
+            );
+        }
+        app.sync_attention_queue();
+        app.windows[app.active_window].focused_pane = None;
+        app.attention_queue.open = true;
+        app.sync_attention_queue_layer();
+    });
+    h.run_steps(4);
+    let texts = painted_texts(&mut h);
+    painted_rect(&texts, "stint-lead › stint-worker");
+    painted_rect(&texts, "chief › reviewer");
+    assert!(
+        !texts
+            .iter()
+            .any(|(_, text)| text.contains("told the chief")),
+        "a live lead's worker result is the lead's, not a row"
+    );
+    h.save_screenshot(&evidence_png!())
+        .expect("render agent tree rows screenshot");
+}
+
+fn set_attention_agent_state(
+    app: &mut PlexiApp,
+    pane_id: PaneId,
+    state: plexi_protocol::AgentState,
+) {
+    app.windows
+        .iter_mut()
+        .find_map(|w| w.panes.get_mut(&pane_id))
+        .and_then(|p| p.as_terminal_mut())
+        .and_then(|t| t.agent.as_mut())
+        .expect("agent terminal")
+        .state = state;
+}
+
 /// Stint 1890: a question with nothing to pick shows Dismiss on `x`, with or
 /// without its pane; a question with choices does not.
 #[test]
@@ -856,6 +949,8 @@ fn attention_result_enter_and_click_use_live_parent_activation_paths() {
     h.step();
     let (parent, child) = h.with_app_mut(|app| {
         let parent = add_attention_result_terminal(app, Some(("claude", "lead")), None, None);
+        // A live lead hears its worker; a failed one leaves the result to Ian (stint 2205).
+        set_attention_agent_state(app, parent, plexi_protocol::AgentState::Failed);
         let child = add_attention_result_terminal(
             app,
             Some(("claude", "result-worker")),
@@ -1190,6 +1285,8 @@ fn attention_mailbox_pointer_and_keyboard_activation_preserve_decision_and_paren
     // Verify parent-first result navigation is preserved (stint 0962)
     let (parent, child) = h.with_app_mut(|app| {
         let parent = add_attention_result_terminal(app, Some(("claude", "lead")), None, None);
+        // A live lead hears its worker; a failed one leaves the result to Ian (stint 2205).
+        set_attention_agent_state(app, parent, plexi_protocol::AgentState::Failed);
         let child = add_attention_result_terminal(
             app,
             Some(("claude", "worker")),

@@ -1,45 +1,15 @@
 use super::*;
 
-fn add_test_terminal_pane(
-    h: &mut HostHarness,
-    agent: Option<(&str, &str)>,
-    parent_id: Option<u64>,
-    spawned_by: Option<&str>,
-) -> u64 {
-    let id = h.app.host.alloc_pane_id();
-    let mut term = crate::host::pane::TerminalPane::fixture(
-        id,
-        h.app.ctx.clone(),
-        h.app.pty_event_tx.clone(),
-        egui_term::BackendSettings {
-            shell: "/bin/sh".into(),
-            ..Default::default()
-        },
-        14.0,
-    )
-    .expect("create test terminal pane");
-    if let Some((harness, role)) = agent {
-        term.agent_harness = Some(harness.into());
-        term.agent_role = Some(role.into());
-        term.agent = Some(plexi_protocol::PaneAgentState {
-            pane_id: id,
-            state: plexi_protocol::AgentState::Idle,
-            agent: harness.into(),
-            detail: None,
-            session_id: None,
-        });
-    }
-    term.parent_pane_id = parent_id;
-    term.spawned_by = spawned_by.map(str::to_string);
-    let win = &mut h.app.windows[0];
-    win.panes
-        .insert(id, crate::host::pane::Pane::Terminal(Box::new(term)))
-        .unwrap();
-    let tile = win.tree.tiles.insert_pane(id);
-    if win.tree.root().is_none() {
-        win.tree.root = Some(tile);
-    }
-    id
+/// A live parent agent hears its child's result (stint 2205); a failed one
+/// leaves the result to the person, so the row exists to navigate.
+fn fail_agent(h: &mut HostHarness, pane_id: u64) {
+    let agent = h.app.windows[0]
+        .panes
+        .get_mut(&pane_id)
+        .and_then(|p| p.as_terminal_mut())
+        .and_then(|t| t.agent.as_mut())
+        .expect("agent pane");
+    agent.state = plexi_protocol::AgentState::Failed;
 }
 
 /// Stint 1285 R6: the parent walk reads the typed spawner on both the
@@ -121,8 +91,9 @@ fn attention_result_nav_live_parent_with_closed_child() {
         },
     );
 
-    // Child pane is closed
+    // Child pane is closed; the lead's agent has failed, so the result is Ian's (stint 2205).
     h.app.close_pane_by_id(p_child);
+    fail_agent(&mut h, p_parent);
     assert!(h.app.find_pane_in_any_window(p_child).is_none());
 
     h.app.sync_attention_queue();
@@ -135,7 +106,7 @@ fn attention_result_nav_live_parent_with_closed_child() {
         .expect("child result present in attention queue")
         .clone();
 
-    assert_eq!(bar.pane_name, "worker");
+    assert_eq!(bar.pane_name, format!("pane-{p_parent} › worker"));
     assert_eq!(bar.summary, "subtask finished");
 
     // Destination must resolve to live parent
@@ -343,6 +314,7 @@ fn attention_result_nav_enter_preserves_ask_overlay() {
         },
     );
     h.app.close_pane_by_id(p_child);
+    fail_agent(&mut h, p_parent);
 
     // Also add an ask
     let p_ask = h.add_test_pane();

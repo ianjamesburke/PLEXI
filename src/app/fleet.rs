@@ -97,10 +97,19 @@ impl PlexiApp {
     /// That pane must be live and running an agent: no other pane is woken,
     /// and who spawned a pane does not say who will answer it.
     pub(crate) fn asks_parent_agent(&self, pane_id: u64) -> bool {
-        self.terminal_incarnation(pane_id)
-            .and_then(|t| t.parent_pane_id)
-            .and_then(|parent| self.terminal_incarnation(parent))
-            .is_some_and(|parent| {
+        self.live_agent_parent(pane_id).is_some()
+    }
+
+    /// The live parent agent that hears `pane_id`'s questions, results and
+    /// state, so the person's queue does not (stint 2205). A closed child is
+    /// matched to the parent its result was recorded for.
+    pub(crate) fn live_agent_parent(&self, pane_id: u64) -> Option<u64> {
+        match self.terminal_incarnation(pane_id) {
+            Some(t) => t.parent_pane_id,
+            None => self.child_parent_panes.get(&pane_id).copied(),
+        }
+        .filter(|&parent| {
+            self.terminal_incarnation(parent).is_some_and(|parent| {
                 !parent.exited
                     && !parent.is_standby()
                     && (parent.agent_launch.is_some()
@@ -114,6 +123,7 @@ impl PlexiApp {
                             )
                         }))
             })
+        })
     }
 
     /// Record what a hook report says about the pane's open permission

@@ -9,6 +9,7 @@ mod input_tests;
 mod navigation_tests;
 mod question_tests;
 mod render_tests;
+mod routing_tests;
 
 fn add_unparented_agent(h: &mut HostHarness) -> u64 {
     let (pane_id, _) = h
@@ -80,4 +81,46 @@ fn report_state(
         },
     );
     h.hidden_frame();
+}
+
+fn add_test_terminal_pane(
+    h: &mut HostHarness,
+    agent: Option<(&str, &str)>,
+    parent_id: Option<u64>,
+    spawned_by: Option<&str>,
+) -> u64 {
+    let id = h.app.host.alloc_pane_id();
+    let mut term = crate::host::pane::TerminalPane::fixture(
+        id,
+        h.app.ctx.clone(),
+        h.app.pty_event_tx.clone(),
+        egui_term::BackendSettings {
+            shell: "/bin/sh".into(),
+            ..Default::default()
+        },
+        14.0,
+    )
+    .expect("create test terminal pane");
+    if let Some((harness, role)) = agent {
+        term.agent_harness = Some(harness.into());
+        term.agent_role = Some(role.into());
+        term.agent = Some(plexi_protocol::PaneAgentState {
+            pane_id: id,
+            state: plexi_protocol::AgentState::Idle,
+            agent: harness.into(),
+            detail: None,
+            session_id: None,
+        });
+    }
+    term.parent_pane_id = parent_id;
+    term.spawned_by = spawned_by.map(str::to_string);
+    let win = &mut h.app.windows[0];
+    win.panes
+        .insert(id, crate::host::pane::Pane::Terminal(Box::new(term)))
+        .unwrap();
+    let tile = win.tree.tiles.insert_pane(id);
+    if win.tree.root().is_none() {
+        win.tree.root = Some(tile);
+    }
+    id
 }
