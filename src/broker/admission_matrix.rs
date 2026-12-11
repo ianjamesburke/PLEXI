@@ -872,7 +872,7 @@ fn every_registry_capability_is_probed_or_explained() {
 /// Agent call sites that reach `PermissionMonitor::admit*`,
 /// with the request shape each production caller builds: `host.files.edit`
 /// (`host::changes::admit_edit`), `pane.send` (`App` pane-send handling in
-/// `app/lifecycle.rs`), secret workers and a plugin connector tool (`app::plugin_call`).
+/// `app/lifecycle/input.rs`), secret workers and a plugin connector tool (`app::plugin_call`).
 #[test]
 fn agent_adapter_admission_matrix() {
     let profile = tempfile::tempdir().unwrap();
