@@ -830,8 +830,7 @@ impl TerminalBackend {
     fn advance_cursor(
         &self,
         grid: &alacritty_terminal::Grid<alacritty_terminal::term::cell::Cell>,
-        total: usize,
-        _screen_lines: usize,
+        screen_lines: usize,
         history_size: usize,
         is_alt_screen: bool,
     ) {
@@ -861,7 +860,9 @@ impl TerminalBackend {
             }
         }
 
-        let snapshot = Self::capture_lines_from_grid(grid, total);
+        // Screen rows only: the alternate screen has no history, and entering
+        // it compares against the screen it replaced.
+        let snapshot = Self::capture_lines_from_grid(grid, screen_lines);
         if is_alt_screen && !state.grid_snapshot.is_empty() && snapshot != state.grid_snapshot {
             let changed: Vec<String> = snapshot
                 .iter()
@@ -907,6 +908,8 @@ impl TerminalBackend {
         line: alacritty_terminal::index::Line,
     ) -> String {
         use alacritty_terminal::index::Column;
+        #[cfg(test)]
+        tests::ROWS_READ.with(|rows| rows.set(rows.get() + 1));
         let row = &grid[line];
         let mut s: String = (0..grid.columns())
             .map(|col_idx| row[Column(col_idx)].c)
@@ -956,15 +959,8 @@ impl TerminalBackend {
         let grid = term.grid();
         let screen_lines = grid.screen_lines();
         let history_size = grid.history_size();
-        let total = screen_lines + history_size;
         let is_alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
-        self.advance_cursor(
-            grid,
-            total,
-            screen_lines,
-            history_size,
-            is_alt_screen,
-        );
+        self.advance_cursor(grid, screen_lines, history_size, is_alt_screen);
         let lw = self.lines_written.load(Ordering::Relaxed);
         let captured = Self::capture_last_content_lines(grid, n);
         (captured, lw)
@@ -985,13 +981,7 @@ impl TerminalBackend {
         let history_size = grid.history_size();
         let total = screen_lines + history_size;
         let is_alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
-        self.advance_cursor(
-            grid,
-            total,
-            screen_lines,
-            history_size,
-            is_alt_screen,
-        );
+        self.advance_cursor(grid, screen_lines, history_size, is_alt_screen);
         let lines_written = self.lines_written.load(Ordering::Relaxed);
         if lines_written == 0 {
             return (Vec::new(), 0, false);
@@ -2293,6 +2283,68 @@ mod tests {
         // Content only in history, with the whole screen blank.
         let scrolled = format!("old{}", "\r\n".repeat(30));
         assert_eq!(tail(&scrolled, 8), ["old"]);
+    }
+
+    thread_local! {
+        pub(super) static ROWS_READ: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// Stint 2216: a cursor capture reads the screen and the rows it returns,
+    /// never the rest of the scrollback, and its deltas stay exact.
+    #[test]
+    #[cfg(unix)]
+    fn cursor_capture_cost_does_not_grow_with_scrollback() {
+        use super::settings::BackendSettings;
+        use super::TerminalBackend;
+        use alacritty_terminal::grid::Dimensions;
+        use std::sync::mpsc;
+
+        let (tx, _rx) = mpsc::channel();
+        let settings = BackendSettings {
+            shell: "/bin/sleep".to_string(),
+            args: vec!["3600".to_string()],
+            ..Default::default()
+        };
+        let backend =
+            TerminalBackend::new(1, egui::Context::default(), tx, settings)
+                .expect("spawn backend");
+        let mut parser: alacritty_terminal::vte::ansi::Processor<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        > = alacritty_terminal::vte::ansi::Processor::new();
+        let mut paint = |bytes: &[u8]| {
+            parser.advance(&mut *backend.term.lock(), bytes);
+        };
+        let numbered: String = (0..5000).map(|i| format!("l{i}\r\n")).collect();
+        paint(numbered.as_bytes());
+        let screen = backend.term.lock().screen_lines();
+        assert!(backend.term.lock().grid().history_size() > 4000);
+        let rows_read = || ROWS_READ.with(|rows| rows.replace(0));
+
+        rows_read();
+        let (tail, cursor) = backend.capture_lines_with_cursor(3);
+        assert_eq!(tail, ["l4997", "l4998", "l4999"]);
+        // The screen snapshot, three returned rows and the blank cursor row.
+        assert_eq!(rows_read(), screen + 4);
+
+        paint(b"new-a\r\nnew-b\r\n");
+        let (delta, cursor, missed) = backend.capture_lines_since(cursor);
+        assert!(!missed);
+        assert_eq!(delta, ["new-a", "new-b", ""]);
+        assert_eq!(rows_read(), screen + delta.len());
+
+        // Entering the alternate screen compares against the screen it
+        // replaced; later repaints return exactly the changed rows.
+        paint(b"\x1b[?1049h\x1b[Hframe-one\r\nstatus-one");
+        let (entry, cursor, missed) = backend.capture_lines_since(cursor);
+        assert!(!missed);
+        assert_eq!(entry[..2], ["frame-one", "status-one"]);
+        paint(b"\x1b[2;1Hstatus-two");
+        rows_read();
+        let (redraw, _, missed) = backend.capture_lines_since(cursor);
+        assert!(!missed);
+        assert_eq!(redraw, ["status-two"]);
+        assert_eq!(rows_read(), screen);
     }
 
     /// Stint 0385: a fresh pane (few real lines, well under the viewport
