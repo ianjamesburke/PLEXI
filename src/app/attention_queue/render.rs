@@ -404,7 +404,7 @@ impl PlexiApp {
 
                                 // Options and grouped-question controls. Until the
                                 // arm delay passes, rows are dimmed and take no click.
-                                let now = Instant::now();
+                                let now = self.attention_queue.decision_time();
                                 let armed = self.attention_queue.decision_guard.input(now, false).armed;
                                 if !armed {
                                     ctx.request_repaint_after(
