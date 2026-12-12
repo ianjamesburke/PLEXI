@@ -419,13 +419,15 @@ impl<C> std::fmt::Debug for ActivationInput<C> {
 }
 
 /// How much of what a source could list its answer covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Coverage {
     /// The source is still working: another answer follows.
     Partial,
     Complete,
     /// The source finished, but stopped at a limit and left items out.
     Capped,
+    /// The source failed. Any rows shown are cached.
+    Failed(String),
 }
 
 impl Coverage {
@@ -800,6 +802,13 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
     /// The source of the presented rows left items out at a limit.
     pub fn is_capped(&self) -> bool {
         self.coverage == Some(Coverage::Capped)
+    }
+
+    pub fn source_error(&self) -> Option<&str> {
+        match &self.coverage {
+            Some(Coverage::Failed(reason)) => Some(reason),
+            _ => None,
+        }
     }
 
     pub fn reveal_epoch(&self) -> u64 {
@@ -1189,14 +1198,14 @@ impl<C: Clone + Eq + std::fmt::Debug> PickerState<C> {
         }
         self.rows = ranked;
         self.answered = true;
-        if coverage != Coverage::Complete && self.coverage != Some(coverage) {
+        if coverage != Coverage::Complete && self.coverage.as_ref() != Some(&coverage) {
             log::info!(
                 "picker: '{}' rows are {coverage:?}",
                 self.active_stop().source
             );
         }
-        self.coverage = Some(coverage);
         let done = coverage != Coverage::Partial;
+        self.coverage = Some(coverage);
         self.loading = !done;
         self.reconcile_selection();
         if self.selected().is_none() {

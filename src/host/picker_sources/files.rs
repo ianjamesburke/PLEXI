@@ -53,8 +53,8 @@ const MAX_CACHED_ROOTS: usize = 8;
 pub(crate) fn walk_root(root: &Path) -> Result<FileWalk, String> {
     let root = root
         .canonicalize()
-        .map_err(|err| format!("resolve context root {}: {err}", root.display()))?;
-    Ok(walk_files(&WalkConfig::new(&root)))
+        .map_err(|err| format!("{err}: resolve context root {}", root.display()))?;
+    walk_files(&WalkConfig::new(&root))
 }
 
 /// The first `bound` names in order of all the names offered to it.
@@ -87,7 +87,7 @@ impl FirstNames {
     }
 }
 
-fn walk_files(config: &WalkConfig<'_>) -> FileWalk {
+fn walk_files(config: &WalkConfig<'_>) -> Result<FileWalk, String> {
     let root = config.root;
     let mut matcher = ignore::WalkBuilder::new(root)
         .build_matchers()
@@ -104,20 +104,30 @@ fn walk_files(config: &WalkConfig<'_>) -> FileWalk {
         dirs_visited += 1;
 
         let path = root.join(&dir);
-        let Ok(children) = fs::read_dir(&path).inspect_err(|err| {
-            log::warn!("palette files: read directory {}: {err}", path.display())
-        }) else {
-            continue;
+        let children = match fs::read_dir(&path) {
+            Ok(children) => children,
+            Err(err) if depth == 0 => {
+                return Err(format!("{err}: read directory {}", root.display()));
+            }
+            Err(err) => {
+                log::warn!("palette files: read directory {}: {err}", path.display());
+                continue;
+            }
         };
         // Only what the remaining budgets can still index is held, however
         // many entries the directory has.
         let mut files = FirstNames::new(config.max_files - walk.entries.len());
         let mut dirs = FirstNames::new(config.max_dirs - dirs_visited - queue.len());
         for child in children {
-            let Ok(child) = child.inspect_err(|err| {
-                log::warn!("palette files: read entry in {}: {err}", path.display());
-            }) else {
-                continue;
+            let child = match child {
+                Ok(child) => child,
+                Err(err) if depth == 0 => {
+                    return Err(format!("{err}: read entry in {}", root.display()));
+                }
+                Err(err) => {
+                    log::warn!("palette files: read entry in {}: {err}", path.display());
+                    continue;
+                }
             };
             let Ok(name) = child.file_name().into_string() else {
                 continue;
@@ -199,7 +209,7 @@ fn walk_files(config: &WalkConfig<'_>) -> FileWalk {
             walk.entries.len()
         );
     }
-    walk
+    Ok(walk)
 }
 
 /// How `score` ranks `entry`'s filename, or `None` when the name did not match.
@@ -285,6 +295,7 @@ enum Message {
 
 struct Index {
     walk: FileWalk,
+    stale: bool,
     #[cfg(test)]
     walked_on: thread::ThreadId,
 }
@@ -302,14 +313,23 @@ impl RootCache {
             .map(|(_, index)| index)
     }
 
-    /// Mark `root` as just used. `false` when it is not cached.
+    fn invalidate(&mut self, root: &Path) {
+        if let Some((_, index)) = self.0.iter_mut().find(|(key, _)| key == root) {
+            index.stale = true;
+        }
+    }
+
+    /// Mark `root` as just used and report whether its index is fresh.
     fn touch(&mut self, root: &Path) -> bool {
         let Some(at) = self.0.iter().position(|(cached, _)| cached == root) else {
             return false;
         };
-        let used = self.0.remove(at);
-        self.0.extend(used);
-        true
+        let Some(used) = self.0.remove(at) else {
+            return false;
+        };
+        let fresh = !used.1.stale;
+        self.0.push_back(used);
+        fresh
     }
 
     fn insert(&mut self, root: PathBuf, index: Index) {
@@ -357,7 +377,7 @@ impl FileIndex {
         Ok(Self { messages, answers })
     }
 
-    /// Walk `root` again in the background (the palette opened).
+    /// Refresh on the next query so even an immediate failure reaches it.
     pub(crate) fn refresh(&self, root: PathBuf) {
         self.send(Message::Refresh(root));
     }
@@ -406,12 +426,14 @@ impl Worker {
         while let Ok(message) = inbox.recv() {
             match message {
                 Message::Stop => return,
-                Message::Refresh(root) => self.start_walk(root),
+                Message::Refresh(root) => self.cache.invalidate(&root),
                 Message::Query(query) => {
-                    if !self.cache.touch(&query.root) {
-                        self.start_walk(query.root.clone());
-                    }
-                    self.answer(&query);
+                    let error = if self.cache.touch(&query.root) {
+                        None
+                    } else {
+                        self.start_walk(query.root.clone()).err()
+                    };
+                    self.answer(&query, error);
                     self.latest = Some(query);
                 }
                 Message::Walked {
@@ -421,34 +443,36 @@ impl Worker {
                     thread,
                 } => {
                     self.walking.remove(&root);
-                    match result {
+                    let error = match result {
                         Ok(walk) => {
                             log::info!("palette files: indexed {} file(s)", walk.entries.len());
                             self.cache.insert(
                                 root.clone(),
                                 Index {
                                     walk,
+                                    stale: false,
                                     #[cfg(test)]
                                     walked_on: thread,
                                 },
                             );
+                            None
                         }
-                        Err(err) => log::warn!("palette files: walk failed: {err}"),
-                    }
-                    if let Some(query) = self.latest.take() {
-                        if query.root == root {
-                            self.answer(&query);
+                        Err(err) => {
+                            log::warn!("palette files: walk of {} failed: {err}", root.display());
+                            Some(err)
                         }
-                        self.latest = Some(query);
+                    };
+                    if let Some(query) = self.latest.as_ref().filter(|query| query.root == root) {
+                        self.answer(query, error);
                     }
                 }
             }
         }
     }
 
-    fn start_walk(&mut self, root: PathBuf) {
+    fn start_walk(&mut self, root: PathBuf) -> Result<(), String> {
         if !self.walking.insert(root.clone()) {
-            return;
+            return Ok(());
         }
         let walk = Arc::clone(&self.walk);
         let done = self.walk_tx.clone();
@@ -456,7 +480,18 @@ impl Worker {
         let spawned = thread::Builder::new()
             .name("plexi-palette-walk".to_owned())
             .spawn(move || {
-                let result = walk(&walked);
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| walk(&walked)))
+                        .unwrap_or_else(|payload| {
+                            let reason = payload
+                                .downcast_ref::<String>()
+                                .map(String::as_str)
+                                .or_else(|| payload.downcast_ref::<&str>().copied());
+                            Err(reason.map_or_else(
+                                || "walk panicked".to_owned(),
+                                |why| format!("walk panicked: {why}"),
+                            ))
+                        });
                 // The worker is gone only when the host shut the index down.
                 let _closed = done.send(Message::Walked {
                     root: walked,
@@ -468,17 +503,21 @@ impl Worker {
         if let Err(err) = spawned {
             self.walking.remove(&root);
             log::warn!("palette files: spawn walk: {err}");
+            return Err(format!("spawn walk: {err}"));
         }
+        Ok(())
     }
 
-    fn answer(&self, query: &Query) {
+    fn answer(&self, query: &Query, error: Option<String>) {
         let walking = self.walking.contains(&query.root);
         let index = self.cache.get(&query.root);
         let hits = index.map_or_else(Vec::new, |index| rank(&index.walk.entries, query));
         let answer = FilesAnswer {
             generation: query.generation,
             hits,
-            coverage: if walking {
+            coverage: if let Some(reason) = error {
+                Coverage::Failed(format!("Could not index files: {reason}"))
+            } else if walking {
                 Coverage::Partial
             } else if index.is_some_and(|index| index.walk.capped) {
                 Coverage::Capped
@@ -654,7 +693,7 @@ mod tests {
         }
         std::fs::write(root.join("z/README.md"), "shallow").expect("shallow file");
 
-        let walk = walk_files(&WalkConfig::new(&root).with_max_files(2));
+        let walk = walk_files(&WalkConfig::new(&root).with_max_files(2)).expect("walk");
         let entries = walk.entries;
         let names: Vec<_> = entries
             .iter()
@@ -778,6 +817,53 @@ mod tests {
         assert_eq!(names(&fresh), ["walk2.txt"]);
     }
 
+    #[test]
+    fn walk_root_reports_a_root_that_cannot_be_enumerated() {
+        // A regular file resolves successfully but read_dir fails regardless of permissions.
+        let file = tempfile::NamedTempFile::new().expect("fixture");
+        let root = file.path().canonicalize().expect("canonical root");
+        let reason = walk_root(&root).expect_err("unreadable root must not yield an empty index");
+        assert!(reason.contains(&root.display().to_string()), "{reason}");
+        assert!(reason.contains("read directory"), "{reason}");
+        // The UI cuts the end of a long line, so the OS reason comes first.
+        assert!(!reason.starts_with("read directory"), "{reason}");
+    }
+
+    #[test]
+    fn failed_refresh_keeps_cached_rows_and_retries_on_next_query() {
+        let dir = tempfile::tempdir().expect("workspace");
+        let root = dir.path().to_path_buf();
+        fs::write(root.join("cached.txt"), "cached").expect("fixture");
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let walk: WalkFn = Arc::new(move |root| {
+            if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                return Err("permission denied".to_owned());
+            }
+            walk_root(root)
+        });
+        let index = FileIndex::spawn(walk, Arc::new(NoWake)).expect("spawn");
+        let mut answers = Answers(&index, Default::default());
+        index.query(root.clone(), String::new(), 1, UsageBook::default());
+        assert_eq!(answers.next().coverage, Coverage::Partial);
+        assert_eq!(names(&answers.next()), ["cached.txt"]);
+
+        index.refresh(root.clone());
+        index.query(root.clone(), String::new(), 2, UsageBook::default());
+        assert_eq!(answers.next().coverage, Coverage::Partial);
+        let failed = answers.next();
+        assert_eq!(names(&failed), ["cached.txt"]);
+        assert!(
+            matches!(failed.coverage, Coverage::Failed(reason) if reason.contains("permission denied"))
+        );
+
+        fs::write(root.join("new.txt"), "new").expect("fixture");
+        index.query(root, "new".to_owned(), 3, UsageBook::default());
+        assert_eq!(answers.next().coverage, Coverage::Partial);
+        let fresh = answers.next();
+        assert_eq!(fresh.coverage, Coverage::Complete);
+        assert_eq!(names(&fresh), ["new.txt"]);
+    }
+
     fn touch_files(dir: &Path, names: impl IntoIterator<Item = String>) {
         for name in names {
             std::fs::write(dir.join(name), "x").expect("fixture file");
@@ -793,7 +879,7 @@ mod tests {
         touch_files(&root.join("a/b"), ["3.txt".into()]);
         let config = WalkConfig::new(&root);
         // Three files in three directories, three levels deep.
-        let capped = |config: &WalkConfig<'_>| walk_files(config).capped;
+        let capped = |config: &WalkConfig<'_>| walk_files(config).expect("walk").capped;
         assert!(!capped(&config));
         assert!(!capped(&config.clone().with_max_files(3)));
         assert!(capped(&config.clone().with_max_files(2)));
@@ -854,7 +940,7 @@ mod tests {
         std::fs::write(root.join(".gitignore"), "*.log\n").expect("gitignore");
         touch_files(&root, (0..2_000).map(|n| format!("{n:04}.log")));
         touch_files(&root, (0..500).map(|n| format!("{n:04}.txt")));
-        let walk = walk_files(&WalkConfig::new(&root).with_max_files(3));
+        let walk = walk_files(&WalkConfig::new(&root).with_max_files(3)).expect("walk");
         let names: Vec<_> = walk.entries.iter().map(|e| e.rel_path.as_str()).collect();
         assert_eq!(names, ["0000.txt", "0001.txt", "0002.txt"]);
         assert!(walk.capped);
@@ -865,7 +951,7 @@ mod tests {
             touch_files(&root.join(format!("d{n:02}")), ["inner.md".into()]);
         }
         std::fs::write(root.join(".gitignore"), "*.log\n*.txt\n").expect("gitignore");
-        let walk = walk_files(&WalkConfig::new(&root).with_max_dirs(3));
+        let walk = walk_files(&WalkConfig::new(&root).with_max_dirs(3)).expect("walk");
         let names: Vec<_> = walk.entries.iter().map(|e| e.rel_path.as_str()).collect();
         assert_eq!(names, ["d00/inner.md", "d01/inner.md"]);
         assert!(walk.capped);
@@ -875,6 +961,7 @@ mod tests {
     fn root_cache_holds_a_bounded_number_and_evicts_the_least_recently_used() {
         let index = || Index {
             walk: FileWalk::default(),
+            stale: false,
             walked_on: thread::current().id(),
         };
         let root = |n: usize| PathBuf::from(format!("/ctx{n}"));

@@ -327,11 +327,11 @@ pub(crate) fn results<C: Clone + Eq + std::fmt::Debug>(
     } else if state.is_capped() {
         Some(CAPPED_TEXT)
     } else {
-        None
+        state.source_error()
     };
     if state.rows().is_empty() {
         let top = ui.cursor().top();
-        if !state.is_loading() {
+        if !state.is_loading() && state.source_error().is_none() {
             line(ui, state.active_stop().empty_text, colors);
         }
         if let Some(notice) = notice {
