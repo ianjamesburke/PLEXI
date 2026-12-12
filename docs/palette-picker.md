@@ -81,6 +81,8 @@ A row carries: `key` (`<source id>:<stable id>`, split on the first `:`), title,
 
 ## Files
 
+If indexing fails or the walk panics, the Files stop shows the reason (`Coverage::Failed`) in place of the empty result message. Cached rows remain available. The next query retries the walk.
+
 - One index per context root, kept by the host and refreshed in the background when the palette opens. The host keeps the `MAX_CACHED_ROOTS` most recently used roots; an older one is walked again. A file row's stable id is its canonical absolute path. The Explorer keeps its own `SearchSession` until it moves onto the picker.
 - Exact filenames and stems lead. Within the same basename match tier, shallower paths lead, and shorter completions lead among prefixes at the same depth.
 - Every `Activate` records usage for the row key. "Reset ranking" removes one row's entry.

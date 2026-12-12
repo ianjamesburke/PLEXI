@@ -110,6 +110,53 @@ fn has_label(h: &mut PlexiUiHarness, label: &str) -> bool {
     h.harness().query_by_label(label).is_some()
 }
 
+fn check_failed_walk(first: WalkFn, notice: &str, screenshot: &str) {
+    let (mut h, _root) = harness_at(1168.0);
+    let pending = std::sync::atomic::AtomicBool::new(true);
+    let walk: WalkFn = Arc::new(move |root| {
+        if pending.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            first(root)
+        } else {
+            walk_root(root)
+        }
+    });
+    h.with_app_mut(|app| {
+        app.palette_sources.files =
+            Some(FileIndex::spawn(walk, Arc::clone(&app.ui_wake)).expect("files worker"));
+    });
+    open_files_stop(&mut h);
+    wait_for_index(&mut h);
+    h.harness().get_by_label(notice);
+    assert!(!has_label(&mut h, INDEXING));
+    assert!(!has_label(&mut h, "No matching files"));
+    h.save_screenshot(screenshot).expect("render failed");
+
+    h.with_app_mut(|app| app.set_palette_query("note"));
+    wait_for_index(&mut h);
+    h.harness().get_by_label("note-00.md");
+    assert!(!has_label(&mut h, notice));
+}
+
+// layout-surface: src/ui/picker.rs
+#[test]
+fn palette_files_walk_error_shows_reason_and_retries() {
+    check_failed_walk(
+        Arc::new(|_| Err("permission denied".to_owned())),
+        "Could not index files: permission denied",
+        &evidence_png!(),
+    );
+}
+
+// layout-surface: src/ui/picker.rs
+#[test]
+fn palette_files_walk_panic_stops_indexing_and_retries() {
+    check_failed_walk(
+        Arc::new(|_| panic!("broken walker")),
+        "Could not index files: walk panicked: broken walker",
+        &evidence_png!(),
+    );
+}
+
 // layout-surface: src/ui/picker.rs
 #[test]
 fn palette_files_cold_build_shows_indexing() {
