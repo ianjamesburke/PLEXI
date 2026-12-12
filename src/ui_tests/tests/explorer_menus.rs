@@ -105,6 +105,8 @@ fn explorer_with(
             file
         })
         .collect();
+    let root = dir.path().canonicalize().expect("canonical tempdir");
+    h.with_app_mut(|app| app.set_context_root(root, None));
     h.open_file_browser(dir.path().to_path_buf());
     h.run_steps(3);
     let pane = h.with_app(|app| app.active_focused_pane_id().expect("focused Explorer"));

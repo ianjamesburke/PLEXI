@@ -1545,6 +1545,8 @@ fn screenshot_file_browser_paste_in_progress() {
     std::fs::write(dst.path().join("notes.txt"), b"x").expect("write notes");
 
     let mut h = PlexiUiHarness::new_sized(680.0, 420.0);
+    let root = dst.path().canonicalize().expect("canonical dst");
+    h.with_app_mut(|app| app.set_context_root(root, None));
     h.open_file_browser(dst.path().to_path_buf());
     h.run_steps(3);
     let (open_gate, gate) = std::sync::mpsc::channel();
