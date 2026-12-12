@@ -54,6 +54,8 @@ pub enum FormatRefusal {
     },
     /// The stamp exists but cannot be read as a format number.
     Unreadable { path: String, reason: String },
+    /// The stamp file itself cannot be read; a reset would delete data and still fail.
+    Inaccessible { path: String, reason: String },
 }
 
 impl std::fmt::Display for FormatRefusal {
@@ -75,11 +77,16 @@ impl std::fmt::Display for FormatRefusal {
                 reset,
             } => write!(
                 f,
-                "This profile's saved data is format {found}, newer than Plexi {version} reads (format {needed}). Open it with a newer Plexi, or run `{reset}` to start clean; config and secrets are kept."
+                "This profile's saved data is format {found}, newer than Plexi {version} reads (format {needed}). Open it with a newer Plexi to keep your data. To downgrade, run `{reset}`. This discards the newer saved data but keeps config and secrets."
             ),
             Self::Unreadable { path, reason } => write!(
                 f,
-                "The profile format stamp {path} cannot be read ({reason}). Fix or remove the file; config and secrets are kept."
+                "The profile format stamp {path} cannot be read ({reason}). Run `{}` to discard saved data and start clean. Config and secrets are kept.",
+                reset_command()
+            ),
+            Self::Inaccessible { path, reason } => write!(
+                f,
+                "The profile format stamp {path} cannot be read ({reason}). Fix the file or its permissions, then start Plexi again. Saved data is untouched."
             ),
         }
     }
@@ -118,7 +125,14 @@ fn stamped_format(dir: &Path, formats: &[ProfileFormat]) -> Result<Option<u32>, 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Ok(saved_data_present(dir, formats).then_some(0))
         }
-        Err(error) => Err(FormatRefusal::Unreadable {
+        // Non-UTF-8 bytes are bad contents, which a reset does fix.
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            Err(FormatRefusal::Unreadable {
+                path: path.display().to_string(),
+                reason: error.to_string(),
+            })
+        }
+        Err(error) => Err(FormatRefusal::Inaccessible {
             path: path.display().to_string(),
             reason: error.to_string(),
         }),
@@ -195,8 +209,22 @@ pub fn reset_data() -> Result<ResetReport, String> {
     let _lock = super::open_initialization_lock(&dir, super::PROFILE_INITIALIZATION_LOCK_TIMEOUT)
         .map_err(|error| error.to_string())?;
     if let Some(host) = super::foreign_host(&dir) {
+        log::info!(
+            "profile_format: refused reset on {} ({host})",
+            dir.display()
+        );
+        let details = match host {
+            super::ForeignHost::Running {
+                pid, profile_build, ..
+            } => {
+                let pid = pid.map_or_else(|| "unknown".to_string(), |pid| pid.to_string());
+                let build = profile_build.as_deref().unwrap_or("unknown");
+                format!(" (pid {pid}, build {build})")
+            }
+            super::ForeignHost::Unknown(reason) => format!(" (could not check: {reason})"),
+        };
         return Err(format!(
-            "a Plexi host may be running on {} ({host}); quit it, then run the reset again",
+            "a Plexi host may be running on {}{details}. Quit Plexi, then run the reset again",
             dir.display()
         ));
     }
@@ -264,6 +292,7 @@ mod tests {
         let dir = profile_with_layout();
         std::fs::write(dir.path().join(STAMP_FILE), "0\n").unwrap();
         let refusal = gate_against(dir.path(), TWO).unwrap_err().to_string();
+        assert!(!refusal.contains("Some("), "{refusal}");
         for expected in [
             "format 0",
             "needs format 1",
@@ -327,14 +356,76 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_or_unreadable_stamp_refuses() {
+    fn newer_stamp_warns_that_reset_discards_newer_saved_data() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(STAMP_FILE), "2\n").unwrap();
         let refusal = gate_against(dir.path(), TWO).unwrap_err().to_string();
         assert!(refusal.contains("format 2, newer than"), "{refusal}");
+        assert!(refusal.contains("profile reset --data"), "{refusal}");
+        assert!(
+            refusal.contains("discards the newer saved data"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("Some("), "{refusal}");
+    }
+
+    #[test]
+    fn unreadable_stamp_names_the_reset_that_restores_startup() {
+        let dir = profile_with_layout();
+        let _profile = crate::config::set_test_profile_dir(dir.path().to_owned());
         std::fs::write(dir.path().join(STAMP_FILE), "two\n").unwrap();
+        let refusal = gate_host_start(dir.path()).unwrap_err().to_string();
+        assert!(refusal.contains("cannot be read"), "{refusal}");
+        assert!(refusal.contains("profile reset --data"), "{refusal}");
+        assert!(!refusal.contains("Some("), "{refusal}");
+
+        reset_data().unwrap();
+        assert_eq!(
+            stamped_format(dir.path(), FORMATS).unwrap(),
+            Some(PROFILE_FORMAT)
+        );
+        gate_host_start(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn a_non_utf8_stamp_names_the_reset() {
+        let dir = profile_with_layout();
+        std::fs::write(dir.path().join(STAMP_FILE), [0xff, 0xfe]).unwrap();
+        let refusal = gate_against(dir.path(), TWO).unwrap_err().to_string();
+        assert!(refusal.contains("profile reset --data"), "{refusal}");
+    }
+
+    #[test]
+    fn a_stamp_that_cannot_be_opened_never_suggests_a_reset() {
+        let dir = profile_with_layout();
+        std::fs::create_dir(dir.path().join(STAMP_FILE)).unwrap();
         let refusal = gate_against(dir.path(), TWO).unwrap_err().to_string();
         assert!(refusal.contains("cannot be read"), "{refusal}");
+        assert!(refusal.contains("Saved data is untouched"), "{refusal}");
+        assert!(!refusal.contains("reset"), "{refusal}");
+    }
+
+    #[test]
+    fn reset_refusal_names_host_pid_and_build_without_debug_fields() {
+        let dir = profile_with_layout();
+        let _profile = crate::config::set_test_profile_dir(dir.path().to_owned());
+        std::fs::create_dir(dir.path().join("sdk")).unwrap();
+        std::fs::write(dir.path().join("sdk/.sdk_version"), "test-build").unwrap();
+        let path = dir
+            .path()
+            .join(plexi_distribution::host_presence::LOCK_FILE);
+        std::fs::write(&path, "4312").unwrap();
+        let host = std::fs::File::open(path).unwrap();
+        host.lock().unwrap();
+
+        let refusal = reset_data().unwrap_err();
+        for expected in ["pid 4312", "build test-build", "run the reset again"] {
+            assert!(refusal.contains(expected), "{refusal}");
+        }
+        for raw in ["Some(", "profile_build=", "evidence="] {
+            assert!(!refusal.contains(raw), "{refusal}");
+        }
+        assert!(dir.path().join("workspaces/default.json").exists());
     }
 
     #[test]
