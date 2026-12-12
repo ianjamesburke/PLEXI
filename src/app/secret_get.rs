@@ -3016,6 +3016,11 @@ mod cli_tests {
     /// click, however late, releases the value to the still-waiting caller.
     #[test]
     fn an_outside_get_stays_approvable_while_its_caller_waits() {
+        use crate::testing::approval_clock;
+        approval_clock::assert_no_direct_clock(
+            include_str!("secret_get.rs"),
+            &["admit", "wait_stopped"],
+        );
         let mut f = Fixture::new(None);
         let account = secrets::keychain_user_name(&f.name);
         secrets::system_store(crate::broker::custody::TEST_HOST)
@@ -3028,7 +3033,7 @@ mod cli_tests {
             .spawn()
             .unwrap();
         let ask = f.accept(None);
-        std::thread::sleep(Duration::from_millis(300));
+        approval_clock::advance_while_waiting(&f.monitor, &ask);
         assert!(f.monitor.host_records().pending_id(&ask).is_some());
         f.decide(&ask, ApprovalChoice::Once);
         finish(child, 0);

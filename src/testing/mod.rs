@@ -62,6 +62,7 @@ use egui::RawInput;
 use std::collections::HashMap;
 use std::sync::{atomic::AtomicU64, Arc};
 
+pub(crate) mod approval_clock;
 mod timeout;
 pub(crate) mod source_tree;
 pub(crate) mod reply;

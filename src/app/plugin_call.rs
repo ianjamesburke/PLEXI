@@ -1430,6 +1430,8 @@ mod tests {
     fn waiting_approval_has_no_deadline_while_the_caller_lives() {
         use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
         use crate::plexi_ai::tool_dispatch::PermissionPresenter;
+        use crate::testing::approval_clock;
+        approval_clock::assert_no_direct_clock(include_str!("plugin_call.rs"), &["present"]);
         let monitor = PermissionMonitor::ephemeral();
         let workspace = tempfile::tempdir().unwrap();
         let pending = probe_ask(&monitor, workspace.path(), "waited", "{}");
@@ -1453,18 +1455,19 @@ mod tests {
                     .map(|choice| choice.choice),
             );
         });
-        assert!(
-            done.recv_timeout(std::time::Duration::from_millis(300))
-                .is_err(),
+        approval_clock::advance_while_waiting(&monitor, &pending);
+        assert_eq!(
+            done.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty),
             "the wait ended with its caller still live"
         );
         assert!(monitor.host_records().pending_id(&pending).is_some());
         monitor
             .approve_pending(&pending, ApprovalChoice::Once)
             .unwrap();
+        let timeout = crate::testing::load_aware_timeout(std::time::Duration::from_secs(5));
         assert_eq!(
-            done.recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap(),
+            done.recv_timeout(timeout).unwrap(),
             Ok(ApprovalChoice::Once)
         );
     }
