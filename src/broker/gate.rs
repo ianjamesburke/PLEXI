@@ -785,6 +785,11 @@ impl Records<'_> {
 
     pub(crate) fn decision(&self, pending_id: &str) -> Option<ApprovalChoice> {
         self.question(pending_id)?;
+        #[cfg(test)]
+        if let Some(polls) = self.monitor.approval_polls.get() {
+            // The test stops listening before it clicks.
+            let _ = polls.send((pending_id.to_owned(), self.monitor.now_secs()));
+        }
         self.monitor.approval_resolution(pending_id)
     }
 
@@ -976,6 +981,8 @@ pub struct PermissionMonitor {
     sheet_published_epoch: AtomicU64,
     #[cfg(test)]
     now_override: AtomicI64,
+    #[cfg(test)]
+    approval_polls: OnceLock<std::sync::mpsc::Sender<(String, i64)>>,
     /// Stands in for the host dying between a decision's audit row and its
     /// grant save: the decision stops there and nothing after it runs.
     #[cfg(test)]
@@ -1812,6 +1819,8 @@ impl PermissionMonitor {
             sheet_published_epoch: AtomicU64::new(0),
             #[cfg(test)]
             now_override: AtomicI64::new(0),
+            #[cfg(test)]
+            approval_polls: OnceLock::new(),
             #[cfg(test)]
             die_mid_decision: AtomicBool::new(false),
             #[cfg(test)]
@@ -5222,6 +5231,13 @@ impl PermissionMonitor {
     #[cfg(test)]
     pub fn set_now_for_test(&self, unix_secs: i64) {
         self.now_override.store(unix_secs, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_approval_polls(&self) -> std::sync::mpsc::Receiver<(String, i64)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.approval_polls.set(tx).unwrap();
+        rx
     }
 
     /// Transition any expired soft grants (`GrantKind::Soft` + `Decision::Allow`

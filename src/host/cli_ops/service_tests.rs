@@ -651,14 +651,16 @@ fn closing_the_plugin_kills_every_process() {
 /// a decision or the guest going away does.
 #[test]
 fn an_unanswered_approval_waits_for_the_person_however_long() {
+    use crate::testing::approval_clock;
+    approval_clock::assert_no_direct_clock(include_str!("service.rs"), &["submit", "poll"]);
     let mut rig = Rig::new();
     assert!(rig
         .submit("slow", "fixture.echo", json!({"word": "x"}))
         .is_empty());
     let asked = rig.pending()[0].pending_request_id.clone();
+    approval_clock::advance(&rig.monitor);
     for _ in 0..20 {
         assert!(rig.poll().is_empty(), "a parked operation never times out");
-        std::thread::sleep(Duration::from_millis(15));
     }
     assert_eq!(rig.pending()[0].pending_request_id, asked);
     rig.assert_not_launched();
