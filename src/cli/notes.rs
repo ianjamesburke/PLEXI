@@ -61,8 +61,34 @@ fn capture_note_into(
         now.to_rfc3339()
     );
     let content = format!("{frontmatter}{}\n", text.trim());
-    let path = dir.join(format!("{ts}.md"));
-    std::fs::write(&path, content).map_err(|e| format!("failed to write note: {e}"))?;
+    write_captured_note(dir, &ts, &content)
+}
+
+fn write_captured_note(
+    dir: &std::path::Path,
+    ts: &str,
+    content: &str,
+) -> Result<std::path::PathBuf, String> {
+    use std::io::{ErrorKind, Write};
+
+    let mut path = dir.join(format!("{ts}.md"));
+    let mut suffix = 1u32;
+    let mut file = loop {
+        match std::fs::File::create_new(&path) {
+            Ok(file) => break file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                path = dir.join(format!("{ts}-{suffix}.md"));
+                suffix += 1;
+            }
+            Err(e) => return Err(format!("failed to create note {path:?}: {e}")),
+        }
+    };
+    if let Err(e) = file.write_all(content.as_bytes()) {
+        if let Err(cleanup) = std::fs::remove_file(&path) {
+            log::error!("note_capture: failed to remove partial note {path:?}: {cleanup}");
+        }
+        return Err(format!("failed to write note {path:?}: {e}"));
+    }
     Ok(path)
 }
 
@@ -365,6 +391,24 @@ mod tests {
         );
         assert!(body.ends_with("list\n"), "{body}");
         assert_eq!(crate::notes::scan_tier(&tier), vec![path]);
+    }
+
+    #[test]
+    fn capture_retries_collisions_without_overwriting_existing_notes() {
+        let stamp = "20261212T091107.123Z";
+        let (_tmp, tier, original) = seeded_tier(stamp);
+        let first_retry = tier.join(format!("{stamp}-1.md"));
+        std::fs::write(&first_retry, "second\n").unwrap();
+
+        let saved = super::write_captured_note(&tier, stamp, "third\n").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(original).unwrap(),
+            format!("{stamp} body\n")
+        );
+        assert_eq!(std::fs::read_to_string(first_retry).unwrap(), "second\n");
+        assert_eq!(saved, tier.join(format!("{stamp}-2.md")));
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), "third\n");
     }
 
     #[test]
