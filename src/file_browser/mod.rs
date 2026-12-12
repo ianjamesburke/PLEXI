@@ -2236,6 +2236,7 @@ impl FileBrowserView {
             return Ok(());
         };
         self.refuse_while_running("Paste")?;
+        commands::check_write_target(self.context_root.as_deref(), &self.cwd, "Paste")?;
         let job = FileJob::paste(clipboard.operation, clipboard.paths, self.cwd.clone());
         self.start_job(job);
         Ok(())
@@ -2248,6 +2249,14 @@ impl FileBrowserView {
             return Ok(());
         }
         self.refuse_while_running("Duplicate")?;
+        let root = self.context_root.as_deref();
+        commands::check_write_target(root, &self.cwd, "Duplicate")?;
+        // Duplicate writes beside each source. Check the whole selection before dispatch.
+        for parent in paths.iter().filter_map(|path| path.parent()) {
+            if parent != self.cwd {
+                commands::check_write_target(root, parent, "Duplicate")?;
+            }
+        }
         self.start_job(FileJob::duplicate(paths, self.cwd.clone()));
         Ok(())
     }
@@ -8212,6 +8221,53 @@ mod tests {
         app.run_explorer_command("explorer/new-file", &inside, &["made.md".to_owned()])
             .expect("a file inside the root is created");
         assert_eq!(app.opened_files.last(), Some(&root.join("made.md")));
+    }
+
+    #[test]
+    fn paste_and_duplicate_refuse_outside_the_context_root_and_work_inside() {
+        let base = tempfile::tempdir().unwrap();
+        let parent = base.path().canonicalize().unwrap();
+        let root = parent.join("root");
+        fs::create_dir(&root).unwrap();
+        let outside = parent.join("outside.txt");
+        let inside = root.join("inside.txt");
+        fs::write(&outside, b"outside").unwrap();
+        fs::write(&inside, b"inside").unwrap();
+        let escape = root.join("escape");
+        std::os::unix::fs::symlink(&parent, &escape).unwrap();
+
+        for folder in [&parent, &escape] {
+            let mut app = FileBrowserView::new(folder.clone());
+            app.show_context_root(Some(&root));
+            app.stage_paths(FileOperation::Copy, vec![inside.clone()]);
+            let paste = app.paste_into_current_dir().unwrap_err();
+            let duplicate = app
+                .duplicate_paths(vec![folder.join("outside.txt")])
+                .unwrap_err();
+            for (action, err) in [("Paste", paste), ("Duplicate", duplicate)] {
+                assert_eq!(
+                    err,
+                    format!(
+                        "{action} would be outside this context ({}). Open its folder inside the context first.",
+                        root.display()
+                    )
+                );
+            }
+            assert_eq!(fs::read_dir(&parent).unwrap().count(), 2);
+        }
+
+        let mut app = FileBrowserView::new(root.clone());
+        app.show_context_root(Some(&root));
+        app.duplicate_paths(vec![inside.clone(), outside.clone()])
+            .unwrap_err();
+        assert!(!root.join("inside copy.txt").exists());
+        assert!(!parent.join("outside copy.txt").exists());
+
+        app.stage_paths(FileOperation::Copy, vec![outside]);
+        app.paste_into_current_dir().expect("paste inside");
+        app.duplicate_paths(vec![inside]).expect("duplicate inside");
+        assert_eq!(fs::read(root.join("outside.txt")).unwrap(), b"outside");
+        assert_eq!(fs::read(root.join("inside copy.txt")).unwrap(), b"inside");
     }
 
     #[test]

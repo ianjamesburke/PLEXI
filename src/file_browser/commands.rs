@@ -723,6 +723,26 @@ fn resolve_typed_path(typed: &str, base: &Path) -> PathBuf {
     }
 }
 
+/// Apply the same root rule as OpenArtifact before creating anything.
+pub(super) fn check_write_target(
+    context_root: Option<&Path>,
+    path: &Path,
+    name: &str,
+) -> Result<(), String> {
+    let Some(root) = context_root else {
+        return Ok(());
+    };
+    let resolved = crate::app::canvas_bindings::canonicalize_existing_prefix(path);
+    if crate::app::canvas_bindings::within_canonical_root(root, &resolved) {
+        return Ok(());
+    }
+    log::info!("file_browser: refused {name:?}: {resolved:?} is outside context root {root:?}");
+    Err(format!(
+        "{name} would be outside this context ({}). Open its folder inside the context first.",
+        root.display()
+    ))
+}
+
 /// What a fielded command's value names, once checked: a free name in the
 /// captured folder for New File and New Folder (a taken name, even a
 /// dangling link's, is refused), an existing folder for Go to Folder.
@@ -737,19 +757,7 @@ fn typed_target(
         Verb::NewFile | Verb::NewFolder => {
             let name = new_entry_name(verb, typed)?;
             let path = scope.folder.join(&name);
-            // The rule `OpenArtifact` applies, so a file created here can be opened.
-            if let Some(root) = context_root {
-                let resolved = crate::app::canvas_bindings::canonicalize_existing_prefix(&path);
-                if !crate::app::canvas_bindings::within_canonical_root(root, &resolved) {
-                    log::warn!(
-                        "file_browser: refused {name:?}: {resolved:?} is outside context root {root:?}"
-                    );
-                    return Err(format!(
-                        "{name} would be outside this context ({}). Open its folder inside the context first.",
-                        root.display()
-                    ));
-                }
-            }
+            check_write_target(context_root, &path, &name)?;
             if std::fs::symlink_metadata(&path).is_ok() {
                 let here = scope.folder.file_name().map_or_else(
                     || scope.folder.display().to_string(),
