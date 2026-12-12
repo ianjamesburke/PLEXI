@@ -12,7 +12,7 @@ Apply these rules with the global `create-stint` skill.
   - `risk-high`: security, permissions, input handling, deleting user files, the terminal core, release or install, or any surface an agent invokes. A PR and an independent tester on the installed exact head before merge to `alpha`.
   - With no risk tag, treat the stint as `risk-normal`. Ian can override the tier on any stint.
 - Ship to alpha, walk on alpha (Ian, 2026-12-09). Ian tests alpha, never PR builds.
-  - A new user-facing feature lands behind an experiment that is off by default. When it merges, file a walk stint for Ian: tag `dogfood`, moved to backlog with `stint defer <id>` (so `stint next` skips it). The walk stint says which experiment to enable, then exactly what to check. Also file `Graduate or delete <experiment>`, blocked by the walk stint.
+  - A new user-facing feature lands behind an experiment that is off by default. When it merges, file a walk stint for Ian: tag `dogfood`, moved to backlog with `stint defer <id>` (so `stint next` skips it). The walk stint says which experiment to enable, then exactly what to check. Only checks that need a person (a click in the window, look or feel); agents prove the rest before filing. Ian walks them with `/walk`. Also file `Graduate or delete <experiment>`, blocked by the walk stint.
   - A fix or polish to existing behaviour lands without an experiment. Its check goes into one walk stint per alpha install.
   - Ian's walk verdict becomes an iterate stint, or ungates the experiment. An experiment never outlives its graduate-or-delete stint.
   - An experiment flag is not a security boundary: `risk-high` work keeps its independent tester even behind a flag.
