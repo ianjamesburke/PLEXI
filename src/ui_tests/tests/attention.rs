@@ -368,10 +368,16 @@ fn decision_overlay_refusal_names_the_arm_delay_or_synthetic_input() {
         })
     };
     // The host raised it: an injected frame opens it, so the delay stands.
+    let opened = std::time::Instant::now();
+    let armed = opened + crate::broker::consent::ARM_DELAY;
     h.with_app_mut(|app| {
+        app.attention_queue.decision_time_for_test = Some(opened);
         app.synthetic_input_frame = true;
         assert!(app.open_decision_overlay_for_ask(&id));
         app.synthetic_input_frame = false;
+        let guard = &app.attention_queue.decision_guard;
+        assert!(!guard.input(opened, false).armed);
+        assert!(guard.input(armed, false).armed);
     });
     h.run_steps(3);
     h.save_screenshot(&crate::ui_tests::evidence_png!("_unarmed"))
@@ -386,7 +392,7 @@ fn decision_overlay_refusal_names_the_arm_delay_or_synthetic_input() {
     );
     h.save_screenshot(&crate::ui_tests::evidence_png!())
         .unwrap();
-    h.with_app_mut(|app| app.arm_decision_overlay_for_test());
+    h.with_app_mut(|app| app.attention_queue.decision_time_for_test = Some(armed));
     h.run_steps(3);
     h.save_screenshot(&crate::ui_tests::evidence_png!("_armed"))
         .unwrap();

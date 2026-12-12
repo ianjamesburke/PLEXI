@@ -422,6 +422,9 @@ pub struct AttentionQueueState {
     pub decision_overlay: Option<DecisionOverlayState>,
     /// Armed for the ask the overlay shows; issues its decision's evidence.
     pub decision_guard: crate::broker::consent::ConsentGuard,
+    /// Keep focus, painting and input on the same instant across slow frames.
+    #[cfg(test)]
+    pub(crate) decision_time_for_test: Option<Instant>,
     /// Last decision failure `(ask_id, reason)`: the overlay shows it and
     /// keeps the ask open and actionable.
     pub decision_error: Option<(String, DecisionFailure)>,
@@ -457,6 +460,14 @@ fn choice_index_for_key(key: Key) -> Option<usize> {
 }
 
 impl AttentionQueueState {
+    fn decision_time(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.decision_time_for_test {
+            return now;
+        }
+        Instant::now()
+    }
+
     pub fn ask_count(&self) -> usize {
         self.items
             .iter()

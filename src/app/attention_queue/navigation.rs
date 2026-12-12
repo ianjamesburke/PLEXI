@@ -81,7 +81,7 @@ impl PlexiApp {
         // nothing appeared by surprise (stint 1954); one the host raises, or
         // any open on an injected frame, keeps the arm delay.
         let request = crate::broker::consent::consent_request_key(&bar.id);
-        let now = std::time::Instant::now();
+        let now = self.attention_queue.decision_time();
         if self.synthetic_input_frame {
             self.attention_queue.decision_guard.focus(request, now);
         } else {

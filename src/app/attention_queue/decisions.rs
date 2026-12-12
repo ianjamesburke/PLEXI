@@ -81,7 +81,7 @@ impl PlexiApp {
                 target,
                 choice,
                 refuses,
-                now: std::time::Instant::now(),
+                now: self.attention_queue.decision_time(),
                 synthetic: self.synthetic_input_frame,
             })
     }
