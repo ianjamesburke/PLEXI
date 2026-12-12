@@ -438,10 +438,15 @@ fn ensure_real_profile_below(home: &Path, profile: &Path) -> Result<(), String> 
 
 fn ensure_real_directory(path: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
-            "refusing to address a host through symlink {}; replace the link with a real directory and retry",
-            path.display()
-        )),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = std::fs::read_link(path)
+                .map_err(|error| format!("cannot read symlink {}: {error}", path.display()))?;
+            Err(format!(
+                "refusing to address a host through symlink {} -> {}; replace the link with a real directory and retry",
+                path.display(),
+                target.display()
+            ))
+        }
         Ok(meta) if !meta.is_dir() => Err(format!(
             "refusing to address a host through non-directory profile path {}; replace it with a directory and retry",
             path.display()

@@ -9,6 +9,9 @@ pane's routing and may target a different host. Run host commands from a Plexi
 pane so the host supplies its context and connection. Use the CLI or plugin SDK
 for state.
 
+If the selected profile directory is a symlink, Plexi refuses to run commands
+that initialize the profile. Replace the link with a real directory and retry.
+
 This binary carries the skill. Install it for your agent:
 
 ```bash

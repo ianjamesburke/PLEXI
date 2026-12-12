@@ -1956,10 +1956,11 @@ pub fn lock_profile_initialization() -> Result<ProfileInit, ProfileInitError> {
 fn lock_profile_initialization_with_timeout(
     timeout: std::time::Duration,
 ) -> Result<ProfileInit, ProfileInitError> {
+    let dir = config_dir();
+    crate::cli::host::ensure_real_profile_dir(&dir).map_err(ProfileInitError::UnsafeProfile)?;
     if !profile_initialization_needed()? {
         return Ok(ProfileInit::Current);
     }
-    let dir = config_dir();
     let lock = open_initialization_lock(&dir, timeout)?;
     if !profile_initialization_needed()? {
         return Ok(ProfileInit::Current);
@@ -5005,6 +5006,29 @@ mod distribution_profile_tests {
             "{error}"
         );
         assert!(!profile.join("initialization.lock").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_init_refuses_named_profile_symlink_to_standing_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let standing = home.path().join(super::named_profile_dir_name("alpha"));
+        let named = home.path().join(super::named_profile_dir_name("sandbox"));
+        std::fs::create_dir(&standing).unwrap();
+        std::os::unix::fs::symlink(&standing, &named).unwrap();
+        let _guard = super::set_test_profile_dir(named.clone());
+
+        let error = super::lock_profile_initialization().unwrap_err();
+        let super::ProfileInitError::UnsafeProfile(message) = error else {
+            panic!("expected unsafe profile refusal, got {error:?}");
+        };
+        assert!(message.contains("symlink"), "{message}");
+        assert!(message.contains(&named.display().to_string()), "{message}");
+        assert!(
+            message.contains(&standing.display().to_string()),
+            "{message}"
+        );
+        assert!(!standing.join("initialization.lock").exists());
     }
 
     #[cfg(unix)]

@@ -14,6 +14,8 @@ Every CLI command and feature must work identically on alpha, beta, main, and PR
 
 **Path rules:** Never hardcode a profile directory path — always use `config_dir()`. Never hardcode `.plexi/` as a workspace dir — always use `workspace_channel_dir()` or `workspace_config_path()`.
 
+Ordinary CLI commands refuse to initialize a profile if its directory is a symlink. Replace the link with a real directory and retry.
+
 **Socket rule:** An explicit `--socket` wins, then an explicit `--profile <name>`, followed by binary identity: a channel-suffixed binary resolves its own profile endpoint and ignores an inherited `PLEXI_SOCKET` (logged). Only the bare `plexi` binary with no `--profile` adopts ambient `PLEXI_SOCKET`, and with none it has no command socket. Self-identity vars (`PLEXI_PANE_ID`, `PLEXI_CONTEXT_*`, `PLEXI_RUNNING`) feed defaults only, never routing. Route new command dispatch through `resolve_command_socket()`. On Windows the endpoint is the stable `\\.\pipe\plexi-<channel>` named pipe, never a filename-derived `.exe` suffix.
 
 **Environment classification (`self-identity` vs `target-routing`):**
