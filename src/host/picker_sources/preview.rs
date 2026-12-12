@@ -1,5 +1,5 @@
-//! Palette previews: the one classifier that decides a file's preview kind,
-//! and the worker that reads text and decodes images off the UI thread
+//! The palette's file classifier and the preview worker shared by the
+//! palette and notes picker. It reads text and decodes images off the UI thread
 //! (`docs/palette-picker.md`, Preview). No egui types: an image arrives as
 //! pixels and the host uploads its texture in `App::logic`.
 
@@ -7,12 +7,13 @@ use crate::editor::highlight::{highlight_text, syntax_name};
 use crate::file_browser::helpers::{
     decode_image_preview, is_image_extension, read_text_preview, TextPreviewError,
 };
+use crossbeam_queue::ArrayQueue;
 use plexi_host_model::highlight::HighlightSpan;
 use plexi_host_model::picker::{PreviewBody, PreviewRef, RowKey};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Weak};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// An image file larger than this is not decoded: "Too large to preview".
@@ -49,60 +50,93 @@ pub(crate) struct LoadedPreview {
     pub read_on: thread::ThreadId,
 }
 
-struct Request {
+enum Request {
+    File(FileRequest),
+    Note(Box<dyn FnOnce() -> bool + Send>),
+}
+
+struct FileRequest {
     row: RowKey,
     path: PathBuf,
     kind: PreviewRef,
 }
 
-/// Reads previews on one worker thread, newest request first: requests a
-/// later one replaced before the worker reached them are skipped.
+/// One active read and one replaceable request per picker. The worker owns
+/// the slot so a worker exit also disconnects any pending note reply.
 pub(crate) struct PreviewLoader {
-    requests: Option<Sender<Request>>,
+    latest: Weak<ArrayQueue<Request>>,
+    notify: SyncSender<()>,
     loaded: Receiver<LoadedPreview>,
     pending: Option<(RowKey, Instant)>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl PreviewLoader {
     pub(crate) fn spawn(wake: Arc<dyn crate::app::ui_mailbox::UiWake>) -> Result<Self, String> {
-        let (requests, inbox) = mpsc::channel::<Request>();
+        let requests = Arc::new(ArrayQueue::new(1));
+        let latest = Arc::downgrade(&requests);
+        let (notify, inbox) = mpsc::sync_channel(1);
         let (done, loaded) = mpsc::channel();
-        let worker = thread::Builder::new()
+        thread::Builder::new()
             .name("plexi-palette-preview".to_owned())
             .spawn(move || {
-                while let Ok(mut request) = inbox.recv() {
-                    while let Ok(newer) = inbox.try_recv() {
-                        request = newer;
+                while inbox.recv().is_ok() {
+                    let Some(request) = requests.pop() else {
+                        continue;
+                    };
+                    match request {
+                        Request::File(file) => {
+                            if done.send(load(file)).is_err() {
+                                return;
+                            }
+                            wake.wake("palette_preview");
+                        }
+                        Request::Note(read) => {
+                            if read() {
+                                wake.wake("notes_preview");
+                            }
+                        }
                     }
-                    let preview = load(request);
-                    if done.send(preview).is_err() {
-                        return;
-                    }
-                    wake.wake("palette_preview");
                 }
             })
             .map_err(|err| format!("spawn palette preview worker: {err}"))?;
         Ok(Self {
-            requests: Some(requests),
+            latest,
+            notify,
             loaded,
             pending: None,
-            worker: Some(worker),
         })
+    }
+
+    fn queue(&self, request: Request) -> Result<(), String> {
+        let slot = self.latest.upgrade().ok_or("preview worker stopped")?;
+        slot.force_push(request);
+        // A queued wake already covers the replacement.
+        match self.notify.try_send(()) {
+            Ok(()) | Err(TrySendError::Full(())) => Ok(()),
+            Err(TrySendError::Disconnected(())) => Err("preview worker stopped".into()),
+        }
     }
 
     /// Ask for `row`'s preview of `path`. Never reads on the caller's thread.
     pub(crate) fn load(&mut self, row: RowKey, path: PathBuf, kind: PreviewRef) {
         self.pending = Some((row.clone(), Instant::now()));
-        let sent = self
-            .requests
-            .as_ref()
-            .is_some_and(|requests| requests.send(Request { row, path, kind }).is_ok());
-        if !sent {
+        if self
+            .queue(Request::File(FileRequest { row, path, kind }))
+            .is_err()
+        {
             log::warn!(
                 "palette preview: worker is gone; the preview stays loading until it times out"
             );
         }
+    }
+
+    /// Notes keep their own stamp cache and per-selection reply channel.
+    /// A cancelled read returns false so it does not wake the host.
+    pub(crate) fn load_note(
+        &self,
+        read: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<(), String> {
+        self.queue(Request::Note(Box::new(read)))
     }
 
     /// Finished previews, plus a timed-out note for a request older than
@@ -130,11 +164,10 @@ impl PreviewLoader {
 
 impl Drop for PreviewLoader {
     fn drop(&mut self) {
-        drop(self.requests.take());
-        if let Some(worker) = self.worker.take() {
-            if worker.join().is_err() {
-                log::warn!("palette preview: worker panicked");
-            }
+        // Discard pending work and let the sender close. Never join a
+        // worker that may be stuck in a filesystem call during shutdown.
+        if let Some(slot) = self.latest.upgrade() {
+            slot.pop();
         }
     }
 }
@@ -166,8 +199,8 @@ fn highlight(path: &Path, text: &str) -> (Option<&'static str>, Vec<Vec<Highligh
     (Some(language), highlight_text(text, &extension))
 }
 
-fn load(request: Request) -> LoadedPreview {
-    let Request { row, path, kind } = request;
+fn load(request: FileRequest) -> LoadedPreview {
+    let FileRequest { row, path, kind } = request;
     let failed = |error: &dyn std::fmt::Display| {
         log::warn!(
             "palette preview: could not read '{}': {error}",
@@ -232,6 +265,56 @@ mod tests {
 
     fn loader() -> PreviewLoader {
         PreviewLoader::spawn(Arc::new(NoWake)).expect("spawn preview worker")
+    }
+
+    fn stalled_note(loader: &PreviewLoader) -> mpsc::Sender<()> {
+        let (started, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        loader
+            .load_note(move || {
+                started.send(()).unwrap();
+                resume.recv().is_ok()
+            })
+            .unwrap();
+        ready
+            .recv_timeout(crate::testing::load_aware_timeout(Duration::from_secs(5)))
+            .expect("note read never started");
+        release
+    }
+
+    #[test]
+    fn dropping_preview_loader_does_not_wait_for_stalled_note() {
+        let loader = loader();
+        let release = stalled_note(&loader);
+        let (pending, discarded) = mpsc::channel();
+        loader.load_note(move || pending.send(()).is_ok()).unwrap();
+        let (dropped, done) = mpsc::channel();
+        let shutdown = thread::spawn(move || {
+            drop(loader);
+            dropped.send(()).unwrap();
+        });
+        let result = done.recv_timeout(crate::testing::load_aware_timeout(Duration::from_secs(2)));
+        let before_release = discarded.try_recv();
+        drop(release);
+        shutdown.join().unwrap();
+        result.expect("shutdown waited for the stalled note");
+        assert_eq!(before_release, Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn stalled_note_keeps_only_the_latest_pending_preview() {
+        let loader = loader();
+        let release = stalled_note(&loader);
+        let (obsolete, discarded) = mpsc::channel();
+        let (latest, received) = mpsc::channel();
+        loader.load_note(move || obsolete.send(()).is_ok()).unwrap();
+        loader.load_note(move || latest.send(()).is_ok()).unwrap();
+        let before_release = discarded.try_recv();
+        drop(release);
+        assert_eq!(before_release, Err(mpsc::TryRecvError::Disconnected));
+        received
+            .recv_timeout(crate::testing::load_aware_timeout(Duration::from_secs(5)))
+            .expect("latest preview was lost");
     }
 
     fn wait(loader: &mut PreviewLoader) -> LoadedPreview {

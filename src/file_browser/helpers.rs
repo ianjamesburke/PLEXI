@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::Path;
 use std::time::SystemTime;
 
-const TEXT_PREVIEW_MAX_BYTES: u64 = 32 * 1024;
+pub(crate) const TEXT_PREVIEW_MAX_BYTES: u64 = 32 * 1024;
 
 /// Longest edge a decoded preview image keeps; larger images are
 /// downscaled before upload. Shared by the Explorer and the palette.
@@ -499,16 +499,39 @@ pub(crate) fn is_text_preview_candidate(path: &Path) -> bool {
 }
 
 pub(crate) fn read_text_preview(path: &Path) -> Result<TextPreview, TextPreviewError> {
+    read_text_preview_while(path, || true)
+}
+
+pub(crate) fn read_text_preview_while(
+    path: &Path,
+    current: impl Fn() -> bool,
+) -> Result<TextPreview, TextPreviewError> {
     let mut file = std::fs::File::open(path)
         .map_err(|e| TextPreviewError::Io(format!("Unable to open text: {e}")))?;
     let mut bytes = Vec::new();
-    file.by_ref()
-        .take(TEXT_PREVIEW_MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| TextPreviewError::Io(format!("Unable to read text: {e}")))?;
+    while bytes.len() <= TEXT_PREVIEW_MAX_BYTES as usize {
+        if !current() {
+            return Err(TextPreviewError::Io("Preview cancelled".into()));
+        }
+        let remaining = TEXT_PREVIEW_MAX_BYTES + 1 - bytes.len() as u64;
+        let chunk = remaining.min(8192);
+        let count = file
+            .by_ref()
+            .take(chunk)
+            .read_to_end(&mut bytes)
+            .map_err(|e| TextPreviewError::Io(format!("Unable to read text: {e}")))?;
+        if count < chunk as usize {
+            break;
+        }
+    }
     let truncated = bytes.len() > TEXT_PREVIEW_MAX_BYTES as usize;
     if truncated {
         bytes.truncate(TEXT_PREVIEW_MAX_BYTES as usize);
+        if let Err(err) = std::str::from_utf8(&bytes) {
+            if err.error_len().is_none() {
+                bytes.truncate(err.valid_up_to());
+            }
+        }
     }
     if bytes.contains(&0) {
         return Err(TextPreviewError::Binary);

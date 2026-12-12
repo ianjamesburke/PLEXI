@@ -471,6 +471,8 @@ pub struct PlexiApp {
     /// Notes picker: file content shown in the preview half, read once per
     /// selection rather than every frame and re-checked on each open.
     pub(crate) notes_picker_preview: Option<crate::overlays::notes_picker::NotePreview>,
+    pub(crate) notes_picker_preview_loader:
+        Option<crate::host::picker_sources::preview::PreviewLoader>,
     /// Notes picker: the preview stat/read running off the UI thread.
     pub(crate) notes_picker_preview_job: Option<crate::overlays::notes_picker::NotePreviewJob>,
     /// Last recoverable notes picker deletion.
@@ -2075,6 +2077,7 @@ impl PlexiApp {
                     notes_picker_last_drawn_selected: None,
                     notes_picker_query: String::new(),
                     notes_picker_preview: None,
+                    notes_picker_preview_loader: None,
                     notes_picker_preview_job: None,
                     notes_picker_undo: None,
                     notes_trash: crate::overlays::notes_picker::default_notes_trash(),
@@ -2373,6 +2376,7 @@ impl PlexiApp {
             notes_picker_last_drawn_selected: None,
             notes_picker_query: String::new(),
             notes_picker_preview: None,
+            notes_picker_preview_loader: None,
             notes_picker_preview_job: None,
             notes_picker_undo: None,
             notes_trash: crate::overlays::notes_picker::default_notes_trash(),
@@ -3360,6 +3364,7 @@ impl PlexiApp {
             notes_picker_last_drawn_selected: None,
             notes_picker_query: String::new(),
             notes_picker_preview: None,
+            notes_picker_preview_loader: None,
             notes_picker_preview_job: None,
             notes_picker_undo: None,
             notes_trash: crate::overlays::notes_picker::default_notes_trash(),

@@ -2,7 +2,7 @@
 //!
 //! Two halves: on the left a search field over one navigable list of visible
 //! notes; on the right a wrapped, scrollable preview
-//! of the selected note's full content. Keys:
+//! of the selected note's body, marked when truncated. Keys:
 //!   arrows / ⌘J ⌘K — navigate         ↵ — open in focused pane
 //!   ⌘S — open in new pane              type — fuzzy-find (title, file name, body)
 //!   ⌘C — copy the note body            ⌘X — copy and move to Trash
@@ -17,6 +17,8 @@
 
 use crate::app::text_editor_view::note_path_identity;
 use crate::app::{FocusKind, PlexiApp};
+use crate::file_browser::helpers::read_text_preview_while;
+use crate::host::picker_sources::preview::PreviewLoader;
 use crate::ui::style;
 use crate::ui::{
     hints::{HintBar, HintGroup},
@@ -147,26 +149,48 @@ enum PreviewLoad {
 pub(crate) struct NotePreviewJob {
     path: std::path::PathBuf,
     rx: std::sync::mpsc::Receiver<PreviewLoad>,
+    // Dropping the job revokes the worker's weak token, even on A → B → A.
+    _interest: std::sync::Arc<()>,
 }
 
 /// Worker body: one stat, and a read only when the stamp moved from `known`.
-fn load_preview(path: &std::path::Path, known: Option<NoteStamp>) -> PreviewLoad {
+fn load_preview(
+    path: &std::path::Path,
+    known: Option<NoteStamp>,
+    current: impl Fn() -> bool,
+) -> Option<PreviewLoad> {
+    if !current() {
+        return None;
+    }
     // Stamp before reading: a write landing mid-read leaves an older stamp,
     // so the next check re-reads rather than trusting a torn body.
     let stamp = NoteStamp::of(path).ok();
-    if stamp.is_some() && stamp == known {
-        return PreviewLoad::Unchanged;
+    if !current() {
+        return None;
     }
-    let text: std::sync::Arc<str> = match std::fs::read_to_string(path) {
-        // Preview and clipboard share one projection: the note body, with a
-        // Plexi capture metadata envelope stripped and user text preserved.
-        Ok(text) => crate::notes::note_body(&text).into(),
+    if stamp.is_some() && stamp == known {
+        return Some(PreviewLoad::Unchanged);
+    }
+    let result = read_text_preview_while(path, &current);
+    if !current() {
+        return None;
+    }
+    let text: std::sync::Arc<str> = match result {
+        Ok(preview) => {
+            let body = crate::notes::note_body(&preview.body);
+            if preview.truncated {
+                log::info!("notes_picker: truncated preview for {path:?}");
+                format!("Preview truncated\n{body}").into()
+            } else {
+                body.into()
+            }
+        }
         Err(e) => {
             log::warn!("notes_picker: preview read failed for {path:?}: {e}");
             format!("Could not read note: {e}").into()
         }
     };
-    PreviewLoad::Fresh { stamp, text }
+    Some(PreviewLoad::Fresh { stamp, text })
 }
 
 /// Which picker chord started a background clipboard job.
@@ -421,46 +445,61 @@ impl PlexiApp {
     /// stat (once per picker open) and any read run on a worker whose result
     /// `App::logic` swaps in. `None` means the first read has not landed yet.
     pub(crate) fn notes_picker_preview_text(&mut self) -> Option<std::sync::Arc<str>> {
-        let path = self
+        let selected = self
             .notes_picker_selected_entry()
-            .map(|idx| self.notes_picker_entries[idx].path.clone())?;
+            .map(|idx| &self.notes_picker_entries[idx].path);
+        if self
+            .notes_picker_preview_job
+            .as_ref()
+            .is_some_and(|job| Some(&job.path) != selected)
+        {
+            self.notes_picker_preview_job = None;
+        }
+        let path = selected?;
         let cached = self
             .notes_picker_preview
             .as_ref()
-            .filter(|cached| cached.path == path);
+            .filter(|cached| &cached.path == path);
         let text = cached.map(|cached| cached.text.clone());
         if cached.is_some_and(|cached| cached.checked) {
             return text;
         }
         let known = cached.and_then(|cached| cached.stamp);
-        let in_flight = self
-            .notes_picker_preview_job
-            .as_ref()
-            .is_some_and(|job| job.path == path);
-        if !in_flight {
-            self.notes_picker_preview_spawn(path, known);
+        if self.notes_picker_preview_job.is_none() {
+            self.request_note_preview(path.clone(), known);
         }
         text
     }
 
-    fn notes_picker_preview_spawn(&mut self, path: std::path::PathBuf, known: Option<NoteStamp>) {
+    fn ensure_notes_preview_loader(&mut self) -> Result<&PreviewLoader, String> {
+        match &mut self.notes_picker_preview_loader {
+            Some(loader) => Ok(loader),
+            slot @ None => Ok(slot.insert(PreviewLoader::spawn(self.ui_wake.clone())?)),
+        }
+    }
+
+    fn request_note_preview(&mut self, path: std::path::PathBuf, known: Option<NoteStamp>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let wake = std::sync::Arc::clone(&self.ui_wake);
+        let interest = std::sync::Arc::new(());
+        let token = std::sync::Arc::downgrade(&interest);
         let worker_path = path.clone();
-        let spawned = std::thread::Builder::new()
-            .name("notes-preview".to_string())
-            .spawn(move || {
-                // A send fails only when a newer selection replaced this job;
-                // its result is obsolete by design.
-                if tx.send(load_preview(&worker_path, known)).is_ok() {
-                    wake.wake("notes_preview");
-                }
-            });
-        match spawned {
-            Ok(_) => self.notes_picker_preview_job = Some(NotePreviewJob { path, rx }),
+        let queued = self.ensure_notes_preview_loader().and_then(|loader| {
+            loader.load_note(move || {
+                load_preview(&worker_path, known, || token.strong_count() != 0)
+                    .is_some_and(|load| tx.send(load).is_ok())
+            })
+        });
+        match queued {
+            Ok(()) => {
+                self.notes_picker_preview_job = Some(NotePreviewJob {
+                    path,
+                    rx,
+                    _interest: interest,
+                })
+            }
             Err(e) => {
                 log::warn!("notes_picker: could not start the preview read for {path:?}: {e}");
-                self.notes_picker_preview_job = None;
+                self.notes_picker_preview_loader = None;
                 self.notes_picker_preview = Some(NotePreview {
                     path,
                     stamp: None,
@@ -495,6 +534,12 @@ impl PlexiApp {
         let Some(job) = self.notes_picker_preview_job.take() else {
             return;
         };
+        if self
+            .notes_picker_selected_entry()
+            .is_none_or(|idx| self.notes_picker_entries[idx].path != job.path)
+        {
+            return;
+        }
         let cached = self
             .notes_picker_preview
             .as_mut()
@@ -524,6 +569,7 @@ impl PlexiApp {
     /// The note may be edited while the picker is away; make the next preview
     /// read stat it before reusing the cached text.
     pub(crate) fn notes_picker_preview_needs_check(&mut self) {
+        self.notes_picker_preview_job = None;
         if let Some(cached) = self.notes_picker_preview.as_mut() {
             cached.checked = false;
         }
@@ -2151,6 +2197,46 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
             app.drain_notes_preview_read();
         }
+    }
+
+    #[test]
+    fn notes_picker_preview_does_not_cache_a_result_after_selection_moves() {
+        let mut h = crate::testing::HostHarness::new();
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["first", "second"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, name).unwrap();
+            h.app.notes_picker_entries.push(picker_entry(path, name));
+        }
+        assert!(h.app.notes_picker_preview_text().is_none());
+        h.app.notes_picker_selected = 1;
+        let deadline = std::time::Instant::now()
+            + crate::testing::load_aware_timeout(std::time::Duration::from_secs(10));
+        while h.app.notes_picker_preview_job.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            h.hidden_frame();
+        }
+        std::fs::write(&h.app.notes_picker_entries[0].path, "updated").unwrap();
+        h.app.notes_picker_selected = 0;
+        assert!(h.app.notes_picker_preview_text().is_none());
+        assert_eq!(settled_preview(&mut h.app).as_deref(), Some("updated"));
+    }
+
+    #[test]
+    fn notes_picker_preview_caps_text_without_truncating_copy() {
+        let mut h = crate::testing::HostHarness::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.md");
+        let prefix = "x".repeat(crate::file_browser::helpers::TEXT_PREVIEW_MAX_BYTES as usize - 1);
+        let body = format!("{prefix}🌱end");
+        std::fs::write(&path, &body).unwrap();
+        h.app
+            .notes_picker_entries
+            .push(picker_entry(path.clone(), "large"));
+        let preview = settled_preview(&mut h.app).unwrap();
+        assert!(preview.starts_with("Preview truncated\n"));
+        assert!(preview.ends_with(&prefix));
+        assert_eq!(read_note_body(&path).unwrap(), body);
     }
 
     #[test]

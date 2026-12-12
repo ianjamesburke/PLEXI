@@ -127,6 +127,43 @@ fn screenshot_notes_picker_wide_and_narrow_layout() {
     }
 }
 
+#[test]
+fn screenshot_notes_picker_capped_preview() {
+    let mut h = PlexiUiHarness::new_sized(1440.0, 900.0);
+    add_focused_pane(&mut h);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rehearsal.md");
+    let body = "Check levels before the next take. Leave room for the vocals.\n".repeat(700);
+    std::fs::write(&path, format!("{body}End of rehearsal")).unwrap();
+    h.with_app_mut(|app| {
+        app.open_notes_picker();
+        app.notes_picker_entries = vec![crate::notes::NotePickerEntry {
+            path: path.clone(),
+            title: "Rehearsal notes".into(),
+            preview: "Check levels".into(),
+            search_text: "rehearsal notes".into(),
+            tier_label: None,
+            modified: None,
+        }];
+        app.notes_picker_selected = 0;
+    });
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
+    loop {
+        h.step();
+        if let Some((_, text)) = painted_texts(&mut h)
+            .into_iter()
+            .find(|(_, text)| text.contains("Leave room for the vocals"))
+        {
+            assert!(text.starts_with("Preview truncated"));
+            assert!(!text.contains("End of rehearsal"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "capped preview never painted");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.save_screenshot(&evidence_png!()).unwrap();
+}
+
 /// Stint 1420: a captured note (envelope, then a blank line, then text)
 /// previews with its first line at the top of the preview, not one blank
 /// line down. Pinned by `note_body_starts_at_the_first_line_after_the_capture_envelope`;
