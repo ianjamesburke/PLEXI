@@ -273,11 +273,34 @@ fn pump_notes_until(
     what: &str,
     done: impl Fn(&HostHarness) -> bool,
 ) -> Vec<String> {
+    pump_notes_frames(h, what, done, |h| {
+        h.run_frames(1);
+    })
+}
+
+fn finish_hidden_cut(h: &mut HostHarness) -> Vec<String> {
+    pump_notes_frames(
+        h,
+        "cut finishes without App::ui",
+        |h| h.app.notes_clip_jobs.is_empty(),
+        |h| {
+            assert!(!eframe::App::wants_hidden_ui_pass(&h.app));
+            h.hidden_frame();
+        },
+    )
+}
+
+fn pump_notes_frames(
+    h: &mut HostHarness,
+    what: &str,
+    done: impl Fn(&HostHarness) -> bool,
+    frame: impl Fn(&mut HostHarness),
+) -> Vec<String> {
     let deadline = std::time::Instant::now()
         + crate::testing::load_aware_timeout(std::time::Duration::from_secs(10));
     let mut copied = Vec::new();
     loop {
-        h.run_frames(1);
+        frame(h);
         copied.extend(
             h.last_platform_output
                 .commands
@@ -331,6 +354,145 @@ fn notes_picker_cut_closes_at_once_then_copies_and_trashes_in_background() {
     h.run_frames(1);
     h.press_key(egui::Key::Z, egui::Modifiers::COMMAND);
     assert_eq!(std::fs::read(&path).unwrap(), b"original\nbytes\n");
+}
+
+#[test]
+fn notes_picker_cut_copies_while_hidden() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    let dir = tempfile::tempdir().unwrap();
+    let path = notes_delete_fixture(&mut h, dir.path());
+    h.press_key(egui::Key::X, egui::Modifiers::COMMAND);
+    assert_eq!(h.app.notes_clip_jobs.len(), 1);
+    assert!(h.app.notes_picker_last_copied.is_none());
+    assert_eq!(finish_hidden_cut(&mut h), ["original\nbytes\n"]);
+    assert!(!path.exists());
+    assert!(h.app.notes_picker_undo.is_some());
+}
+
+fn start_editor_cut(h: &mut HostHarness, dir: &std::path::Path) -> PaneId {
+    let pane = open_gate_note(h, dir, "saved note");
+    h.add_test_pane();
+    h.app.notes_picker_entries = vec![crate::notes::NotePickerEntry {
+        title: "gate note".into(),
+        preview: "saved note".into(),
+        search_text: "gate".into(),
+        path: dir.join("gate-note.md"),
+        tier_label: None,
+        modified: None,
+    }];
+    h.app.push_focus_layer(crate::app::FocusKind::NotesPicker);
+    h.press_key(egui::Key::X, egui::Modifiers::COMMAND);
+    assert_eq!(h.app.notes_clip_jobs.len(), 1);
+    assert!(h.app.windows[0].panes.contains_key(&pane));
+    pane
+}
+
+#[test]
+fn notes_picker_cut_preserves_editor_dirtied_after_read() {
+    let mut h = HostHarness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let pane = start_editor_cut(&mut h, dir.path());
+    let release = h.app.notes_clip_jobs[0].hold_read();
+    h.text_editor_mut(pane).test_set_unsaved("unsaved draft");
+    release();
+    assert_eq!(finish_hidden_cut(&mut h), ["saved note"]);
+    let path = dir.path().join("gate-note.md");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "saved note");
+    assert!(h.app.windows[0].panes.contains_key(&pane));
+    assert!(h.app.open_text_editor_pane_is_dirty(&path));
+    assert!(h.app.notes_picker_undo.is_none());
+    assert!(h
+        .app
+        .notes_picker_notice
+        .as_ref()
+        .unwrap()
+        .0
+        .contains("unsaved edits"));
+}
+
+#[test]
+fn notes_picker_cut_closes_clean_editor_and_undo_restores_bytes() {
+    let mut h = HostHarness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let pane = start_editor_cut(&mut h, dir.path());
+    assert_eq!(finish_hidden_cut(&mut h), ["saved note"]);
+    let path = dir.path().join("gate-note.md");
+    assert!(!h.app.windows[0].panes.contains_key(&pane));
+    assert!(!path.exists());
+    h.app.notes_picker_undo_delete();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "saved note");
+    assert!(h
+        .app
+        .notes_picker_notice
+        .as_ref()
+        .unwrap()
+        .0
+        .contains("editor was closed"));
+}
+
+#[test]
+fn notes_picker_two_cuts_finish_in_reverse_order() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    let dir = tempfile::tempdir().unwrap();
+    let first = notes_delete_fixture(&mut h, dir.path());
+    let second = dir.path().join("second.md");
+    std::fs::write(&second, "second").unwrap();
+    let mut entry = h.app.notes_picker_entries[0].clone();
+    entry.path = second.clone();
+    entry.title = "second".into();
+    h.app.notes_picker_entries.push(entry);
+    h.press_key(egui::Key::X, egui::Modifiers::COMMAND);
+    let release = h.app.notes_clip_jobs[0].hold_read();
+    h.app.push_focus_layer(crate::app::FocusKind::NotesPicker);
+    h.app.notes_picker_selected = 1;
+    h.frame(egui::RawInput {
+        events: vec![egui::Event::Cut],
+        ..Default::default()
+    });
+    assert_eq!(h.app.notes_clip_jobs.len(), 2);
+    let copied = pump_notes_until(&mut h, "second cut finishes first", |h| {
+        h.app.notes_clip_jobs.len() == 1 && h.app.notes_picker_undo.is_some()
+    });
+    assert_eq!(copied, ["second"]);
+    assert!(!second.exists());
+    assert_eq!(h.app.notes_picker_entries.len(), 1);
+    assert_eq!(h.app.notes_picker_entries[0].path, first);
+    release();
+    assert_eq!(finish_hidden_cut(&mut h), ["original\nbytes\n"]);
+    assert!(!first.exists());
+    assert!(h.app.notes_picker_entries.is_empty());
+    h.app.notes_picker_undo_delete();
+    assert_eq!(std::fs::read(first).unwrap(), b"original\nbytes\n");
+    assert!(!second.exists());
+}
+
+#[test]
+fn notes_picker_cut_keeps_original_context_across_switch() {
+    let mut h = HostHarness::new();
+    let pane = h.add_test_pane();
+    h.focus_pane(pane);
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    h.app.set_context_root(first.path().to_path_buf(), None);
+    let path = notes_delete_fixture(&mut h, first.path());
+    h.press_key(egui::Key::X, egui::Modifiers::COMMAND);
+    assert_eq!(h.app.notes_clip_jobs.len(), 1);
+    h.app.create_context_without_pty("Other", None);
+    h.app.set_context_root(second.path().to_path_buf(), None);
+    let other = second.path().join("note.md");
+    std::fs::write(&other, "other").unwrap();
+    h.app.notes_picker_entries[0].path = other.clone();
+    assert_eq!(finish_hidden_cut(&mut h), ["original\nbytes\n"]);
+    assert!(!path.exists());
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "other");
+    h.app.notes_picker_undo_delete();
+    assert_eq!(std::fs::read(path).unwrap(), b"original\nbytes\n");
+    assert_eq!(h.app.notes_picker_entries.len(), 1);
+    assert_eq!(h.app.notes_picker_entries[0].path, other);
 }
 
 #[test]

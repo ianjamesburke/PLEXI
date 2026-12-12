@@ -1489,6 +1489,18 @@ mod tests {
     use crate::host::pane::{Pane, ViewPane, ViewRuntime};
     use crate::notes::NotePickerEntry;
 
+    impl NotesClipJob {
+        /// Hold the real worker result until the harness has staged the race.
+        pub(crate) fn hold_read(&mut self) -> impl FnOnce() + 'static {
+            let timeout = crate::testing::load_aware_timeout(std::time::Duration::from_secs(10));
+            let step = self.rx.recv_timeout(timeout).expect("cut read");
+            assert!(matches!(step, ClipStep::Read(Ok(_))));
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.rx = rx;
+            move || tx.send(step).expect("pending cut dropped")
+        }
+    }
+
     fn picker_entry(path: std::path::PathBuf, preview: &str) -> NotePickerEntry {
         NotePickerEntry {
             title: preview.to_string(),
@@ -2139,6 +2151,56 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
             app.drain_notes_preview_read();
         }
+    }
+
+    #[test]
+    fn notes_picker_preview_rejects_late_result_for_previous_selection() {
+        let mut h = crate::testing::HostHarness::new();
+        let dir = tempfile::tempdir().unwrap();
+        for body in ["first", "second"] {
+            let path = dir.path().join(format!("{body}.md"));
+            std::fs::write(&path, body).unwrap();
+            h.app.notes_picker_entries.push(picker_entry(path, body));
+        }
+        assert!(h.app.notes_picker_preview_text().is_none());
+        assert!(h.app.notes_picker_preview_job.is_some());
+        h.app.notes_picker_selected = 1;
+        // Drain the old request before the new selection asks for its first preview.
+        let deadline = std::time::Instant::now()
+            + crate::testing::load_aware_timeout(std::time::Duration::from_secs(10));
+        while h.app.notes_picker_preview_job.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first preview stalled"
+            );
+            h.hidden_frame();
+        }
+        assert!(h.app.notes_picker_preview_text().is_none());
+        assert_eq!(settled_preview(&mut h.app).as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn notes_picker_preview_detects_same_length_edit() {
+        let mut h = crate::testing::HostHarness::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, "before").unwrap();
+        // Backdate the first version so even a coarse clock sees the rewrite.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        h.app
+            .notes_picker_entries
+            .push(picker_entry(path.clone(), "before"));
+        h.app.push_focus_layer(FocusKind::NotesPicker);
+        assert_eq!(settled_preview(&mut h.app).as_deref(), Some("before"));
+        h.app.close_notes_picker();
+        std::fs::write(&path, "edited").unwrap();
+        h.app.push_focus_layer(FocusKind::NotesPicker);
+        assert_eq!(settled_preview(&mut h.app).as_deref(), Some("edited"));
     }
 
     #[test]
