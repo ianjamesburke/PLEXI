@@ -266,15 +266,15 @@ impl PlexiApp {
         if path.is_file() {
             return Ok(());
         }
+        let body = self
+            .child_result_events
+            .get(&pane_id)
+            .and_then(|event| event.display_content())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let summary_str = self
-            .child_result_events
-            .get(&pane_id)
-            .and_then(|ev| ev.summary.clone())
-            .unwrap_or_else(|| format!("Result for pane {pane_id}"));
-        let content = format!("# Agent Result\n\nPane: {pane_id}\n\n{summary_str}\n");
+        let content = format!("# Agent Result\n\nPane: {pane_id}\n\n{body}\n");
         std::fs::write(path, content)
     }
 
