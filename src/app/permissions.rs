@@ -256,7 +256,7 @@ impl Capability {
 
     /// The experiment that must be on before the host serves this capability
     /// to a plugin of this runtime. Mirrors the runtime gates in
-    /// `wasm_python` (cli.operations, mcp.client, Python ai.query) and
+    /// `wasm_python` (cli.operations, mcp.client, voice.speak, Python ai.query) and
     /// `apply_media_release_gate`; install and `plugin check` read it to warn.
     pub fn experiment(self, python: bool) -> Option<crate::release::ReleaseFeature> {
         use crate::release::ReleaseFeature;
@@ -574,7 +574,7 @@ mod tests {
         }
         assert_eq!(
             Capability::ALL.len(),
-            23,
+            24,
             "update Capability::ALL (and this count) when adding a variant"
         );
         assert_eq!(Capability::all_str_values().len(), Capability::ALL.len());
