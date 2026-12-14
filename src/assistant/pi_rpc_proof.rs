@@ -809,7 +809,7 @@ fn the_assistants_pi_spawn_into_another_context_asks_first() {
     use crate::broker::pane_authority::GrantSource;
     use crate::testing::socket_policy_tests::send;
 
-    with_assistant_pi_fixture(|harness, _pane, root, pid| {
+    with_assistant_pi_fixture(|harness, pane, root, pid| {
         let peer = PeerWitness::for_live_pids(&[pid]);
         let own = harness.app.router.active().context_id;
         let foreign_root = root.parent().unwrap().join("other-workspace");
@@ -818,7 +818,24 @@ fn the_assistants_pi_spawn_into_another_context_asks_first() {
         let foreign = harness.app.router.active().context_id;
         assert_ne!(own, foreign);
         let before = terminals_in(harness, foreign);
-        let own_before = terminals_in(harness, own);
+        // `plexi pane new` in Pi's bash anchors on the Assistant's own pane
+        // (`PLEXI_PANE_ID`): that split stays home whatever window is active.
+        let own_before = terminals_in(harness, own) + 1;
+        let anchored = |harness: &mut crate::testing::HostHarness, from: u64| {
+            send(
+                harness,
+                json!({"type":"spawn_pane","type_id":"terminal","args":[],"from_pane_id":from}),
+                Some(peer.clone()),
+            )
+        };
+        let home = anchored(harness, pane);
+        assert!(home.get("error").is_none() && home.get("error_code").is_none(), "{home}");
+        assert_eq!(terminals_in(harness, own), own_before, "{home}");
+        assert_eq!(terminals_in(harness, foreign), before);
+        let missing = anchored(harness, u64::MAX);
+        assert_eq!(missing["error_code"], "permission_denied", "{missing}");
+        assert!(harness.app.switch_to_context_restoring_last_pane(foreign));
+        assert_eq!(harness.app.router.active().context_id, foreign);
         let spawn = |harness: &mut crate::testing::HostHarness| {
             send(
                 harness,

@@ -133,29 +133,47 @@ impl PlexiApp {
                     (worktree.is_some(), "a worktree"),
                     (path.is_some(), "an app path"),
                     (workspace_root.is_some(), "a workspace root"),
-                    (target_context.is_some() || context_name.is_some(), "a target context"),
+                    (target_context.is_some(), "a target context"),
+                    (context_name.is_some(), "a context name"),
                     (result_schema.is_some(), "a result schema"),
                 ]
                 .into_iter()
                 .find_map(|(set, what)| set.then_some(what));
+                let from = *from_pane_id;
+                let refuse = |why: String| {
+                    log::info!(
+                        "assistant_socket: spawn_pane pane={} from={from:?} refused: {why}",
+                        pane.visible_pane
+                    );
+                    denied(why)
+                };
                 if let Some(what) = extra {
-                    return Err(denied(format!(
+                    return Err(refuse(format!(
                         "The Assistant opens only a bare terminal pane; {what} is unavailable. \
                          To run something in the new pane, send it with `pane send`."
                     )));
                 }
-                // An unanchored split lands in the active window
-                // (`admit_terminal_launch`), which may be another context.
-                let destination = self
-                    .windows
-                    .get(self.active_window)
-                    .map(|window| window.context_id)
-                    .ok_or_else(|| denied("No window is open to place the pane in."))?;
+                // The split lands beside its anchor pane, else in the active
+                // window (`admit_terminal_launch`); either may be another context.
+                let destination = match from {
+                    Some(anchor) => self
+                        .windows
+                        .iter()
+                        .find(|window| window.panes.contains_key(&anchor))
+                        .map(|window| window.context_id)
+                        .ok_or_else(|| refuse(format!("Pane #{anchor} is unavailable.")))?,
+                    None => self
+                        .windows
+                        .get(self.active_window)
+                        .map(|window| window.context_id)
+                        .ok_or_else(|| refuse("No window is open to place the pane in.".into()))?,
+                };
                 log::info!(
-                    "assistant_socket: spawn_pane pane={} from={from_pane_id:?} destination_context={destination}",
-                    pane.visible_pane
+                    "assistant_socket: spawn_pane pane={} from={from:?} destination_context={destination} own_context={}",
+                    pane.visible_pane,
+                    scope.context_id
                 );
-                (*from_pane_id, destination, "Open terminal pane", false)
+                (from, destination, "Open terminal pane", false)
             }
             RunSecrets { cwd, workspace_root, .. } => {
                 let target =
