@@ -286,23 +286,21 @@ impl CodeBlock {
         ui.scope(|ui| {
             Self::pre_syntax_highlighting(cache, options, ui);
 
-            if let Some(render) = options.code_fn {
-                let text = self.content.strip_suffix('\n').unwrap_or(&self.content);
-                let job = if let Some(lang) = &self.lang {
+            let mut highlight = |ui: &Ui, text: &str| {
+                if let Some(lang) = &self.lang {
                     self.syntax_highlighting(cache, options, lang, ui, text)
                 } else {
                     plain_highlighting(ui, text)
-                };
+                }
+            };
+            if let Some(render) = options.code_fn {
+                let text = self.content.strip_suffix('\n').unwrap_or(&self.content);
+                let job = highlight(ui, text);
                 render(ui, max_width, job);
                 return;
             }
             let mut layout = |ui: &Ui, string: &dyn TextBuffer, wrap_width: f32| {
-                let mut job = if let Some(lang) = &self.lang {
-                    self.syntax_highlighting(cache, options, lang, ui, string.as_str())
-                } else {
-                    plain_highlighting(ui, string.as_str())
-                };
-
+                let mut job = highlight(ui, string.as_str());
                 job.wrap.max_width = wrap_width;
                 ui.fonts_mut(|f| f.layout_job(job))
             };

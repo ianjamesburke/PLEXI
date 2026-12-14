@@ -992,9 +992,15 @@ mod transcript {
         let texts = painted_texts(&mut h);
         let last = painted_rect(&texts, "Last line.");
         assert!(!texts.iter().any(|(_, s)| s == "Copy"));
-        click(&mut h, last.right_center() + egui::vec2(120., 0.), PointerButton::Secondary);
+        click(
+            &mut h,
+            last.right_center() + egui::vec2(120., 0.),
+            PointerButton::Secondary,
+        );
         h.run_steps(3);
-        assert!(!painted_texts(&mut h).iter().any(|(_, s)| s == "Copy message"));
+        assert!(!painted_texts(&mut h)
+            .iter()
+            .any(|(_, s)| s == "Copy message"));
     }
 
     #[test]
@@ -1020,6 +1026,29 @@ mod transcript {
             button(&mut h, last.left_center(), PointerButton::Primary, false);
             input(&mut h, Event::Copy);
             clipboard(&mut h, "Last line.");
+            let selected = h
+                .harness()
+                .output()
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let egui::Shape::Text(t) = &shape.shape else {
+                        return None;
+                    };
+                    if t.galley.text() != "Last line." {
+                        return None;
+                    }
+                    let row = &t.galley.rows[0];
+                    let mesh = &row.visuals.mesh;
+                    Some((
+                        mesh.vertices[row.visuals.glyph_vertex_range.start].color,
+                        mesh.vertices.last().unwrap().color,
+                    ))
+                })
+                .unwrap();
+            use crate::ui::theme::{contrast, luminance};
+            let ratio = contrast(luminance(selected.0), luminance(selected.1));
+            assert!(ratio >= 4.5, "{theme} selection contrast {ratio}");
             for (label, expected) in [
                 ("Copy", "Last line."),
                 ("Copy message", "Two files.\nLast line."),
@@ -1051,7 +1080,18 @@ mod transcript {
         let _gate = crate::release::set_test_experiments(&[
             crate::release::ReleaseFeature::AssistantTranscript,
         ]);
-        let (_ws, mut h) = fixture("plexi-night", 0);
+        let (ws, mut h) = fixture("plexi-night", 0);
+        let event = crate::assistant::audit::AuditEvent {
+            ts: "2026-12-14T07:00:00Z".into(),
+            actor: "agent:assistant".into(),
+            kind: "tool_call".into(),
+            target: "host.files.read".into(),
+            decision: "ok".into(),
+            summary: "notes/mañana.md".into(),
+        };
+        crate::assistant::audit::AuditLog::new(ws.path().join("audit.jsonl"))
+            .append(&event)
+            .unwrap();
         let target = painted_rect(&painted_texts(&mut h), "Copy").center();
         click(&mut h, target, PointerButton::Primary);
         clipboard(&mut h, "git diff --stat\ngit status --short");
@@ -1059,7 +1099,8 @@ mod transcript {
         h.harness().key_press(egui::Key::Enter);
         h.run_steps(5);
         let texts = painted_texts(&mut h);
-        painted_rect(&texts, "No audit events yet.");
+        painted_rect(&texts, "Last 1 audit event(s)");
+        h.save_screenshot(&evidence_png!()).unwrap();
         let target = texts
             .iter()
             .rev()
@@ -1068,7 +1109,7 @@ mod transcript {
             .0
             .center();
         click(&mut h, target, PointerButton::Primary);
-        clipboard(&mut h, "No audit events yet.");
+        clipboard(&mut h, "Last 1 audit event(s):\n2026-12-14T07:00:00Z tool_call host.files.read = ok (notes/mañana.md)\n");
     }
 
     #[test]

@@ -183,7 +183,7 @@ impl<'a> Transcript<'a> {
                     state.fragments.clear();
                 }
             }
-            paint(ui, &runs, start, end);
+            paint(ui, &runs, start, end, colors);
         }
         if !state.copied_span.is_empty() && ui.input(|i| i.events.contains(&egui::Event::Copy)) {
             copy(ui, &state.copied_span, "selection");
@@ -254,7 +254,7 @@ fn selected(
     let mut bottom = i32::MIN;
     for (&key, (body, height)) in fragments.range(start.0..=end.0) {
         // A single large wheel delta can skip whole messages between frames.
-        for (_, source) in &messages[previous.saturating_add(1).min(key.message)..key.message] {
+        for (_, source) in messages.iter().take(key.message).skip(previous + 1) {
             if !text.is_empty() {
                 text.push('\n');
             }
@@ -272,9 +272,13 @@ fn selected(
     text.trim_matches('\n').to_owned()
 }
 
-fn paint(ui: &Ui, runs: &[Run], start: Point, end: Point) {
+fn paint(ui: &Ui, runs: &[Run], start: Point, end: Point, colors: &Colors) {
     let layer = ui.layer_id();
-    let visuals = ui.visuals();
+    // The default stroke is the accent itself, which disappears on a
+    // tinted selection. Resolve one opaque pair over every bubble and fence.
+    let mut visuals = ui.visuals().clone();
+    visuals.selection.bg_fill = colors.accent;
+    visuals.selection.stroke.color = colors.text_on(colors.accent);
     ui.ctx().graphics_mut(|g| {
         let Some(list) = g.get_mut(layer) else { return };
         for run in runs.iter().filter(|r| (start.0..=end.0).contains(&r.key)) {
@@ -292,7 +296,7 @@ fn paint(ui: &Ui, runs: &[Run], start: Point, end: Point) {
                 if let egui::Shape::Text(t) = &mut entry.shape {
                     egui::text_selection::visuals::paint_text_selection(
                         &mut t.galley,
-                        visuals,
+                        &visuals,
                         &CCursorRange::two(a, b),
                         None,
                     );
@@ -338,6 +342,18 @@ pub(crate) fn copy_block(ui: &mut Ui, colors: &Colors, width: f32, mut job: egui
                 .response
                 .rect;
             let end = count(ui);
+            let painted_label = ui.ctx().graphics(|g| {
+                g.get(ui.layer_id())?
+                    .all_entries()
+                    .skip(start)
+                    .find_map(|entry| {
+                        if let egui::Shape::Text(t) = &entry.shape {
+                            Some(t.galley.job.text.clone())
+                        } else {
+                            None
+                        }
+                    })
+            });
             ui.data_mut(|d| {
                 d.get_temp_mut_or_default::<Vec<std::ops::Range<usize>>>(controls(ui))
                     .push(start..end)
@@ -348,17 +364,17 @@ pub(crate) fn copy_block(ui: &mut Ui, colors: &Colors, width: f32, mut job: egui
             if body.rect.intersects(ui.clip_rect()) {
                 capture.text_slot("body", &galley, body.rect);
             }
-            action
+            (action, painted_label)
         })
         .inner
     });
-    let hit = response.inner;
+    let (hit, painted_label) = response.inner;
     let mut actions = Vec::new();
     if hit.intersects(ui.clip_rect()) {
         actions.push(layout_report::Action {
             id: "copy".into(),
             name: "Copy".into(),
-            painted_label: "Copy".into(),
+            painted_label: painted_label.unwrap_or_default(),
             hit,
             minimum: egui::Vec2::splat(style::BUTTON_H_MD),
             inactive: false,
