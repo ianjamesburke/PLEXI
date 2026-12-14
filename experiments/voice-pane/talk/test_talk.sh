@@ -22,6 +22,8 @@ case "$1 $2" in
   case "${FAKE_SPEECH:-absent}" in
     enabled) echo '[{"name":"voice_speak","enabled":true}]' ;;
     disabled) echo '[{"name":"voice_speak","enabled":false}]' ;;
+    invalid) echo 'no data' ;;
+    unavailable) echo 'host unavailable' >&2; exit 1 ;;
     *) echo '[]' ;;
   esac ;;
 "needs-you list")
@@ -32,6 +34,8 @@ case "$1 $2" in
   esac ;;
 "assistant send")
   printf '%s\n' "$*" >>"$FAKE_DIR/submissions"
+  if [ "${FAKE_TIMEOUT:-}" ]; then echo 'transport timed out' >&2; exit 1; fi
+  if [ "${FAKE_BUSY:-}" ]; then echo '{"state":"failed","error":"assistant_busy"}'; exit 1; fi
   if [ "${FAKE_SEND_FAIL:-}" ]; then echo "error: assistant experiment disabled" >&2; exit 1; fi
   echo $((n + 1)) >"$FAKE_DIR/polls"
   if [ "$n" -lt 2 ] && [ "${FAKE_IMMEDIATE:-}" != 1 ]; then
@@ -86,6 +90,21 @@ expect "a refused send stays silent" "$(test -e "$tmp/say-calls" && echo yes || 
 run legacy env PLEXI_CHANNEL=alpha FAKE_SPEECH=disabled FAKE_IMMEDIATE=1 >/dev/null
 expect "disabled host speech leaves standalone talk intact" "$(cat "$tmp/say-calls")" called
 expect "standalone talk does not request host speech" "$(grep -c -- '--voice' "$tmp/submissions" || true)" 0
+run direct env PLEXI_CHANNEL=alpha FAKE_SPEECH=enabled FAKE_IMMEDIATE=1 >/dev/null
+expect "host owns immediate reply" "$(test -e "$tmp/say-calls" && echo yes || echo no)" no
+expect "one direct spoken turn with a single text argument" "$(cat "$tmp/submissions")" \
+  "assistant send --desktop --voice --text=open a terminal on the right"
+for failure in FAKE_BUSY FAKE_TIMEOUT; do
+  run "$failure" env PLEXI_CHANNEL=alpha FAKE_SPEECH=enabled "$failure=1" >/dev/null
+  expect "$failure has no retry" "$(wc -l <"$tmp/submissions" | tr -d ' ')" 1
+  expect "$failure is silent" "$(test -e "$tmp/say-calls" && echo yes || echo no)" no
+done
+for discovery in invalid unavailable; do
+  run "$discovery" env PLEXI_CHANNEL=alpha FAKE_SPEECH="$discovery" FAKE_IMMEDIATE=1 >/dev/null
+  expect "$discovery discovery uses one legacy submission" "$(cat "$tmp/submissions")" \
+    "assistant send --desktop --text=open a terminal on the right"
+  expect "$discovery discovery has one speaker" "$(cat "$tmp/say-calls")" called
+done
 
 for kind in status failure; do
   run "$kind" env PLEXI_CHANNEL=alpha FAKE_REPLY="$kind" FAKE_IMMEDIATE=1 >/dev/null

@@ -59,18 +59,17 @@ seen=
 # Pick one speaker before submitting. Retrying with a different flag could
 # execute the same instruction twice, even if the first response was lost.
 speaker=script
-submit=(assistant send --desktop --text "$heard")
+submit=(assistant send --desktop)
 if [ "$channel" != beta ]; then
-  experiments=$("$plexi" experiments list --json 2>"$err") ||
-    fail experiments_failed "experiments list: $(cat "$err")"
-  host_voice=$(printf '%s' "$experiments" | "$jq" -r 'any(.[]; .name == "voice_speak" and .enabled == true)' 2>"$err") ||
-    fail experiments_failed "experiments list: invalid response: $(cat "$err")"
-  if [ "$host_voice" = true ]; then
+  if ! experiments=$("$plexi" experiments list --json 2>"$err") ||
+     ! host_voice=$(printf '%s' "$experiments" | "$jq" -r 'if type == "array" then any(.[]; .name == "voice_speak" and .enabled == true) else error("expected experiment list") end' 2>"$err"); then
+    echo "talk: cannot check host speech, using local say: $(cat "$err")" >&2
+  elif [ "$host_voice" = true ]; then
     speaker=host
     submit+=(--voice)
   fi
 fi
-reply=$("$plexi" "${submit[@]}" 2>"$err")
+reply=$("$plexi" "${submit[@]}" --text="$heard" 2>"$err")
 # first_ms: until the Assistant answered or first asked. turn_ms also counts the person's clicks.
 first_ms=$(($(now_ms) - t1))
 state=$(printf '%s' "$reply" | "$jq" -r '.state // empty' 2>/dev/null)
