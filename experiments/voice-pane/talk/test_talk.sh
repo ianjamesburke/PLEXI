@@ -18,6 +18,12 @@ cat >"$tmp/plexi" <<'EOF'
 #!/bin/bash
 n=$(cat "$FAKE_DIR/polls" 2>/dev/null || echo 0)
 case "$1 $2" in
+"experiments list")
+  case "${FAKE_SPEECH:-absent}" in
+    enabled) echo '[{"name":"voice_speak","enabled":true}]' ;;
+    disabled) echo '[{"name":"voice_speak","enabled":false}]' ;;
+    *) echo '[]' ;;
+  esac ;;
 "needs-you list")
   case $n in
   0) echo '{"items":[{"id":"old","kind":"question"}],"ok":true}' ;;
@@ -25,6 +31,7 @@ case "$1 $2" in
   *) echo '{"items":[{"id":"a2","kind":"approval"}],"ok":true}' ;;
   esac ;;
 "assistant send")
+  printf '%s\n' "$*" >>"$FAKE_DIR/submissions"
   if [ "${FAKE_SEND_FAIL:-}" ]; then echo "error: assistant experiment disabled" >&2; exit 1; fi
   echo $((n + 1)) >"$FAKE_DIR/polls"
   if [ "$n" -lt 2 ] && [ "${FAKE_IMMEDIATE:-}" != 1 ]; then
@@ -58,7 +65,7 @@ done
 
 run() { # log name, extra env...
   local log=$tmp/$1.tsv; shift
-  rm -f "$tmp/polls" "$tmp/say-calls" "$tmp/spoken"
+  rm -f "$tmp/polls" "$tmp/say-calls" "$tmp/spoken" "$tmp/submissions"
   env FAKE_DIR="$tmp" TALK_HELPER="$tmp/helper" TALK_MODEL="$tmp/model" TALK_PLEXI="$tmp/plexi" \
     TALK_SAY="$tmp/say" TALK_LOG="$log" "$@" "$here/talk.sh" >/dev/null 2>&1 || true
   tail -1 "$log"
@@ -68,6 +75,17 @@ expect() { # name, got, want
   echo "ok $1"
 }
 fields() { cut -f5-9; } # asks, ask_kinds, state, heard, detail
+
+run hosted env PLEXI_CHANNEL=alpha FAKE_SPEECH=enabled >/dev/null
+expect "only initial submission requests host speech" "$(grep -c -- '--voice' "$tmp/submissions")" 1
+expect "host speaks instead of script" "$(test -e "$tmp/say-calls" && echo yes || echo no)" no
+expect "status requests are read-only" "$(grep -c '^assistant send --status-for t1$' "$tmp/submissions")" 2
+run refused env PLEXI_CHANNEL=alpha FAKE_SPEECH=enabled FAKE_SEND_FAIL=1 >/dev/null
+expect "a refused send is never retried" "$(wc -l <"$tmp/submissions" | tr -d ' ')" 1
+expect "a refused send stays silent" "$(test -e "$tmp/say-calls" && echo yes || echo no)" no
+run legacy env PLEXI_CHANNEL=alpha FAKE_SPEECH=disabled FAKE_IMMEDIATE=1 >/dev/null
+expect "disabled host speech leaves standalone talk intact" "$(cat "$tmp/say-calls")" called
+expect "standalone talk does not request host speech" "$(grep -c -- '--voice' "$tmp/submissions" || true)" 0
 
 for kind in status failure; do
   run "$kind" env PLEXI_CHANNEL=alpha FAKE_REPLY="$kind" FAKE_IMMEDIATE=1 >/dev/null

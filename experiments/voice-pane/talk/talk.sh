@@ -56,7 +56,21 @@ echo "Heard: $heard"
 
 before=$(ask_ids)
 seen=
-reply=$("$plexi" assistant send --desktop --text "$heard" 2>"$err")
+# Pick one speaker before submitting. Retrying with a different flag could
+# execute the same instruction twice, even if the first response was lost.
+speaker=script
+submit=(assistant send --desktop --text "$heard")
+if [ "$channel" != beta ]; then
+  experiments=$("$plexi" experiments list --json 2>"$err") ||
+    fail experiments_failed "experiments list: $(cat "$err")"
+  host_voice=$(printf '%s' "$experiments" | "$jq" -r 'any(.[]; .name == "voice_speak" and .enabled == true)' 2>"$err") ||
+    fail experiments_failed "experiments list: invalid response: $(cat "$err")"
+  if [ "$host_voice" = true ]; then
+    speaker=host
+    submit+=(--voice)
+  fi
+fi
+reply=$("$plexi" "${submit[@]}" 2>"$err")
 # first_ms: until the Assistant answered or first asked. turn_ms also counts the person's clicks.
 first_ms=$(($(now_ms) - t1))
 state=$(printf '%s' "$reply" | "$jq" -r '.state // empty' 2>/dev/null)
@@ -84,7 +98,7 @@ if [ -n "$new" ]; then
 fi
 
 detail=$(printf '%s' "$reply" | "$jq" -r '.reply // .error // .status // empty' 2>/dev/null)
-if [ "$state" = succeeded ] && [ "$channel" != beta ]; then
+if [ "$state" = succeeded ] && [ "$channel" != beta ] && [ "$speaker" = script ]; then
   spoken_reply=$(printf '%s' "$reply" | "$jq" -r '.reply | strings' 2>"$err") ||
     fail invalid_reply "reply: $(cat "$err")"
   if [[ "$spoken_reply" =~ [^[:space:]] ]] && ! printf '%s' "$spoken_reply" | "$say" 2>"$err"; then
