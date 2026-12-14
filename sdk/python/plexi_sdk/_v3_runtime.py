@@ -1269,6 +1269,10 @@ class PluginRuntime:
             _emit(payload)
             if effect.tag:
                 self._http_tags[req_id] = effect.tag
+        elif isinstance(effect, effects.Speak):
+            _emit({"type": "speak", "text": effect.text})
+        elif isinstance(effect, effects.StopSpeaking):
+            _emit({"type": "stop_speaking"})
         elif isinstance(effect, effects.McpConnect):
             _emit({
                 "type": "mcp_connect",

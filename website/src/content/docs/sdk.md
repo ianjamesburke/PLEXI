@@ -166,6 +166,28 @@ HttpFetch(
 )
 ```
 
+### `Speak`
+
+```python
+Speak(text: str)
+```
+
+Ask the host to read plain text aloud using the macOS system voice.
+
+Requires the ``voice_speak`` experiment and declared ``voice.speak``
+capability. The host checks consent at use. Keep text within 8192 UTF-8
+bytes. Playback is best effort and the host can refuse a full queue.
+
+### `StopSpeaking`
+
+```python
+StopSpeaking()
+```
+
+Cancel this plugin instance's current and queued speech.
+
+Requires the same declaration as Speak. This never targets other panes.
+
 ### `McpConnect`
 
 ```python
