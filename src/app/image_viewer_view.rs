@@ -9,6 +9,8 @@ use crate::ui::{
 
 pub struct ImageViewerView {
     path: PathBuf,
+    watch: Option<crate::host::path_watch::PathWatch>,
+    reload_pending: bool,
     texture: Option<egui::TextureHandle>,
     image_size: Option<[usize; 2]>,
     error: Option<String>,
@@ -24,6 +26,8 @@ impl ImageViewerView {
         );
         Self {
             path,
+            watch: None,
+            reload_pending: true,
             texture: None,
             image_size: None,
             error: None,
@@ -41,7 +45,7 @@ impl ImageViewerView {
     }
 
     fn load_texture(&mut self, ctx: &egui::Context) {
-        if self.texture.is_some() || self.error.is_some() {
+        if !std::mem::take(&mut self.reload_pending) {
             return;
         }
         match image::open(&self.path) {
@@ -55,6 +59,7 @@ impl ImageViewerView {
                     egui::TextureOptions::LINEAR,
                 ));
                 self.image_size = Some(size);
+                self.error = None;
                 log::info!(
                     "ImageViewerView: decoded path={} size={}x{}",
                     self.path.display(),
@@ -83,6 +88,45 @@ impl View for ImageViewerView {
 
     fn display_name(&self) -> String {
         format!("Image - {}", self.filename())
+    }
+
+    fn service_external(
+        &mut self,
+        wake: &std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
+    ) -> bool {
+        if let Some(watch) = &self.watch {
+            if !watch.take_changed() {
+                return false;
+            }
+        } else {
+            let (Some(parent), Some(name)) = (self.path.parent(), self.path.file_name()) else {
+                return false;
+            };
+            let parent = if parent.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                parent
+            };
+            if !parent.is_dir() {
+                return false;
+            }
+            match crate::host::path_watch::PathWatch::new(
+                parent,
+                Some(name.to_owned()),
+                std::sync::Arc::clone(wake),
+                "image_viewer",
+            ) {
+                Ok(watch) => self.watch = Some(watch),
+                Err(err) => {
+                    log::warn!("ImageViewerView: cannot watch {}: {err}", self.path.display());
+                    return false;
+                }
+            }
+        }
+        // Also refresh on arm to cover a write between first paint and setup.
+        // Inactive tabs coalesce writes until their next texture upload.
+        self.reload_pending = true;
+        true
     }
 
     fn ui(
@@ -137,7 +181,9 @@ impl View for ImageViewerView {
                         .color(colors.danger),
                 );
             });
-            return;
+            if self.texture.is_none() {
+                return;
+            }
         }
         let Some(texture) = &self.texture else {
             ui.add_space(style::SPACE_SM);
@@ -181,5 +227,25 @@ impl View for ImageViewerView {
             "zoom": self.zoom,
             "fit_to_view": self.fit_to_view,
         }))
+    }
+}
+
+#[cfg(test)]
+impl ImageViewerView {
+    pub(crate) fn reload_pending(&self) -> bool {
+        self.reload_pending
+    }
+
+    pub(crate) fn set_manual_zoom(&mut self, zoom: f32) {
+        self.zoom = zoom;
+        self.fit_to_view = false;
+    }
+
+    pub(crate) fn loaded_image(&self) -> (Option<[usize; 2]>, Option<egui::TextureId>, bool) {
+        (
+            self.image_size,
+            self.texture.as_ref().map(|t| t.id()),
+            self.error.is_some(),
+        )
     }
 }

@@ -54,6 +54,7 @@ mod attention_review;
 mod context_creation_tests;
 mod directed_pipe_tests;
 mod explorer_open_tests;
+mod image_viewer_tests;
 mod frame_scheduling_tests;
 mod guest_text_tests;
 mod hidden_window_tests;
