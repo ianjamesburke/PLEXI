@@ -175,3 +175,127 @@ fn failed_turn_and_agent_or_guest_requests_are_silent() {
     probe().wait_idle();
     assert!(probe().sentences().is_empty());
 }
+
+fn replying(text: &str) -> Arc<ReplyBroker> {
+    Arc::new(ReplyBroker {
+        reply: text.into(),
+        error: None,
+        calls: AtomicUsize::new(0),
+    })
+}
+
+#[test]
+fn spoken_turn_uses_resolved_assistant_and_polls_its_owner_after_focus_changes() {
+    let _flags = enabled();
+    let mut h = HostHarness::new();
+    let anchor = h.add_test_pane();
+    let first = replying("wrong workspace");
+    let a = h.add_assistant_pane_with_broker(0, first.clone());
+    assert!(h.app.wrap_panes_to_subcontext(&[anchor], anchor, None));
+    let win = h.app.active_window;
+    assert_ne!(win, 0);
+    let context = h.app.windows[win].context_id;
+    assert_ne!(context, h.app.windows[0].context_id);
+    let b = h.add_assistant_pane_with_broker(win, Arc::new(AskingBroker));
+
+    let ack = outside(&mut h, request);
+    assert_eq!(first.calls.load(Ordering::SeqCst), 0, "{ack}");
+    assert_eq!(ack["state"], "waiting_for_permission");
+    assert_eq!(ack["pane_id"], b);
+    let turn = ack["turn_id"].as_str().unwrap();
+    h.app.switch_workspace(0);
+    assert_eq!(h.app.active_window, 0);
+    let read = |h: &mut HostHarness, pane, ctx| {
+        outside(h, |token| HostRequest::SubmitAssistantTurn {
+            text: String::new(),
+            request_id: "poll".into(),
+            response_file: token.into(),
+            pane_id: Some(pane),
+            context_id: Some(ctx),
+            conversation_id: None,
+            join_desktop: false,
+            voice: false,
+            status_for: Some(turn.into()),
+            client: None,
+            kind: None,
+        })
+    };
+    assert_eq!(
+        read(&mut h, a, context)["error"],
+        "assistant_pane_not_found"
+    );
+    h.assistant_mut(b)
+        .resolve_permission(PermissionChoice::AllowOnce);
+    let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
+    loop {
+        let answer = read(&mut h, b, context);
+        if answer["state"] != "waiting_for_permission" {
+            assert_eq!(answer["reply"], "approved-reply", "{answer}");
+            break;
+        }
+        assert!(Instant::now() < deadline);
+    }
+    let other = h.app.windows[0].context_id;
+    assert_eq!(read(&mut h, a, other)["state"], "failed");
+    probe().wait_idle();
+    assert_eq!(probe().sentences(), ["approved-reply"]);
+}
+
+fn disable_assistant(h: &mut HostHarness) {
+    let reply = outside(h, |token| HostRequest::Experiments {
+        op: "disable".into(),
+        name: Some("assistant".into()),
+        response_file: token.into(),
+    });
+    assert_eq!(reply["status"], "applied", "{reply}");
+}
+
+#[test]
+fn disabling_assistant_retires_waiting_speech_even_if_reenabled_before_completion() {
+    let _flags = enabled();
+    let mut h = HostHarness::new();
+    let pane = h.add_assistant_pane_with_broker(0, Arc::new(AskingBroker));
+    let ack = outside(&mut h, request);
+    assert_eq!(ack["state"], "waiting_for_permission");
+    // The harness flags remain enabled, so a live gate alone cannot pass this test.
+    disable_assistant(&mut h);
+    h.assistant_mut(pane)
+        .resolve_permission(PermissionChoice::AllowOnce);
+    let answer = poll_until_settled(&mut h, ack["turn_id"].as_str().unwrap());
+    assert_eq!(answer["reply"], "approved-reply");
+    probe().wait_idle();
+    assert!(probe().sentences().is_empty(), "{:?}", probe().sentences());
+}
+
+#[test]
+fn disabling_assistant_interrupts_current_and_discards_queued_speech() {
+    let _flags = enabled();
+    let mut h = HostHarness::new();
+    h.add_assistant_pane_with_broker(0, replying("First. Never."));
+    let voice = probe();
+    voice.hold(true);
+    assert_eq!(outside(&mut h, request)["state"], "succeeded");
+    voice.wait_started(1);
+    assert_eq!(outside(&mut h, request)["state"], "succeeded");
+    disable_assistant(&mut h);
+    voice.wait_idle();
+    assert_eq!(voice.cancelled(), 1);
+    assert_eq!(voice.sentences(), ["First."]);
+}
+
+#[test]
+fn oversized_voice_reply_preserves_text_result_and_logs_only_refusal_reason() {
+    let _flags = enabled();
+    let mut h = HostHarness::new();
+    let logs = crate::testing::test_log::capture();
+    let reply = "secret☃".repeat(1024);
+    h.add_assistant_pane_with_broker(0, replying(&reply));
+    assert_eq!(outside(&mut h, request)["reply"], reply);
+    probe().wait_idle();
+    assert!(probe().sentences().is_empty());
+    assert!(logs
+        .lines()
+        .iter()
+        .any(|line| line.contains("voice_speak: final reply skipped reason=invalid length")));
+    assert!(!logs.lines().iter().any(|line| line.contains("secret☃")));
+}

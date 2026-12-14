@@ -760,6 +760,7 @@ pub struct AssistantView {
     outcome_rx: Receiver<TurnOutcome>,
     /// External waits keyed by the turn id they must be answered by.
     external_replies: HashMap<String, Vec<ExternalWait>>,
+    host_pane_id: Option<u64>,
     voice: crate::host::voice::Owner,
     /// Caller-owned transcripts. The desktop conversation stays in `model`.
     side_transcripts: HashMap<String, Vec<model::Turn>>,
@@ -1100,6 +1101,7 @@ impl AssistantView {
             outcome_tx,
             outcome_rx,
             external_replies: HashMap::new(),
+            host_pane_id: None,
             voice: Default::default(),
             side_transcripts: HashMap::new(),
             side_outcome_tx,
@@ -4841,19 +4843,17 @@ impl AssistantView {
         let Some(waiters) = self.external_replies.get_mut(turn_id) else {
             return;
         };
-        let mut files = Vec::new();
         for waiter in waiters.iter_mut().filter(|waiter| !waiter.acked) {
             waiter.acked = true;
-            files.push((waiter.request_id.clone(), waiter.response_file.clone()));
-        }
-        for (request_id, response_file) in files {
+            let request_id = &waiter.request_id;
+            let mut ack = waiting_for_permission_json(request_id, Some(turn_id), turn_id);
+            if waiter.voice.is_some() {
+                ack["pane_id"] = self.host_pane_id.into();
+            }
             log::info!(
                 "assistant: external turn waiting for desktop approval request_id={request_id} turn_id={turn_id} pending_request_id={turn_id}"
             );
-            crate::rpc::write_json_response(
-                &response_file,
-                waiting_for_permission_json(&request_id, Some(turn_id), turn_id),
-            );
+            crate::rpc::write_json_response(&waiter.response_file, ack);
         }
     }
 
@@ -5274,6 +5274,7 @@ impl View for AssistantView {
     }
 
     fn bind_host_identity(&mut self, pane_id: u64, context_id: u64) {
+        self.host_pane_id = Some(pane_id);
         if let Some(pi) = &mut self.pi {
             pi.pane = Some(pane_id);
             pi.scope.context_id = context_id;

@@ -88,6 +88,39 @@ fn voice_speak_rejects_forgery_and_stops_on_revoke_and_close() {
 }
 
 #[test]
+fn voice_speak_assistant_disable_preserves_admitted_plugin_audio() {
+    let _flags = set_test_experiments(&[ReleaseFeature::VoiceSpeak, ReleaseFeature::Assistant]);
+    let mut h = HostHarness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let cap = "voice.speak";
+    let pane = open_idle(&mut h, dir.path(), cap);
+    let voice = probe();
+    voice.hold(true);
+    python(&mut h, pane).handle_message(json!({"type":"speak","text":"Active."}));
+    wait_for_prompt(&mut h, pane, cap);
+    press_on_prompt(&mut h, pane, egui::Key::Enter, true);
+    wait_until(&mut h, "first sentence", |_| !voice.sentences().is_empty());
+    python(&mut h, pane).handle_message(json!({"type":"speak","text":"Queued."}));
+    let token = crate::testing::reply::expect("disable-assistant");
+    h.inject_socket(
+        plexi_protocol::HostRequest::Experiments {
+            op: "disable".into(),
+            name: Some("assistant".into()),
+            response_file: token.clone(),
+        },
+        Some(crate::broker::caller::PeerWitness::for_live_pids(&[
+            std::process::id(),
+        ])),
+    );
+    h.hidden_frame();
+    assert_eq!(crate::testing::reply::json(&token)["status"], "applied");
+    voice.hold(false);
+    voice.wait_idle();
+    assert_eq!(voice.cancelled(), 0);
+    assert_eq!(voice.sentences(), ["Active.", "Queued."]);
+}
+
+#[test]
 fn voice_speak_undeclared_guest_gets_no_ask_or_authority() {
     let _flags = set_test_experiments(&[ReleaseFeature::VoiceSpeak]);
     let mut h = HostHarness::new();

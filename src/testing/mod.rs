@@ -480,12 +480,13 @@ impl HostHarness {
         // `windows[0]`'s, so a pane placed in a secondary context gets that
         // context's identity.
         let context_id = self.app.windows[win_idx].context_id;
-        let assistant = crate::assistant::AssistantView::new(
+        let mut assistant = crate::assistant::AssistantView::new(
             workspace_root.clone(),
             broker,
             &crate::config::config_dir(),
             context_id,
         );
+        crate::app::view_trait::View::bind_host_identity(&mut assistant, pane_id, context_id);
         let view_pane = ViewPane {
             incarnation: Default::default(),
             pip_status: None,

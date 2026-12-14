@@ -97,9 +97,7 @@ impl PlexiApp {
                     }
                     log::info!("voice_speak: desktop submission caller={}", origin.class());
                 }
-                if pane_id.is_none() {
-                    let _ = self.ensure_headless_assistant(*context_id);
-                }
+                let resolved = pane_id.or_else(|| self.ensure_headless_assistant(*context_id));
                 let mut submitted = false;
                 let mut failure = None;
                 for window in &mut self.windows {
@@ -107,7 +105,10 @@ impl PlexiApp {
                         continue;
                     }
                     for (id, pane) in window.panes.iter_mut() {
-                        if pane_id.is_some_and(|wanted| wanted != *id) {
+                        // A spoken turn belongs to the resolved desktop. Never
+                        // fall through to a different workspace on a miss.
+                        // Untargeted typed sends keep their existing routing.
+                        if (*voice || pane_id.is_some()) && resolved != Some(*id) {
                             continue;
                         }
                         let Some(app) = pane.as_view_mut() else {

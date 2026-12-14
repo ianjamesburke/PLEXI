@@ -1,8 +1,20 @@
 use super::*;
 
 #[test]
-fn voice_speak_sentences_are_plain_bounded_and_ordered() {
+fn voice_speak_rechecks_assistant_at_completion() {
     let _flags = crate::release::set_test_experiments(&[ReleaseFeature::VoiceSpeak]);
+    let owner = Owner::default();
+    assert!(owner.ticket().assistant("Disabled").is_err());
+    probe().wait_idle();
+    assert!(probe().sentences().is_empty());
+}
+
+#[test]
+fn voice_speak_sentences_are_plain_bounded_and_ordered() {
+    let _flags = crate::release::set_test_experiments(&[
+        ReleaseFeature::VoiceSpeak,
+        ReleaseFeature::Assistant,
+    ]);
     let owner = Owner::default();
     let probe = probe();
     assert!(owner.ticket().assistant("  ").is_err());
@@ -25,7 +37,10 @@ fn voice_speak_sentences_are_plain_bounded_and_ordered() {
 
 #[test]
 fn voice_speak_stop_cancels_current_and_queue_for_just_one_owner() {
-    let _flags = crate::release::set_test_experiments(&[ReleaseFeature::VoiceSpeak]);
+    let _flags = crate::release::set_test_experiments(&[
+        ReleaseFeature::VoiceSpeak,
+        ReleaseFeature::Assistant,
+    ]);
     let a = Owner::default();
     let b = Owner::default();
     let probe = probe();
@@ -45,7 +60,10 @@ fn voice_speak_stop_cancels_current_and_queue_for_just_one_owner() {
 
 #[test]
 fn voice_speak_failure_drops_the_rest_and_continues_with_next_job() {
-    let _flags = crate::release::set_test_experiments(&[ReleaseFeature::VoiceSpeak]);
+    let _flags = crate::release::set_test_experiments(&[
+        ReleaseFeature::VoiceSpeak,
+        ReleaseFeature::Assistant,
+    ]);
     let owner = Owner::default();
     let probe = probe();
     probe.fail_next();
@@ -57,7 +75,10 @@ fn voice_speak_failure_drops_the_rest_and_continues_with_next_job() {
 
 #[test]
 fn voice_speak_bound_global_stop_and_shutdown() {
-    let _flags = crate::release::set_test_experiments(&[ReleaseFeature::VoiceSpeak]);
+    let _flags = crate::release::set_test_experiments(&[
+        ReleaseFeature::VoiceSpeak,
+        ReleaseFeature::Assistant,
+    ]);
     let owner = Owner::default();
     let pending = owner.ticket();
     let probe = probe();

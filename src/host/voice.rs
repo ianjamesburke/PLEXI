@@ -34,10 +34,12 @@ pub(crate) struct Owner(Arc<AtomicU64>);
 
 impl Owner {
     pub(crate) fn ticket(&self) -> Ticket {
+        let service = service();
         Ticket {
             owner: self.0.clone(),
             generation: self.0.load(Ordering::Acquire),
-            epoch: service().epoch.load(Ordering::Acquire),
+            epoch: service.epoch.load(Ordering::Acquire),
+            assistant_epoch: service.assistant_epoch.load(Ordering::Acquire),
         }
     }
 
@@ -63,6 +65,7 @@ pub(crate) struct Ticket {
     owner: Arc<AtomicU64>,
     generation: u64,
     epoch: u64,
+    assistant_epoch: u64,
 }
 
 impl Ticket {
@@ -71,11 +74,20 @@ impl Ticket {
             && service.epoch.load(Ordering::Acquire) == self.epoch
     }
 
+    fn live_for(&self, service: &Service, permit: Option<&VoiceAdmission>) -> bool {
+        self.live(service)
+            && (permit.is_some()
+                || self.assistant_epoch == service.assistant_epoch.load(Ordering::Acquire))
+    }
+
     pub(crate) fn current(&self) -> bool {
         self.live(&service()) && enabled()
     }
 
     pub(crate) fn assistant(self, text: &str) -> Result<(), &'static str> {
+        if !feature_enabled(ReleaseFeature::Assistant) {
+            return Err("assistant disabled");
+        }
         self.submit(text, None)
     }
 
@@ -95,7 +107,7 @@ impl Ticket {
         }
         let service = service();
         let mut state = service.state();
-        if state.shutdown || !self.live(&service) {
+        if state.shutdown || !self.live_for(&service, permit.as_ref()) {
             return Err("stopped");
         }
         if state.queue.len() >= MAX_PENDING {
@@ -146,6 +158,7 @@ struct State {
 #[derive(Default)]
 struct Service {
     epoch: AtomicU64,
+    assistant_epoch: AtomicU64,
     state: Mutex<State>,
     idle: Condvar,
     #[cfg(test)]
@@ -164,6 +177,16 @@ fn service() -> Arc<Service> {
         static HARNESS: Arc<Service> = Arc::default();
     }
     HARNESS.with(Arc::clone)
+}
+
+/// Invalidate even turns still waiting on tools. Plugin jobs hold an
+/// independent broker admission and keep their place in the queue.
+pub(crate) fn stop_assistant() {
+    let service = service();
+    let mut state = service.state();
+    service.assistant_epoch.fetch_add(1, Ordering::AcqRel);
+    state.queue.retain(|job| job.permit.is_some());
+    log::info!("voice_speak: stopped Assistant speech");
 }
 
 pub(crate) fn stop_all() {
@@ -278,7 +301,7 @@ impl Job {
     fn guard(&self, service: &Service) -> Result<Option<MutexGuard<'_, ()>>, ()> {
         // Harness experiment overrides live on the test's host thread.
         #[cfg(not(test))]
-        if !enabled() {
+        if !enabled() || (self.permit.is_none() && !feature_enabled(ReleaseFeature::Assistant)) {
             return Err(());
         }
         let permit = self
@@ -287,7 +310,10 @@ impl Job {
             .map(VoiceAdmission::commit)
             .transpose()
             .map_err(|_| ())?;
-        self.ticket.live(service).then_some(permit).ok_or(())
+        self.ticket
+            .live_for(service, self.permit.as_ref())
+            .then_some(permit)
+            .ok_or(())
     }
 }
 

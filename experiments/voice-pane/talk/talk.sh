@@ -31,11 +31,13 @@ now_ms() { /usr/bin/perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
 flat() { printf '%s' "$1" | tr '\t\n' '  '; }
 ask_ids() { "$plexi" needs-you list --json 2>/dev/null | "$jq" -r '.items[]? | "\(.id) \(.kind)"'; }
 
-listen_ms= first_ms= turn_ms= asks=0 ask_kinds= heard=
+listen_ms= first_ms= turn_ms= asks=0 ask_kinds= heard= speaker=script
 row() { # state, detail
+  local prompt=$heard detail=$2
+  if [ "$speaker" = host ]; then prompt=; detail=; fi
   [ -f "$log" ] || printf 'utc\tlisten_ms\tfirst_ms\tturn_ms\tasks\task_kinds\tstate\theard\tdetail\n' >"$log"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$listen_ms" "$first_ms" "$turn_ms" \
-    "$asks" "$ask_kinds" "$1" "$(flat "$heard")" "$(flat "$2")" >>"$log"
+    "$asks" "$ask_kinds" "$1" "$(flat "$prompt")" "$(flat "$detail")" >>"$log"
 }
 fail() { # state, message
   row "$1" "$2"
@@ -52,13 +54,12 @@ heard=$(printf '%s' "$out" | "$jq" -r '.text // empty' 2>"$err") || fail listen_
 t1=$(now_ms)
 listen_ms=$((t1 - t0))
 [ -n "$heard" ] || fail silence "heard nothing"
-echo "Heard: $heard"
 
 before=$(ask_ids)
 seen=
 # Pick one speaker before submitting. Retrying with a different flag could
 # execute the same instruction twice, even if the first response was lost.
-speaker=script
+context=
 submit=(assistant send --desktop)
 if [ "$channel" != beta ]; then
   if ! experiments=$("$plexi" experiments list --json 2>"$err") ||
@@ -67,14 +68,37 @@ if [ "$channel" != beta ]; then
   elif [ "$host_voice" = true ]; then
     speaker=host
     submit+=(--voice)
+    # Resolve the invoking pane once. Its spawn-time context may be stale.
+    if [ -n "${PLEXI_PANE_ID:-}" ]; then
+      if ! current=$("$plexi" context current --json 2>"$err") ||
+         ! context=$(printf '%s' "$current" | "$jq" -er '.context_id | numbers' 2>"$err"); then
+        fail send_failed "cannot resolve the invoking pane's context"
+      fi
+      submit+=(--context-id "$context")
+    fi
   fi
 fi
+[ "$speaker" = host ] || echo "Heard: $heard"
 reply=$("$plexi" "${submit[@]}" --text="$heard" 2>"$err")
 # first_ms: until the Assistant answered or first asked. turn_ms also counts the person's clicks.
 first_ms=$(($(now_ms) - t1))
 state=$(printf '%s' "$reply" | "$jq" -r '.state // empty' 2>/dev/null)
-[ -n "$state" ] || { turn_ms=$first_ms; fail send_failed "assistant send: $(cat "$err") $reply"; }
+if [ -z "$state" ]; then
+  turn_ms=$first_ms
+  [ "$speaker" != host ] || fail send_failed "assistant send failed"
+  fail send_failed "assistant send: $(cat "$err") $reply"
+fi
 turn=$(printf '%s' "$reply" | "$jq" -r '.turn_id // empty')
+poll=(assistant send --status-for "$turn")
+if [ "$speaker" = host ] && [ "$state" = waiting_for_permission ]; then
+  [ -z "$context" ] || poll+=(--context-id "$context")
+  if pane=$(printf '%s' "$reply" | "$jq" -er '.pane_id | numbers' 2>"$err"); then
+    poll+=(--pane-id "$pane")
+  elif [ -z "$context" ]; then
+    turn_ms=$first_ms
+    fail status_failed "missing Assistant owner"
+  fi
+fi
 
 deadline=$((SECONDS + max_wait))
 while [ "$state" = waiting_for_permission ]; do
@@ -84,7 +108,7 @@ while [ "$state" = waiting_for_permission ]; do
     break
   fi
   sleep 1
-  reply=$("$plexi" assistant send --status-for "$turn" 2>"$err")
+  reply=$("$plexi" "${poll[@]}" 2>"$err")
   state=$(printf '%s' "$reply" | "$jq" -r '.state // "status_failed"' 2>/dev/null)
 done
 turn_ms=$(($(now_ms) - t1))
