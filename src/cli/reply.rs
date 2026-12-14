@@ -565,16 +565,17 @@ mod waiter_tests {
             "dashboard open" => agents_api::command_view_cli("open", mode),
             "dashboard follow" => agents_api::command_view_follow_cli(),
             "context set-root" => context_cli::context_set_root_cli(None, mode),
-            "assistant send" => plugin::assistant_send_cli(
-                Some("fixture"),
+            "host stop-speaking" => crate::cli::host::stop_speaking(mode),
+            "assistant send" | "assistant voice" | "assistant poll" => plugin::assistant_send_cli(
+                (entry != "assistant poll").then_some("fixture"),
                 None,
                 None,
                 None,
                 plugin::AssistantSendRoute {
                     conversation: None,
-                    join_desktop: false,
-                    voice: false,
-                    status_for: None,
+                    join_desktop: entry == "assistant voice",
+                    voice: entry == "assistant voice",
+                    status_for: (entry == "assistant poll").then_some("turn-1"),
                     client: None,
                     kind: None,
                 },
@@ -675,6 +676,30 @@ mod waiter_tests {
             "{entry} ran the child"
         );
         (output, request)
+    }
+
+    #[test]
+    fn voice_speak_only_the_initial_spoken_submit_sets_the_wire_flag() {
+        let waiting = r#"{"state":"waiting_for_permission","turn_id":"turn-1"}"#;
+        let (output, submit) = run_against_host("assistant voice", waiting, false);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(submit["type"], "submit_assistant_turn");
+        assert_eq!(submit["join_desktop"], true);
+        assert_eq!(submit["voice"], true);
+        assert!(submit["client"].is_null());
+        for entry in ["assistant send", "assistant poll"] {
+            let (output, message) = run_against_host(entry, r#"{"state":"succeeded"}"#, false);
+            assert!(output.status.success(), "{output:?}");
+            assert!(message.get("voice").is_none());
+            if entry == "assistant poll" {
+                assert_eq!(message["status_for"], "turn-1");
+                assert_eq!(message["text"], "");
+            }
+        }
+        let (output, stop) = run_against_host("host stop-speaking", r#"{"ok":true}"#, false);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(stop["type"], "stop_speaking");
+        assert!(stop["response_file"].is_string());
     }
 
     fn refusal_mismatches(entry: &str, body: &str, slot_error: bool, json: bool) -> Vec<String> {

@@ -1126,6 +1126,7 @@ const SOCKET_OPERATIONS: &[(Op, VerbPolicy)] = {
         (Request("agent_call"), Protected),
         (Request("agent_message"), Protected),
         (Request("submit_assistant_turn"), Protected),
+        (Request("stop_speaking"), Protected),
         (Request("list_permissions"), Protected),
         (Request("list_permission_requests"), Protected),
         (Request("show_permission_request"), Protected),
@@ -1478,6 +1479,24 @@ fn row_request(op: Op, variants: &[(String, serde_json::Value)]) -> Option<plexi
         serde_json::from_value(request.clone())
             .unwrap_or_else(|error| panic!("row {op:?}: {request} does not parse: {error}")),
     )
+}
+
+#[test]
+fn voice_speak_stop_needs_a_classified_socket_caller() {
+    let _flags = crate::release::set_test_experiments(&[crate::release::ReleaseFeature::VoiceSpeak]);
+    let mut h = HostHarness::new();
+    let owner = crate::host::voice::Owner::default();
+    let ticket = owner.ticket();
+    let stop = serde_json::json!({"type":"stop_speaking"});
+    let refusal = send(&mut h, stop.clone(), None);
+    assert!(
+        refusal["error"] == "permission_denied" || refusal["error_code"] == "permission_denied",
+        "{refusal}"
+    );
+    assert!(ticket.current());
+    let ack = send(&mut h, stop, Some(outside()));
+    assert_eq!(ack["ok"], true, "{ack}");
+    assert!(!ticket.current());
 }
 
 #[test]

@@ -77,11 +77,12 @@ pub(crate) enum Family {
     HostRead,
     /// A client connection to an MCP server the person configured.
     Mcp,
+    Speech,
     PluginTools,
 }
 
 impl Family {
-    pub(crate) const ALL: [Family; 14] = [
+    pub(crate) const ALL: [Family; 15] = [
         Family::FsRead,
         Family::FsWrite,
         Family::Network,
@@ -95,6 +96,7 @@ impl Family {
         Family::Notify,
         Family::HostRead,
         Family::Mcp,
+        Family::Speech,
         Family::PluginTools,
     ];
 }
@@ -392,7 +394,7 @@ const fn na(runtime: Runtime, family: Family, reason: &'static str) -> Line {
 use Family as F;
 use Runtime as R;
 
-/// The matrix. 3 runtimes x 14 families x 10 grant states.
+/// The matrix covers each runtime, effect family and grant state.
 pub(crate) const TABLE: &[Line] = &[
     // ── Python plugin (LivePythonPane) ───────────────────────────────────────
     line(R::Python, F::FsRead, &["fs.read", "fs.pick"], PY_CONSENT),
@@ -413,6 +415,7 @@ pub(crate) const TABLE: &[Line] = &[
     line(R::Python, F::Notify, &["notify"], PY_NOTIFY),
     line(R::Python, F::HostRead, &["logs.read"], PY_CONSENT),
     line(R::Python, F::Mcp, &["mcp.client"], PY_CONSENT),
+    line(R::Python, F::Speech, &["voice.speak"], PY_CONSENT),
     na(R::Python, F::PluginTools, "plugins publish connector tools; no plugin-to-plugin tool call reaches the broker"),
     // ── Native WASM plugin (WasmPane) ────────────────────────────────────────
     line(R::Wasm, F::FsRead, &["fs:read:<ws>"], WASM_CONSENT),
@@ -428,6 +431,7 @@ pub(crate) const TABLE: &[Line] = &[
     line(R::Wasm, F::Notify, &["notify"], WASM_CONSENT),
     na(R::Wasm, F::HostRead, "the WIT surface has no host log effect"),
     na(R::Wasm, F::Mcp, "the WIT surface has no MCP effect"),
+    na(R::Wasm, F::Speech, "the WIT surface has no speech effect"),
     na(R::Wasm, F::PluginTools, "plugins publish connector tools; no plugin-to-plugin tool call reaches the broker"),
     // ── CLI/agent adapter (ActorType::Agent) ─────────────────────────────────
     na(R::Agent, F::FsRead, "the harness reads files natively; no brokered read tool exists"),
@@ -443,6 +447,7 @@ pub(crate) const TABLE: &[Line] = &[
     na(R::Agent, F::Notify, "plexi notify has no admission call site"),
     na(R::Agent, F::HostRead, "plexi log reads have no admission call site"),
     na(R::Agent, F::Mcp, "agents hold their own MCP connections; no brokered connection exists"),
+    na(R::Agent, F::Speech, "agent panes cannot submit spoken turns or stop host speech"),
     line(R::Agent, F::PluginTools, &["probe.add"], EXACT),
 ];
 
@@ -548,6 +553,7 @@ pub(crate) const DRIVEN: &[(Runtime, Family, &str)] = &[
     (R::Python, F::Notify, "python_runtime_admission_matrix"),
     (R::Python, F::HostRead, "python_runtime_admission_matrix"),
     (R::Python, F::Mcp, "python_runtime_admission_matrix"),
+    (R::Python, F::Speech, "python_runtime_admission_matrix"),
     (R::Wasm, F::FsRead, "wasm_runtime_admission_matrix"),
     // The live FileWrite driver covers remembered and revoked grants.
     // The request driver covers the other grant states.
@@ -817,7 +823,7 @@ fn matrix_has_one_line_per_runtime_and_family_and_every_line_is_driven() {
             }
         }
     }
-    assert_eq!(TABLE.len(), 42);
+    assert_eq!(TABLE.len(), 3 * Family::ALL.len());
 }
 
 #[test]

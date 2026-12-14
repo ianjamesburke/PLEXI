@@ -15262,6 +15262,7 @@ default = true
             Family::Notify,
             Family::HostRead,
             Family::Mcp,
+            Family::Speech,
         ];
         let checked = matrix::verify(Runtime::Python, &families, ws, |family, id, state| {
             let monitor = PermissionMonitor::ephemeral();
@@ -15280,6 +15281,8 @@ default = true
                     .collect();
                 let message = if family == Family::Ai {
                     json!({"type": "ai_query", "messages": []})
+                } else if family == Family::Speech {
+                    json!({"type": "speak", "text": "Hello."})
                 } else {
                     json!({"type": "http_request", "url": "https://api.test/x"})
                 };
@@ -15359,7 +15362,7 @@ default = true
             }
             panic!("{family:?} {id} is neither asked for nor implicit");
         });
-        assert_eq!(checked, 16 * matrix::STATES.len());
+        assert_eq!(checked, 17 * matrix::STATES.len());
     }
 
     /// `insert_path_token` and `command_preview` need `terminal.bindings`
