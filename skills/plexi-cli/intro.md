@@ -28,6 +28,17 @@ configured id, such as `filesystem`. Approve connection and endpoint requests
 in Needs You, then retry in the pane. Use j/k, Enter, Tab and Esc to operate the
 generated lists and forms; Copy copies the displayed result.
 
+<!-- experiment: assistant, voice_speak -->
+## Spoken Assistant replies
+
+For a spoken prompt from a desktop terminal, use
+`plexi assistant send --desktop --voice --text "$transcript"`. The host reads
+the final answer aloud. If the reply says `waiting_for_permission`, read the
+result with `plexi assistant send --status-for "$turn_id"`. A poll never
+submits or speaks a second time. Use `plexi host stop-speaking` to silence
+the host. Agent panes cannot request or stop speech.
+<!-- /experiment -->
+
 ## Coordinate workers
 
 <!-- experiment: agent_mesh -->

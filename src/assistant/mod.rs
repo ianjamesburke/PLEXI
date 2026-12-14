@@ -132,6 +132,7 @@ struct TurnOutcome {
 
 /// One `plexi assistant send` waiting on a specific turn.
 struct ExternalWait {
+    voice: Option<crate::host::voice::Ticket>,
     request_id: String,
     response_file: String,
     conversation_id: String,
@@ -759,6 +760,8 @@ pub struct AssistantView {
     outcome_rx: Receiver<TurnOutcome>,
     /// External waits keyed by the turn id they must be answered by.
     external_replies: HashMap<String, Vec<ExternalWait>>,
+    host_pane_id: Option<u64>,
+    voice: crate::host::voice::Owner,
     /// Caller-owned transcripts. The desktop conversation stays in `model`.
     side_transcripts: HashMap<String, Vec<model::Turn>>,
     side_outcome_tx: Sender<TurnOutcome>,
@@ -1098,6 +1101,8 @@ impl AssistantView {
             outcome_tx,
             outcome_rx,
             external_replies: HashMap::new(),
+            host_pane_id: None,
+            voice: Default::default(),
             side_transcripts: HashMap::new(),
             side_outcome_tx,
             side_outcome_rx,
@@ -4772,7 +4777,23 @@ impl AssistantView {
         conversation_id: Option<&str>,
         result: &Result<String, String>,
     ) {
-        let waiters = self.external_replies.remove(turn_id).unwrap_or_default();
+        let mut waiters = self.external_replies.remove(turn_id).unwrap_or_default();
+        // An acknowledgement keeps the waiter. Only this removal can queue
+        // playback, never a delta, permission answer or status poll.
+        let voice = waiters
+            .iter_mut()
+            .filter(|waiter| Some(waiter.conversation_id.as_str()) == conversation_id)
+            .find_map(|waiter| waiter.voice.take());
+        if let (Some(ticket), Ok(text)) = (voice, result) {
+            let current = self.model.active_turn_id.as_deref() == Some(turn_id)
+                && Some(self.model.conversation_id.as_str()) == conversation_id
+                && (self.pi.is_some() || !self.turn_cancel.is_cancelled());
+            if current {
+                if let Err(reason) = ticket.assistant(text) {
+                    log::info!("voice_speak: final reply skipped reason={reason}");
+                }
+            }
+        }
         let conversation_id = conversation_id
             .map(str::to_string)
             .or_else(|| waiters.first().map(|waiter| waiter.conversation_id.clone()));
@@ -4822,19 +4843,17 @@ impl AssistantView {
         let Some(waiters) = self.external_replies.get_mut(turn_id) else {
             return;
         };
-        let mut files = Vec::new();
         for waiter in waiters.iter_mut().filter(|waiter| !waiter.acked) {
             waiter.acked = true;
-            files.push((waiter.request_id.clone(), waiter.response_file.clone()));
-        }
-        for (request_id, response_file) in files {
+            let request_id = &waiter.request_id;
+            let mut ack = waiting_for_permission_json(request_id, Some(turn_id), turn_id);
+            if waiter.voice.is_some() {
+                ack["pane_id"] = self.host_pane_id.into();
+            }
             log::info!(
                 "assistant: external turn waiting for desktop approval request_id={request_id} turn_id={turn_id} pending_request_id={turn_id}"
             );
-            crate::rpc::write_json_response(
-                &response_file,
-                waiting_for_permission_json(&request_id, Some(turn_id), turn_id),
-            );
+            crate::rpc::write_json_response(&waiter.response_file, ack);
         }
     }
 
@@ -4872,6 +4891,7 @@ impl AssistantView {
         response_file: String,
         client: Option<String>,
         kind: Option<String>,
+        voice: bool,
     ) -> Result<(), String> {
         if self.pi_session_command_pending() {
             return Err("Wait for the Pi session command to finish before sending.".into());
@@ -4885,6 +4905,7 @@ impl AssistantView {
             .entry(turn_id.clone())
             .or_default()
             .push(ExternalWait {
+                voice: voice.then(|| self.voice.ticket()),
                 request_id: request_id.clone(),
                 response_file,
                 conversation_id: conversation_id.clone(),
@@ -4963,6 +4984,7 @@ impl AssistantView {
             .entry(turn_id.clone())
             .or_default()
             .push(ExternalWait {
+                voice: None,
                 request_id: request_id.clone(),
                 response_file,
                 conversation_id: conversation_id.clone(),
@@ -5156,10 +5178,21 @@ impl View for AssistantView {
         let crate::app::view_trait::ExternalTurnOpts {
             conversation_id,
             join_desktop,
+            voice,
             status_for,
             client,
             kind,
         } = opts;
+        // Queued desktop prompts are folded into a single follow-up. Refuse
+        // to mark a mixed turn (or another turn's pending ask) as spoken.
+        if voice
+            && (self.model.streaming.in_flight
+                || self.model.queued_user_turns > 0
+                || self.model.pending_permission.is_some()
+                || self.pending_subscribe.is_some())
+        {
+            return Err("assistant_busy".into());
+        }
         if let Some(turn_id) = status_for.as_deref() {
             self.reply_external_status(&request_id, &response_file, turn_id);
             return Ok(());
@@ -5188,7 +5221,7 @@ impl View for AssistantView {
             return Ok(());
         }
         if join_desktop {
-            return self.submit_desktop_turn(text, request_id, response_file, client, kind);
+            return self.submit_desktop_turn(text, request_id, response_file, client, kind, voice);
         }
         if self.pi.is_some() {
             return Err("Isolated Assistant sends are unavailable with Pi. Use --desktop to join the open conversation.".into());
@@ -5241,6 +5274,7 @@ impl View for AssistantView {
     }
 
     fn bind_host_identity(&mut self, pane_id: u64, context_id: u64) {
+        self.host_pane_id = Some(pane_id);
         if let Some(pi) = &mut self.pi {
             pi.pane = Some(pane_id);
             pi.scope.context_id = context_id;

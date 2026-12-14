@@ -221,6 +221,7 @@ impl Ask {
                 | C::PermissionsManage
                 | C::LogsRead
                 | C::McpClient
+                | C::VoiceSpeak
                 | C::CliOperations,
             )
             | Err(_) => Scope::Use {

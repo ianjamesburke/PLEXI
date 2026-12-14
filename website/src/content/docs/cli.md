@@ -225,6 +225,7 @@ Submit through the same composer, model, and permission path as the desktop Assi
 | `--context-id` | string | no | Target context id or name |
 | `--conversation` | string | no | Caller-owned conversation identifier. Omit to start a new conversation that is not the desktop transcript |
 | `--desktop` | flag | no | Append this turn to the desktop Assistant conversation |
+| `--voice` | flag | no | Read the final reply aloud for this spoken desktop turn |
 | `--status-for` | string | no | Read the outcome of a turn that already returned waiting_for_permission. Does not submit a new prompt |
 | `--client` | string | no | Ledger client tag for this run. Omitted uses `[ai] client` |
 | `--kind` | string | no | Ledger run kind: `system` or `output`. Omitted means `output` |
@@ -2712,6 +2713,7 @@ Launch, stop, or check a headless-friendly Plexi host from the CLI.
 
 | Subcommand | Description |
 |---|---|
+| `stop-speaking` | Interrupt speech and clear this host's speech queue |
 | `restart` | Restart this channel, restoring the saved workspace |
 | `start` | Launch this channel's plugin bundle detached and wait for readiness |
 | `stop` | Stop the running host and every pane agent for this channel |
@@ -2719,6 +2721,10 @@ Launch, stop, or check a headless-friendly Plexi host from the CLI.
 | `status` | Report whether this channel's host is running, its pid, socket path, and pane count |
 | `screenshot` | Capture the running host window as a PNG through the real render pipeline — the pixels the user actually sees, no OS screen capture |
 | `key` | Inject a key or chord into the host-level keyboard path |
+
+### `plexi host stop-speaking`
+
+Interrupt speech and clear this host's speech queue
 
 ### `plexi host restart`
 

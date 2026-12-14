@@ -4,7 +4,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d -t talk-test)
 trap 'rm -rf "$tmp"' EXIT
-unset PLEXI_CONFIG_DIR TALK_PLEXI
+unset PLEXI_CONFIG_DIR TALK_PLEXI PLEXI_PANE_ID
 mkdir "$tmp/model"
 
 cat >"$tmp/helper" <<'EOF'
@@ -18,6 +18,17 @@ cat >"$tmp/plexi" <<'EOF'
 #!/bin/bash
 n=$(cat "$FAKE_DIR/polls" 2>/dev/null || echo 0)
 case "$1 $2" in
+"context current")
+  [ "${PLEXI_PANE_ID:-}" = 34 ] || exit 1
+  echo '{"context_id":73}' ;;
+"experiments list")
+  case "${FAKE_SPEECH:-absent}" in
+    enabled) echo '[{"name":"voice_speak","enabled":true}]' ;;
+    disabled) echo '[{"name":"voice_speak","enabled":false}]' ;;
+    invalid) echo 'no data' ;;
+    unavailable) echo 'host unavailable' >&2; exit 1 ;;
+    *) echo '[]' ;;
+  esac ;;
 "needs-you list")
   case $n in
   0) echo '{"items":[{"id":"old","kind":"question"}],"ok":true}' ;;
@@ -25,10 +36,13 @@ case "$1 $2" in
   *) echo '{"items":[{"id":"a2","kind":"approval"}],"ok":true}' ;;
   esac ;;
 "assistant send")
+  printf '%s\n' "$*" >>"$FAKE_DIR/submissions"
+  if [ "${FAKE_TIMEOUT:-}" ]; then echo 'transport timed out' >&2; exit 1; fi
+  if [ "${FAKE_BUSY:-}" ]; then echo '{"state":"failed","error":"assistant_busy"}'; exit 1; fi
   if [ "${FAKE_SEND_FAIL:-}" ]; then echo "error: assistant experiment disabled" >&2; exit 1; fi
   echo $((n + 1)) >"$FAKE_DIR/polls"
   if [ "$n" -lt 2 ] && [ "${FAKE_IMMEDIATE:-}" != 1 ]; then
-    echo '{"state":"waiting_for_permission","turn_id":"t1"}'; exit 2
+    echo '{"state":"waiting_for_permission","turn_id":"t1","pane_id":91}'; exit 2
   fi
   case "${FAKE_REPLY:-}" in
     empty) echo '{"state":"succeeded","turn_id":"t1","reply":""}' ;;
@@ -58,9 +72,9 @@ done
 
 run() { # log name, extra env...
   local log=$tmp/$1.tsv; shift
-  rm -f "$tmp/polls" "$tmp/say-calls" "$tmp/spoken"
+  rm -f "$tmp/polls" "$tmp/say-calls" "$tmp/spoken" "$tmp/submissions"
   env FAKE_DIR="$tmp" TALK_HELPER="$tmp/helper" TALK_MODEL="$tmp/model" TALK_PLEXI="$tmp/plexi" \
-    TALK_SAY="$tmp/say" TALK_LOG="$log" "$@" "$here/talk.sh" >/dev/null 2>&1 || true
+    TALK_SAY="$tmp/say" TALK_LOG="$log" "$@" "$here/talk.sh" >"$log.out" 2>&1 || true
   tail -1 "$log"
 }
 expect() { # name, got, want
@@ -68,6 +82,39 @@ expect() { # name, got, want
   echo "ok $1"
 }
 fields() { cut -f5-9; } # asks, ask_kinds, state, heard, detail
+
+run hosted env PLEXI_CHANNEL=alpha PLEXI_PANE_ID=34 PLEXI_CONTEXT_ID=2 FAKE_SPEECH=enabled >/dev/null
+expect "only initial submission requests host speech" "$(grep -c -- '--voice' "$tmp/submissions")" 1
+expect "host speaks instead of script" "$(test -e "$tmp/say-calls" && echo yes || echo no)" no
+expect "spoken submit targets the invoking pane's live context" "$(head -1 "$tmp/submissions")" \
+  "assistant send --desktop --voice --context-id 73 --text=open a terminal on the right"
+expect "status requests stay with the original Assistant" "$(grep -c '^assistant send --status-for t1 --context-id 73 --pane-id 91$' "$tmp/submissions")" 2
+expect "host metrics omit both texts" "$(tail -1 "$tmp/hosted.tsv" | fields)" "$(printf '2\tapprovalx2\tsucceeded\t\t')"
+expect "host output omits the prompt" "$(grep -c 'open a terminal' "$tmp/hosted.tsv.out" || true)" 0
+run stale env PLEXI_CHANNEL=alpha PLEXI_PANE_ID=35 FAKE_SPEECH=enabled >/dev/null
+expect "missing invoking pane never falls back to active" "$(test -e "$tmp/submissions" && echo yes || echo no)" no
+run refused env PLEXI_CHANNEL=alpha FAKE_SPEECH=enabled FAKE_SEND_FAIL=1 >/dev/null
+expect "a refused send is never retried" "$(wc -l <"$tmp/submissions" | tr -d ' ')" 1
+expect "a refused send stays silent" "$(test -e "$tmp/say-calls" && echo yes || echo no)" no
+expect "host failure keeps only the state" "$(tail -1 "$tmp/refused.tsv" | cut -f7-9)" "$(printf 'send_failed\t\t')"
+run legacy env PLEXI_CHANNEL=alpha FAKE_SPEECH=disabled FAKE_IMMEDIATE=1 >/dev/null
+expect "disabled host speech leaves standalone talk intact" "$(cat "$tmp/say-calls")" called
+expect "standalone talk does not request host speech" "$(grep -c -- '--voice' "$tmp/submissions" || true)" 0
+run direct env PLEXI_CHANNEL=alpha FAKE_SPEECH=enabled FAKE_IMMEDIATE=1 >/dev/null
+expect "host owns immediate reply" "$(test -e "$tmp/say-calls" && echo yes || echo no)" no
+expect "one direct spoken turn with a single text argument" "$(cat "$tmp/submissions")" \
+  "assistant send --desktop --voice --text=open a terminal on the right"
+for failure in FAKE_BUSY FAKE_TIMEOUT; do
+  run "$failure" env PLEXI_CHANNEL=alpha FAKE_SPEECH=enabled "$failure=1" >/dev/null
+  expect "$failure has no retry" "$(wc -l <"$tmp/submissions" | tr -d ' ')" 1
+  expect "$failure is silent" "$(test -e "$tmp/say-calls" && echo yes || echo no)" no
+done
+for discovery in invalid unavailable; do
+  run "$discovery" env PLEXI_CHANNEL=alpha FAKE_SPEECH="$discovery" FAKE_IMMEDIATE=1 >/dev/null
+  expect "$discovery discovery uses one legacy submission" "$(cat "$tmp/submissions")" \
+    "assistant send --desktop --text=open a terminal on the right"
+  expect "$discovery discovery has one speaker" "$(cat "$tmp/say-calls")" called
+done
 
 for kind in status failure; do
   run "$kind" env PLEXI_CHANNEL=alpha FAKE_REPLY="$kind" FAKE_IMMEDIATE=1 >/dev/null

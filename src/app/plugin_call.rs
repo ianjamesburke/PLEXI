@@ -312,6 +312,13 @@ impl PlexiApp {
         };
         let owner = crate::broker::principal::RecordOwner::requester(&principal);
         let outcome = monitor.request_experiment(feature, op == "enable", owner);
+        if op == "disable" && matches!(outcome, PolicyRequest::Applied) {
+            match feature {
+                ReleaseFeature::Assistant => crate::host::voice::stop_assistant(),
+                ReleaseFeature::VoiceSpeak => crate::host::voice::stop_all(),
+                _ => {}
+            }
+        }
         log::info!(
             "experiments:cli op={op} name={} actor={} outcome={outcome:?}",
             feature.key(),

@@ -2331,6 +2331,31 @@ pub fn host_log_cli(source: &str, message: &str) -> i32 {
         .map_or_else(|code| code, |_| 0)
 }
 
+pub(crate) fn stop_speaking(mode: OutputMode) -> i32 {
+    log::info!("voice_speak: CLI stop requested");
+    let content = match super::request(
+        serde_json::json!({"type": "stop_speaking"}),
+        "stop-speaking",
+        "host stop-speaking",
+        mode,
+    ) {
+        Ok(content) => content,
+        Err(code) => return code,
+    };
+    match serde_json::from_str::<serde_json::Value>(&content) {
+        Ok(value) if value["ok"] == true => {
+            if mode.is_json() {
+                println!("{value}");
+            }
+            0
+        }
+        _ => {
+            eprintln!("error: host did not acknowledge stop-speaking");
+            1
+        }
+    }
+}
+
 /// `plexi host key <key>` — inject a synthetic key into the host-level input
 /// path. This deliberately targets the host rather than a pane, so a chord
 /// such as `cmd+1` exercises numbered context switching without writing bytes

@@ -1501,6 +1501,7 @@ pub(crate) enum PythonFramePhase {
 }
 
 pub struct LivePythonPane {
+    voice: super::voice::Owner,
     presence: PanePresence,
     config: PythonLaunchConfig,
     /// Drop the decoder first so backpressured stdout cannot stall teardown.
@@ -3472,6 +3473,7 @@ impl LivePythonPane {
             cli_ops: crate::host::cli_ops::service::CliOpService::default(),
             pane_owner: None,
             consent: consent::PaneConsent::for_profile(),
+            voice: Default::default(),
             capability_guard: Default::default(),
         })
     }
@@ -4166,6 +4168,7 @@ impl LivePythonPane {
         let stderr = self.runtime.drain_stderr();
         let mut records = self.stderr_classifier.push(&stderr);
         if self.runtime.is_finished() {
+            self.voice.stop();
             // Nothing more will terminate a half-line, so report it now
             // rather than losing the last line of a crash.
             records.extend(self.stderr_classifier.flush());
@@ -4254,6 +4257,7 @@ impl LivePythonPane {
     }
 
     fn stop_with_error(&mut self, error: String) {
+        self.voice.stop();
         self.error = Some(error);
         self.failures.reloading = false;
         self.stop_frame_scheduler();
@@ -4420,6 +4424,7 @@ impl LivePythonPane {
             Some("read_host_log") => self.handle_read_host_log(&message),
             Some("http_request") => self.handle_http_request(&message),
             Some("ai_query") => self.handle_ai_query(&message),
+            Some("speak" | "stop_speaking") => self.handle_speech(&message),
             Some("mcp_connect") => self.handle_mcp_connect(&message),
             Some("mcp_send") => self.handle_mcp_send(&message),
             Some("mcp_disconnect") => self.handle_mcp_disconnect(&message),
@@ -4648,6 +4653,7 @@ impl LivePythonPane {
             pending_id.as_deref().unwrap_or("behind an earlier request")
         );
         self.consent.waiting.push(consent::Waiting {
+            voice: (message["type"] == "speak").then(|| self.voice.ticket()),
             pending_id,
             prompt_seq: crate::broker::consent::next_consent_request_id(),
             capability: capability.to_string(),
@@ -4869,6 +4875,7 @@ impl LivePythonPane {
                 ));
             }),
             Some("mcp_connect") => self.run_mcp_connect(message, admitted),
+            Some("speak") => self.run_speech(message, admitted),
             Some("capability_request") => admitted.commit().map(|_live| {
                 self.send_to_runtime(
                     &json!({"type": "capability_decision", "capability": capability, "granted": true}),
@@ -4920,6 +4927,7 @@ impl LivePythonPane {
     /// is admitted again so the grant store decides. An ask that is required
     /// again keeps waiting under its new pending id.
     fn poll_consent(&mut self) {
+        self.retire_stopped_speech();
         let Some(monitor) = self.consent.monitor.clone() else {
             return;
         };
@@ -6188,6 +6196,12 @@ impl LivePythonPane {
             .unwrap_or_default();
         if consent::is_consent_capability(capability) {
             let capability = capability.to_string();
+            if capability == crate::app::permissions::Capability::VoiceSpeak.as_str()
+                && !super::voice::enabled()
+            {
+                self.refuse_speech("experiment disabled");
+                return;
+            }
             // Asking about AI that cannot run would be a half gate.
             if capability == crate::app::permissions::Capability::AiQuery.as_str() {
                 if let Err(error) = plugin_ai_blocked() {
@@ -7483,6 +7497,7 @@ impl LivePythonPane {
             });
         }
         self.retire_consent_asks();
+        self.voice.stop();
         // The old guest's pipe registrations end with it; the host retires
         // the pipes themselves and tells their peers (stint 1681).
         self.pipes.close_all();
@@ -10152,6 +10167,8 @@ mod fatal_error;
 
 #[path = "wasm_python/consent.rs"]
 mod consent;
+pub(super) use consent::Admitted as VoiceAdmission;
+mod speech;
 pub(crate) use consent::{decided_at_use, is_consent_capability};
 
 #[path = "wasm_python/connections.rs"]
@@ -10181,6 +10198,9 @@ mod fatal_error_tests;
 #[cfg(test)]
 #[path = "wasm_python/consent_tests.rs"]
 mod consent_tests;
+
+#[cfg(test)]
+mod voice_tests;
 
 #[cfg(test)]
 #[path = "wasm_python/ai_query_tests.rs"]
@@ -15242,6 +15262,7 @@ default = true
             Family::Notify,
             Family::HostRead,
             Family::Mcp,
+            Family::Speech,
         ];
         let checked = matrix::verify(Runtime::Python, &families, ws, |family, id, state| {
             let monitor = PermissionMonitor::ephemeral();
@@ -15260,6 +15281,8 @@ default = true
                     .collect();
                 let message = if family == Family::Ai {
                     json!({"type": "ai_query", "messages": []})
+                } else if family == Family::Speech {
+                    json!({"type": "speak", "text": "Hello."})
                 } else {
                     json!({"type": "http_request", "url": "https://api.test/x"})
                 };
@@ -15339,7 +15362,7 @@ default = true
             }
             panic!("{family:?} {id} is neither asked for nor implicit");
         });
-        assert_eq!(checked, 16 * matrix::STATES.len());
+        assert_eq!(checked, 17 * matrix::STATES.len());
     }
 
     /// `insert_path_token` and `command_preview` need `terminal.bindings`

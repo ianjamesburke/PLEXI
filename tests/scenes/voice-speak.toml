@@ -1,0 +1,25 @@
+# The standard consent prompt for a real Speak effect. No decision is made.
+size = [1000.0, 680.0]
+suite = false
+experiments = ["voice_speak"]
+
+[[steps]]
+open = { kind = "process", path = "tests/fixtures/voice-speak", as = "briefing" }
+
+[[steps]]
+wait_view_frame = { target = "briefing", timeout_s = 30.0 }
+
+[[steps]]
+assert = { target = "briefing", lifecycle = "running", tree_contains = "Morning briefing" }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert_label = { target = "host", label = "Capability request" }
+
+[[steps]]
+shot = "voice-speak-consent.png"
+
+[[steps]]
+close = "briefing"

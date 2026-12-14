@@ -68,6 +68,7 @@ view or command declaration also fail validation.
 | `permissions.manage` | Not available to plugins yet | See and change what other plugins are allowed to do |
 | `logs.read` | Available | Read the Plexi host log |
 | `mcp.client` | Available | Talk to the MCP servers you have configured |
+| `voice.speak` | Python plugins while the `voice_speak` experiment is on | Read text aloud using the system voice |
 | `cli.operations` | Available | Ask to run the approved command-line operations it declares |
 | `usage.read` | Reserved | No host projection serves this ID yet. |
 | `usage.refresh` | Reserved | No host projection serves this ID yet. |

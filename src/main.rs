@@ -479,6 +479,7 @@ fn main() -> eframe::Result {
                             context_id,
                             conversation,
                             desktop,
+                            voice,
                             status_for,
                             client,
                             kind,
@@ -493,6 +494,7 @@ fn main() -> eframe::Result {
                                 cli::plugin::AssistantSendRoute {
                                     conversation: conversation.as_deref(),
                                     join_desktop: desktop,
+                                    voice,
                                     status_for: status_for.as_deref(),
                                     client: client.as_deref(),
                                     kind: kind.as_deref(),
@@ -1327,6 +1329,7 @@ fn main() -> eframe::Result {
                             cli::trace::exit(cli::host::host_restart_cli(yes, json, after_pid))
                         }
                         HostCmd::Stop => cli::trace::exit(cli::host_stop_cli()),
+                        HostCmd::StopSpeaking => cli::trace::exit(cli::host::stop_speaking(mode)),
                         HostCmd::Log { message, source } => {
                             cli::trace::exit(cli::host_log_cli(&source, &message))
                         }

@@ -389,6 +389,7 @@ fn turn_lifecycle_plan_cancels_isolated_approval_and_allows_next_request() {
         crate::app::view_trait::ExternalTurnOpts {
             conversation_id: None,
             join_desktop: false,
+            voice: false,
             status_for: None,
             client: None,
             kind: None,

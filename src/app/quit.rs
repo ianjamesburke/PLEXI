@@ -596,6 +596,7 @@ impl super::PlexiApp {
     /// `on_exit`. The final save has already run.
     fn finish_exit(&mut self) -> ! {
         self.begin_quit_cleanup();
+        crate::host::voice::shutdown();
         self.settle_launches_for_exit();
         self.flush_ui_scale_persist_now();
         self.flush_explorer_prefs_persist_now();

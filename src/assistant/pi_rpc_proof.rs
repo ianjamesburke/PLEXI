@@ -1311,7 +1311,7 @@ fn installed_pi_rpc_prompt_stream_abort_resume_from_assistant_pane() {
             "{command} switched before Pi replied"
         );
         assert!(assistant
-            .submit_desktop_turn("Too early".into(), "test".into(), String::new(), None, None)
+            .submit_desktop_turn("Too early".into(), "test".into(), String::new(), None, None, false)
             .unwrap_err()
             .contains("Wait for the Pi session command"));
         let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));

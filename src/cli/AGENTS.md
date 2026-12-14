@@ -95,6 +95,12 @@ Ordinary CLI commands refuse to initialize a profile if its directory is a symli
   apply `[ai] client` and kind `output`. `assistant send` does not require an
   open Assistant pane: the host reuses one in the context or creates a hidden
   one. A `--pane-id` that does not exist still fails.
+- **Spoken desktop turns.** `assistant send --desktop --voice` opts one
+  submission into host speech. The host checks the socket origin and both
+  experiments before dispatch. Ledger tags grant nothing. Poll only the
+  returned turn id with `--status-for`, omitting both flags. The host owns
+  playback even if the client disconnects. `host stop-speaking` cancels
+  current and queued audio and invalidates pending speech.
 - **`plexi debug session` reads the session flight trace, not the host.** The host's `host::flight_recorder` writes `<profile>/sessions/<sess-id>.jsonl` (envelope `{seq, ts, host_session_id, context_id, pane_id, call_id}` plus `kind` and `data`) from taps in `app_timeline`, `tool_dispatch::dispatch_call`, the permission monitor's audit path, and `event_log`/`FileEventSink` and the CLI invocation transport; `latest.jsonl` points at the newest. `list` and `show` are file reads, so they work after the host exits. `show --pane` keeps rows for that pane plus the calls it made (permission rows carry only a `call_id`). `--join-agents` resolves recorded `Provenance.session_id` values to transcripts under `~/.pi/agent/sessions` and `~/.claude/projects` and merges them by timestamp; a missing transcript warns and is skipped. The trace never changes `permission-audit.jsonl` or `grants.toml`. History display, timezone selection, capture redaction and pane-scoped review-only draft workflows are documented in `skills/plexi-cli/intro.md` under Draft a workflow from a session.
 - **The host builds every CLI trace record itself.** A `cli_trace` frame can come from any process, so the host trusts nothing in it. The record is the label `plexi`, then the tokens that exactly name subcommands along a valid path, then the declared option names on that path. Every value is masked, and so is everything after `--` or after forwarded arguments begin (`trace::host_record`). The CLI redacts its own argv from the invocation's captured ownership before sending it. That redaction is defence in depth only; the host does not rely on it. Diagnostics never print argument values: malformed input logs a kind and a byte count, and usage errors log their kind only.
 - **Routines are post-v1.** `plexi routine` stays compiled for beta and

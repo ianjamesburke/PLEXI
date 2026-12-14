@@ -793,12 +793,35 @@
             "type": {
               "const": "submit_assistant_turn",
               "type": "string"
+            },
+            "voice": {
+              "default": false,
+              "description": "Request speech for this desktop submission. Never an authority claim.",
+              "type": "boolean"
             }
           },
           "required": [
             "type",
             "text",
             "request_id",
+            "response_file"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Interrupt this host's system voice and discard queued speech.",
+          "properties": {
+            "response_file": {
+              "type": "string"
+            },
+            "type": {
+              "const": "stop_speaking",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
             "response_file"
           ],
           "type": "object"

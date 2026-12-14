@@ -12,6 +12,7 @@ pub enum GatePath {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum ReleaseFeature {
     Assistant,
+    VoiceSpeak,
     AiSetup,
     AgentsDashboard,
     ChangeSets,
@@ -34,6 +35,7 @@ pub enum ReleaseFeature {
 impl ReleaseFeature {
     pub const ALL: &'static [ReleaseFeature] = &[
         Self::Assistant,
+        Self::VoiceSpeak,
         Self::AiSetup,
         Self::AgentsDashboard,
         Self::ChangeSets,
@@ -57,6 +59,7 @@ impl ReleaseFeature {
     pub fn key(self) -> &'static str {
         match self {
             Self::Assistant => "assistant",
+            Self::VoiceSpeak => "voice_speak",
             Self::AiSetup => "ai_setup",
             Self::AgentsDashboard => "command_view",
             Self::ChangeSets => "change_sets",
@@ -84,6 +87,7 @@ impl ReleaseFeature {
     pub fn description(self) -> &'static str {
         match self {
             Self::Assistant => "Host AI assistant pane and the `assistant` commands",
+            Self::VoiceSpeak => "Read spoken Assistant replies and approved plugin text aloud",
             Self::AiSetup => "Guided AI backend setup (`ai setup`, `ai onboard`)",
             Self::AgentsDashboard => "Agent runs dashboard pane and `agents-dashboard`",
             Self::ChangeSets => "Preview and accept agent edits (`changes`)",
@@ -117,6 +121,10 @@ impl ReleaseFeature {
         use GatePath::{Arg, Sub};
         match self {
             Self::Assistant => &[Sub(&["assistant"])],
+            Self::VoiceSpeak => &[
+                Arg(&["assistant", "send"], "voice"),
+                Sub(&["host", "stop-speaking"]),
+            ],
             Self::AiSetup => &[Sub(&["ai", "setup"]), Sub(&["ai", "onboard"])],
             Self::AgentsDashboard => &[Sub(&["agents-dashboard"])],
             Self::ChangeSets => &[Sub(&["changes"])],

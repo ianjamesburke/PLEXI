@@ -365,6 +365,7 @@ pub(crate) fn socket_policy(request: &HostRequest) -> Result<VerbPolicy, Refusal
         | HostRequest::AgentCall { .. }
         | HostRequest::AgentMessage { .. }
         | HostRequest::SubmitAssistantTurn { .. }
+        | HostRequest::StopSpeaking { .. }
         | HostRequest::ListPermissions { .. }
         | HostRequest::ListPermissionRequests { .. }
         | HostRequest::ShowPermissionRequest { .. }

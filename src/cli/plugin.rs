@@ -2466,13 +2466,14 @@ pub(crate) struct AssistantSendFields<'a> {
     pub context_id: Option<u64>,
     pub conversation: Option<&'a str>,
     pub join_desktop: bool,
+    pub voice: bool,
     pub status_for: Option<&'a str>,
     pub client: Option<&'a str>,
     pub kind: Option<&'a str>,
 }
 
 pub(crate) fn assistant_send_payload(fields: &AssistantSendFields<'_>) -> serde_json::Value {
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "type": "submit_assistant_turn",
         "text": fields.text,
         "request_id": fields.request_id,
@@ -2484,13 +2485,19 @@ pub(crate) fn assistant_send_payload(fields: &AssistantSendFields<'_>) -> serde_
         "status_for": fields.status_for,
         "client": fields.client,
         "kind": fields.kind,
-    })
+    });
+    // Older hosts reject unknown fields. Keep ordinary sends and polls compatible.
+    if fields.voice {
+        payload["voice"] = serde_json::Value::Bool(true);
+    }
+    payload
 }
 
 /// Conversation routing and ledger tags for [`assistant_send_result`].
 pub struct AssistantSendRoute<'a> {
     pub conversation: Option<&'a str>,
     pub join_desktop: bool,
+    pub voice: bool,
     pub status_for: Option<&'a str>,
     pub client: Option<&'a str>,
     pub kind: Option<&'a str>,
@@ -2512,6 +2519,7 @@ pub fn assistant_send_cli(
     let AssistantSendRoute {
         conversation,
         join_desktop,
+        voice,
         status_for,
         client,
         kind,
@@ -2542,6 +2550,7 @@ pub fn assistant_send_cli(
         context_id,
         conversation,
         join_desktop,
+        voice,
         status_for,
         client: client.map(str::trim).filter(|client| !client.is_empty()),
         kind: kind.map(str::trim).filter(|kind| !kind.is_empty()),
