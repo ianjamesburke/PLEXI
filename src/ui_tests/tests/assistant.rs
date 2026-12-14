@@ -916,7 +916,52 @@ fn screenshot_pi_assistant_trust_offer_and_mode_control() {
     }
 }
 
-fn tool_header_fixture(width: f32, theme: &str, tabbed: bool, overlay: bool) -> PlexiUiHarness {
+// A solo builtin returning None skips the title bar altogether. Reserve the
+// same band without a picker so the real name bar gets its full width.
+struct TitleOnly(crate::assistant::AssistantView);
+
+impl crate::app::view_trait::View for TitleOnly {
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        &mut self.0
+    }
+
+    fn type_id(&self) -> &'static str {
+        self.0.type_id()
+    }
+
+    fn display_name(&self) -> String {
+        self.0.display_name()
+    }
+
+    fn show_assistant_tool_mode(&mut self, mode: Option<crate::config::AssistantToolMode>) {
+        self.0.show_assistant_tool_mode(mode);
+    }
+
+    fn pane_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        _: &crate::app::view_trait::ViewRenderContext<'_>,
+        _: usize,
+        _: Option<&plexi_protocol::AgentState>,
+        _: bool,
+    ) -> Option<egui::Rect> {
+        let size = egui::vec2(ui.available_width(), crate::ui::style::PANE_HEADER_HEIGHT);
+        Some(ui.allocate_space(size).1)
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, ctx: &crate::app::view_trait::ViewRenderContext<'_>) {
+        self.0.ui(ui, ctx);
+    }
+}
+
+enum HeaderCase {
+    Normal,
+    Overlay,
+    Attention,
+    AttentionWithoutPicker,
+}
+
+fn tool_header_fixture(width: f32, theme: &str, tabbed: bool, case: HeaderCase) -> PlexiUiHarness {
     use crate::assistant::model::{Turn, TurnRole};
     let mut h = PlexiUiHarness::new_sized(width, 520.0);
     h.step();
@@ -939,16 +984,32 @@ fn tool_header_fixture(width: f32, theme: &str, tabbed: bool, overlay: bool) -> 
         Turn::now(TurnRole::Assistant, "Search now wraps to the first match. Press Escape to close the search bar and return to your note."),
     ];
     assistant.model.composer = "And what about shortcuts?".into();
-    if overlay {
+    if matches!(case, HeaderCase::Overlay) {
         assistant
             .model
             .open_model_picker("default".into(), vec!["default".into()], vec![]);
     }
-    h.open_assistant_built(assistant, workspace);
-    if let Some(sibling) = sibling {
+    if matches!(case, HeaderCase::AttentionWithoutPicker) {
         h.with_app_mut(|app| {
-            let id = app.active_focused_pane_id().unwrap();
-            let win = &mut app.windows[app.active_window];
+            app.open_builtin_view_pane(
+                Box::new(TitleOnly(assistant)),
+                crate::app::permissions::PluginPermissions::builtin(),
+                workspace,
+                None,
+                Some("split_v"),
+                None,
+            );
+        });
+    } else {
+        h.open_assistant_built(assistant, workspace);
+    }
+    h.with_app_mut(|app| {
+        let id = app.active_focused_pane_id().unwrap();
+        let win = &mut app.windows[app.active_window];
+        if matches!(
+            case,
+            HeaderCase::Attention | HeaderCase::AttentionWithoutPicker
+        ) {
             win.panes
                 .get_mut(&id)
                 .unwrap()
@@ -959,21 +1020,80 @@ fn tool_header_fixture(width: f32, theme: &str, tabbed: bool, overlay: bool) -> 
                     detail: None,
                     session_id: None,
                 }));
+        }
+        if let Some(sibling) = sibling {
             let a = win.tree.tiles.find_pane(&id).unwrap();
             let b = win.tree.tiles.find_pane(&sibling).unwrap();
             win.tree.root = Some(win.tree.tiles.insert_tab_tile(vec![a, b]));
             win.focused_pane = Some(a);
-        });
-    }
+        }
+    });
     h.run_steps(6);
     h
+}
+
+#[test]
+fn assistant_tool_header_retains_narrow_attention() {
+    let mut missing = Vec::new();
+    for theme in ["plexi-dawn", "plexi-dusk"] {
+        for (kind, tabbed) in [("solo", false), ("tabs", true)] {
+            for (variant, case) in [
+                ("baseline", HeaderCase::AttentionWithoutPicker),
+                ("picker", HeaderCase::Attention),
+            ] {
+                let mut h = tool_header_fixture(360.0, theme, tabbed, case);
+                let texts = painted_texts(&mut h);
+                let mut bar = h.with_app(|app| {
+                    app.visible_pane_rect(app.active_focused_pane_id().unwrap())
+                        .unwrap()
+                });
+                bar.set_height(crate::ui::style::PANE_HEADER_HEIGHT);
+                let picker = variant == "picker";
+                let label = format!("{kind}_{theme}_{variant}");
+                h.save_screenshot(&evidence_png!(format!("_{label}")))
+                    .unwrap();
+                assert_layout_surface(&h, "pane_header");
+                let count = |name: &str| texts.iter().filter(|(_, text)| text == name).count();
+                assert_eq!(count("Tool calls"), usize::from(picker), "{label}");
+                if picker {
+                    assert_layout_surface(&h, "pane_header_control");
+                }
+                let badges = count("NEEDS YOU");
+                println!("{label} NEEDS YOU={badges}");
+                if picker && badges == 0 {
+                    missing.push(label);
+                    continue;
+                }
+                assert_eq!(badges, 1, "{label}: {texts:?}");
+                let attention = painted_rect(&texts, "NEEDS YOU");
+                assert!(bar.contains_rect(attention), "{label}: {attention:?}");
+                if picker {
+                    bar.set_height(2.0 * crate::ui::style::PANE_HEADER_HEIGHT);
+                    for name in ["Tool calls", "Trust this context"] {
+                        let rect = painted_rect(&texts, name);
+                        assert!(
+                            bar.contains_rect(rect) && !attention.intersects(rect),
+                            "{label}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(missing.is_empty(), "selector hid NEEDS YOU: {missing:?}");
 }
 
 #[test]
 fn assistant_tool_header_placement() {
     for theme in ["plexi-dawn", "plexi-dusk"] {
         for (width, tabbed) in [(900.0, false), (360.0, false), (900.0, true), (360.0, true)] {
-            let mut h = tool_header_fixture(width, theme, tabbed, false);
+            let attention = tabbed || width == 900.0;
+            let case = if attention {
+                HeaderCase::Attention
+            } else {
+                HeaderCase::Normal
+            };
+            let mut h = tool_header_fixture(width, theme, tabbed, case);
             let tile = h.with_app(|app| {
                 app.visible_pane_rect(app.active_focused_pane_id().unwrap())
                     .unwrap()
@@ -996,10 +1116,12 @@ fn assistant_tool_header_placement() {
             let kind = if tabbed { "tabs" } else { "solo" };
             h.save_screenshot(&evidence_png!(format!("_{width}_{kind}_{theme}")))
                 .unwrap();
-            if tabbed {
+            if attention {
                 let attention = painted_rect(&texts, "NEEDS YOU");
                 assert!(bar.contains_rect(attention));
                 assert!(!attention.intersects(painted_rect(&texts, "Tool calls")));
+            }
+            if tabbed {
                 click_at(&mut h, painted_rect(&texts, "Test App").center());
                 assert!(!painted_texts(&mut h)
                     .iter()
@@ -1011,7 +1133,7 @@ fn assistant_tool_header_placement() {
 
 #[test]
 fn assistant_tool_header_refuses_under_overlay() {
-    let mut h = tool_header_fixture(900.0, "plexi-dusk", false, true);
+    let mut h = tool_header_fixture(900.0, "plexi-dusk", false, HeaderCase::Overlay);
     let texts = painted_texts(&mut h);
     painted_rect(&texts, "Model");
     click_at(&mut h, painted_rect(&texts, "Trust this context").center());
@@ -1038,7 +1160,7 @@ fn assistant_tool_header_is_inert_under_pi_approval_and_host_palette() {
         painted_rect(&painted_texts(h), "Allow write?");
         assert_inert(h);
     });
-    let mut h = tool_header_fixture(900.0, "plexi-dusk", false, false);
+    let mut h = tool_header_fixture(900.0, "plexi-dusk", false, HeaderCase::Normal);
     h.harness()
         .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
     h.run_steps(5);
@@ -1052,10 +1174,17 @@ fn assistant_tool_header_routes_physical_and_rejects_injected_choice() {
     for (width, tabbed, theme, synthetic) in [
         (900.0, false, "plexi-dusk", true),
         (900.0, false, "plexi-dusk", false),
+        (360.0, false, "plexi-dusk", true),
+        (360.0, false, "plexi-dusk", false),
         (360.0, true, "plexi-dawn", true),
         (360.0, true, "plexi-dawn", false),
     ] {
-        let mut h = tool_header_fixture(width, theme, tabbed, false);
+        let case = if width == 360.0 {
+            HeaderCase::Attention
+        } else {
+            HeaderCase::Normal
+        };
+        let mut h = tool_header_fixture(width, theme, tabbed, case);
         let pane = h.with_app(|app| app.active_focused_pane_id().unwrap());
         let trigger = painted_rect(&painted_texts(&mut h), "Trust this context");
         click_at(&mut h, trigger.center());
@@ -1078,7 +1207,7 @@ fn assistant_tool_header_routes_physical_and_rejects_injected_choice() {
                 );
             }
         } else {
-            h.save_screenshot(&evidence_png!(format!("_{theme}")))
+            h.save_screenshot(&evidence_png!(format!("_{width}_{theme}")))
                 .unwrap();
             click_at(&mut h, pos);
         }

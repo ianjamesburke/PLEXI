@@ -1,5 +1,5 @@
 # A Pi pane with no stored context mode. Leave its first-open consent untouched.
-sizes = [[440.0, 640.0], [900.0, 640.0]]
+sizes = [[360.0, 640.0], [440.0, 640.0], [900.0, 640.0]]
 themes = ["plexi-dawn", "plexi-dusk"]
 
 [[steps]]

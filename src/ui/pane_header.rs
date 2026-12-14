@@ -89,6 +89,7 @@ impl PaneHeader {
         ui: &mut egui::Ui,
         pane_id: u64,
         tabs: usize,
+        state: Option<&plexi_protocol::AgentState>,
         colors: &Colors,
         select: HeaderSelect<'_, T>,
     ) -> (Rect, Option<T>) {
@@ -121,8 +122,26 @@ impl PaneHeader {
         let inset = style::PANE_CONTENT_INSET;
         // Budget an extra title lane for the active tab's state badge.
         let lanes = tabs.max(1) + usize::from(tabs > 1);
-        let stacked = title.width()
+        let mut stacked = title.width()
             < trigger + caption_w + 2.0 * inset + style::PANE_HEADER_TITLE_MIN * lanes as f32;
+        if !stacked && tabs == 1 && matches!(state, Some(plexi_protocol::AgentState::NeedsYou))
+            && super::activity::attention(ui.ctx()).alpha > 0.0
+        {
+            // The inline picker leaves row.text up to its caption gap. Keep
+            // the solo pip, title minimum and full state slot inside that lane.
+            let available = title.width() - inset - trigger - caption_w - style::SPACE_SM;
+            let leading = inset + style::PANE_HEADER_GLYPH;
+            if let Some(label) = super::activity::escalation_label(state, false) {
+                let galley = badge::badge_galley(ui, label, Color32::PLACEHOLDER);
+                let required = leading + style::SPACE_SM + style::PANE_HEADER_TITLE_MIN
+                    + style::SPACE_XS + badge::badge_size(galley.size()).x + inset;
+                stacked = available < required;
+                if stacked {
+                    static REFLOW: std::sync::Once = std::sync::Once::new();
+                    REFLOW.call_once(|| log::info!("ui: stacked header picker to retain attention badge"));
+                }
+            }
+        }
         let mut controls = title;
         if stacked {
             controls = title.translate(egui::vec2(0.0, title.height()));

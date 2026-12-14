@@ -396,6 +396,7 @@ pub trait View: Send {
         _ui: &mut egui::Ui,
         _ctx: &ViewRenderContext<'_>,
         _tabs: usize,
+        _state: Option<&plexi_protocol::AgentState>,
         _admitted: bool,
     ) -> Option<egui::Rect> {
         None

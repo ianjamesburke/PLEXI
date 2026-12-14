@@ -727,6 +727,7 @@ impl PlexiBehavior<'_> {
                     &mut app_ui,
                     &ctx,
                     tab_group.map_or(1, |group| group.members.len()),
+                    pane_state.as_ref(),
                     is_focused && self.pointer_admitted && self.widgets_admitted,
                 ),
                 _ => None,

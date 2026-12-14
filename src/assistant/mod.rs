@@ -5388,6 +5388,7 @@ impl View for AssistantView {
         ui: &mut egui::Ui,
         ctx: &ViewRenderContext<'_>,
         tabs: usize,
+        state: Option<&plexi_protocol::AgentState>,
         admitted: bool,
     ) -> Option<egui::Rect> {
         use crate::config::AssistantToolMode::{Ask, FullAuto, TrustContext};
@@ -5404,6 +5405,7 @@ impl View for AssistantView {
             ui,
             ctx.pane_id,
             tabs,
+            state,
             ctx.colors,
             HeaderSelect {
                 name: "Tool calls",
