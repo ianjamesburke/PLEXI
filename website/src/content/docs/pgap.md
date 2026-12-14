@@ -173,6 +173,15 @@ Submit one text turn to the Assistant. With `pane_id` omitted the host reuses an
 | `response_file` | `string` | yes |
 | `status_for` | `string?` | no |
 | `text` | `string` | yes |
+| `voice` | `boolean` | no |
+
+### `stop_speaking`
+
+Interrupt this host's system voice and discard queued speech.
+
+| Field | Type | Required |
+|-------|------|----------|
+| `response_file` | `string` | yes |
 
 ### `agents_dashboard`
 

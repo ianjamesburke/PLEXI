@@ -5,12 +5,58 @@ use crate::rpc::write_json_response;
 use crate::rpc::write_response;
 
 impl PlexiApp {
+    /// Speech changes only local output. A CLI flag never changes the
+    /// principal, grants, or tool approval path of a submitted turn.
+    fn voice_caller(
+        &self,
+        origin: &crate::broker::caller::RequestOrigin,
+    ) -> Result<(), &'static str> {
+        use crate::broker::caller::{RequestOrigin, SocketCaller};
+        if !crate::host::voice::enabled() {
+            return Err("voice_speak_disabled");
+        }
+        match origin {
+            RequestOrigin::Socket(SocketCaller::External(_)) | RequestOrigin::HostUi => Ok(()),
+            RequestOrigin::Socket(SocketCaller::Pane(pane))
+                if pane.admitted_scope().current().is_ok()
+                    && self
+                        .terminal_incarnation(pane.terminal_pane)
+                        .is_some_and(|terminal| {
+                            terminal.is_desktop_granted()
+                                && !terminal.is_agent_pane()
+                                && terminal.authority().is_some_and(|live| {
+                                    std::sync::Arc::ptr_eq(live, &pane.authority)
+                                })
+                        }) =>
+            {
+                Ok(())
+            }
+            _ => Err("permission_denied"),
+        }
+    }
+
     pub(super) fn handle_service_request(
         &mut self,
         origin: crate::broker::caller::RequestOrigin,
         cmd: &plexi_protocol::HostRequest,
     ) {
         match cmd {
+            plexi_protocol::HostRequest::StopSpeaking { response_file } => {
+                let reply = match self.voice_caller(&origin) {
+                    Ok(()) => {
+                        crate::host::voice::stop_all();
+                        serde_json::json!({"ok":true})
+                    }
+                    Err(error) => {
+                        log::info!(
+                            "voice_speak: stop refused caller={} reason={error}",
+                            origin.class()
+                        );
+                        serde_json::json!({"ok":false,"error":error})
+                    }
+                };
+                write_json_response(response_file, reply);
+            }
             plexi_protocol::HostRequest::SubmitAssistantTurn {
                 text,
                 request_id,
@@ -19,10 +65,38 @@ impl PlexiApp {
                 context_id,
                 conversation_id,
                 join_desktop,
+                voice,
                 status_for,
                 client,
                 kind,
             } => {
+                if *voice {
+                    let allowed = self.voice_caller(&origin).and_then(|()| {
+                        if !*join_desktop || conversation_id.is_some() || status_for.is_some() {
+                            Err("voice_requires_desktop_submission")
+                        } else if !crate::release::feature_enabled(
+                            crate::release::ReleaseFeature::Assistant,
+                        ) {
+                            Err("assistant_disabled")
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    if let Err(error) = allowed {
+                        log::info!(
+                            "voice_speak: submit refused caller={} reason={error}",
+                            origin.class()
+                        );
+                        write_json_response(
+                            response_file,
+                            serde_json::json!({
+                                "request_id":request_id,"state":"failed","error":error
+                            }),
+                        );
+                        return;
+                    }
+                    log::info!("voice_speak: desktop submission caller={}", origin.class());
+                }
                 if pane_id.is_none() {
                     let _ = self.ensure_headless_assistant(*context_id);
                 }
@@ -50,6 +124,7 @@ impl PlexiApp {
                             crate::app::view_trait::ExternalTurnOpts {
                                 conversation_id: conversation_id.clone(),
                                 join_desktop: *join_desktop,
+                                voice: *voice,
                                 status_for: status_for.clone(),
                                 client: client.clone(),
                                 kind: kind.clone(),

@@ -573,6 +573,7 @@ mod waiter_tests {
                 plugin::AssistantSendRoute {
                     conversation: None,
                     join_desktop: false,
+                    voice: false,
                     status_for: None,
                     client: None,
                     kind: None,

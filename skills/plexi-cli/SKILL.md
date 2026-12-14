@@ -1,7 +1,7 @@
 ---
 name: plexi-cli
 description: "Operate a running Plexi host: panes, apps, contexts, notifications, workspace tools, and agent coordination."
-skill_version: "6.1.7"
+skill_version: "6.1.8"
 plexi_version: "0.6.13"
 last_verified: "2026-11-10"
 disable-model-invocation: true
@@ -38,6 +38,17 @@ resources and prompts when the MCP client experiment is enabled. Supply the
 configured id, such as `filesystem`. Approve connection and endpoint requests
 in Needs You, then retry in the pane. Use j/k, Enter, Tab and Esc to operate the
 generated lists and forms; Copy copies the displayed result.
+
+<!-- experiment: assistant, voice_speak -->
+## Spoken Assistant replies
+
+For a spoken prompt from a desktop terminal, use
+`plexi assistant send --desktop --voice --text "$transcript"`. The host reads
+the final answer aloud. If the reply says `waiting_for_permission`, read the
+result with `plexi assistant send --status-for "$turn_id"`. A poll never
+submits or speaks a second time. Use `plexi host stop-speaking` to silence
+the host. Agent panes cannot request or stop speech.
+<!-- /experiment -->
 
 ## Coordinate workers
 
@@ -318,6 +329,9 @@ Outside a pane, context state uses the nearest `.plexi` ancestor of cwd.
 <!-- /experiment -->
 <!-- experiment: assistant -->
 - `plexi assistant send`: Submit through the same composer, model, and permission path as the desktop Assistant
+<!-- /experiment -->
+<!-- experiment: assistant, voice_speak -->
+  - `plexi assistant send --voice` (experiment option; see command help).
 <!-- /experiment -->
 <!-- experiment: assistant -->
 - `plexi assistant tool`: Run one Assistant host tool through the host permission gate
@@ -632,6 +646,9 @@ Outside a pane, context state uses the nearest `.plexi` ancestor of cwd.
 - `plexi update`: Update this channel's package or restore the previous one
 - `plexi uninstall`: Remove this channel's recorded package and launchers
 - `plexi host`: Start, stop or check a Plexi host from the CLI
+<!-- experiment: voice_speak -->
+- `plexi host stop-speaking`: Interrupt speech and clear this host's speech queue
+<!-- /experiment -->
 - `plexi host restart`: Restart this channel, restoring the saved workspace
 - `plexi host start`: Launch this channel's plugin bundle detached and wait for readiness
 - `plexi host stop`: Stop the running host and every pane agent for this channel

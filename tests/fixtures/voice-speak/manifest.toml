@@ -1,0 +1,17 @@
+schema_version = 2
+
+[plugin]
+id = "morning-briefing"
+name = "Morning briefing"
+version = "0.1.0"
+
+[plugin.capabilities]
+capabilities = ["voice.speak"]
+
+[runtime]
+kind = "python"
+entry = "main.py"
+
+[[contributes.views]]
+id = "morning-briefing.main"
+default = true

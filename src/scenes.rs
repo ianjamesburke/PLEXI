@@ -3960,6 +3960,7 @@ impl HeadlessBackend {
                             crate::app::view_trait::ExternalTurnOpts {
                                 conversation_id: None,
                                 join_desktop: true,
+                                voice: false,
                                 status_for: None,
                                 client: None,
                                 kind: None,

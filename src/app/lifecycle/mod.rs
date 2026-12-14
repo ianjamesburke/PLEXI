@@ -115,6 +115,7 @@ impl PlexiApp {
         self.sync_person_waits();
         match &cmd {
             plexi_protocol::HostRequest::SubmitAssistantTurn { .. }
+            | plexi_protocol::HostRequest::StopSpeaking { .. }
             | plexi_protocol::HostRequest::AgentsDashboard { .. }
             | plexi_protocol::HostRequest::AssistantHostTool { .. }
             | plexi_protocol::HostRequest::ResourceLease { .. }

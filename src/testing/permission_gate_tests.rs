@@ -201,6 +201,7 @@ fn assistant_begin(h: &mut HostHarness, assistant: u64, input: &serde_json::Valu
         crate::app::view_trait::ExternalTurnOpts {
             conversation_id: None,
             join_desktop: true,
+            voice: false,
             status_for: None,
             client: None,
             kind: None,
@@ -251,6 +252,7 @@ fn assistant_resolve(
             crate::app::view_trait::ExternalTurnOpts {
                 conversation_id: None,
                 join_desktop: true,
+                voice: false,
                 status_for: Some(turn_id.clone()),
                 client: None,
                 kind: None,

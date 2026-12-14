@@ -111,6 +111,9 @@ pub enum Capability {
     /// the user configured", never "run this command" — a plugin holding it
     /// cannot reach a binary the user has not already listed.
     McpClient,
+    /// Read plain text aloud using the system voice.
+    /// Plugin availability: Python plugins while the `voice_speak` experiment is on.
+    VoiceSpeak,
     /// Request the typed one-shot CLI operations the plugin package declares in
     /// `[[cli_operation]]` (stint 1175). Manifest membership only allows the plugin
     /// to *ask*: every invocation is separately admitted by the permission
@@ -163,6 +166,7 @@ impl Capability {
             Self::PermissionsManage => "See and change what other plugins are allowed to do",
             Self::LogsRead => "Read the Plexi host log",
             Self::McpClient => "Talk to the MCP servers you have configured",
+            Self::VoiceSpeak => "Read text aloud using the system voice",
             Self::CliOperations => "Ask to run the approved command-line operations it declares",
         }
     }
@@ -191,6 +195,7 @@ impl Capability {
             Self::PermissionsManage => "permissions.manage",
             Self::LogsRead => "logs.read",
             Self::McpClient => "mcp.client",
+            Self::VoiceSpeak => "voice.speak",
             Self::CliOperations => "cli.operations",
         }
     }
@@ -222,6 +227,7 @@ impl Capability {
         Self::PermissionsManage,
         Self::LogsRead,
         Self::McpClient,
+        Self::VoiceSpeak,
         Self::CliOperations,
     ];
 
@@ -257,6 +263,7 @@ impl Capability {
         match self {
             Self::CliOperations => Some(ReleaseFeature::CliOperations),
             Self::McpClient => Some(ReleaseFeature::McpClient),
+            Self::VoiceSpeak => Some(ReleaseFeature::VoiceSpeak),
             Self::AiQuery if python => Some(ReleaseFeature::PluginAi),
             cap if Self::MEDIA_IO.contains(&cap) => Some(ReleaseFeature::MediaIo),
             _ => None,
@@ -270,6 +277,7 @@ impl Capability {
         // List both groups explicitly so new capabilities require a consent decision.
         match self {
             Self::PanesSpawn
+            | Self::VoiceSpeak
             | Self::PanesRead
             | Self::PanesControl
             | Self::PermissionsManage

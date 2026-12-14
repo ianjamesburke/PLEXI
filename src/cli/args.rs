@@ -928,6 +928,9 @@ pub enum AssistantCmd {
         /// Append this turn to the desktop Assistant conversation.
         #[arg(long, conflicts_with = "conversation")]
         desktop: bool,
+        /// Read the final reply aloud for this spoken desktop turn.
+        #[arg(long, requires = "desktop", conflicts_with = "status_for")]
+        voice: bool,
         /// Read the outcome of a turn that already returned waiting_for_permission.
         /// Does not submit a new prompt.
         #[arg(long, conflicts_with_all = ["text", "desktop", "conversation"])]
@@ -2005,6 +2008,8 @@ impl FileOpenArgs {
 /// `plexi host <cmd>` — CLI-driven host launch with declarative boot state.
 #[derive(Subcommand)]
 pub enum HostCmd {
+    /// Interrupt speech and clear this host's speech queue.
+    StopSpeaking,
     /// Restart this channel, restoring the saved workspace.
     Restart {
         /// Confirm restarting the host containing this pane; this pane will close.
@@ -3755,6 +3760,15 @@ mod tests {
     use super::{Cli, Commands, ConfigCmd, NotifyCmd, PluginCmd, SecretCmd, ViewCmd};
     use clap::Parser;
     use plexi_protocol::ConfigScope;
+
+    #[test]
+    fn voice_speak_requires_a_desktop_submission() {
+        let send = ["plexi", "assistant", "send", "--voice"];
+        assert!(Cli::try_parse_from(send.into_iter().chain(["--desktop", "--text", "hi"])).is_ok());
+        assert!(Cli::try_parse_from(send.into_iter().chain(["--text", "hi"])).is_err());
+        assert!(Cli::try_parse_from(send.into_iter().chain(["--status-for", "turn-x"])).is_err());
+        assert!(Cli::try_parse_from(["plexi", "host", "stop-speaking"]).is_ok());
+    }
 
     #[test]
     fn plugin_rename_new_namespaces_parse() {

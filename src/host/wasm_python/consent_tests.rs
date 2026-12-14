@@ -63,7 +63,7 @@ def view():
 
 /// Write the probe plugin. `init` is the Python list body of effects the
 /// plugin sends at launch.
-fn write_probe(dir: &std::path::Path, capability: &str, hosts: &[&str], init: &str) {
+pub(super) fn write_probe(dir: &std::path::Path, capability: &str, hosts: &[&str], init: &str) {
     let hosts = hosts
         .iter()
         .map(|host| format!("\"{host}\""))
@@ -141,7 +141,7 @@ pub(super) fn title(h: &mut HostHarness, pane: PaneId) -> String {
     python(h, pane).display_name()
 }
 
-fn wait_until(h: &mut HostHarness, what: &str, mut done: impl FnMut(&mut HostHarness) -> bool) {
+pub(super) fn wait_until(h: &mut HostHarness, what: &str, mut done: impl FnMut(&mut HostHarness) -> bool) {
     let start = std::time::Instant::now();
     while !done(h) {
         h.run_frames(1);
@@ -844,7 +844,7 @@ fn relaunch_retires_the_old_guests_asks() {
 /// Open the idle probe declaring `capability`, with its pane owner stamped.
 /// Its workspace is the plugin folder, holding `a.txt` and `b.txt`; they are
 /// written before the launch because a later write there hot-reloads the guest.
-fn open_idle(h: &mut HostHarness, dir: &std::path::Path, capability: &str) -> PaneId {
+pub(super) fn open_idle(h: &mut HostHarness, dir: &std::path::Path, capability: &str) -> PaneId {
     write_probe(dir, capability, &[], "SetTitle(\"idle\")");
     std::fs::write(dir.join("a.txt"), "alpha").expect("write a.txt");
     std::fs::write(dir.join("b.txt"), "beta").expect("write b.txt");
@@ -861,7 +861,7 @@ fn guest_read(h: &mut HostHarness, pane: PaneId, path: &str) {
 }
 
 /// Revoke the plugin's one stored allow through the monitor.
-fn revoke_allow(capability: &str) {
+pub(super) fn revoke_allow(capability: &str) {
     let grant = monitor()
         .host_records()
         .entries()
@@ -2473,4 +2473,13 @@ fn a_replaced_guest_holds_no_mcp_connection_and_can_connect_again() {
         "mcp:ok line:3",
         "the old guest's lines are gone"
     );
+}
+
+#[test]
+fn voice_speak_requires_a_declared_sensitive_capability() {
+    let capability = crate::app::permissions::Capability::try_from("voice.speak")
+        .expect("voice.speak must be known to the manifest validator");
+    assert!(capability.is_sensitive());
+    assert!(consent::is_consent_capability(capability.as_str()));
+    assert_eq!(capability.experiment(true).unwrap().key(), "voice_speak");
 }

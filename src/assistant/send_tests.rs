@@ -17,6 +17,8 @@ use crate::plexi_ai::turn_loop::TurnDelta;
 use plexi_protocol::HostRequest;
 use crate::testing::HostHarness;
 
+mod voice_speak;
+
 struct ReplyBroker {
     reply: String,
     error: Option<String>,
@@ -130,6 +132,7 @@ fn submit_to(
         context_id: None,
         conversation_id: conversation_id.map(str::to_string),
         join_desktop,
+        voice: false,
         status_for: None,
         client: None,
         kind: None,
@@ -145,6 +148,7 @@ fn status_for(h: &HostHarness, token: &str, request_id: &str, turn_id: &str) {
         context_id: None,
         conversation_id: None,
         join_desktop: false,
+        voice: false,
         status_for: Some(turn_id.to_string()),
         client: None,
         kind: None,
@@ -556,4 +560,34 @@ fn assistant_send_desktop_opt_in_uses_the_desktop_transcript() {
         .turns
         .iter()
         .any(|turn| turn.text.contains("reply PONG")));
+}
+
+#[test]
+fn voice_speak_disabled_refuses_before_dispatch() {
+    let broker = Arc::new(ReplyBroker {
+        reply: "must never run".into(),
+        error: None,
+        calls: AtomicUsize::new(0),
+    });
+    let mut h = HostHarness::new();
+    h.add_assistant_pane_with_broker(0, broker.clone());
+    let token = response_token();
+    h.inject_ipc(serde_json::from_value(serde_json::json!({
+        "type":"submit_assistant_turn", "text":"hello", "request_id":"spoken",
+        "response_file": token, "join_desktop":true, "voice":true
+    })).unwrap());
+    let value: serde_json::Value = serde_json::from_str(&pump_until_reply(&mut h, &token)).unwrap();
+    assert_eq!(value["error"], "voice_speak_disabled", "{value}");
+    assert_eq!(broker.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn voice_speak_stop_is_a_host_request() {
+    let mut h = HostHarness::new();
+    let token = response_token();
+    h.inject_ipc(serde_json::from_value(serde_json::json!({
+        "type":"stop_speaking", "response_file":token
+    })).unwrap());
+    let value: serde_json::Value = serde_json::from_str(&pump_until_reply(&mut h, &token)).unwrap();
+    assert_eq!(value["error"], "voice_speak_disabled", "{value}");
 }

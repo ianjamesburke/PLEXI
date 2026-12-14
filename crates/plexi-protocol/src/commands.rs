@@ -378,6 +378,9 @@ pub enum HostRequest {
         /// Opt in to the desktop Assistant transcript. Default is a separate conversation.
         #[serde(default)]
         join_desktop: bool,
+        /// Request speech for this desktop submission. Never an authority claim.
+        #[serde(default)]
+        voice: bool,
         /// Read the finished status of a turn that already returned
         /// `waiting_for_permission`. Does not submit a new prompt.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -389,6 +392,8 @@ pub enum HostRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<String>,
     },
+    /// Interrupt this host's system voice and discard queued speech.
+    StopSpeaking { response_file: String },
     /// Read or steer the command view. `op` is `list`, `open`, or `cancel`.
     /// Cancel finishes that run before the next tool.
     AgentsDashboard {

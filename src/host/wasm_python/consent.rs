@@ -23,7 +23,8 @@ use crate::host::guest_text;
 /// of them enters the launch set, and declaring one mints no grant. A
 /// capability neither here nor implicit keeps the launch-set rule until stint
 /// 1238 moves it to broker admission.
-pub(crate) const CONSENT_CAPABILITIES: [Capability; 14] = [
+pub(crate) const CONSENT_CAPABILITIES: [Capability; 15] = [
+    Capability::VoiceSpeak,
     Capability::NetHttp,
     Capability::FsRead,
     Capability::FsWrite,
@@ -175,7 +176,7 @@ pub(crate) struct Admitted {
 
 impl Admitted {
     /// This admission, held for one long use that commits many times.
-    fn held(self) -> Self {
+    pub(super) fn held(self) -> Self {
         let permit = self.permit.held_to(&self.grant_id);
         Self { permit, ..self }
     }
@@ -450,7 +451,7 @@ pub(crate) fn refuse_denied(request: &Request<'_>) -> Refusal {
 fn answered_in_order(message: &Value) -> Option<(&str, Option<u64>)> {
     let kind = message.get("type").and_then(Value::as_str)?;
     match kind {
-        "file_read" | "file_write" | "read_host_log" => Some((kind, None)),
+        "file_read" | "file_write" | "read_host_log" | "speak" => Some((kind, None)),
         "pipe_send" => Some((kind, message.get("generation").and_then(Value::as_u64))),
         _ => None,
     }
@@ -459,6 +460,7 @@ fn answered_in_order(message: &Value) -> Option<(&str, Option<u64>)> {
 /// One request this pane waits on, or a run of requests it has refused whose
 /// answers wait their turn.
 pub(crate) struct Waiting {
+    pub voice: Option<crate::host::voice::Ticket>,
     /// The broker ask. `None` while an earlier request of the same kind
     /// waits: it is decided when it becomes the first (`behind`).
     pub pending_id: Option<String>,
@@ -549,6 +551,7 @@ impl PaneConsent {
             return;
         }
         self.waiting.push(Waiting {
+            voice: None,
             pending_id: None,
             prompt_seq: crate::broker::consent::next_consent_request_id(),
             capability: capability.to_string(),

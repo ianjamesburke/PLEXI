@@ -348,6 +348,7 @@ impl ViewCommand {
 pub struct ExternalTurnOpts {
     pub conversation_id: Option<String>,
     pub join_desktop: bool,
+    pub voice: bool,
     pub status_for: Option<String>,
     pub client: Option<String>,
     pub kind: Option<String>,
