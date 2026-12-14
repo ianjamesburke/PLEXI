@@ -225,6 +225,12 @@ impl<'f> CommonMarkViewer<'f> {
         self
     }
 
+    /// PLEXI PATCH: opt into host-owned code block interaction.
+    pub fn render_code_fn(mut self, func: &'f egui_commonmark_backend::misc::RenderCode<'f>) -> Self {
+        self.options.code_fn = Some(func);
+        self
+    }
+
     /// PLEXI PATCH: draw untrusted text without leaving the UI. Images draw
     /// their alt text and links their text as plain labels, so no image loader
     /// is installed or asked for a URI and no URL can be opened.

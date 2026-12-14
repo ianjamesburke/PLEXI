@@ -6,6 +6,21 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+pub(super) const EMPTY: &str = "No audit events yet.";
+pub(super) const HEADING: &str = " audit event(s):";
+
+/// Command turns persist just their text. Recognize saved reports as well
+/// as new ones without adding markup to the history shared with the model.
+pub(super) fn is_report(text: &str) -> bool {
+    text == EMPTY
+        || text
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("Last "))
+            .and_then(|line| line.strip_suffix(HEADING))
+            .is_some_and(|count| count.parse::<usize>().is_ok())
+}
+
 /// One audit line.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AuditEvent {

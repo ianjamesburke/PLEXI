@@ -915,3 +915,202 @@ fn screenshot_pi_assistant_trust_offer_and_mode_control() {
         }
     }
 }
+
+mod transcript {
+    use super::*;
+    use crate::assistant::model::{Turn, TurnRole};
+    use egui::{Event, PointerButton, Pos2};
+
+    fn fixture(theme: &str, history: usize) -> (tempfile::TempDir, PlexiUiHarness) {
+        let ws = tempfile::tempdir().unwrap();
+        let mut h = PlexiUiHarness::new_sized(840., 600.);
+        h.with_app_mut(|app| {
+            let cfg = crate::ui::theme::preset_colors(theme).unwrap();
+            app.colors = crate::ui::theme::Colors::from_config(&cfg);
+            crate::ui::theme::setup_style(&app.ctx, &app.colors);
+        });
+        h.step();
+        let broker = std::sync::Arc::new(crate::plexi_ai::broker::LiveAiBroker::new(None));
+        let mut view = crate::assistant::AssistantView::new(ws.path().into(), broker, ws.path(), 1);
+        view.model.turns = (0..history)
+            .map(|i| Turn::now(TurnRole::Assistant, format!("Earlier reply {i}")))
+            .collect();
+        view.model.turns.extend([
+            Turn::now(TurnRole::User, "How do I inspect the changes?"),
+            Turn::now(
+                TurnRole::Assistant,
+                "Check the [guide](https://plexiapp.com) or run this:\n\n```sh\ngit diff --stat\ngit status --short\n```",
+            ),
+            Turn::now(TurnRole::User, "What changed?"),
+            Turn::now(TurnRole::Assistant, "Two files.\nLast line."),
+        ]);
+        h.open_assistant_built(view, ws.path().into());
+        h.run_steps(4);
+        (ws, h)
+    }
+
+    fn input(h: &mut PlexiUiHarness, event: Event) {
+        h.harness().input_mut().events.push(event);
+        h.step();
+    }
+
+    fn button(h: &mut PlexiUiHarness, pos: Pos2, button: PointerButton, pressed: bool) {
+        input(
+            h,
+            Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        );
+    }
+
+    fn click(h: &mut PlexiUiHarness, pos: Pos2, which: PointerButton) {
+        input(h, Event::PointerMoved(pos));
+        button(h, pos, which, true);
+        button(h, pos, which, false);
+    }
+
+    fn clipboard(h: &mut PlexiUiHarness, expected: &str) {
+        let commands = &h.harness().output().platform_output.commands;
+        println!("clipboard={commands:?}");
+        let copied: Vec<_> = commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copied, [expected]);
+    }
+
+    #[test]
+    fn assistant_transcript_is_opt_in() {
+        let _gate = crate::release::set_test_experiments(&[]);
+        let (_ws, mut h) = fixture("plexi-day", 0);
+        let texts = painted_texts(&mut h);
+        let last = painted_rect(&texts, "Last line.");
+        assert!(!texts.iter().any(|(_, s)| s == "Copy"));
+        click(&mut h, last.right_center() + egui::vec2(120., 0.), PointerButton::Secondary);
+        h.run_steps(3);
+        assert!(!painted_texts(&mut h).iter().any(|(_, s)| s == "Copy message"));
+    }
+
+    #[test]
+    fn assistant_transcript_selection_and_menu() {
+        let _gate = crate::release::set_test_experiments(&[
+            crate::release::ReleaseFeature::AssistantTranscript,
+        ]);
+        for theme in ["plexi-night", "plexi-day"] {
+            let (_ws, mut h) = fixture(theme, 0);
+            let texts = painted_texts(&mut h);
+            let last = painted_rect(&texts, "Last line.");
+            let padding = last.center_bottom() + egui::vec2(0., crate::ui::style::SPACE_XS / 2.);
+            for gap in [padding, last.right_center() + egui::vec2(120., 0.)] {
+                input(&mut h, Event::PointerMoved(gap));
+                assert_eq!(
+                    h.harness().output().platform_output.cursor_icon,
+                    egui::CursorIcon::Text
+                );
+            }
+            input(&mut h, Event::PointerMoved(padding));
+            button(&mut h, padding, PointerButton::Primary, true);
+            input(&mut h, Event::PointerMoved(last.left_center()));
+            button(&mut h, last.left_center(), PointerButton::Primary, false);
+            input(&mut h, Event::Copy);
+            clipboard(&mut h, "Last line.");
+            for (label, expected) in [
+                ("Copy", "Last line."),
+                ("Copy message", "Two files.\nLast line."),
+            ] {
+                click(&mut h, padding, PointerButton::Secondary);
+                h.run_steps(3);
+                let menu = painted_texts(&mut h);
+                painted_rect(&menu, "Copy message");
+                if label == "Copy" {
+                    h.save_screenshot(&evidence_png!(&format!("_{theme}")))
+                        .unwrap();
+                }
+                let target = menu
+                    .iter()
+                    .rev()
+                    .find(|(_, s)| s == label)
+                    .unwrap()
+                    .0
+                    .center();
+                click(&mut h, target, PointerButton::Primary);
+                clipboard(&mut h, expected);
+                h.run_steps(2);
+            }
+        }
+    }
+
+    #[test]
+    fn assistant_transcript_copy_blocks() {
+        let _gate = crate::release::set_test_experiments(&[
+            crate::release::ReleaseFeature::AssistantTranscript,
+        ]);
+        let (_ws, mut h) = fixture("plexi-night", 0);
+        let target = painted_rect(&painted_texts(&mut h), "Copy").center();
+        click(&mut h, target, PointerButton::Primary);
+        clipboard(&mut h, "git diff --stat\ngit status --short");
+        input(&mut h, Event::Text("/audit".into()));
+        h.harness().key_press(egui::Key::Enter);
+        h.run_steps(5);
+        let texts = painted_texts(&mut h);
+        painted_rect(&texts, "No audit events yet.");
+        let target = texts
+            .iter()
+            .rev()
+            .find(|(_, s)| s == "Copy")
+            .unwrap()
+            .0
+            .center();
+        click(&mut h, target, PointerButton::Primary);
+        clipboard(&mut h, "No audit events yet.");
+    }
+
+    #[test]
+    fn assistant_transcript_scroll_preserves_anchor() {
+        let _gate = crate::release::set_test_experiments(&[
+            crate::release::ReleaseFeature::AssistantTranscript,
+        ]);
+        let (_ws, mut h) = fixture("plexi-night", 32);
+        let last = painted_rect(&painted_texts(&mut h), "Last line.");
+        let from = last.center_bottom() + egui::vec2(0., crate::ui::style::SPACE_XS / 2.);
+        input(&mut h, Event::PointerMoved(from));
+        button(&mut h, from, PointerButton::Primary, true);
+        input(&mut h, Event::PointerMoved(last.left_center()));
+        input(
+            &mut h,
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., 650.),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            },
+        );
+        h.run_steps(35);
+        let texts = painted_texts(&mut h);
+        assert!(
+            !texts.iter().any(|(_, s)| s.contains("Last line.")),
+            "{texts:?}"
+        );
+        let (rect, reply) = texts
+            .iter()
+            .find(|(r, s)| s.starts_with("Earlier reply") && r.top() > 100.)
+            .unwrap();
+        input(&mut h, Event::PointerMoved(rect.left_center()));
+        button(&mut h, rect.left_center(), PointerButton::Primary, false);
+        input(&mut h, Event::Copy);
+        let commands = &h.harness().output().platform_output.commands;
+        println!("scrolled clipboard={commands:?}");
+        assert!(
+            matches!(commands.as_slice(), [egui::OutputCommand::CopyText(t)]
+                if t.starts_with(reply) && t.contains("git diff --stat")
+                    && !t.contains("Copy") && t.ends_with("What changed?\nTwo files.\nLast line.")),
+            "{commands:?}"
+        );
+    }
+}

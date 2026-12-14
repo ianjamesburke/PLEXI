@@ -21,6 +21,7 @@ use crate::ui::list::ListRow;
 use crate::ui::style;
 use crate::ui::text_field::TextArea;
 use crate::ui::theme::Colors;
+use crate::ui::transcript::Transcript;
 
 use crate::broker::Decision;
 
@@ -106,6 +107,7 @@ struct TurnRenderContext<'a> {
     conversation_id: &'a str,
     colors: &'a Colors,
     show_thoughts: bool,
+    selectable_transcript: bool,
 }
 
 #[derive(Default)]
@@ -349,6 +351,10 @@ impl AssistantRenderer {
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 ui.add_space(style::SPACE_SM);
+                let enabled = crate::release::feature_enabled(
+                    crate::release::ReleaseFeature::AssistantTranscript,
+                );
+                let mut transcript = enabled.then(|| Transcript::begin(ui, &model.conversation_id));
                 // The in-flight turn renders at its anchor — right after the
                 // message that started it — so rows appended mid-turn
                 // (slash-view output, queued messages) appear below it, in
@@ -366,12 +372,17 @@ impl AssistantRenderer {
                         conversation_id: &model.conversation_id,
                         colors,
                         show_thoughts: model.show_thoughts,
+                        selectable_transcript: enabled,
                     },
+                    transcript.as_mut(),
                     0,
                     &model.turns[..anchor],
                 );
                 for active in &model.active_tools {
                     Self::draw_active_tool_row(ui, colors, active);
+                    if let Some(column) = &mut transcript {
+                        column.message(ui, &active.input_summary);
+                    }
                 }
                 if matches!(model.compaction, CompactionState::Compacting) {
                     ui.label(
@@ -384,7 +395,10 @@ impl AssistantRenderer {
                 }
                 if model.streaming.in_flight {
                     ui.push_id("streaming", |ui| {
-                        Self::draw_streaming_row(ui, model, md_cache, colors);
+                        Self::draw_streaming_row(ui, model, md_cache, colors, enabled);
+                        if let Some(column) = &mut transcript {
+                            column.message(ui, &model.streaming.partial_answer);
+                        }
                     });
                 }
                 review = review.or(Self::draw_turn_range(
@@ -395,11 +409,16 @@ impl AssistantRenderer {
                         conversation_id: &model.conversation_id,
                         colors,
                         show_thoughts: model.show_thoughts,
+                        selectable_transcript: enabled,
                     },
+                    transcript.as_mut(),
                     anchor,
                     &model.turns[anchor..],
                 ));
                 ui.add_space(style::SPACE_SM);
+                if let Some(transcript) = transcript {
+                    transcript.finish(ui, colors);
+                }
                 review
             })
             .inner
@@ -423,16 +442,20 @@ impl AssistantRenderer {
     /// turn, in strict chronological order (stint 0455). `index_offset` is
     /// the slice's absolute start index into `model.turns`, so cross-frame
     /// widget/cache keys stay stable.
-    fn draw_turn_range(
+    fn draw_turn_range<'a>(
         ui: &mut egui::Ui,
         ctx: &mut TurnRenderContext<'_>,
+        mut transcript: Option<&mut Transcript<'a>>,
         index_offset: usize,
-        turns: &[super::model::Turn],
+        turns: &'a [super::model::Turn],
     ) -> Option<ComposerEvent> {
         let mut event = None;
         for (i, turn) in turns.iter().enumerate() {
             ui.push_id(index_offset + i, |ui| {
                 let row = Self::draw_turn_row(ui, ctx, index_offset + i, turn);
+                if let Some(column) = &mut transcript {
+                    column.message(ui, &turn.text);
+                }
                 if event.is_none() {
                     event = row;
                 }
@@ -583,6 +606,7 @@ impl AssistantRenderer {
         md_cache: &mut egui_commonmark::CommonMarkCache,
         colors: &Colors,
         markdown: &str,
+        selectable_transcript: bool,
     ) {
         crate::ui::markdown::show(
             ui,
@@ -591,6 +615,7 @@ impl AssistantRenderer {
             markdown,
             colors.text_primary,
             style::TEXT_BODY,
+            selectable_transcript,
         );
     }
 
@@ -606,6 +631,7 @@ impl AssistantRenderer {
             conversation_id,
             colors,
             show_thoughts,
+            selectable_transcript,
         } = *ctx;
         let text = turn.text.as_str();
         match turn.role {
@@ -652,14 +678,27 @@ impl AssistantRenderer {
                     }
                 }
                 let markdown = text_cache.softened_turn_text(conversation_id, turn_index, turn);
-                Self::assistant_bubble(ui, colors, md_cache, markdown);
+                Self::assistant_bubble(ui, colors, md_cache, markdown, selectable_transcript);
                 ui.add_space(style::SPACE_MD);
             }
             // Slash-command output reads like an assistant reply either way;
             // the split is who receives it, not how it looks (stint 0380).
+            TurnRole::Command if selectable_transcript && super::audit::is_report(text) => {
+                let cap = Self::bubble_content_cap(ui, 0.0);
+                Self::chat_bubble(ui, colors, BubbleSide::Left, false, |ui| {
+                    let job = egui::text::LayoutJob::simple(
+                        text.to_owned(),
+                        egui::FontId::monospace(style::TEXT_BODY),
+                        colors.text_primary,
+                        cap,
+                    );
+                    crate::ui::transcript::copy_block(ui, colors, cap, job);
+                });
+                ui.add_space(style::SPACE_MD);
+            }
             TurnRole::Command | TurnRole::Local => {
                 let markdown = text_cache.softened_turn_text(conversation_id, turn_index, turn);
-                Self::assistant_bubble(ui, colors, md_cache, markdown);
+                Self::assistant_bubble(ui, colors, md_cache, markdown, selectable_transcript);
                 ui.add_space(style::SPACE_MD);
             }
             TurnRole::Error => {
@@ -921,11 +960,12 @@ impl AssistantRenderer {
         colors: &Colors,
         md_cache: &mut egui_commonmark::CommonMarkCache,
         markdown: &str,
+        selectable_transcript: bool,
     ) {
         let cap = Self::bubble_content_cap(ui, 0.0);
         Self::chat_bubble(ui, colors, BubbleSide::Left, false, |ui| {
             ui.set_max_width(cap);
-            Self::markdown_body(ui, md_cache, colors, markdown);
+            Self::markdown_body(ui, md_cache, colors, markdown, selectable_transcript);
         });
     }
 
@@ -978,6 +1018,7 @@ impl AssistantRenderer {
         model: &AssistantModel,
         md_cache: &mut egui_commonmark::CommonMarkCache,
         colors: &Colors,
+        selectable_transcript: bool,
     ) {
         if model.show_thoughts && !model.streaming.partial_reasoning.is_empty() {
             Self::draw_thoughts_section(ui, colors, &model.streaming.partial_reasoning);
@@ -987,7 +1028,7 @@ impl AssistantRenderer {
         // background, so it never appears only after streaming ends.
         if !model.streaming.partial_answer.is_empty() {
             let markdown = crate::ui::markdown::harden_soft_breaks(&model.streaming.partial_answer);
-            Self::assistant_bubble(ui, colors, md_cache, &markdown);
+            Self::assistant_bubble(ui, colors, md_cache, &markdown, selectable_transcript);
         }
         // Never-frozen rule (stint 0467): while a turn is in flight,
         // something on screen always animates. Priority: the tool-generation
@@ -1578,6 +1619,7 @@ mod tests {
                         conversation_id: "test-conversation",
                         colors: &colors,
                         show_thoughts: false,
+                        selectable_transcript: false,
                     },
                     0,
                     &turn,
@@ -1778,5 +1820,123 @@ mod tests {
             egui::Align::LEFT,
             "wrapped user-bubble text must be left-justified"
         );
+    }
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::*;
+    use crate::assistant::model::Turn;
+    use egui::{Event, OutputCommand, PointerButton, Pos2};
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn transcript_parent_owns_gaps_and_preserves_child_clicks() {
+        let _gate = crate::release::set_test_experiments(&[
+            crate::release::ReleaseFeature::AssistantTranscript,
+        ]);
+        let ctx = egui::Context::default();
+        crate::ui::theme::setup_fonts(&ctx);
+        let colors = Colors::from_config(&crate::ui::theme::preset_colors("plexi-night").unwrap());
+        let mut md = egui_commonmark::CommonMarkCache::default();
+        let mut text = MarkdownTextCache::default();
+        let model = AssistantModel::resume(
+            "spike".into(),
+            vec![
+                Turn::now(TurnRole::Assistant, "[Documentation](https://plexiapp.com)"),
+                Turn::tool("plexi permissions list", ToolStatus::Succeeded),
+                Turn::now(TurnRole::User, "What changed?"),
+                Turn::now(TurnRole::Assistant, "Two files.\nLast line."),
+            ],
+        );
+        let mut frame = |events| {
+            let mut event = None;
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(640., 480.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show_inside(ui, |ui| {
+                        event = AssistantRenderer::draw_transcript(
+                            ui, &model, &mut md, &mut text, &colors,
+                        );
+                    });
+                },
+            );
+            (out, event)
+        };
+        frame(vec![]);
+        let out = frame(vec![]).0;
+        let rect = |needle: &str| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                        Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        let link = rect("Documentation").center();
+        frame(vec![Event::PointerMoved(link), button(link, true)]);
+        let commands = frame(vec![button(link, false)]).0.platform_output.commands;
+        assert!(
+            commands
+                .iter()
+                .any(|c| matches!(c, OutputCommand::OpenUrl(u) if u.url == "https://plexiapp.com")),
+            "{commands:?}"
+        );
+        println!("link click {commands:?}");
+        let review = rect("Review permissions").center();
+        frame(vec![Event::PointerMoved(review), button(review, true)]);
+        let event = frame(vec![button(review, false)]).1;
+        assert_eq!(event, Some(ComposerEvent::ReviewPermissions));
+        println!("button click {event:?}");
+        let last = rect("Last line.");
+        let first = rect("What changed?");
+        let padding = last.center_bottom() + egui::vec2(0., style::SPACE_XS / 2.);
+        let mut owner = None;
+        for (from, to, expected) in [
+            (padding, last.left_center(), "Last line."),
+            (
+                padding,
+                first.left_center(),
+                "What changed?\nTwo files.\nLast line.",
+            ),
+            (
+                egui::pos2(
+                    first.center().x,
+                    (first.bottom() + rect("Two files.").top()) / 2.,
+                ),
+                last.right_center(),
+                "Two files.\nLast line.",
+            ),
+        ] {
+            frame(vec![Event::PointerMoved(from), button(from, true)]);
+            frame(vec![Event::PointerMoved(to)]);
+            let drag = ctx.dragged_id();
+            frame(vec![button(to, false)]);
+            let commands = frame(vec![Event::Copy]).0.platform_output.commands;
+            println!("drag {from:?} -> {to:?} owner={drag:?} clipboard={commands:?}");
+            assert!(
+                matches!(commands.as_slice(), [OutputCommand::CopyText(s)] if s == expected),
+                "expected {expected:?}, got {commands:?}"
+            );
+            assert_eq!(*owner.get_or_insert(drag.unwrap()), drag.unwrap());
+        }
     }
 }
