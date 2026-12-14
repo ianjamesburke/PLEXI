@@ -731,6 +731,121 @@ fn the_assistants_pi_bash_sends_to_a_pane_as_the_assistant() {
     });
 }
 
+fn terminals_in(harness: &crate::testing::HostHarness, context: u64) -> usize {
+    harness
+        .app
+        .windows
+        .iter()
+        .filter(|window| window.context_id == context)
+        .flat_map(|window| window.panes.values())
+        .filter(|pane| pane.as_terminal().is_some())
+        .count()
+}
+
+/// Stint 2240: `plexi pane new` from the Assistant's Pi opens a bare terminal
+/// in the Assistant's own context without a host ask.
+#[test]
+fn the_assistants_pi_opens_a_bare_terminal_in_its_own_context() {
+    use crate::broker::caller::PeerWitness;
+    use crate::broker::gate::PermissionMonitor;
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, _pane, _root, pid| {
+        let peer = PeerWitness::for_live_pids(&[pid]);
+        let context = harness.app.router.active().context_id;
+        let before = terminals_in(harness, context);
+        let reply = send(
+            harness,
+            json!({"type":"spawn_pane","type_id":"terminal","layout":"split_h"}),
+            Some(peer),
+        );
+        assert!(reply.get("error").is_none() && reply.get("error_code").is_none(), "{reply}");
+        assert_eq!(terminals_in(harness, context), before + 1, "{reply}");
+        let monitor = PermissionMonitor::for_profile(harness.profile_dir()).unwrap();
+        assert!(monitor.host_records().pending().is_empty());
+    });
+}
+
+/// Stint 2240: a spawn that would run a command, launch an app or pick its
+/// own destination is not a bare terminal, and stays behind the wall.
+#[test]
+fn the_assistants_pi_spawn_refuses_commands_apps_and_retargeting() {
+    use crate::broker::caller::PeerWitness;
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, _pane, root, pid| {
+        let peer = PeerWitness::for_live_pids(&[pid]);
+        let context = harness.app.router.active().context_id;
+        let panes = |h: &crate::testing::HostHarness| {
+            h.app.windows.iter().map(|w| w.panes.len()).sum::<usize>()
+        };
+        let before = panes(harness);
+        for (field, value) in [
+            ("type_id", json!("file_browser")),
+            ("args", json!(["echo", "hi"])),
+            ("agent", json!("claude")),
+            ("worktree", json!("some-branch")),
+            ("path", json!(root.join("app"))),
+            ("workspace_root", json!(root)),
+            ("target_context", json!(context)),
+            ("context_name", json!("other")),
+            ("result_schema", json!({"type": "object"})),
+        ] {
+            let mut request = json!({"type":"spawn_pane","type_id":"terminal"});
+            request[field] = value;
+            let reply = send(harness, request, Some(peer.clone()));
+            assert_eq!(reply["error_code"], "permission_denied", "{field}: {reply}");
+            assert_eq!(panes(harness), before, "{field} opened a pane");
+        }
+    });
+}
+
+/// Stint 2240: an unanchored split lands in the active window, so with
+/// another context in front the spawn is a cross-context request and asks.
+#[test]
+fn the_assistants_pi_spawn_into_another_context_asks_first() {
+    use crate::broker::caller::PeerWitness;
+    use crate::broker::gate::{ApprovalChoice, PermissionMonitor};
+    use crate::broker::pane_authority::GrantSource;
+    use crate::testing::socket_policy_tests::send;
+
+    with_assistant_pi_fixture(|harness, _pane, root, pid| {
+        let peer = PeerWitness::for_live_pids(&[pid]);
+        let own = harness.app.router.active().context_id;
+        let foreign_root = root.parent().unwrap().join("other-workspace");
+        std::fs::create_dir(&foreign_root).unwrap();
+        harness.app.new_context_at_path(foreign_root, GrantSource::DesktopInput);
+        let foreign = harness.app.router.active().context_id;
+        assert_ne!(own, foreign);
+        let before = terminals_in(harness, foreign);
+        let own_before = terminals_in(harness, own);
+        let spawn = |harness: &mut crate::testing::HostHarness| {
+            send(
+                harness,
+                json!({"type":"spawn_pane","type_id":"terminal","layout":"split_h"}),
+                Some(peer.clone()),
+            )
+        };
+        let refused = spawn(harness);
+        assert_eq!(refused["error_code"], "approval_required", "{refused}");
+        assert_eq!(terminals_in(harness, foreign), before);
+        let monitor = PermissionMonitor::for_profile(harness.profile_dir()).unwrap();
+        let pending = monitor.host_records().pending();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        let name = harness.app.context_name_for(foreign);
+        let text = pending[0].ask.lines().join("\n");
+        assert!(text.contains(&format!("In context {name} (#{foreign}).")), "{text}");
+
+        monitor
+            .approve_pending(&pending[0].pending_request_id, ApprovalChoice::Session)
+            .unwrap();
+        let reply = spawn(harness);
+        assert!(reply.get("error").is_none() && reply.get("error_code").is_none(), "{reply}");
+        assert_eq!(terminals_in(harness, foreign), before + 1, "{reply}");
+        assert_eq!(terminals_in(harness, own), own_before);
+    });
+}
+
 fn with_assistant_pi_fixture(test: impl FnOnce(&mut crate::testing::HostHarness, u64, &Path, u32)) {
     use crate::app::view_trait::View;
     use crate::broker::pane_authority::GrantSource;
