@@ -1,0 +1,17 @@
+# No last-good texture yet. Show the load error without a loading placeholder.
+size = [860.0, 540.0]
+
+[[steps]]
+open = { kind = "builtin", id = "image-viewer", as = "image", args = ["tests/fixtures/absent-slide.png"] }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert = { target = "image", lifecycle = "running" }
+
+[[steps]]
+assert_label = { target = "image", label = "Unable to load image: No such file or directory (os error 2)" }
+
+[[steps]]
+shot = "image-missing.png"
