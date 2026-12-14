@@ -525,7 +525,7 @@ impl AssistantView {
              A file tool aimed outside this folder still asks.\n\n\
              Shell commands are not sandboxed: trust decides what Pi works on, not what a \
              command can reach. Secrets, other contexts and sensitive plugin permissions still ask.\n\n\
-             Change this any time from Tool calls below the message box.",
+             Change this any time from Tool calls in the pane header.",
             pi.scope.workspace_root.display()
         );
         let actions = [

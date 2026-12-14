@@ -389,6 +389,18 @@ pub trait View: Send {
     /// Human-readable display name shown in the pane title.
     fn display_name(&self) -> String;
 
+    /// A builtin with a header action reserves the band with PaneHeader
+    /// and returns the remaining rectangle for the title or tab strip.
+    fn pane_header(
+        &mut self,
+        _ui: &mut egui::Ui,
+        _ctx: &ViewRenderContext<'_>,
+        _tabs: usize,
+        _admitted: bool,
+    ) -> Option<egui::Rect> {
+        None
+    }
+
     /// Render the plugin into the given Ui region.
     fn ui(&mut self, ui: &mut egui::Ui, ctx: &ViewRenderContext<'_>);
 

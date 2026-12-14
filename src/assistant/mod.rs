@@ -5383,6 +5383,40 @@ impl View for AssistantView {
         self.model.session_name.clone()
     }
 
+    fn pane_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &ViewRenderContext<'_>,
+        tabs: usize,
+        admitted: bool,
+    ) -> Option<egui::Rect> {
+        use crate::config::AssistantToolMode::{Ask, FullAuto, TrustContext};
+        use crate::ui::pane_header::{HeaderSelect, PaneHeader};
+
+        let pi = self.pi.as_mut()?;
+        let enabled = admitted
+            && !ctx.synthetic_input
+            && !pi.trust_offer_due()
+            && pi.dialogs.is_empty()
+            && self.model.pending_permission.is_none()
+            && !self.model.overlay_active();
+        let (title, choice) = PaneHeader::select(
+            ui,
+            ctx.pane_id,
+            tabs,
+            ctx.colors,
+            HeaderSelect {
+                name: "Tool calls",
+                current: pi.tool_mode(),
+                options: &[Ask, TrustContext, FullAuto]
+                    .map(|mode| (mode, render::tool_mode_label(mode))),
+                enabled,
+            },
+        );
+        pi.header_choice = choice;
+        Some(title)
+    }
+
     fn on_pane_renamed(&mut self, name: &str) {
         log::info!(
             "assistant[{}]: pane renamed to '{name}'",
@@ -5416,6 +5450,7 @@ impl View for AssistantView {
         // Active panes do not receive `background_tick`; defer until after
         // this frame draws the status row, then compact before the next frame.
         let compact_visible_this_frame = self.compact_pending;
+        let header = self.pi.as_mut().and_then(|pi| pi.header_choice.take());
         let event = AssistantRenderer::draw(
             ui,
             &mut self.model,
@@ -5423,8 +5458,8 @@ impl View for AssistantView {
             &mut self.markdown_text_cache,
             ctx.colors,
             ctx.pane_id,
-            self.pi.as_ref().map(pi_runtime::PiSession::tool_mode),
-        );
+        )
+        .or_else(|| header.map(ComposerEvent::ToolMode));
         if self.draw_context_consent(ui, ctx) {
             return;
         }
@@ -5449,7 +5484,12 @@ impl View for AssistantView {
             Some(ComposerEvent::ToolMode(mode)) if ctx.synthetic_input => {
                 log::warn!("assistant_pi: refused a synthetic tool mode change to {mode:?}");
             }
-            Some(ComposerEvent::ToolMode(mode)) => self.choose_tool_mode(mode),
+            Some(ComposerEvent::ToolMode(mode)) => {
+                if let Some(pi) = &self.pi {
+                    log::info!("assistant_pi: header choice context={} mode={mode:?}", pi.scope.context_id);
+                    self.choose_tool_mode(mode);
+                }
+            }
             Some(ComposerEvent::ReviewPermissions) => {
                 log::info!("assistant: review permissions opens the permissions pane");
                 self.pending_commands.push(ViewCommand::SpawnView {

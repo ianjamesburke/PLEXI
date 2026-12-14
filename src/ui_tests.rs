@@ -94,6 +94,20 @@ fn assistant_harness_factory(
     ))
 }
 
+fn pi_assistant_header_fixture(
+    root: &Path,
+    _: &[String],
+    context_id: u64,
+) -> Box<dyn crate::app::view_trait::View> {
+    use crate::assistant::model::{Turn, TurnRole};
+    let mut view = crate::assistant::AssistantView::new_pi(root.into(), root, context_id);
+    view.model.turns.push(Turn::now(
+        TurnRole::User,
+        "Where is the search shortcut documented?",
+    ));
+    Box::new(view)
+}
+
 struct ButtonGalleryFixture;
 
 impl crate::app::view_trait::View for ButtonGalleryFixture {
@@ -288,6 +302,7 @@ fn permission_modal_factory(
 
 const HARNESS_BUILTIN_FACTORIES: &[(&str, HarnessBuiltinFactory)] = &[
     ("assistant", assistant_harness_factory),
+    ("pi-assistant-header", pi_assistant_header_fixture),
     ("button-gallery-fixture", button_gallery_factory),
     ("descriptor-dropdown-fixture", descriptor_dropdown_factory),
     ("kit-dropdown-fixture", dropdown_scene_factory),

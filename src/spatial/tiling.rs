@@ -717,10 +717,28 @@ impl PlexiBehavior<'_> {
 
             let tab_group = self.tab_info.get(&tile_id);
             let has_tabs = tab_group.is_some();
-            if tab_group.is_some() {
+            let ctx = crate::app::view_trait::ViewRenderContext {
+                colors: &self.colors,
+                pane_id: *pane_id,
+                synthetic_input: self.synthetic_input_frame,
+            };
+            let title = match &mut view_pane.runtime {
+                ViewRuntime::Builtin(view) => view.pane_header(
+                    &mut app_ui,
+                    &ctx,
+                    tab_group.map_or(1, |group| group.members.len()),
+                    is_focused && self.pointer_admitted && self.widgets_admitted,
+                ),
+                _ => None,
+            };
+            if has_tabs || title.is_some() {
+                let mut title_ui = title.map(|rect| {
+                    self.pane_names.entry(*pane_id).or_insert_with(|| view_pane.name.clone());
+                    app_ui.new_child(egui::UiBuilder::new().max_rect(rect))
+                });
                 let is_overtaken = view_pane.overlay_replaced.is_some();
                 if let Some(action) = render::terminal_pane::render_name_bar_and_tabs(
-                    &mut app_ui,
+                    title_ui.as_mut().unwrap_or(&mut app_ui),
                     render::terminal_pane::NameBarParams {
                         tile_id,
                         pane_id,
@@ -753,11 +771,10 @@ impl PlexiBehavior<'_> {
                 render::view_pane::render(
                     &mut app_ui,
                     view_pane,
-                    &self.colors,
+                    &ctx,
                     has_tabs,
                     pending_click,
                     &self.context_root,
-                    self.synthetic_input_frame,
                     self.approval_waits.get(pane_id),
                 );
             });
