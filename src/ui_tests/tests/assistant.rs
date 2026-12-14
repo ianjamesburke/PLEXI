@@ -1018,13 +1018,45 @@ fn assistant_tool_header_refuses_under_overlay() {
     assert!(!painted_texts(&mut h)
         .iter()
         .any(|(_, text)| text == "Full auto"));
+    painted_rect(&painted_texts(&mut h), "Model");
+}
+
+#[test]
+fn assistant_tool_header_is_inert_under_pi_approval_and_host_palette() {
+    let assert_inert = |h: &PlexiUiHarness| {
+        h.with_app(|app| {
+            let reports = crate::ui::layout_report::snapshot(&app.ctx);
+            let picker = reports
+                .iter()
+                .find(|r| r.surface == "pane_header_control")
+                .unwrap();
+            assert_eq!(picker.actions.len(), 1);
+            assert!(picker.actions[0].inactive);
+        });
+    };
+    with_pi_approval_fixture(|h| {
+        painted_rect(&painted_texts(h), "Allow write?");
+        assert_inert(h);
+    });
+    let mut h = tool_header_fixture(900.0, "plexi-dusk", false, false);
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
+    h.run_steps(5);
+    assert!(h.with_app(|app| app.command_palette_open()));
+    assert_inert(&h);
 }
 
 #[test]
 fn assistant_tool_header_routes_physical_and_rejects_injected_choice() {
     use crate::config::AssistantToolMode::{Ask, TrustContext};
-    for synthetic in [true, false] {
-        let mut h = tool_header_fixture(900.0, "plexi-dusk", false, false);
+    for (width, tabbed, theme, synthetic) in [
+        (900.0, false, "plexi-dusk", true),
+        (900.0, false, "plexi-dusk", false),
+        (360.0, true, "plexi-dawn", true),
+        (360.0, true, "plexi-dawn", false),
+    ] {
+        let mut h = tool_header_fixture(width, theme, tabbed, false);
+        let pane = h.with_app(|app| app.active_focused_pane_id().unwrap());
         let trigger = painted_rect(&painted_texts(&mut h), "Trust this context");
         click_at(&mut h, trigger.center());
         let menu = painted_texts(&mut h);
@@ -1046,11 +1078,18 @@ fn assistant_tool_header_routes_physical_and_rejects_injected_choice() {
                 );
             }
         } else {
+            h.save_screenshot(&evidence_png!(format!("_{theme}")))
+                .unwrap();
             click_at(&mut h, pos);
         }
         h.run_steps(3);
         let mode =
             h.with_app(|app| app.assistant_tool_modes[&app.windows[app.active_window].context_id]);
         assert_eq!(mode, if synthetic { TrustContext } else { Ask });
+        assert_eq!(h.with_app(|app| app.active_focused_pane_id()), Some(pane));
+        assert!(!painted_texts(&mut h)
+            .iter()
+            .any(|(_, text)| text == "Full auto"));
+        painted_rect(&painted_texts(&mut h), "And what about shortcuts?");
     }
 }
