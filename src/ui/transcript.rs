@@ -55,6 +55,25 @@ fn controls(ui: &Ui) -> Id {
     Id::new(("transcript_controls", ui.layer_id()))
 }
 
+type Controls = Vec<std::ops::Range<usize>>;
+
+/// Keep an action clickable without treating its painted label as message text.
+pub(crate) fn control<R>(ui: &mut Ui, draw: impl FnOnce(&mut Ui) -> R) -> R {
+    let start = count(ui);
+    let result = draw(ui);
+    let end = count(ui);
+    if start != end {
+        let id = controls(ui);
+        ui.data_mut(|d| {
+            if let Some(mut ranges) = d.remove_temp::<Controls>(id) {
+                ranges.push(start..end);
+                d.insert_temp(id, ranges);
+            }
+        });
+    }
+    result
+}
+
 impl<'a> Transcript<'a> {
     pub(crate) fn begin(ui: &mut Ui, conversation: &str) -> Self {
         ui.style_mut().interaction.selectable_labels = false;
@@ -63,10 +82,26 @@ impl<'a> Transcript<'a> {
             // layout-raw: src/ui/transcript.rs: register the viewport below clickable descendants.
             .interact(ui.clip_rect(), id, egui::Sense::click_and_drag())
             .on_hover_and_drag_cursor(egui::CursorIcon::Text);
+        ui.data_mut(|d| d.insert_temp(controls(ui), Controls::new()));
+        let origin = ui.min_rect().min;
+        // A wheel jump can leave a gap between successive viewports. Include
+        // only that gap in this pass so the same layout supplies all text,
+        // including parts of a message straddling either viewport.
+        if owner.dragged_by(PointerButton::Primary) {
+            let viewport = owner.rect.translate(-origin.to_vec2());
+            let previous =
+                ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or(id, viewport), viewport));
+            if !owner.drag_started() && !viewport.intersects(previous) {
+                let mut capture = owner.rect;
+                capture.min.y = capture.min.y.min(previous.bottom() + origin.y);
+                capture.max.y = capture.max.y.max(previous.top() + origin.y);
+                ui.set_clip_rect(capture);
+            }
+        }
         Self {
             owner,
             first_shape: count(ui),
-            origin: ui.min_rect().min,
+            origin,
             messages: Vec::new(),
         }
     }
@@ -114,10 +149,25 @@ impl<'a> Transcript<'a> {
         runs
     }
 
-    pub(crate) fn finish(self, ui: &Ui, colors: &Colors) {
+    pub(crate) fn finish(self, ui: &mut Ui, colors: &Colors) {
         let id = self.owner.id;
+        let viewport = self.owner.rect;
+        if ui.clip_rect() != viewport {
+            // The extra galleys are for copying only. Re-clip every shape,
+            // including frames and controls, before the layer is submitted.
+            ui.set_clip_rect(viewport);
+            ui.ctx().graphics_mut(|g| {
+                if let Some(list) = g.get_mut(ui.layer_id()) {
+                    for i in self.first_shape..list.next_idx().0 {
+                        list.mutate_shape(egui::layers::ShapeIdx(i), |entry| {
+                            entry.clip_rect = entry.clip_rect.intersect(viewport);
+                        });
+                    }
+                }
+            });
+        }
         let excluded = ui
-            .data_mut(|d| d.remove_temp::<Vec<std::ops::Range<usize>>>(controls(ui)))
+            .data_mut(|d| d.remove_temp::<Controls>(controls(ui)))
             .unwrap_or_default();
         let mut state = ui
             .data_mut(|d| d.remove_temp::<Selection>(id))
@@ -143,7 +193,7 @@ impl<'a> Transcript<'a> {
         if !dragging && !context && !menu && state.anchor.is_none() {
             return;
         }
-        let runs = self.runs(ui, &excluded);
+        let mut runs = self.runs(ui, &excluded);
         if context {
             state.context_message = self
                 .owner
@@ -152,6 +202,15 @@ impl<'a> Transcript<'a> {
                 .map(|p| p.0.message);
         }
         if dragging {
+            for run in &runs {
+                state.fragments.entry(run.key).or_insert_with(|| {
+                    (
+                        run.galley.job.text.clone(),
+                        run.galley.size().y.round() as i32,
+                    )
+                });
+            }
+            runs.retain(|run| viewport.intersects(run.galley.rect.translate(run.pos.to_vec2())));
             if state.anchor.is_none() {
                 state.anchor = ui
                     .input(|i| i.pointer.press_origin())
@@ -164,21 +223,13 @@ impl<'a> Transcript<'a> {
             {
                 state.head = Some(point);
             }
-            for run in &runs {
-                state.fragments.entry(run.key).or_insert_with(|| {
-                    (
-                        run.galley.job.text.clone(),
-                        run.galley.size().y.round() as i32,
-                    )
-                });
-            }
         }
         if let (Some(a), Some(b)) = (state.anchor, state.head) {
             let (start, end) = (a.min(b), a.max(b));
             if !state.fragments.is_empty()
                 && (!dragging || ui.input(|i| i.events.contains(&egui::Event::Copy)))
             {
-                state.copied_span = selected(&state.fragments, &self.messages, start, end);
+                state.copied_span = selected(&state.fragments, start, end);
                 if !dragging {
                     state.fragments.clear();
                 }
@@ -243,23 +294,11 @@ fn hit(runs: &[Run], p: Pos2) -> Option<Point> {
         })
 }
 
-fn selected(
-    fragments: &BTreeMap<Key, (String, i32)>,
-    messages: &[(usize, &str)],
-    start: Point,
-    end: Point,
-) -> String {
+fn selected(fragments: &BTreeMap<Key, (String, i32)>, start: Point, end: Point) -> String {
     let mut text = String::new();
     let mut previous = start.0.message;
     let mut bottom = i32::MIN;
     for (&key, (body, height)) in fragments.range(start.0..=end.0) {
-        // A single large wheel delta can skip whole messages between frames.
-        for (_, source) in messages.iter().take(key.message).skip(previous + 1) {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(source);
-        }
         let from = if key == start.0 { start.1 } else { 0 };
         let to = if key == end.0 { end.1 } else { usize::MAX };
         if !text.is_empty() && (previous != key.message || bottom <= key.y) {
@@ -333,15 +372,15 @@ pub(crate) fn copy_block(ui: &mut Ui, colors: &Colors, width: f32, mut job: egui
                 focusable: false,
             };
             let id = ui.next_auto_id().with("copy_block");
-            let action = ui
-                .scope(|ui| {
+            let action = control(ui, |ui| {
+                ui.scope(|ui| {
                     if button::copy_button_with_label(ui, id, &job.text, colors, Some(label)) {
                         log::info!("assistant transcript: copied block");
                     }
                 })
                 .response
-                .rect;
-            let end = count(ui);
+                .rect
+            });
             let painted_label = ui.ctx().graphics(|g| {
                 g.get(ui.layer_id())?
                     .all_entries()
@@ -353,10 +392,6 @@ pub(crate) fn copy_block(ui: &mut Ui, colors: &Colors, width: f32, mut job: egui
                             None
                         }
                     })
-            });
-            ui.data_mut(|d| {
-                d.get_temp_mut_or_default::<Vec<std::ops::Range<usize>>>(controls(ui))
-                    .push(start..end)
             });
             job.wrap.max_width = inner_width;
             let galley = ui.fonts_mut(|f| f.layout_job(job));

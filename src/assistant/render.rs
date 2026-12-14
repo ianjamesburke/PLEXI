@@ -523,8 +523,9 @@ impl AssistantRenderer {
                 });
         }
         let review = if turn.text.contains("plexi permissions list") {
-            let response =
-                ui.add(KitButton::new("Review permissions", colors).kind(ButtonKind::Secondary));
+            let response = crate::ui::transcript::control(ui, |ui| {
+                ui.add(KitButton::new("Review permissions", colors).kind(ButtonKind::Secondary))
+            });
             response
                 .clicked()
                 .then_some(ComposerEvent::ReviewPermissions)

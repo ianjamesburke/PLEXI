@@ -921,7 +921,10 @@ mod transcript {
     use crate::assistant::model::{Turn, TurnRole};
     use egui::{Event, PointerButton, Pos2};
 
-    fn fixture(theme: &str, history: usize) -> (tempfile::TempDir, PlexiUiHarness) {
+    fn fixture(
+        theme: &str,
+        history: impl IntoIterator<Item = Turn>,
+    ) -> (tempfile::TempDir, PlexiUiHarness) {
         let ws = tempfile::tempdir().unwrap();
         let mut h = PlexiUiHarness::new_sized(840., 600.);
         h.with_app_mut(|app| {
@@ -932,9 +935,7 @@ mod transcript {
         h.step();
         let broker = std::sync::Arc::new(crate::plexi_ai::broker::LiveAiBroker::new(None));
         let mut view = crate::assistant::AssistantView::new(ws.path().into(), broker, ws.path(), 1);
-        view.model.turns = (0..history)
-            .map(|i| Turn::now(TurnRole::Assistant, format!("Earlier reply {i}")))
-            .collect();
+        view.model.turns = history.into_iter().collect();
         view.model.turns.extend([
             Turn::now(TurnRole::User, "How do I inspect the changes?"),
             Turn::now(
@@ -988,7 +989,7 @@ mod transcript {
     #[test]
     fn assistant_transcript_is_opt_in() {
         let _gate = crate::release::set_test_experiments(&[]);
-        let (_ws, mut h) = fixture("plexi-day", 0);
+        let (_ws, mut h) = fixture("plexi-day", []);
         let texts = painted_texts(&mut h);
         let last = painted_rect(&texts, "Last line.");
         assert!(!texts.iter().any(|(_, s)| s == "Copy"));
@@ -1009,7 +1010,7 @@ mod transcript {
             crate::release::ReleaseFeature::AssistantTranscript,
         ]);
         for theme in ["plexi-night", "plexi-day"] {
-            let (_ws, mut h) = fixture(theme, 0);
+            let (_ws, mut h) = fixture(theme, []);
             let texts = painted_texts(&mut h);
             let last = painted_rect(&texts, "Last line.");
             let padding = last.center_bottom() + egui::vec2(0., crate::ui::style::SPACE_XS / 2.);
@@ -1080,7 +1081,7 @@ mod transcript {
         let _gate = crate::release::set_test_experiments(&[
             crate::release::ReleaseFeature::AssistantTranscript,
         ]);
-        let (ws, mut h) = fixture("plexi-night", 0);
+        let (ws, mut h) = fixture("plexi-night", []);
         let event = crate::assistant::audit::AuditEvent {
             ts: "2026-12-14T07:00:00Z".into(),
             actor: "agent:assistant".into(),
@@ -1113,45 +1114,89 @@ mod transcript {
     }
 
     #[test]
+    fn assistant_transcript_skips_review_action() {
+        let _gate = crate::release::set_test_experiments(&[
+            crate::release::ReleaseFeature::AssistantTranscript,
+        ]);
+        let (_ws, mut h) = fixture(
+            "plexi-day",
+            [
+                Turn::now(TurnRole::Assistant, "Checking access."),
+                Turn::tool(
+                    "plexi permissions list",
+                    crate::assistant::model::ToolStatus::Succeeded,
+                ),
+            ],
+        );
+        let texts = painted_texts(&mut h);
+        painted_rect(&texts, "Review permissions");
+        let from = painted_rect(&texts, "Checking access.").left_center();
+        let to = painted_rect(&texts, "How do I inspect").right_center();
+        input(&mut h, Event::PointerMoved(from));
+        button(&mut h, from, PointerButton::Primary, true);
+        input(&mut h, Event::PointerMoved(to));
+        button(&mut h, to, PointerButton::Primary, false);
+        input(&mut h, Event::Copy);
+        h.save_screenshot(&evidence_png!()).unwrap();
+        clipboard(
+            &mut h,
+            "Checking access.\n✓ plexi permissions list\nHow do I inspect the changes?",
+        );
+    }
+
+    #[test]
     fn assistant_transcript_scroll_preserves_anchor() {
         let _gate = crate::release::set_test_experiments(&[
             crate::release::ReleaseFeature::AssistantTranscript,
         ]);
-        let (_ws, mut h) = fixture("plexi-night", 32);
+        let slow = scroll_copy(24, 110.);
+        let jump = scroll_copy(1, 16000.);
+        assert!(slow.contains("\nSee the manual.\ngit log -1\n"));
+        assert!(slow.ends_with("How do I inspect the changes?\nCheck the guide or run this:\ngit diff --stat\ngit status --short\nWhat changed?\nTwo files.\nLast line."));
+        assert_eq!(jump, slow);
+    }
+
+    fn scroll_copy(steps: usize, delta: f32) -> String {
+        let history = (0..32).map(|i| match i {
+            16 => Turn::now(
+                TurnRole::Assistant,
+                "See the [manual](https://plexiapp.com).\n\n```sh\ngit log -1\n```",
+            ),
+            _ => Turn::now(TurnRole::Assistant, format!("Earlier reply {i}")),
+        });
+        let (_ws, mut h) = fixture("plexi-night", history);
         let last = painted_rect(&painted_texts(&mut h), "Last line.");
         let from = last.center_bottom() + egui::vec2(0., crate::ui::style::SPACE_XS / 2.);
         input(&mut h, Event::PointerMoved(from));
         button(&mut h, from, PointerButton::Primary, true);
         input(&mut h, Event::PointerMoved(last.left_center()));
-        input(
-            &mut h,
-            Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: egui::vec2(0., 650.),
-                phase: egui::TouchPhase::Move,
-                modifiers: egui::Modifiers::NONE,
-            },
-        );
+        for _ in 0..steps {
+            input(
+                &mut h,
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., delta),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            );
+        }
         h.run_steps(35);
         let texts = painted_texts(&mut h);
         assert!(
             !texts.iter().any(|(_, s)| s.contains("Last line.")),
             "{texts:?}"
         );
-        let (rect, reply) = texts
-            .iter()
-            .find(|(r, s)| s.starts_with("Earlier reply") && r.top() > 100.)
-            .unwrap();
+        let rect = painted_rect(&texts, "Earlier reply 0");
         input(&mut h, Event::PointerMoved(rect.left_center()));
         button(&mut h, rect.left_center(), PointerButton::Primary, false);
         input(&mut h, Event::Copy);
         let commands = &h.harness().output().platform_output.commands;
-        println!("scrolled clipboard={commands:?}");
-        assert!(
-            matches!(commands.as_slice(), [egui::OutputCommand::CopyText(t)]
-                if t.starts_with(reply) && t.contains("git diff --stat")
-                    && !t.contains("Copy") && t.ends_with("What changed?\nTwo files.\nLast line.")),
-            "{commands:?}"
-        );
+        println!("{steps} wheel events clipboard={commands:?}");
+        let [egui::OutputCommand::CopyText(text)] = commands.as_slice() else {
+            panic!("expected one copy, got {commands:?}");
+        };
+        assert!(text.starts_with("Earlier reply 0\n"));
+        text.clone()
     }
 }
