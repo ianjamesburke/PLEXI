@@ -27,4 +27,5 @@ reports are stored under that profile's `sessions/teams/` directory.
 | `explorer.md` | Explorer Finder jobs, v1 cut line, Later list, settled decisions | 1554 |
 | `specs/agents-api-and-permission-gate.md` | Agents API and the one permission gate. P1 is the monitor, exact grants, and host-approved chess | none yet |
 | `prm/permissions-broker.md` | Thin core, public plugin capability API, broker consolidation and core-plugin extraction | see file |
+| `voice-listen.md` | Host microphone control, visible capture state and scoped transcript delivery | 2246 |
 | `wasm-runtime.md` | WASM runtime architecture | see file |
