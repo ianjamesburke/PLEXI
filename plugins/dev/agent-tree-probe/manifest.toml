@@ -1,0 +1,20 @@
+schema_version = 2
+
+[launch]
+
+[plugin]
+id = "agent-tree-probe"
+name = "Agent Tree Probe"
+version = "0.1.0"
+description = "POC: watch this context's agent tree and jump to a live agent (agents.follow)"
+
+[plugin.capabilities]
+capabilities = ["agents.follow"]
+
+[runtime]
+kind = "python"
+entry = "main.py"
+
+[[contributes.views]]
+id = "agent-tree-probe.main"
+default = true

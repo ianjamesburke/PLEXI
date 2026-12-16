@@ -412,6 +412,7 @@ impl PlexiApp {
     /// released on the next modal-free pass, exactly as before.
     pub(super) fn service_plugin_commands(&mut self, ctx: &egui::Context) {
         self.sync_agents_panes(ctx);
+        self.offer_agent_trees(ctx);
         let mut config_saved = false;
         for window in &mut self.windows {
             for pane in window.panes.values_mut() {
@@ -1423,7 +1424,88 @@ impl PlexiApp {
                         );
                     }
                 }
+                ViewCommand::FocusAgentPane {
+                    sender_pane_id,
+                    pane_id,
+                } => self.focus_agent_pane(sender_pane_id, pane_id),
             }
+        }
+    }
+
+    /// Offer each pane that follows the agent tree (`agents.follow`, stint
+    /// 2200) the tree of the context it lives in now. The host picks the
+    /// context; the pane sends only while its grant stands and only changes.
+    fn offer_agent_trees(&mut self, ctx: &egui::Context) {
+        if !crate::release::feature_enabled(crate::release::ReleaseFeature::FollowWork) {
+            return;
+        }
+        let followers: Vec<(u64, u64)> = self
+            .windows
+            .iter()
+            .flat_map(|w| {
+                w.panes
+                    .iter()
+                    .filter(|(_, p)| p.as_view().is_some_and(|v| v.runtime.wants_agent_tree()))
+                    .map(move |(id, _)| (*id, w.context_id))
+            })
+            .collect();
+        if followers.is_empty() {
+            return;
+        }
+        let mut trees = std::collections::HashMap::new();
+        for (pane_id, context_id) in followers {
+            let tree = trees
+                .entry(context_id)
+                .or_insert_with(|| self.agent_tree_snapshot(context_id));
+            if let Some(view) = self
+                .windows
+                .iter_mut()
+                .find_map(|w| w.panes.get_mut(&pane_id))
+                .and_then(|p| p.as_view_mut())
+            {
+                view.runtime.offer_agent_tree(tree);
+            }
+        }
+        // A watch sees agent changes without other input.
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
+
+    /// Focus `pane_id` for `sender_pane_id` only if it is a live row of the
+    /// agent tree of the sender's own context, and lives in that context.
+    fn focus_agent_pane(&mut self, sender_pane_id: u64, pane_id: u64) {
+        if !crate::release::feature_enabled(crate::release::ReleaseFeature::FollowWork) {
+            log::info!("agents.follow: focus pane={pane_id} refused: follow_work is off");
+            return;
+        }
+        let context_of = |id: u64| {
+            self.windows
+                .iter()
+                .find(|w| w.panes.contains_key(&id))
+                .map(|w| w.context_id)
+        };
+        let Some(context_id) = context_of(sender_pane_id) else {
+            log::warn!(
+                "agents.follow: focus pane={pane_id} refused: sender {sender_pane_id} is gone"
+            );
+            return;
+        };
+        let tree = self.agent_tree_snapshot(context_id);
+        let live_row = tree["rows"].as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["pane_id"].as_u64() == Some(pane_id) && row["live"].as_bool() == Some(true)
+            })
+        });
+        if !live_row || context_of(pane_id) != Some(context_id) {
+            log::warn!(
+                "agents.follow: focus pane={pane_id} refused: not a live agent of context {context_id}"
+            );
+            return;
+        }
+        log::info!(
+            "agents.follow: focus pane={pane_id} for pane {sender_pane_id} in context {context_id}"
+        );
+        if !self.pane_navigate(pane_id) {
+            log::warn!("agents.follow: focus pane={pane_id} not found");
         }
     }
 
@@ -1615,6 +1697,14 @@ impl PlexiApp {
                     | ViewCommand::InsertPathToken { .. }
                     | ViewCommand::RequestCommandPreview { .. }
                     | ViewCommand::QueryContextState { .. } => deferred.push(cmd),
+                    ViewCommand::FocusAgentPane {
+                        pane_id: target, ..
+                    } => {
+                        deferred.push(ViewCommand::FocusAgentPane {
+                            sender_pane_id: pane_id,
+                            pane_id: target,
+                        });
+                    }
                     // The file browser (and every other builtin) emits
                     // `sender_pane_id: 0` because it does not know its pane id.
                     // Stamp the real id here so `open_text_file_in_split` anchors

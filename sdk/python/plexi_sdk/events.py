@@ -161,6 +161,46 @@ class HostLogResult:
     refused: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class AgentTreeRow:
+    """One agent in :class:`AgentTreeChanged`. Display data only: no row field
+    grants authority, and ``pane_id`` is only something to pass to
+    :class:`effects.FocusAgentPane`.
+
+    ``state`` is one of ``working``, ``idle``, ``blocked``, ``needs_you``,
+    ``failed``, ``completed``, ``interrupted``, ``exited_unreported``.
+    ``rollup`` is ``{"state": str, "children": int}`` or ``None``.
+    ``attention`` is ``None``, ``"person"``, ``"parent"`` or ``"permission"``.
+    """
+    pane_id: int
+    parent_pane_id: Optional[int] = None
+    role: str = ""
+    title: str = ""
+    state: str = ""
+    rollup: Optional[dict] = None
+    live: bool = False
+    turn: int = 0
+    work_ref: Optional[str] = None
+    owner: Optional[str] = None
+    summary: Optional[str] = None
+    artifact: Optional[str] = None
+    question: Optional[str] = None
+    attention: Optional[str] = None
+
+
+@dataclass
+class AgentTreeChanged:
+    """Host reply to :class:`effects.ReadAgentTree`, and each change while it
+    watches. ``rows`` is the caller's context's tree. ``error`` names why the
+    tree could not be read (refused, grant withdrawn, experiment off); a
+    refused or withdrawn watch ends, and reading again asks again.
+    """
+    rows: tuple = ()
+    context_id: Optional[int] = None
+    error: Optional[str] = None
+    refused: Optional[str] = None
+
+
 @dataclass
 class FilePicked:
     """Host reply to :class:`effects.OpenFilePicker`: the user picked paths.

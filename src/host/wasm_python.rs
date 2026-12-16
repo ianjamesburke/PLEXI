@@ -4418,6 +4418,11 @@ impl LivePythonPane {
             Some("file_write") => self.handle_file_write(&message),
             Some("open_file_picker") => self.handle_open_file_picker(&message),
             Some("read_host_log") => self.handle_read_host_log(&message),
+            Some("read_agent_tree") => self.handle_read_agent_tree(&message),
+            Some("focus_agent_pane") if !follow_work_enabled() => log::info!(
+                "plugin::{}: focus_agent_pane refused: the follow_work experiment is off",
+                self.plugin_id
+            ),
             Some("http_request") => self.handle_http_request(&message),
             Some("ai_query") => self.handle_ai_query(&message),
             Some("mcp_connect") => self.handle_mcp_connect(&message),
@@ -4773,6 +4778,10 @@ impl LivePythonPane {
                 "server_id": message.get("server_id").cloned().unwrap_or(Value::Null),
                 "error": text,
             }),
+            Some("read_agent_tree") => {
+                self.consent.agent_tree = None;
+                json!({"type": "agent_tree_result", "error": text, "refused": capability})
+            }
             Some("read_host_log") => json!({
                 "type": "host_log_result",
                 "error": text,
@@ -4869,6 +4878,12 @@ impl LivePythonPane {
                 ));
             }),
             Some("mcp_connect") => self.run_mcp_connect(message, admitted),
+            Some("read_agent_tree") => admitted.commit().map(drop).map(|()| {
+                let watch = message.get("watch").and_then(Value::as_bool).unwrap_or(false);
+                log::info!("plugin::{}: agent tree follow started watch={watch}", self.plugin_id);
+                // The host offers the caller's own context's tree next pass.
+                self.consent.agent_tree = Some(consent::AgentTreeFollow::start(admitted, watch));
+            }),
             Some("capability_request") => admitted.commit().map(|_live| {
                 self.send_to_runtime(
                     &json!({"type": "capability_decision", "capability": capability, "granted": true}),
@@ -5427,6 +5442,73 @@ impl LivePythonPane {
             return;
         }
         self.consent_then_run(crate::app::permissions::Capability::LogsRead, message);
+    }
+
+    /// Serve a capability-gated `read_agent_tree` request (stint 2200). The
+    /// guest names no context: once admitted, the host offers this pane the
+    /// tree of the context it lives in ([`Self::offer_agent_tree`]).
+    fn handle_read_agent_tree(&mut self, message: &Value) {
+        if !follow_work_enabled() {
+            log::info!(
+                "plugin::{}: read_agent_tree refused: follow_work is off",
+                self.plugin_id
+            );
+            self.send_to_runtime(&json!({
+                "type": "agent_tree_result",
+                "error": crate::release::feature_unavailable_message(
+                    crate::release::ReleaseFeature::FollowWork,
+                ),
+            }));
+            return;
+        }
+        self.consent_then_run(crate::app::permissions::Capability::AgentsFollow, message);
+    }
+
+    /// Whether this guest holds an agent tree read or watch.
+    pub(crate) fn wants_agent_tree(&self) -> bool {
+        self.consent.agent_tree.is_some()
+    }
+
+    /// Offer the agent tree of this pane's own context, as the host computed
+    /// it. Sent only while the grant stands and only when it changed; a
+    /// withdrawn grant ends the follow and tells the guest why.
+    pub(crate) fn offer_agent_tree(&mut self, snapshot: &Value) {
+        let Some(mut follow) = self.consent.agent_tree.take() else {
+            return;
+        };
+        let capability = crate::app::permissions::Capability::AgentsFollow.as_str();
+        let live = match follow.admitted.commit() {
+            Ok(live) => live,
+            Err(refusal) => {
+                let text = consent::refusal_text(&self.plugin_id, capability, &refusal);
+                log::info!(
+                    "plugin::{}: agent tree follow ended: {text}",
+                    self.plugin_id
+                );
+                self.send_to_runtime(
+                    &json!({"type": "agent_tree_result", "error": text, "refused": capability}),
+                );
+                return;
+            }
+        };
+        let reply = agent_tree_reply(snapshot);
+        if follow.last_sent.as_ref() != Some(&reply) {
+            log::info!(
+                "plugin::{}: agent tree sent rows={} watch={}",
+                self.plugin_id,
+                reply
+                    .get("rows")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len),
+                follow.watch
+            );
+            self.send_to_runtime(&reply);
+            follow.last_sent = Some(reply);
+        }
+        drop(live);
+        if follow.watch {
+            self.consent.agent_tree = Some(follow);
+        }
     }
 
     /// Answer a poll of the log this pane already follows, while its grant
@@ -8088,6 +8170,62 @@ fn decode_file_write_content(message: &Value) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+fn follow_work_enabled() -> bool {
+    crate::release::feature_enabled(crate::release::ReleaseFeature::FollowWork)
+}
+
+/// The fields of an agent tree row a guest may see (stint 2200). Anything
+/// else the host's snapshot carries stays in the host.
+const AGENT_TREE_ROW_FIELDS: [&str; 14] = [
+    "pane_id",
+    "parent_pane_id",
+    "role",
+    "title",
+    "state",
+    "rollup",
+    "live",
+    "turn",
+    "work_ref",
+    "owner",
+    "summary",
+    "artifact",
+    "question",
+    "attention",
+];
+
+/// The `agent_tree_result` for a host snapshot
+/// (`PlexiApp::agent_tree_snapshot`): declared row fields only, and a row
+/// without a pane id is dropped.
+fn agent_tree_reply(snapshot: &Value) -> Value {
+    if snapshot.get("ok").and_then(Value::as_bool) != Some(true) {
+        let error = snapshot
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("the agent tree is not available");
+        return json!({"type": "agent_tree_result", "error": error});
+    }
+    let rows: Vec<Value> = snapshot
+        .get("rows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(|row| row.get("pane_id").and_then(Value::as_u64).is_some())
+        .map(|row| {
+            AGENT_TREE_ROW_FIELDS
+                .iter()
+                .filter_map(|key| row.get(*key).map(|value| (key.to_string(), value.clone())))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        })
+        .collect();
+    json!({
+        "type": "agent_tree_result",
+        "context_id": snapshot.get("context_id").cloned().unwrap_or(Value::Null),
+        "rows": rows,
+    })
+}
+
 /// Default tail window for a `read_host_log` request: the last 256 KiB. Bounded
 /// so a multi-megabyte channel log never crosses the JSON bridge whole; the
 /// logs view renders far fewer lines than this holds.
@@ -8139,6 +8277,7 @@ fn required_capability_for_python_plugin_command(
             request: plexi_protocol::HostRequest::FocusPane { .. },
             ..
         } => Some(Capability::PanesControl.as_str()),
+        ViewCommand::FocusAgentPane { .. } => Some(Capability::AgentsFollow.as_str()),
         ViewCommand::ShowNotification { .. } => Some(consent::NOTIFY),
         // Dispatch refuses both anyway: the bridge names no sending pane (stint 1277).
         ViewCommand::InsertPathToken { .. } | ViewCommand::RequestCommandPreview { .. } => {
@@ -8677,6 +8816,13 @@ fn plugin_command_from_python_message(
                 .and_then(Value::as_u64)
                 .unwrap_or_default(),
             command: text("command"),
+        }),
+        "focus_agent_pane" => Some(ViewCommand::FocusAgentPane {
+            sender_pane_id: 0,
+            pane_id: message
+                .get("pane_id")
+                .and_then(Value::as_u64)
+                .unwrap_or_default(),
         }),
         "query_context_state" => Some(ViewCommand::QueryContextState {
             sender_pane_id: 0,
@@ -15807,6 +15953,67 @@ default = true
             Some(now),
             now + UNHANDLED_WARN_REPEAT
         ));
+    }
+
+    #[test]
+    fn agent_tree_reply_keeps_declared_row_fields_only() {
+        let reply = agent_tree_reply(&json!({
+            "ok": true,
+            "context_id": 2,
+            "rows": [
+                {"pane_id": 4, "title": "lead", "live": true, "rollup": null,
+                 "screen": "raw terminal text", "result": {"anything": 1}},
+                {"title": "no pane id"},
+                "not a row",
+            ],
+        }));
+        assert_eq!(
+            reply,
+            json!({
+                "type": "agent_tree_result",
+                "context_id": 2,
+                "rows": [{"pane_id": 4, "title": "lead", "live": true, "rollup": null}],
+            })
+        );
+    }
+
+    #[test]
+    fn agent_tree_reply_passes_a_host_error_and_no_rows() {
+        let reply = agent_tree_reply(&json!({
+            "ok": false,
+            "error": "no such context",
+            "rows": [{"pane_id": 1}],
+        }));
+        assert_eq!(
+            reply,
+            json!({"type": "agent_tree_result", "error": "no such context"})
+        );
+        let reply = agent_tree_reply(&json!({}));
+        assert!(
+            reply.get("rows").is_none(),
+            "a malformed snapshot releases nothing"
+        );
+    }
+
+    #[test]
+    fn focus_agent_pane_needs_agents_follow_and_names_no_sender() {
+        let command = plugin_command_from_python_message(
+            "probe",
+            &json!({"type": "focus_agent_pane", "pane_id": 7, "sender_pane_id": 99}),
+        )
+        .expect("parse")
+        .expect("a command");
+        assert!(matches!(
+            command,
+            crate::app::view_trait::ViewCommand::FocusAgentPane {
+                sender_pane_id: 0,
+                pane_id: 7
+            }
+        ));
+        assert_eq!(
+            required_capability_for_python_plugin_command(&command),
+            Some("agents.follow")
+        );
     }
 
     #[test]

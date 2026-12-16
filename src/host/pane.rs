@@ -3040,6 +3040,18 @@ impl ViewRuntime {
         }
     }
 
+    /// Whether this instance holds an agent tree read or watch (stint 2200).
+    pub(crate) fn wants_agent_tree(&self) -> bool {
+        matches!(self, ViewRuntime::Python(app) if app.wants_agent_tree())
+    }
+
+    /// Offer the agent tree of this pane's own context.
+    pub(crate) fn offer_agent_tree(&mut self, snapshot: &serde_json::Value) {
+        if let ViewRuntime::Python(app) = self {
+            app.offer_agent_tree(snapshot);
+        }
+    }
+
     /// Whether this instance is a directed-pipe endpoint now: it can take
     /// the control events that open and close connections. A builtin is one
     /// only if it opts in; a guest stops being one when it finishes or

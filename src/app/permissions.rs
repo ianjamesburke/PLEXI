@@ -116,6 +116,12 @@ pub enum Capability {
     /// to *ask*: every invocation is separately admitted by the permission
     /// monitor against the exact operation, workspace, package and executable.
     CliOperations,
+    /// See the agent tree of the caller's own context and focus a live agent
+    /// in it (stint 2200). Served only under the `follow_work` experiment; the
+    /// host scopes every read to the caller's context and never sends to an
+    /// agent. A Python plugin is asked for it at use.
+    /// Plugin availability: Python plugins while the `follow_work` experiment is on.
+    AgentsFollow,
 }
 
 impl fmt::Display for Capability {
@@ -164,6 +170,7 @@ impl Capability {
             Self::LogsRead => "Read the Plexi host log",
             Self::McpClient => "Talk to the MCP servers you have configured",
             Self::CliOperations => "Ask to run the approved command-line operations it declares",
+            Self::AgentsFollow => "See the agents working in this context and jump to one",
         }
     }
 
@@ -192,6 +199,7 @@ impl Capability {
             Self::LogsRead => "logs.read",
             Self::McpClient => "mcp.client",
             Self::CliOperations => "cli.operations",
+            Self::AgentsFollow => "agents.follow",
         }
     }
 
@@ -223,6 +231,7 @@ impl Capability {
         Self::LogsRead,
         Self::McpClient,
         Self::CliOperations,
+        Self::AgentsFollow,
     ];
 
     /// All capability wire strings, derived from [`Capability::ALL`].
@@ -257,6 +266,7 @@ impl Capability {
         match self {
             Self::CliOperations => Some(ReleaseFeature::CliOperations),
             Self::McpClient => Some(ReleaseFeature::McpClient),
+            Self::AgentsFollow => Some(ReleaseFeature::FollowWork),
             Self::AiQuery if python => Some(ReleaseFeature::PluginAi),
             cap if Self::MEDIA_IO.contains(&cap) => Some(ReleaseFeature::MediaIo),
             _ => None,
@@ -291,7 +301,8 @@ impl Capability {
             | Self::FsPick
             | Self::LogsRead
             | Self::McpClient
-            | Self::CliOperations => false,
+            | Self::CliOperations
+            | Self::AgentsFollow => false,
         }
     }
 }

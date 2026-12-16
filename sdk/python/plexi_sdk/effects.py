@@ -117,6 +117,28 @@ class ReadHostLog:
 
 
 @dataclass
+class ReadAgentTree:
+    """Read the agent tree of the context this pane lives in (``agents.follow``).
+
+    The host scopes the tree to the caller's own context; the app never names
+    a context. It replies with an :class:`events.AgentTreeChanged`. With
+    ``watch=True`` the host keeps sending one whenever the tree changes, for as
+    long as the grant stands; an unchanged tree is never sent twice.
+    """
+    watch: bool = False
+
+
+@dataclass
+class FocusAgentPane:
+    """Focus a live agent pane from the agent tree (``agents.follow``).
+
+    The host focuses it only if ``pane_id`` is a live row of the caller's own
+    context's tree. It sends nothing to the agent.
+    """
+    pane_id: int
+
+
+@dataclass
 class OpenFilePicker:
     """Show a host file picker (``fs.pick`` capability).
 

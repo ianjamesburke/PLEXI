@@ -69,6 +69,7 @@ view or command declaration also fail validation.
 | `logs.read` | Available | Read the Plexi host log |
 | `mcp.client` | Available | Talk to the MCP servers you have configured |
 | `cli.operations` | Available | Ask to run the approved command-line operations it declares |
+| `agents.follow` | Python plugins while the `follow_work` experiment is on | See the agents working in this context and jump to one |
 | `usage.read` | Reserved | No host projection serves this ID yet. |
 | `usage.refresh` | Reserved | No host projection serves this ID yet. |
 
