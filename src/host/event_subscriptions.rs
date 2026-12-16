@@ -585,7 +585,7 @@ impl SubscriberAuthority {
 /// queues a decision in attention; [`HostSubscriptionService::resolve_consent`]
 /// answers it.
 ///
-/// Identity is already host-stamped here — the modal shows it, it is never
+/// Identity is already host-stamped here — the queue shows it, it is never
 /// taken from the user's click.
 pub struct PendingEventConsent {
     pub subscriber_type: ActorType,
@@ -607,7 +607,7 @@ pub struct PendingEventConsent {
     pub admitted: Option<crate::host::plugin_timeline::AdmittedScope>,
     /// The subscriber/publisher's host-established context id, resolved once
     /// at classify time and carried in the parked struct — never re-resolved
-    /// when the user later answers the modal (command-handler data must be
+    /// when the user later answers the request (command-handler data must be
     /// self-contained; by the time `resolve_consent` runs, the pane that
     /// requested this may have closed).
     pub subscriber_context_id: u64,
@@ -682,11 +682,11 @@ impl PendingEventConsent {
     pub(crate) fn choices(&self) -> Vec<(ConsentChoice, &'static str)> {
         use crate::broker::principal::{GrantLifetime, RecordOwner};
         let mut choices = vec![(ConsentChoice::AllowOnce, "Allow once")];
+        let follows_panes = self.plugin_id == crate::host::pane_lifecycle::PUBLISHER
+            && matches!(self.action, ConsentAction::Subscribe { .. });
         match RecordOwner::requester(&self.principal).grant_lifetime() {
             GrantLifetime::Pane => {
-                let label = if self.plugin_id == crate::host::pane_lifecycle::PUBLISHER
-                    && matches!(self.action, ConsentAction::Subscribe { .. })
-                {
+                let label = if follows_panes {
                     "Allow following all panes until the requesting pane closes"
                 } else {
                     "Allow until this pane closes"
@@ -694,7 +694,12 @@ impl PendingEventConsent {
                 choices.push((ConsentChoice::AllowPane, label))
             }
             GrantLifetime::Durable => {
-                choices.push((ConsentChoice::AllowAlways, "Always allow in this workspace"))
+                let label = if follows_panes {
+                    "Always allow following all panes in this workspace"
+                } else {
+                    "Always allow in this workspace"
+                };
+                choices.push((ConsentChoice::AllowAlways, label))
             }
             // No standing grant is recorded for an outside process.
             GrantLifetime::Session => {}
@@ -751,7 +756,7 @@ impl PendingEventConsent {
             .filter_map(|(choice, _)| match choice {
                 ConsentChoice::AllowOnce => Some(Lifetime::Once),
                 ConsentChoice::AllowPane => Some(Lifetime::Pane),
-                ConsentChoice::AllowAlways => Some(Lifetime::Days30),
+                ConsentChoice::AllowAlways => Some(Lifetime::Standing),
                 ConsentChoice::Deny => None,
             })
             .collect();
@@ -2268,6 +2273,8 @@ mod tests {
         let consent = svc
             .classify_subscribe_request(req)
             .expect("Ask must park a consent");
+        use crate::broker::ask::Lifetime;
+        assert_eq!(consent.ask().lifetimes, [Lifetime::Once, Lifetime::Standing]);
         svc.resolve_consent(consent, ConsentChoice::AllowAlways);
         assert!(matches!(rx.recv().unwrap(), HostSubscribeReply::Ok { .. }));
 
