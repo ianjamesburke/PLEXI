@@ -2362,6 +2362,10 @@ pub enum PaneCmd {
     /// Type text into another pane as if it came from the keyboard, or pass `--submit`
     /// for host-confirmed prompt submission.
     ///
+    /// If approval is needed, leave this command running. Open the attention
+    /// queue (Cmd+I) and allow it to finish the original send. Ctrl+C cancels
+    /// a pending request.
+    ///
     /// Pass `--submit` (`-s`) when briefing an agent or submitting a prompt in a
     /// terminal pane: the host settles the pane, presses Enter (re-sending once if
     /// the text was parked as a collapsed paste), and exits 0 only once the prompt

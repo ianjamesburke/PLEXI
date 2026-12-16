@@ -72,11 +72,6 @@ pub(crate) enum FocusKind {
     /// so the modal renders in step 2 of `update()` with exclusive keyboard
     /// ownership — before `dispatch_plugin_key_events` can steal Escape.
     CapabilityModal,
-    /// Host event-subscription consent modal. Promoted when a CLI/MCP agent's
-    /// subscribe request hit the broker's `Ask` decision and is parked in
-    /// `pending_event_consents`, so the Allow/Always/Deny modal owns the
-    /// keyboard before `dispatch_plugin_key_events` can steal Enter/Escape.
-    EventConsent,
     /// Pre-launch review for raw `.wasm` path opens. Promoted before the pane is
     /// spawned so link-time host imports are remembered before wasmtime links.
     RawWasmReview,
@@ -109,7 +104,6 @@ impl FocusKind {
             Self::TextInput => "TextInput",
             Self::ContextCloseConfirm => "ContextCloseConfirm",
             Self::CapabilityModal => "CapabilityModal",
-            Self::EventConsent => "EventConsent",
             Self::RawWasmReview => "RawWasmReview",
             Self::NotesPicker => "NotesPicker",
             Self::Changelog => "Changelog",
@@ -135,7 +129,6 @@ impl FocusKind {
             Self::TextInput => &TextInputOwner,
             Self::ContextCloseConfirm => &ContextCloseConfirmOwner,
             Self::CapabilityModal => &CapabilityModalOwner,
-            Self::EventConsent => &EventConsentOwner,
             Self::RawWasmReview => &RawWasmReviewOwner,
             Self::NotesPicker => &NotesPickerOwner,
             Self::Changelog => &ChangelogOwner,
@@ -225,7 +218,6 @@ focus_owner_tokens! {
     TextInput => TextInputOwner { key: text_input_handle_key, draw: draw_text_input_overlay },
     ContextCloseConfirm => ContextCloseConfirmOwner { key: context_close_confirm_handle_key, draw: draw_context_close_confirm },
     CapabilityModal => CapabilityModalOwner { key: capability_modal_handle_key, draw: draw_capability_modal },
-    EventConsent => EventConsentOwner { key: event_consent_handle_key, draw: draw_event_consent_modal },
     RawWasmReview => RawWasmReviewOwner { key: raw_wasm_review_handle_key, draw: draw_raw_wasm_review_modal },
 }
 
@@ -1550,14 +1542,6 @@ impl PlexiApp {
     pub(crate) fn sync_capability_modal_focus(&mut self) {
         let should_own = self.focused_pane_has_pending_prompts();
         self.reconcile_promoted_focus_layer(FocusKind::CapabilityModal, should_own);
-    }
-
-    /// Promote/release the host event-consent modal layer to mirror
-    /// `pending_event_consents`. A parked CLI/MCP subscribe consent must own the
-    /// keyboard so Enter/Esc resolve it instead of leaking to the focused pane.
-    pub(crate) fn sync_event_consent_focus(&mut self) {
-        let should_own = !self.pending_event_consents.is_empty();
-        self.reconcile_promoted_focus_layer(FocusKind::EventConsent, should_own);
     }
 
     pub(crate) fn sync_raw_wasm_review_focus(&mut self) {

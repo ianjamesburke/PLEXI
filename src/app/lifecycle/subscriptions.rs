@@ -100,7 +100,7 @@ impl PlexiApp {
             }
         }
         // `Allow`/`Deny`/undeclared answer the transport inline; `Ask`
-        // returns a parked consent we surface as a host modal next frame.
+        // returns a parked consent for the attention queue.
         if let Some(consent) = self.host_subscriptions.classify_subscribe_request(req) {
             self.pending_event_consents.push_back(consent);
         }
@@ -108,7 +108,12 @@ impl PlexiApp {
 
     pub(super) fn drain_event_subscribe_channel(&mut self) {
         self.pending_event_consents
-            .retain(|consent| !consent.is_cancelled());
+            .retain(|consent| !consent.is_cancelled() && !consent.reject_stale());
+        if !self.pending_event_consents.is_empty() {
+            // A publish socket can close without another host message.
+            self.ctx
+                .request_repaint_after(std::time::Duration::from_millis(500));
+        }
         self.observe_pane_spawns();
         // Pull all pending requests before reloading posture so the reload
         // happens at most once per frame regardless of request count.
@@ -144,6 +149,7 @@ impl PlexiApp {
             }
             if let Some(consent) = self.host_subscriptions.classify_publish_request(req) {
                 self.pending_event_consents.push_back(consent);
+                self.ctx.request_repaint();
             }
         }
     }

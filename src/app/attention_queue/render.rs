@@ -468,15 +468,15 @@ impl PlexiApp {
                                         .response
                                         .interact(Sense::click());
 
-                                    if overlay.grouped.is_some() {
-                                        resp.widget_info(|| {
-                                            egui::WidgetInfo::labeled(
-                                                egui::WidgetType::Button,
-                                                true,
-                                                &opt.label,
-                                            )
-                                        });
-                                    }
+                                    // These rows paint their own text, so every decision needs
+                                    // an explicit accessible button label.
+                                    resp.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Button,
+                                            true,
+                                            &opt.label,
+                                        )
+                                    });
                                     let rect = resp.rect;
                                     self.approval_buttons.push(crate::app::ApprovalButton {
                                         label: opt.label.clone(),

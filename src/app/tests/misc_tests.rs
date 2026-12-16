@@ -483,16 +483,12 @@ fn pane_send_socket_approval(disconnect: bool, standing: bool) {
     }
     let monitor =
         crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
-    monitor
-        .approve_pending(
-            &pending,
-            if standing {
-                crate::broker::gate::ApprovalChoice::Session
-            } else {
-                crate::broker::gate::ApprovalChoice::Once
-            },
-        )
-        .unwrap();
+    assert!(h.app.open_decision_overlay_for_ask(&pending));
+    if disconnect {
+        assert!(!h.app.pick_decision_overlay_option(0));
+    } else {
+        assert!(h.app.pick_decision_overlay_option(usize::from(standing)));
+    }
     h.hidden_frame();
     if disconnect {
         assert!(
@@ -505,8 +501,10 @@ fn pane_send_socket_approval(disconnect: bool, standing: bool) {
                 .run("socket-liveness-test")
                 .unwrap()
                 .state,
-            crate::broker::gate::ContinuationState::Paused
+            crate::broker::gate::ContinuationState::Canceled
         );
+        assert!(monitor.host_records().pending_id(&pending).is_none());
+        assert!(!h.app.open_decision_overlay_for_ask(&pending));
     } else {
         let mut client = client.unwrap();
         use std::os::fd::AsRawFd as _;

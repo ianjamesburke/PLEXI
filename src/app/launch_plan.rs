@@ -5632,9 +5632,7 @@ mod tests {
                     socket_caller: Some(h.app.classify_socket_peer(Some(
                         &crate::broker::caller::PeerWitness::for_live_pids(&[pid]),
                     ))),
-                    cancelled: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                        false,
-                    ))),
+                    cancelled: None,
                     reply,
                 });
             receiver.try_recv().expect("answered inline")

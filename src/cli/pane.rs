@@ -928,13 +928,10 @@ pub fn pane_send_with_operation_cli(
         "operation_id": operation_id,
         "generated_operation_id": generated_operation_id,
     });
-    let reply = match super::request_reply(
-        payload,
-        "send-to-pane-response",
-        "pane send",
-        SUBMIT_REPLY_WINDOW,
-    ) {
-        Ok(reply) => reply,
+    // Keep the original socket open through the human decision. The host
+    // still bounds submit confirmation once the send actually starts.
+    let reply = match super::send_request_connected(payload, "send-to-pane-response", "pane send") {
+        Ok((token, _stream)) => super::poll_reply(&token, None),
         Err(code) => {
             eprintln!(
                 "pane send outcome unknown; reconcile operation {operation_id} before retrying"
@@ -1032,12 +1029,6 @@ fn parse_heartbeat_duration(value: &str) -> Result<std::time::Duration, String> 
         .then_some(duration)
         .ok_or_else(|| "must be greater than zero".to_string())
 }
-
-/// Client-side poll window for `pane send --submit`. Strictly above the host's
-/// own settle + confirm + retry-confirm ceiling.
-// The host can spend 20 seconds on approval and then up to 15 seconds on
-// submit confirmation. Leave room for the typed host result to arrive.
-const SUBMIT_REPLY_WINDOW: std::time::Duration = std::time::Duration::from_secs(40);
 
 fn report_submit(content: &str) -> i32 {
     report_duplicate_pane_send(content);

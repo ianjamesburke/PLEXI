@@ -135,6 +135,9 @@ pub struct QueueOption {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum QueueSource {
+    EventConsent {
+        request_id: u64,
+    },
     BrokerPending {
         request_id: String,
     },
@@ -521,7 +524,10 @@ impl AttentionQueueState {
         self.items.iter().find(|b| {
             b.category == QueueCategory::Ask
                 && b.pane_id == pane_id
-                && matches!(b.source, QueueSource::BrokerPending { .. })
+                && matches!(
+                    b.source,
+                    QueueSource::BrokerPending { .. } | QueueSource::EventConsent { .. }
+                )
         })
     }
 

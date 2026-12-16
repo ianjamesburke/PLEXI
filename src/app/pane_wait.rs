@@ -211,11 +211,6 @@ pub(crate) struct PendingAgentBoot {
     pub expires_at: Instant,
 }
 
-/// How long a gated `plexi pane send` waits for a human approval decision
-/// before replying with `permission_denied` (leaving the approval banner open
-/// so a subsequent retry after approval still consumes the grant).
-pub(crate) const SEND_APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
-
 /// A parked `HostRequest::SendToPane` waiting on a permission broker approval.
 pub(crate) struct PendingSendApproval {
     pub pending_request_id: String,
@@ -231,7 +226,35 @@ pub(crate) struct PendingSendApproval {
     pub origin: crate::broker::caller::RequestOrigin,
     /// The caller's scope revision when the send was deferred.
     pub scope_revision: Option<u64>,
-    pub expires_at: Instant,
+    /// A missing registry entry after a socket was parked is a disconnect too.
+    pub registered_socket: bool,
+}
+
+impl PendingSendApproval {
+    fn departure(&self, app: &PlexiApp) -> Option<&'static str> {
+        if self
+            .origin
+            .socket_caller()
+            .and_then(crate::broker::caller::SocketCaller::peer)
+            .is_some_and(|peer| peer.hops.first().is_none_or(|hop| !hop.is_live()))
+            || (self.registered_socket
+                && self
+                    .response_file
+                    .as_deref()
+                    .and_then(crate::rpc::ReplyRegistry::connected)
+                    != Some(true))
+        {
+            Some("caller_disconnected")
+        } else if app.pane_principal(self.owner.number()).as_ref() != Some(&self.owner)
+            || app
+                .deferred_origin_is_current(&self.origin, self.scope_revision)
+                .is_err()
+        {
+            Some("permission_denied")
+        } else {
+            None
+        }
+    }
 }
 
 impl PlexiApp {
@@ -2145,6 +2168,14 @@ impl PlexiApp {
         ));
     }
 
+    /// Recheck at the click as well as during host service. A disconnect can
+    /// race the last frame with the approval card still on screen.
+    pub(super) fn send_requester_gone(&self, id: &str) -> bool {
+        self.pending_send_approvals
+            .iter()
+            .any(|item| item.pending_request_id == id && item.departure(self).is_some())
+    }
+
     /// Service parked `SendToPane` requests waiting on a permission broker decision.
     pub(crate) fn service_pending_send_approvals(&mut self, ctx: &egui::Context) {
         if self.pending_send_approvals.is_empty() {
@@ -2159,78 +2190,60 @@ impl PlexiApp {
                     return;
                 }
             };
-        let now = Instant::now();
         let items = std::mem::take(&mut self.pending_send_approvals);
         let mut remaining_items = Vec::new();
         let mut approved_to_dispatch = Vec::new();
         for item in items {
-            if self.pane_principal(item.owner.number()).as_ref() != Some(&item.owner) {
+            let records = monitor.records_for(&crate::broker::principal::Principal::Pane(
+                item.owner.clone(),
+            ));
+            if let Some(reason) = item.departure(self) {
+                records.retire_pending(std::slice::from_ref(&item.pending_request_id));
+                // A click may already have won the race. Spend its unused Once.
+                if records.decision(&item.pending_request_id)
+                    == Some(crate::broker::gate::ApprovalChoice::Once)
+                {
+                    if let Err(error) = records.withdraw_live_ask(&item.pending_request_id) {
+                        log::error!(
+                            "pane_send: could not withdraw approval {}: {error}",
+                            item.pending_request_id
+                        );
+                    }
+                }
+                if let Some(run) = records
+                    .run(&item.pending_request_id)
+                    .filter(|run| run.state == crate::broker::gate::ContinuationState::Running)
+                {
+                    if let Err(error) = monitor.complete_continuation(
+                        &run.handle(),
+                        crate::broker::gate::ContinuationState::Canceled,
+                        None,
+                    ) {
+                        log::error!(
+                            "pane_send: could not cancel approved send {}: {error}",
+                            item.operation_id
+                        );
+                    }
+                }
                 log::info!(
-                    "pane_send: released waiter for retired requester pending={}",
+                    "pane_send: withdrew request for departed caller pending={}",
                     item.pending_request_id
                 );
                 if let Some(reply) = &item.response_file {
                     crate::rpc::write_json_response(
                         reply,
                         serde_json::json!({
-                            "error": "requesting pane lifetime ended", "error_code": "permission_denied"
-                        }),
-                    );
-                }
-                continue;
-            }
-            let caller_exited = item
-                .origin
-                .socket_caller()
-                .and_then(crate::broker::caller::SocketCaller::peer)
-                .is_some_and(|peer| !crate::host::pane_liveness::pid_is_alive(peer.pid))
-                || item
-                    .response_file
-                    .as_deref()
-                    .and_then(crate::rpc::ReplyRegistry::connected)
-                    == Some(false);
-            if caller_exited || now >= item.expires_at {
-                let detached = monitor.detach_pane_send_waiter(
-                    &item.owner,
-                    &item.operation_id,
-                    &item.pending_request_id,
-                );
-                if let Err(error) = &detached {
-                    log::error!(
-                        "pane_send_approval: could not persist detached waiter pending={}: {error}",
-                        item.pending_request_id
-                    );
-                }
-                let reason = if caller_exited {
-                    "caller_disconnected"
-                } else {
-                    "approval_wait_timeout"
-                };
-                log::info!(
-                    "pane_send_approval: operation={} pending={} reason={reason}",
-                    item.operation_id,
-                    item.pending_request_id
-                );
-                if let Some(ref rf) = item.response_file {
-                    crate::rpc::write_json_response(
-                        rf,
-                        serde_json::json!({
-                                "error": format!("{reason}: pane send was not executed; run `plexi needs-you reconcile --id {}` before retrying with `--operation-id {}`", item.operation_id, item.operation_id),
+                            "error": "requesting pane lifetime ended or caller disconnected; pane send was not executed",
                             "error_code": reason,
-                            "operation_state": if detached.is_ok() { "retry_required" } else { "outcome_unknown" },
+                            "operation_state": "cancelled",
                             "operation_id": item.operation_id,
-                                "pending_request_id": item.pending_request_id,
+                            "pending_request_id": item.pending_request_id,
                         }),
                     );
                 }
                 continue;
             }
-            match monitor
-                .records_for(&crate::broker::principal::Principal::Pane(
-                    item.owner.clone(),
-                ))
-                .decision(&item.pending_request_id)
-            {
+            match records.decision(&item.pending_request_id) {
                 Some(
                     crate::broker::gate::ApprovalChoice::Once
                     | crate::broker::gate::ApprovalChoice::Session
@@ -2301,22 +2314,8 @@ impl PlexiApp {
                 },
             );
         }
-        if let Some(next_expiry) = self
-            .pending_send_approvals
-            .iter()
-            .map(|w| w.expires_at)
-            .min()
-        {
-            let predicted_frame =
-                std::time::Duration::from_secs_f32(ctx.input(|input| input.predicted_dt));
-            let until_expiry = crate::host::wasm_frame::repaint_delay_until(
-                next_expiry,
-                Instant::now(),
-                predicted_frame,
-            );
-            ctx.request_repaint_after(
-                until_expiry.min(Duration::from_millis(500) + predicted_frame),
-            );
+        if !self.pending_send_approvals.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
 }

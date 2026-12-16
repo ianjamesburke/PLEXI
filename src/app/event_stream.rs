@@ -316,7 +316,10 @@ pub(super) fn handle_events_subscribe(
         subscriber_authority: crate::host::event_subscriptions::SubscriberAuthority::External,
         context_id_override: None,
         socket_caller: Some(caller),
-        cancelled: Some(Arc::clone(&connection.cancelled)),
+        cancelled: Some({
+            let flag = Arc::clone(&connection.cancelled);
+            Box::new(move || flag.load(Ordering::Acquire))
+        }),
         reply,
     };
     let plugin_id = request.publisher_plugin_id.clone();
@@ -324,17 +327,12 @@ pub(super) fn handle_events_subscribe(
         error(&mut socket, "host not accepting subscriptions");
         return;
     }
-    let consent_deadline = Instant::now() + Duration::from_secs(120);
     let (subscriber_type, subscriber_id, subscription_id) = loop {
         if connection.cancelled.load(Ordering::Acquire) {
             return;
         }
         if consumer.expired() {
             send(&mut socket, json!({"type":"timeout"}));
-            return;
-        }
-        if Instant::now() >= consent_deadline {
-            error(&mut socket, "subscribe consent timed out");
             return;
         }
         match receiver.recv_timeout(Duration::from_millis(20)) {

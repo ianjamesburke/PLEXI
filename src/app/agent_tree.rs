@@ -152,6 +152,7 @@ impl PlexiApp {
                         || matches!(
                             ask.source,
                             QueueSource::BrokerPending { .. }
+                                | QueueSource::EventConsent { .. }
                                 | QueueSource::NeedsYou {
                                     is_question: false,
                                     ..

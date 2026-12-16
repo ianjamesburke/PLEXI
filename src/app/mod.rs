@@ -655,8 +655,7 @@ pub struct PlexiApp {
     event_publish_rx:
         ui_mailbox::MailboxReceiver<crate::host::event_subscriptions::HostPublishRequest>,
     /// Subscribe or publish requests the broker answered with `Ask`, parked for an explicit
-    /// user decision. The front entry is surfaced as the host event-consent
-    /// modal; [`FocusKind::EventConsent`] is promoted while this is non-empty.
+    /// user decision in the attention queue, keyed by consent request id.
     pub(crate) pending_event_consents:
         std::collections::VecDeque<crate::host::event_subscriptions::PendingEventConsent>,
     /// App-runtime subscriptions waiting for the shared broker to answer.
@@ -726,10 +725,9 @@ pub struct PlexiApp {
     pub zoom: zoom::ZoomState,
     pub attention_queue: attention_queue::AttentionQueueState,
     claude_questions: claude_question::ClaudeQuestions,
-    /// Consent input guards for the event-consent, raw WASM review and
+    /// Consent input guards for the raw WASM review and
     /// keychain recovery dialogs (stints 1498, 1560); the capability prompt
     /// keeps its own on its pane.
-    pub(crate) event_consent_guard: crate::broker::consent::ConsentGuard,
     pub(crate) raw_wasm_review_guard: crate::broker::consent::ConsentGuard,
     pub(crate) keychain_recovery_guard: crate::broker::consent::ConsentGuard,
     // Drop after the host resources that may still refer to these test paths.
@@ -1553,7 +1551,7 @@ fn handle_events_list(mut write_half: crate::platform::ipc::IpcStream, val: &ser
 /// Routes the broker-gated declare/emit round-trip through the UI thread (which
 /// owns the grant store), then writes exactly one JSON reply line and closes.
 /// Like subscribe, a first-time publish under the broker's default `Ask` posture
-/// blocks here until the user answers the host consent modal.
+/// waits for a decision in attention or a disconnect.
 fn handle_events_publish(
     mut write_half: crate::platform::ipc::IpcStream,
     val: serde_json::Value,
@@ -1563,7 +1561,6 @@ fn handle_events_publish(
 ) {
     use crate::host::event_subscriptions::{HostPublishReply, HostPublishRequest, PublishAction};
     use std::io::Write;
-    use std::time::Duration;
 
     let reply_err = |mut w: crate::platform::ipc::IpcStream, message: String| {
         let _ = writeln!(
@@ -1634,7 +1631,18 @@ fn handle_events_publish(
     };
 
     let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<HostPublishReply>(1);
+    let connection = match write_half.try_clone() {
+        Ok(connection) => connection,
+        Err(error) => {
+            reply_err(
+                write_half,
+                format!("cannot track publish connection: {error}"),
+            );
+            return;
+        }
+    };
     let req = HostPublishRequest {
+        connection: Some(connection),
         plugin_id: plugin_id.clone(),
         action,
         from_pane_id,
@@ -1653,15 +1661,11 @@ fn handle_events_publish(
         return;
     }
 
-    // Generous wait: a first-time publish under the default `Ask` posture blocks
-    // until the user answers the host consent modal; a pre-granted publish
-    // replies near-instantly.
-    let reply = match reply_rx.recv_timeout(Duration::from_secs(120)) {
-        Ok(reply) => reply,
-        Err(_) => {
-            reply_err(write_half, "publish consent timed out".to_string());
-            return;
+    let Ok(reply) = reply_rx.recv() else {
+        if crate::platform::ipc::peer_connected(&write_half) {
+            reply_err(write_half, "host publish service stopped".to_string());
         }
+        return;
     };
     let line = match reply {
         HostPublishReply::Ok { detail, event_id } => {
@@ -2161,7 +2165,6 @@ impl PlexiApp {
                     zoom: zoom::ZoomState::default(),
                     attention_queue: attention_queue::AttentionQueueState::default(),
                     claude_questions: Default::default(),
-                    event_consent_guard: Default::default(),
                     raw_wasm_review_guard: Default::default(),
                     keychain_recovery_guard: Default::default(),
                     last_new_context_timing: None,
@@ -2459,7 +2462,6 @@ impl PlexiApp {
             zoom: zoom::ZoomState::default(),
             attention_queue: attention_queue::AttentionQueueState::default(),
             claude_questions: Default::default(),
-            event_consent_guard: Default::default(),
             raw_wasm_review_guard: Default::default(),
             keychain_recovery_guard: Default::default(),
             last_new_context_timing: None,
@@ -3444,7 +3446,6 @@ impl PlexiApp {
             zoom: zoom::ZoomState::default(),
             attention_queue: attention_queue::AttentionQueueState::default(),
             claude_questions: Default::default(),
-            event_consent_guard: Default::default(),
             raw_wasm_review_guard: Default::default(),
             keychain_recovery_guard: Default::default(),
             last_new_context_timing: None,
@@ -4687,7 +4688,6 @@ impl PlexiApp {
                 self.sync_context_rename_focus();
                 self.sync_text_input_focus();
                 self.sync_capability_modal_focus();
-                self.sync_event_consent_focus();
                 self.sync_raw_wasm_review_focus();
                 self.sync_unsaved_changes_focus();
                 // Text in the delivery that closed an overlay (in its key

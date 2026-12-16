@@ -532,7 +532,7 @@ pub struct HostSubscribeRequest {
     /// `None` for transports that establish identity another way (host
     /// MCP's bearer credential, a plugin's own host-known pane id).
     pub socket_caller: Option<crate::broker::caller::SocketCaller>,
-    pub cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub cancelled: Option<Box<dyn Fn() -> bool + Send>>,
     pub reply: SyncSender<HostSubscribeReply>,
 }
 
@@ -582,7 +582,7 @@ impl SubscriberAuthority {
 /// A subscribe or publish request the broker answered with `Ask`: it needs an
 /// explicit user decision before the effect is applied. The UI thread parks one
 /// of these (holding the transport's live `reply` channel inside `action`) and
-/// surfaces a host consent modal; [`HostSubscriptionService::resolve_consent`]
+/// queues a decision in attention; [`HostSubscriptionService::resolve_consent`]
 /// answers it.
 ///
 /// Identity is already host-stamped here — the modal shows it, it is never
@@ -634,10 +634,11 @@ enum ConsentAction {
         /// The pane ceiling captured at admission. Consent combines it with
         /// the current profile posture.
         ceiling: Option<PermissionPosture>,
-        cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+        cancelled: Option<Box<dyn Fn() -> bool + Send>>,
         reply: SyncSender<HostSubscribeReply>,
     },
     Publish {
+        connection: Option<crate::platform::ipc::IpcStream>,
         publish: PublishAction,
         /// Pane the emitting agent lives in (host-stamped); recorded on emitted
         /// events. `0` when the connection had no pane context.
@@ -649,7 +650,7 @@ enum ConsentAction {
 }
 
 impl ConsentAction {
-    fn reject(self, message: String) {
+    fn reject(&self, message: String) {
         match self {
             Self::Subscribe { reply, .. } => {
                 let _ = reply.send(HostSubscribeReply::Err { message });
@@ -663,13 +664,135 @@ impl ConsentAction {
 
 impl PendingEventConsent {
     pub(crate) fn is_cancelled(&self) -> bool {
-        matches!(&self.action, ConsentAction::Subscribe { cancelled: Some(flag), .. }
-            if flag.load(std::sync::atomic::Ordering::Acquire))
+        match &self.action {
+            ConsentAction::Subscribe { cancelled, .. } => {
+                cancelled.as_ref().is_some_and(|cancelled| cancelled())
+            }
+            ConsentAction::Publish { connection, .. } => connection
+                .as_ref()
+                .is_some_and(|stream| !crate::platform::ipc::peer_connected(stream)),
+        }
     }
 
-    /// Human-readable target for the consent modal: `"<plugin> :: <events>"`.
-    pub fn target_label(&self) -> String {
-        format!("{} :: {}", self.plugin_id, self.event_names.join(", "))
+    pub(crate) fn queue_id(&self) -> String {
+        format!("event-consent-{}", self.request_id)
+    }
+
+    /// Each choice is also the exact key the decision guard witnesses.
+    pub(crate) fn choices(&self) -> Vec<(ConsentChoice, &'static str)> {
+        use crate::broker::principal::{GrantLifetime, RecordOwner};
+        let mut choices = vec![(ConsentChoice::AllowOnce, "Allow once")];
+        match RecordOwner::requester(&self.principal).grant_lifetime() {
+            GrantLifetime::Pane => {
+                let label = if self.plugin_id == crate::host::pane_lifecycle::PUBLISHER
+                    && matches!(self.action, ConsentAction::Subscribe { .. })
+                {
+                    "Allow following all panes until the requesting pane closes"
+                } else {
+                    "Allow until this pane closes"
+                };
+                choices.push((ConsentChoice::AllowPane, label))
+            }
+            GrantLifetime::Durable => {
+                choices.push((ConsentChoice::AllowAlways, "Always allow in this workspace"))
+            }
+            // No standing grant is recorded for an outside process.
+            GrantLifetime::Session => {}
+        }
+        choices.push((ConsentChoice::Deny, "Deny"));
+        choices
+    }
+
+    pub(crate) fn ask(&self) -> crate::broker::ask::Ask {
+        use crate::broker::ask::{Ask, Lifetime, Scope};
+        let (tool, resource, payload) = match &self.action {
+            ConsentAction::Subscribe {
+                resource_id,
+                payload_mode,
+                ..
+            } => (
+                "event.subscribe",
+                resource_id.as_deref(),
+                Some(payload_mode),
+            ),
+            ConsentAction::Publish {
+                publish: PublishAction::Declare(_),
+                ..
+            } => ("events.declare", None, None),
+            ConsentAction::Publish {
+                publish: PublishAction::Emit(event),
+                ..
+            } => ("events.emit", Some(event.resource_id.as_str()), None),
+        };
+        let mut args = vec![("plugin".into(), self.plugin_id.clone())];
+        args.extend(
+            self.event_names
+                .iter()
+                .map(|name| ("stream".into(), name.clone())),
+        );
+        if let Some(resource) = resource {
+            let key = if self.plugin_id == crate::host::pane_lifecycle::PUBLISHER {
+                "pane"
+            } else {
+                "resource"
+            };
+            args.push((key.into(), resource.into()));
+        }
+        if let Some(mode) = payload {
+            args.push(("payload".into(), format!("{mode:?}")));
+        }
+        let mut ask = Ask::new(vec![Scope::Use {
+            tool: tool.into(),
+            args,
+        }]);
+        ask.lifetimes = self
+            .choices()
+            .iter()
+            .filter_map(|(choice, _)| match choice {
+                ConsentChoice::AllowOnce => Some(Lifetime::Once),
+                ConsentChoice::AllowPane => Some(Lifetime::Pane),
+                ConsentChoice::AllowAlways => Some(Lifetime::Days30),
+                ConsentChoice::Deny => None,
+            })
+            .collect();
+        ask
+    }
+
+    pub(crate) fn description(&self) -> String {
+        if let ConsentAction::Subscribe { resource_id, .. } = &self.action {
+            if self.plugin_id == crate::host::pane_lifecycle::PUBLISHER
+                && self.event_names == [crate::host::pane_lifecycle::STREAM]
+            {
+                return match resource_id {
+                    Some(id) => format!(
+                        "follow status changes in pane {}",
+                        crate::host::guest_text::escape_untrusted(id, false)
+                    ),
+                    None => "follow pane status changes".to_owned(),
+                };
+            }
+        }
+        format!(
+            "{} {}",
+            self.action_verb(),
+            crate::host::guest_text::escape_untrusted(&self.plugin_id, false)
+        )
+    }
+
+    /// A stale scope must end a parked request even when nobody opens it.
+    pub(crate) fn reject_stale(&self) -> bool {
+        let Some(error) = self.admitted.as_ref().and_then(|a| a.current().err()) else {
+            return false;
+        };
+        log::info!(
+            "event_subscriptions: withdrew request {}: {error}",
+            self.request_id
+        );
+        self.action.reject(format!(
+            "consent no longer applies: {}",
+            error.request_error()
+        ));
+        true
     }
 
     /// Verb for the consent modal copy: readers subscribe, publishers emit.
@@ -687,6 +810,8 @@ impl PendingEventConsent {
 /// store and broker gate. Identity is host-stamped from the pane, never taken
 /// from a CLI argument (anti-spoof, symmetrical to [`HostSubscribeRequest`]).
 pub struct HostPublishRequest {
+    /// A CLI that timed out or went away cannot leave a publish behind.
+    pub connection: Option<crate::platform::ipc::IpcStream>,
     /// App-id namespace to declare/emit under.
     pub plugin_id: String,
     pub action: PublishAction,
@@ -745,14 +870,6 @@ pub enum ConsentChoice {
 }
 
 impl ConsentChoice {
-    pub(crate) fn standing_for(principal: &Principal) -> Self {
-        use crate::broker::principal::{GrantLifetime, RecordOwner};
-        match RecordOwner::requester(principal).grant_lifetime() {
-            GrantLifetime::Pane => Self::AllowPane,
-            GrantLifetime::Session | GrantLifetime::Durable => Self::AllowAlways,
-        }
-    }
-
     pub(crate) fn decision_key(self) -> &'static str {
         match self {
             Self::AllowOnce => "allow_once",
@@ -888,7 +1005,7 @@ impl HostSubscriptionService {
     /// - `Allow` → record the subscription and send `Ok` on `req.reply` now.
     /// - `Deny` / undeclared stream → send `Err` on `req.reply` now.
     /// - `Ask` → record nothing, send nothing; return `Some(consent)` for the
-    ///   caller to park and surface a consent modal. The reply fires later from
+    ///   caller to park in the attention queue. The reply fires later from
     ///   [`Self::resolve_consent`].
     ///
     /// Returns `None` whenever the request was answered immediately.
@@ -896,11 +1013,7 @@ impl HostSubscriptionService {
         &self,
         req: HostSubscribeRequest,
     ) -> Option<PendingEventConsent> {
-        if req
-            .cancelled
-            .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-        {
+        if req.cancelled.as_ref().is_some_and(|cancelled| cancelled()) {
             return None;
         }
         let subscriber = req.principal.clone();
@@ -1394,6 +1507,14 @@ impl HostSubscriptionService {
         &self,
         mut req: HostPublishRequest,
     ) -> Option<PendingEventConsent> {
+        if req
+            .connection
+            .as_ref()
+            .is_some_and(|stream| !crate::platform::ipc::peer_connected(stream))
+        {
+            log::info!("event_subscriptions: publisher disconnected before admission");
+            return None;
+        }
         let publisher = match &req.socket_caller {
             Some(caller) => caller.principal(),
             None => req.subscriber_override.as_ref().and_then(Principal::agent),
@@ -1511,6 +1632,7 @@ impl HostSubscriptionService {
                     subscriber_context_id: context_id,
                     workspace_root: req.workspace_root_override.clone().unwrap_or_default(),
                     action: ConsentAction::Publish {
+                        connection: req.connection,
                         publish: req.action,
                         pane_id,
                         ceiling,
@@ -2390,6 +2512,7 @@ mod tests {
     ) {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let req = HostPublishRequest {
+            connection: None,
             plugin_id: plugin_id.to_string(),
             action,
             from_pane_id: Some(7),

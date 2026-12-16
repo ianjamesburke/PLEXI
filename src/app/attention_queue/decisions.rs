@@ -190,6 +190,13 @@ impl PlexiApp {
         let Some(option) = overlay.options.get(option_idx).cloned() else {
             return false;
         };
+        if let QueueSource::BrokerPending { request_id } = &overlay.source {
+            if self.send_requester_gone(request_id) {
+                self.service_pending_send_approvals(&self.ctx.clone());
+                self.sync_attention_queue();
+                return false;
+            }
+        }
         if !self
             .attention_queue
             .answered_ask_ids
@@ -207,6 +214,49 @@ impl PlexiApp {
 
         // Dispatch through the underlying host approval / notification channel.
         match &overlay.source {
+            QueueSource::EventConsent { request_id } => {
+                use crate::host::event_subscriptions::ConsentChoice;
+                let Some((index, choice)) = self
+                    .pending_event_consents
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.request_id == *request_id && !c.is_cancelled())
+                    .and_then(|(index, c)| {
+                        c.choices()
+                            .into_iter()
+                            .find(|(choice, _)| choice.decision_key() == option.key)
+                            .map(|(choice, _)| (index, choice))
+                    })
+                else {
+                    self.attention_queue
+                        .answered_ask_ids
+                        .remove(&overlay.ask_id);
+                    self.sync_attention_queue();
+                    return false;
+                };
+                let evidence = match self.witness_overlay_decision(
+                    &overlay.ask_id,
+                    &request_id.to_string(),
+                    choice.decision_key(),
+                    choice == ConsentChoice::Deny,
+                ) {
+                    Ok(evidence) => evidence,
+                    Err(error) => {
+                        self.attention_queue
+                            .answered_ask_ids
+                            .remove(&overlay.ask_id);
+                        self.attention_queue.decision_error = Some((overlay.ask_id, error.into()));
+                        return false;
+                    }
+                };
+                let consent = self
+                    .pending_event_consents
+                    .remove(index)
+                    .expect("matched live consent");
+                self.host_subscriptions
+                    .resolve_consent_decided(consent, choice, Some(evidence));
+                self.attention_queue.decision_error = None;
+            }
             QueueSource::BrokerPending { request_id } => {
                 let monitor = match PermissionMonitor::for_profile(&crate::config::config_dir()) {
                     Ok(monitor) => monitor,

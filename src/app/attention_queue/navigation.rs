@@ -90,6 +90,14 @@ impl PlexiApp {
                 .focus_armed(request, now);
         }
         let mut overlay = DecisionOverlayState::from_bar(&bar);
+        if matches!(bar.source, QueueSource::EventConsent { .. })
+            || self
+                .pending_send_approvals
+                .iter()
+                .any(|send| send.pending_request_id == bar.id)
+        {
+            overlay.question = bar.summary.clone();
+        }
         if let QueueSource::BrokerPending { request_id } = &bar.source {
             if PermissionMonitor::loaded(&crate::config::config_dir())
                 .and_then(|monitor| monitor.host_records().pending_id(request_id))
