@@ -1040,6 +1040,10 @@ fn open_every_maintained_plugin(seed: fn(&str, &Path), half: usize) {
     let workspace = h.workspace_root();
     let mut started = 0;
     for id in &ids {
+        // Exercise package identity past the feature gate. The off-state
+        // refusal is covered by follow_work_off_by_default_refuses_to_open.
+        let _experiment = crate::pane_ops::create::release_feature_for_plugin_id(id)
+            .map(|feature| crate::release::set_test_experiments(&[feature]));
         let before = h.state().open_panes;
         let starts = guest_starts_for_test();
         h.app
