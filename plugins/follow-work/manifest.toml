@@ -1,0 +1,22 @@
+schema_version = 2
+
+[launch]
+placement = "zoom"
+on_launch = "focus_existing_in_context"
+
+[plugin]
+id = "follow-work"
+name = "Follow the work"
+version = "0.1.0"
+description = "Follow agent work, decisions and handoffs in this context."
+
+[plugin.capabilities]
+capabilities = ["agents.follow"]
+
+[runtime]
+kind = "python"
+entry = "main.py"
+
+[[contributes.views]]
+id = "follow-work.main"
+default = true

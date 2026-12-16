@@ -1,0 +1,12 @@
+{
+  "selected": "work:PR 3606",
+  "rows": [
+    {"pane_id": 1, "title": "Overnight", "state": "working", "live": true, "turn": 1, "rollup":{"state":"working","children":2}},
+    {"pane_id": 2, "title": "Day lead", "state": "working", "parent_pane_id":1, "turn": 2, "live":true},
+    {"pane_id": 3, "title": "Keyboard focus", "role":"Reviewer", "state":"completed","parent_pane_id":2,"work_ref":"PR 3606","turn":1,"live":false,"summary":"Requested changes. Enter reached an unfocused pane."},
+    {"pane_id": 4, "title": "Second review", "role":"Reviewer", "state":"completed","parent_pane_id":1,"work_ref":"PR 3606","turn":1,"live":false,"summary":"Suggested a follow-up after merge."},
+    {"pane_id": 5, "title": "Fixer", "state":"working","parent_pane_id":2,"work_ref":"PR 3606","turn":2,"live":true},
+    {"pane_id": 6, "title": "Assistant placement", "state":"needs_you","attention":"person","question":"Open as a split or a new tab?","work_ref":"PR 3609","live":true,"turn":1,"parent_pane_id":1},
+    {"pane_id": 7, "title":"Agent breakdown","state":"completed","work_ref":"Design","live":false,"artifact":"brainstorm-mockup.html","summary":"Four reviews and a clickable comparison.","parent_pane_id":1,"turn":1}
+  ]
+}

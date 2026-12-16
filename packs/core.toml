@@ -45,3 +45,8 @@ version = "bundled"
 id      = "github-issues"
 source  = "local:github-issues"
 version = "bundled"
+
+[[plugin]]
+id      = "follow-work"
+source  = "local:follow-work"
+version = "bundled"

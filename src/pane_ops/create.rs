@@ -469,6 +469,7 @@ pub(crate) fn release_feature_for_plugin_id(id: &str) -> Option<crate::release::
         "audio-player" | "video-player" => Some(crate::release::ReleaseFeature::MediaIo),
         "com.plexi.daw-engine-poc" => Some(crate::release::ReleaseFeature::Daw),
         "agents-dashboard" => Some(crate::release::ReleaseFeature::AgentsDashboard),
+        "follow-work" | "follow-work.main" => Some(crate::release::ReleaseFeature::FollowWork),
         "mcp-renderer" => Some(crate::release::ReleaseFeature::McpClient),
         _ => None,
     }
@@ -1109,6 +1110,7 @@ impl PlexiApp {
     ///   id and stashing the displaced pane in `overlay_replaced` so closing the
     ///   plugin restores it (see `PlexiApp::restore_overlay_replacement`). Falls through to
     ///   the root/split path when the context is empty.
+    /// * `Some("zoom")` — open a tab and zoom it, preserving the invoking pane.
     /// * `Some("tab")` — add a tab beside the focused pane; an empty context
     ///   gets a root pane.
     /// * any other hint — split beside the focused pane, or install as the tree
@@ -1183,7 +1185,7 @@ impl PlexiApp {
 
         // Record which terminal we're splitting from before focus moves.
         let linked_pane_id = self.focused_terminal_id(active);
-        if matches!(hint, Some("tab")) {
+        if matches!(hint, Some("tab" | "zoom")) {
             let focused = self.windows[active]
                 .focused_pane
                 .and_then(|tile| self.windows[active].find_first_pane_in(tile));
@@ -1198,6 +1200,12 @@ impl PlexiApp {
                 let old_focus = self.windows[active].focused_pane;
                 self.push_focus_history(window_id, old_focus);
                 self.insert_pane_as_tab(active, focused, new_id, true);
+                if hint == Some("zoom") {
+                    if let Some(tile) = self.windows[active].tree.tiles.find_pane(&new_id) {
+                        self.windows[active].zoom_to(tile);
+                        log::info!("view: zoomed new pane {new_id}");
+                    }
+                }
                 log::info!("plugin::{plugin_id}: launched as tab pane {new_id}");
                 return Some(new_id);
             }
@@ -3993,6 +4001,12 @@ impl PlexiApp {
                 cwd_override.as_deref(),
                 registry_root,
             ) {
+                if layout.as_deref() == Some("zoom") {
+                    if let Some((win, tile)) = self.find_pane_in_any_window(existing_id) {
+                        self.windows[win].zoom_to(tile);
+                        log::info!("view: zoomed existing pane {existing_id}");
+                    }
+                }
                 return Ok(Some(existing_id));
             }
         }
@@ -5277,6 +5291,36 @@ pub(crate) struct WorkerSpawn<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_work_experiment_off_refuses_both_view_ids() {
+        let _off = crate::release::set_test_experiments(&[]);
+        for id in ["follow-work", "follow-work.main"] {
+            assert_eq!(release_feature_for_plugin_id(id), Some(crate::release::ReleaseFeature::FollowWork));
+        }
+    }
+
+    #[test]
+    fn zoomed_tab_keeps_the_original_pane_and_back_restores_it() {
+        let mut h = HostHarness::new();
+        let original = h.add_test_pane();
+        h.focus_pane(original);
+        let (app, snapshot) = load_counter();
+        let opened = h.app.open_wasm_view_instance(super::WasmViewInstanceSpec {
+            target_win: 0, plugin_id: "counter-pane", app, snapshot,
+            workspace_root: std::env::temp_dir(), permissions: PluginPermissions::default(),
+            capability_ids: None, layout: Some("zoom"), launch_args: Vec::new(),
+        }).expect("zoomed tab");
+        assert_ne!(opened, original);
+        let w = &h.app.windows[0];
+        let tab = w.tree.tiles.find_pane(&opened).expect("new pane");
+        assert_eq!(w.zoomed_pane, Some(tab));
+        assert!(w.panes.contains_key(&original));
+        h.app.step_focus_history_back();
+        let w = &h.app.windows[0];
+        assert_eq!(w.focused_pane, w.tree.tiles.find_pane(&original));
+        assert_eq!(w.zoomed_pane, None);
+    }
 
     /// Stint 2158: the Assistant's launch path refuses through the shared
     /// view-to-experiment table with the CLI's full text, and opens nothing.
