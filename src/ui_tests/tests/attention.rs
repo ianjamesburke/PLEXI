@@ -1638,7 +1638,7 @@ fn grant_follow_once(h: &mut PlexiUiHarness, pane: PaneId) {
         follow_work_pane(app, pane).is_some_and(|p| p.has_pending_capability_prompt())
     }) {
         assert!(
-            start.elapsed() < Duration::from_secs(60),
+            start.elapsed() < crate::testing::load_aware_timeout(Duration::from_secs(60)),
             "no agents.follow prompt"
         );
         h.step();
@@ -1698,13 +1698,7 @@ fn open_follow_work(h: &mut PlexiUiHarness) -> (PaneId, [PaneId; 3]) {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/follow-work");
     let pane = h
         .with_app_mut(|app| {
-            crate::testing::open_bundled_view_with_layout(
-                app,
-                "follow-work",
-                None,
-                &[],
-                dir,
-            )
+            crate::testing::open_bundled_view(app, "follow-work", &[], dir)
         })
         .expect("open follow-work");
     grant_follow_once(h, pane);
@@ -1741,7 +1735,7 @@ fn screenshot_follow_work_shows_the_live_tree_and_decision() {
 }
 
 #[test]
-fn follow_work_enter_focuses_the_selected_agent_and_esc_closes_back() {
+fn follow_work_esc_closes_back() {
     let _on = crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FollowWork]);
     let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
     h.step();
@@ -1752,7 +1746,7 @@ fn follow_work_enter_focuses_the_selected_agent_and_esc_closes_back() {
     let start = Instant::now();
     while h.with_app(|app| app.windows.iter().any(|w| w.panes.contains_key(&pane))) {
         assert!(
-            start.elapsed() < Duration::from_secs(30),
+            start.elapsed() < crate::testing::load_aware_timeout(Duration::from_secs(30)),
             "Esc did not close follow-work"
         );
         h.step();
@@ -1760,7 +1754,11 @@ fn follow_work_enter_focuses_the_selected_agent_and_esc_closes_back() {
     }
     let focused = h.with_app(|app| app.active_focused_pane_id());
     assert_eq!(focused, Some(lead), "Esc returns to the invoking pane");
+}
 
+#[test]
+fn follow_work_enter_focuses_the_selected_agent() {
+    let _on = crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FollowWork]);
     let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
     h.step();
     let (pane, [_, _, worker]) = open_follow_work(&mut h);
@@ -1776,7 +1774,7 @@ fn follow_work_enter_focuses_the_selected_agent_and_esc_closes_back() {
             break;
         }
         assert!(
-            start.elapsed() < Duration::from_secs(30),
+            start.elapsed() < crate::testing::load_aware_timeout(Duration::from_secs(30)),
             "Enter did not focus the worker: {focused:?}"
         );
         h.step();

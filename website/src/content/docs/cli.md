@@ -679,6 +679,7 @@ exit 1 is an error to inspect. Never use one long wait or respawn on timeout.
 | `wait` | Wait for one or more child agent panes to finish via `plexi agent done` and pull their results |
 | `ask` | Escalate a blocking question to the parent master agent (Tier 1 `Blocked` state) |
 | `report` | Report agent state for this pane to the host |
+| `tree` | Follow work in the caller's context, including workers that reported with follow_work enabled in this host session and then closed |
 | `status` | Show current agent state for all panes |
 | `history` | Show closed agent runs and sessions from `~/.plexi-<channel>/agent_history.jsonl` |
 | `reopen` | Reopen a closed agent run or session from `agent_history.jsonl` in its saved working directory |
@@ -915,6 +916,7 @@ Example: plexi agent spawn researcher --task "Audit auth module" --subcontext au
 |---|---|---|---|
 | `<name>` | string | yes | Agent name in `<workspace>/.plexi/agents/<name>/` or `~/.plexi-<channel>/agents/<name>/` |
 | `--task` | string | yes | Task brief passed to the spawned agent harness |
+| `--work-ref` | string | no | Group related workers in Follow the work with a shared reference (e.g. pr-3606) |
 | `--subcontext` | string | no | Sub-context name to spawn into |
 | `--ephemeral` | flag | no | Auto-close the pane on clean exit (`0`) so the sub-context collapses when all workers finish |
 | `--from` | string | no | Place the worker beside this pane id or name. It does not change who spawned it |
@@ -993,6 +995,12 @@ Example: plexi agent report --state working --agent claude-code
 | `--session-id` | string | no | Session ID (optional, from hook event JSON) |
 | `--event` | string | no | Raw provider lifecycle event, retained separately from the UI state |
 | `--blocked-reason` | string | no | Explicit blocking reason; state-only callers remain supported |
+
+### `plexi agent tree`
+
+Follow work in the caller's context, including workers that reported with follow_work enabled in this host session and then closed.
+
+Each row has pane_id, parent_pane_id, role, title, state, live, turn and a separate live descendant rollup. Only attention=person, pane or permission needs a human. Group related agents with spawn --work-ref or return work_ref, owner and artifact via agent done --result. These labels describe work and grant no authority. Use --json for the full snapshot.
 
 ### `plexi agent status`
 

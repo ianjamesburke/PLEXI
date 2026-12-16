@@ -1278,6 +1278,24 @@
         },
         {
           "additionalProperties": false,
+          "description": "The caller's own context. The wire cannot select a different one.",
+          "properties": {
+            "response_file": {
+              "type": "string"
+            },
+            "type": {
+              "const": "get_agent_tree",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "response_file"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Open a typed pipe.\nmode: \"json\" | \"binary\"\ndirection: \"in\" | \"out\" | \"duplex\"",
           "properties": {
             "direction": {
