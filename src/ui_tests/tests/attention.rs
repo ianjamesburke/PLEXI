@@ -1582,3 +1582,179 @@ fn screenshot_attention_queue_long_list_scrolled() {
             .unwrap();
     }
 }
+
+/// Stint 2201: the bundled Follow the work plugin, through its real Python
+/// runtime and consent prompt, shows a three-level live agent tree with the
+/// person's decision; Enter focuses the selected live agent in this context.
+fn follow_work_pane(
+    app: &mut PlexiApp,
+    pane: PaneId,
+) -> Option<&mut crate::host::wasm_python::LivePythonPane> {
+    let window = app.active_window;
+    match &mut app.windows[window].panes.get_mut(&pane)?.as_view_mut()?.runtime {
+        ViewRuntime::Python(p) => Some(p),
+        _ => None,
+    }
+}
+
+fn follow_work_labels(h: &mut PlexiUiHarness, pane: PaneId) -> Vec<String> {
+    h.with_app_mut(|app| {
+        follow_work_pane(app, pane)
+            .map(|p| p.semantic_state().nodes.into_iter().filter_map(|n| n.label).collect())
+            .unwrap_or_default()
+    })
+}
+
+fn wait_for_follow_work(h: &mut PlexiUiHarness, pane: PaneId, want: impl Fn(&[String]) -> bool) {
+    let start = Instant::now();
+    loop {
+        let labels = follow_work_labels(h, pane);
+        if want(&labels) {
+            return;
+        }
+        assert!(
+            start.elapsed() < crate::testing::load_aware_timeout(Duration::from_secs(60)),
+            "follow-work never showed the expected rows: {labels:?}"
+        );
+        h.step();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Seeds lead › reviewer › worker, the worker asking the person, and opens
+/// the plugin after granting `agents.follow` through the real prompt.
+fn open_follow_work(h: &mut PlexiUiHarness) -> (PaneId, [PaneId; 3]) {
+    let agents = h.with_app_mut(|app| {
+        fn agent(
+            app: &mut PlexiApp,
+            name: &str,
+            parent: Option<PaneId>,
+            state: plexi_protocol::AgentState,
+        ) -> PaneId {
+            let id = add_attention_result_terminal(
+                app,
+                Some(("claude", name)),
+                parent,
+                parent.map(|p| format!("pane:{p}")).as_deref(),
+            );
+            set_attention_agent_state(app, id, state);
+            if let Some(term) = app
+                .windows
+                .iter_mut()
+                .find_map(|w| w.panes.get_mut(&id))
+                .and_then(|p| p.as_terminal_mut())
+            {
+                term.name = Some(name.into());
+            }
+            id
+        }
+        use plexi_protocol::AgentState::{NeedsYou, Working};
+        let lead = agent(app, "chief", None, Working);
+        let reviewer = agent(app, "reviewer", Some(lead), Working);
+        let worker = agent(app, "worker", Some(reviewer), NeedsYou);
+        let window = &mut app.windows[app.active_window];
+        let tiles = [lead, reviewer, worker]
+            .iter()
+            .filter_map(|id| window.tree.tiles.find_pane(id))
+            .collect();
+        window.tree.root = Some(window.tree.tiles.insert_horizontal_tile(tiles));
+        window.focused_pane = window.tree.tiles.find_pane(&lead);
+        app.sync_attention_queue();
+        [lead, reviewer, worker]
+    });
+    h.run_steps(2);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/follow-work");
+    let pane = h
+        .with_app_mut(|app| {
+            crate::testing::open_bundled_view_with_layout(app, "follow-work", Some("zoom"), &[], dir)
+        })
+        .expect("open follow-work");
+    let start = Instant::now();
+    while !h.with_app_mut(|app| {
+        follow_work_pane(app, pane).is_some_and(|p| p.has_pending_capability_prompt())
+    }) {
+        assert!(start.elapsed() < Duration::from_secs(60), "no agents.follow prompt");
+        h.step();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    h.with_app_mut(|app| {
+        if let Some(p) = follow_work_pane(app, pane) {
+            p.backdate_capability_guard(crate::broker::consent::ARM_DELAY);
+        }
+    });
+    h.run_steps(5);
+    h.harness().get_by_label("Grant once").click();
+    wait_for_follow_work(h, pane, |l| {
+        l.iter().any(|s| s.contains("chief  ›  reviewer  ›  worker"))
+            && l.iter().any(|s| s == "Your decision")
+    });
+    (pane, agents)
+}
+
+// layout-surface: src/ui/dialog.rs
+#[test]
+fn screenshot_follow_work_shows_the_live_tree_and_decision() {
+    let _on = crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FollowWork]);
+    for theme in ["plexi-dawn", "plexi-dusk"] {
+        for (width, height) in [(1280.0, 800.0), (420.0, 600.0)] {
+            let mut h = PlexiUiHarness::new_sized(width, height);
+            apply_fixture_theme(&mut h, theme);
+            h.step();
+            let (pane, _) = open_follow_work(&mut h);
+            let labels = follow_work_labels(&mut h, pane);
+            assert!(labels.iter().any(|s| s == "Open Needs you with ⌘I to respond."), "{labels:?}");
+            h.run_steps(3);
+            h.save_screenshot(&evidence_png!(&format!("_{theme}_{width}x{height}")))
+                .expect("follow-work screenshot");
+        }
+    }
+}
+
+#[test]
+fn follow_work_enter_focuses_the_selected_agent_and_esc_closes_back() {
+    let _on = crate::release::set_test_experiments(&[crate::release::ReleaseFeature::FollowWork]);
+    let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
+    h.step();
+    let (pane, [lead, ..]) = open_follow_work(&mut h);
+    h.focus_pane(pane).expect("plugin owns input");
+    h.run_steps(2);
+    h.harness().key_press(egui::Key::Escape);
+    let start = Instant::now();
+    while h.with_app(|app| app.windows.iter().any(|w| w.panes.contains_key(&pane))) {
+        assert!(start.elapsed() < Duration::from_secs(30), "Esc did not close follow-work");
+        h.step();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let focused = h.with_app(|app| {
+        let w = &app.windows[app.active_window];
+        w.focused_pane.and_then(|t| w.find_first_pane_in(t))
+    });
+    assert_eq!(focused, Some(lead), "Esc returns to the invoking pane");
+
+    let (pane, [lead, ..]) = open_follow_work(&mut h);
+    h.focus_pane(pane).expect("plugin owns input");
+    h.run_steps(2);
+    h.harness().key_press(egui::Key::Enter);
+    let start = Instant::now();
+    loop {
+        let focused = h.with_app(|app| {
+            let w = &app.windows[app.active_window];
+            w.focused_pane.and_then(|t| w.find_first_pane_in(t))
+        });
+        if focused == Some(lead) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "Enter did not focus the lead: {focused:?}");
+        h.step();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn follow_work_off_by_default_refuses_to_open() {
+    let _off = crate::release::set_test_experiments(&[]);
+    let mut h = PlexiUiHarness::new_sized(800.0, 600.0);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/follow-work");
+    let opened = h.with_app_mut(|app| crate::testing::open_bundled_view(app, "follow-work", &[], dir));
+    assert!(opened.is_err(), "follow_work off must refuse the launch: {opened:?}");
+}
