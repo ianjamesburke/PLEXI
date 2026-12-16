@@ -4653,9 +4653,9 @@ impl PermissionMonitor {
         Ok(PaneSendClaim::Claimed(handle))
     }
 
-    /// Record that the pane-send waiter has ended without executing the send.
-    /// The pending human decision stays open, but approval cannot resume this
-    /// particular waiter and must not be reported as operation completion.
+    /// Seed a legacy detached waiter for restart and migration tests.
+    /// Live sends now stay connected until the decision or cancellation.
+    #[cfg(test)]
     pub(crate) fn detach_pane_send_waiter(
         &self,
         owner: &PanePrincipal,
