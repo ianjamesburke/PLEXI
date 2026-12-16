@@ -599,6 +599,7 @@ pub const VALID_PLACEMENTS: &[&str] = &[
     "split_left",
     "split_above",
     "tab",
+    "zoom",
     "new_window",
 ];
 

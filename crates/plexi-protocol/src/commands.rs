@@ -551,6 +551,8 @@ pub enum HostRequest {
     },
     /// Get all tracked pane agent states. Writes JSON array to response_file.
     GetAgentStates { response_file: String },
+    /// The caller's own context. The wire cannot select a different one.
+    GetAgentTree { response_file: String },
     /// Open a typed pipe.
     /// mode: "json" | "binary"
     /// direction: "in" | "out" | "duplex"

@@ -24,6 +24,7 @@ mod event_stream;
 pub mod file_handlers;
 pub(crate) mod file_open;
 mod fleet;
+pub(crate) mod agent_tree;
 mod focus;
 pub(crate) mod focus_journal;
 pub(crate) mod host_instance;

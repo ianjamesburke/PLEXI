@@ -394,6 +394,8 @@ class PluginRuntime:
                 error=ev.get("error"),
                 refused=ev.get("refused"),
             ))
+        elif t == "agent_tree_result":
+            self._dispatch(_agent_tree_event(ev))
         elif t == "capability_decision":
             self._handle_capability_decision(ev)
         elif t == "ui_action":
@@ -1344,6 +1346,10 @@ class PluginRuntime:
             })
         elif isinstance(effect, effects.ReadHostLog):
             _emit({"type": "read_host_log", "max_bytes": int(effect.max_bytes)})
+        elif isinstance(effect, effects.ReadAgentTree):
+            _emit({"type": "read_agent_tree", "watch": bool(effect.watch)})
+        elif isinstance(effect, effects.FocusAgentPane):
+            _emit({"type": "focus_agent_pane", "pane_id": int(effect.pane_id)})
         elif isinstance(effect, effects.RequestCapability):
             _emit({
                 "type": "capability_request",
@@ -1477,6 +1483,27 @@ class PluginRuntime:
                 merged = values
             components[component_key] = merged
         scoped[_COMPONENT_STATE_NAMESPACE] = components
+
+
+def _agent_tree_event(ev: dict) -> "events.AgentTreeChanged":
+    """Decode an ``agent_tree_result``. Rows keep only the declared fields;
+    a malformed row is dropped rather than shown half-read."""
+    names = {f for f in events.AgentTreeRow.__dataclass_fields__}
+    rows = []
+    for raw in ev.get("rows") or ():
+        if not isinstance(raw, dict) or not isinstance(raw.get("pane_id"), int):
+            continue
+        fields = {k: v for k, v in raw.items() if k in names}
+        if not isinstance(fields.get("rollup"), (dict, type(None))):
+            fields["rollup"] = None
+        rows.append(events.AgentTreeRow(**fields))
+    context_id = ev.get("context_id")
+    return events.AgentTreeChanged(
+        rows=tuple(rows),
+        context_id=context_id if isinstance(context_id, int) else None,
+        error=ev.get("error"),
+        refused=ev.get("refused"),
+    )
 
 
 def _host_log(level: str, msg: str) -> None:

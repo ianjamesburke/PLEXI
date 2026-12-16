@@ -481,6 +481,18 @@ impl PlexiApp {
                         self.apply_inline_pane_name(new_pane_id, custom_name);
                     }
                 }
+                if crate::release::feature_enabled(crate::release::ReleaseFeature::FollowWork) {
+                    if let Some((_, label)) = initial_slots.iter().find(|(k, _)| k == "work_ref") {
+                        if let Some(t) = self
+                            .windows
+                            .iter_mut()
+                            .find_map(|w| w.panes.get_mut(&new_pane_id))
+                            .and_then(|p| p.as_terminal_mut())
+                        {
+                            t.work_ref = super::super::agent_tree::reference(label);
+                        }
+                    }
+                }
                 for (slot_key, slot_val) in initial_slots {
                     let _ = self.write_pane_slot_internal(
                         new_pane_id,

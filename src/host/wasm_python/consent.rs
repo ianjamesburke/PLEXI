@@ -23,7 +23,7 @@ use crate::host::guest_text;
 /// of them enters the launch set, and declaring one mints no grant. A
 /// capability neither here nor implicit keeps the launch-set rule until stint
 /// 1238 moves it to broker admission.
-pub(crate) const CONSENT_CAPABILITIES: [Capability; 14] = [
+pub(crate) const CONSENT_CAPABILITIES: [Capability; 15] = [
     Capability::NetHttp,
     Capability::FsRead,
     Capability::FsWrite,
@@ -38,6 +38,7 @@ pub(crate) const CONSENT_CAPABILITIES: [Capability; 14] = [
     Capability::LogsRead,
     Capability::PipeOpen,
     Capability::McpClient,
+    Capability::AgentsFollow,
 ];
 
 /// The raw id `show_notification` needs. It is not a [`Capability`], so no
@@ -502,6 +503,29 @@ impl LogFollow {
     }
 }
 
+/// An agent tree read or watch (stint 2200): one admission, held, that
+/// answers every tree the host offers while the grant stands. Each delivery
+/// commits against the live broker; an unchanged tree is not sent again.
+pub(crate) struct AgentTreeFollow {
+    pub(crate) admitted: Admitted,
+    /// Keep sending changes after the first tree.
+    pub(crate) watch: bool,
+    /// The last tree sent, to send only changes.
+    pub(crate) last_sent: Option<Value>,
+    pub(crate) checked: Option<std::time::Instant>,
+}
+
+impl AgentTreeFollow {
+    pub(crate) fn start(admitted: Admitted, watch: bool) -> Self {
+        Self {
+            admitted: admitted.held(),
+            watch,
+            last_sent: None,
+            checked: None,
+        }
+    }
+}
+
 /// One pane's consent state: the asks it waits on, and the last decision that
 /// could not be saved. Lives exactly as long as the pane.
 #[derive(Default)]
@@ -515,6 +539,8 @@ pub(crate) struct PaneConsent {
     pub(crate) last_error: Option<(String, String)>,
     /// The host log follow this guest holds. Ends with the guest.
     pub(crate) log_follow: Option<LogFollow>,
+    /// The agent tree read or watch this guest holds. Ends with the guest.
+    pub(crate) agent_tree: Option<AgentTreeFollow>,
 }
 
 impl PaneConsent {

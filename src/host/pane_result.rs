@@ -36,6 +36,20 @@ pub struct PaneResultState {
     pub last_validation_errors: Vec<String>,
     /// True once the pane has been closed.
     pub pane_closed: bool,
+    /// Provenance of the last agent-done report, retained for closed workers in this host.
+    #[serde(skip)]
+    pub(crate) work_origin: Option<WorkOrigin>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WorkOrigin {
+    pub context_id: u64,
+    pub parent: Option<u64>,
+    pub title: String,
+    pub role: String,
+    pub work_ref: Option<String>,
+    pub turn: usize,
+    pub summary: Option<String>,
 }
 
 /// Reason a `plexi pane result write` call was rejected by the host.

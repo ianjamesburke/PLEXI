@@ -406,7 +406,7 @@ pub(crate) const TABLE: &[Line] = &[
     line(
         R::Python,
         F::Panes,
-        &["panes.read", "panes.control", "panes.spawn", "spawn.plugin", "terminal.bindings", "permissions.manage"],
+        &["panes.read", "panes.control", "panes.spawn", "spawn.plugin", "terminal.bindings", "permissions.manage", "agents.follow"],
         PY_CONSENT,
     ),
     line(R::Python, F::Pipes, &["pipe.open"], PY_CONSENT),

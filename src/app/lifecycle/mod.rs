@@ -193,6 +193,7 @@ impl PlexiApp {
             plexi_protocol::HostRequest::SetAgentState { .. }
             | plexi_protocol::HostRequest::SetPipStatus { .. }
             | plexi_protocol::HostRequest::GetAgentStates { .. }
+            | plexi_protocol::HostRequest::GetAgentTree { .. }
             | plexi_protocol::HostRequest::Notify { .. }
             | plexi_protocol::HostRequest::DismissNotification { .. } => {
                 self.handle_status_request(origin, &cmd)

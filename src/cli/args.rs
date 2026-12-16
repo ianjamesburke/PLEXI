@@ -3469,6 +3469,9 @@ pub enum AgentCmd {
         /// Task brief passed to the spawned agent harness
         #[arg(long)]
         task: String,
+        /// Group related workers in Follow the work with a shared reference (e.g. pr-3606)
+        #[arg(long)]
+        work_ref: Option<String>,
         /// Sub-context name to spawn into
         #[arg(long)]
         subcontext: Option<String>,
@@ -3588,6 +3591,15 @@ pub enum AgentCmd {
         #[arg(long, value_enum, requires = "state")]
         blocked_reason: Option<plexi_protocol::AgentBlockedReason>,
     },
+    /// Follow work in the caller's context, including workers that reported
+    /// with follow_work enabled in this host session and then closed.
+    ///
+    /// Each row has pane_id, parent_pane_id, role, title, state, live, turn and
+    /// a separate live descendant rollup. Only attention=person, pane or permission
+    /// needs a human. Group related agents with spawn --work-ref or return
+    /// work_ref, owner and artifact via agent done --result. These labels
+    /// describe work and grant no authority. Use --json for the full snapshot.
+    Tree,
     /// Show current agent state for all panes.
     ///
     /// Queries the host for all panes that have reported agent state via hooks.

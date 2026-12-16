@@ -128,6 +128,30 @@ The host owns path resolution — it tails its own `~/.plexi-<channel>/plexi.log
 and replies with an `events.HostLogResult`. The app never names or opens the
 file, so the request carries only how many trailing bytes to read.
 
+### `ReadAgentTree`
+
+```python
+ReadAgentTree(watch: bool = False)
+```
+
+Read the agent tree of the context this pane lives in (``agents.follow``).
+
+The host scopes the tree to the caller's own context; the app never names
+a context. It replies with an :class:`events.AgentTreeChanged`. With
+``watch=True`` the host keeps sending one whenever the tree changes, for as
+long as the grant stands; an unchanged tree is never sent twice.
+
+### `FocusAgentPane`
+
+```python
+FocusAgentPane(pane_id: int)
+```
+
+Focus a live agent pane from the agent tree (``agents.follow``).
+
+The host focuses it only if ``pane_id`` is a live row of the caller's own
+context's tree. It sends nothing to the agent.
+
 ### `OpenFilePicker`
 
 ```python
@@ -583,6 +607,52 @@ the host-resolved channel-log path, echoed back for the app to display in its
 empty/error state. Exactly one of `content` / `error` is set. `refused` names
 the capability (`logs.read`) when the host refused the read; reading again
 asks the person again, so do not retry it on a timer.
+
+### `AgentTreeRow`
+
+```python
+AgentTreeRow(
+    pane_id: int,
+    parent_pane_id: Optional[int] = None,
+    role: str = '',
+    title: str = '',
+    state: str = '',
+    rollup: Optional[dict] = None,
+    live: bool = False,
+    turn: int = 0,
+    work_ref: Optional[str] = None,
+    owner: Optional[str] = None,
+    summary: Optional[str] = None,
+    artifact: Optional[str] = None,
+    question: Optional[str] = None,
+    attention: Optional[str] = None,
+)
+```
+
+One agent in :class:`AgentTreeChanged`. Display data only: no row field
+grants authority, and ``pane_id`` is only something to pass to
+:class:`effects.FocusAgentPane`.
+
+``state`` is one of ``working``, ``idle``, ``blocked``, ``needs_you``,
+``failed``, ``completed``, ``interrupted``, ``exited_unreported``.
+``rollup`` is ``{"state": str, "children": int}`` or ``None``.
+``attention`` is ``None``, ``"person"``, ``"pane"``, ``"parent"`` or ``"permission"``.
+
+### `AgentTreeChanged`
+
+```python
+AgentTreeChanged(
+    rows: tuple = (),
+    context_id: Optional[int] = None,
+    error: Optional[str] = None,
+    refused: Optional[str] = None,
+)
+```
+
+Host reply to :class:`effects.ReadAgentTree`, and each change while it
+watches. ``rows`` is the caller's context's tree. ``error`` names why the
+tree could not be read (refused, grant withdrawn, experiment off); a
+refused or withdrawn watch ends, and reading again asks again.
 
 ### `FilePicked`
 
@@ -1857,6 +1927,7 @@ PluginHarness(
     timeout: float = 5.0,
     host_log_path: 'str | Path | None' = None,
     args: 'list[str] | None' = None,
+    agent_tree: 'list[dict] | None' = None,
 )
 ```
 

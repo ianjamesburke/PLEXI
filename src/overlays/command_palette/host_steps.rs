@@ -467,6 +467,7 @@ impl PlexiApp {
                     crate::cli::args::AgentCmd::Spawn {
                         name,
                         task,
+                        work_ref,
                         subcontext,
                         ephemeral,
                         from,
@@ -490,7 +491,7 @@ impl PlexiApp {
                     },
                     None => default_pane_id,
                 };
-                let payload = match crate::cli::agent::agent_spawn_payload(
+                let mut payload = match crate::cli::agent::agent_spawn_payload(
                     &name,
                     &eff_cwd,
                     (!task.is_empty()).then_some(task.as_str()),
@@ -501,6 +502,9 @@ impl PlexiApp {
                     Ok(payload) => payload,
                     Err(error) => return step_failed(1, error.to_string()),
                 };
+                if let Err(error) = crate::cli::agent::attach_work_ref(&mut payload, work_ref.as_deref()) {
+                    return step_failed(2, error);
+                }
                 let req = match serde_json::from_value::<plexi_protocol::HostRequest>(payload) {
                     Ok(req) => req,
                     Err(error) => {

@@ -29,6 +29,7 @@ pub enum ReleaseFeature {
     AgentMesh,
     PluginAi,
     AgentChildren,
+    FollowWork,
 }
 
 impl ReleaseFeature {
@@ -51,6 +52,7 @@ impl ReleaseFeature {
         Self::AgentMesh,
         Self::PluginAi,
         Self::AgentChildren,
+        Self::FollowWork,
     ];
 
     /// The `[experiments]` config key and the name used by `plexi experiments`.
@@ -74,6 +76,7 @@ impl ReleaseFeature {
             Self::AgentMesh => "agent_mesh",
             Self::PluginAi => "plugin_ai",
             Self::AgentChildren => "agent_children",
+            Self::FollowWork => "follow_work",
         }
     }
 
@@ -100,6 +103,7 @@ impl ReleaseFeature {
             Self::Routines => "Scheduled commands (`routine`)",
             Self::AgentMesh => "Agent roles, spawning, teams and fleet control (`agent` beyond status hooks and worker completion)",
             Self::PluginAi => "AI calls from Python plugins (`ai.query`)",
+            Self::FollowWork => "Follow the work by outcome, handoff and agent in the current context",
             Self::AgentChildren => "An agent spawned from a pane opens as that pane's child, not a split beside it",
         }
     }
@@ -132,6 +136,10 @@ impl ReleaseFeature {
                 Arg(&["view", "open"], "mcp"),
             ],
             Self::Routines => &[Sub(&["routine"])],
+            Self::FollowWork => &[
+                Sub(&["agent", "tree"]),
+                Arg(&["agent", "spawn"], "work_ref"),
+            ],
             Self::AgentMesh => &[
                 Sub(&["agent", "create"]),
                 Sub(&["agent", "flags"]),

@@ -338,7 +338,8 @@ class PluginHarness:
 
     def __init__(self, plugin_path: "str | Path", width: int = 800, height: int = 600,
                  timeout: float = 5.0, host_log_path: "str | Path | None" = None,
-                 args: "list[str] | None" = None) -> None:
+                 args: "list[str] | None" = None,
+                 agent_tree: "list[dict] | None" = None) -> None:
         self._width = width
         self._height = height
         self._timeout = timeout
@@ -347,6 +348,14 @@ class PluginHarness:
         # same way the live host tails `~/.plexi-<channel>/plexi.log`. Leave it
         # None to exercise the unreachable-log path (host replies with an error).
         self._host_log_path = Path(host_log_path) if host_log_path is not None else None
+        # Simulates the host side of `read_agent_tree` / `focus_agent_pane`
+        # (`agents.follow`): `agent_tree` is the caller's context's rows, None
+        # for a refused grant. A watch is answered once per distinct tree.
+        self._agent_tree = agent_tree
+        self._agent_watch = False
+        self._agent_tree_sent: "list[dict] | None" = None
+        #: Pane ids the app asked to focus that were live rows of its tree.
+        self.focused_agent_panes: "list[int]" = []
         self._draw_commands: "list[dict]" = []
         self._frame_id = 0
         self._stdout_q: "queue.Queue[str | None]" = queue.Queue()
@@ -473,7 +482,18 @@ class PluginHarness:
         a ``host_log_result``. With no configured path or an unreadable file it
         replies with an error result so the unreachable-log UI path is testable.
         """
-        if ev.get("type") != "read_host_log":
+        kind = ev.get("type")
+        if kind == "read_agent_tree":
+            self._agent_watch = bool(ev.get("watch"))
+            self._agent_tree_sent = None
+            self._send_agent_tree()
+            return
+        if kind == "focus_agent_pane":
+            rows = self._agent_tree or []
+            if any(r.get("pane_id") == ev.get("pane_id") and r.get("live") for r in rows):
+                self.focused_agent_panes.append(ev["pane_id"])
+            return
+        if kind != "read_host_log":
             return
         max_bytes = int(ev.get("max_bytes") or 256 * 1024)
         path = self._host_log_path
@@ -497,6 +517,30 @@ class PluginHarness:
         except OSError as e:
             self._send({"type": "host_log_result",
                         "error": f"open {path}: {e}", "path": str(path)})
+
+    def _send_agent_tree(self) -> None:
+        if self._agent_tree is None:
+            self._agent_watch = False
+            self._send({"type": "agent_tree_result",
+                        "error": "agents.follow was not allowed", "refused": "agents.follow"})
+            return
+        if self._agent_tree == self._agent_tree_sent:
+            return
+        self._agent_tree_sent = [dict(r) for r in self._agent_tree]
+        self._send({"type": "agent_tree_result", "context_id": 1, "rows": self._agent_tree_sent})
+
+    def set_agent_tree(self, rows: "list[dict]") -> None:
+        """Change the simulated tree; a watching app gets it if it differs."""
+        self._agent_tree = rows
+        if self._agent_watch:
+            self._send_agent_tree()
+
+    def revoke_agent_tree(self) -> None:
+        """Withdraw `agents.follow`: a watch ends with an error, later reads are refused."""
+        watching, self._agent_tree, self._agent_watch = self._agent_watch, None, False
+        if watching:
+            self._send({"type": "agent_tree_result",
+                        "error": "agents.follow was withdrawn", "refused": "agents.follow"})
 
     def _send(self, event: dict) -> None:
         assert self._proc.stdin is not None

@@ -300,6 +300,13 @@ pub enum ViewCommand {
         sender_pane_id: u64,
         context_id: u64,
     },
+    /// Focus a live agent pane of the sender's own context (`agents.follow`,
+    /// stint 2200). The host focuses it only if it is a live row of that
+    /// context's agent tree; nothing is sent to the agent.
+    FocusAgentPane {
+        sender_pane_id: u64,
+        pane_id: u64,
+    },
 }
 
 impl ViewCommand {
@@ -333,6 +340,7 @@ impl ViewCommand {
             Self::RequestCommandPreview { .. } => "RequestCommandPreview",
             Self::OpenArtifact { .. } => "OpenArtifact",
             Self::QueryContextState { .. } => "QueryContextState",
+            Self::FocusAgentPane { .. } => "FocusAgentPane",
         }
     }
 }

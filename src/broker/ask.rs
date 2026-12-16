@@ -221,7 +221,8 @@ impl Ask {
                 | C::PermissionsManage
                 | C::LogsRead
                 | C::McpClient
-                | C::CliOperations,
+                | C::CliOperations
+                | C::AgentsFollow,
             )
             | Err(_) => Scope::Use {
                 tool: capability.to_string(),

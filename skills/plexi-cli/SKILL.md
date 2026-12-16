@@ -445,6 +445,9 @@ Outside a pane, context state uses the nearest `.plexi` ancestor of cwd.
 <!-- experiment: agent_mesh -->
 - `plexi agent spawn`: Spawn an agent from the agent registry (`<workspace>/.plexi/agents/<name>/` or global)
 <!-- /experiment -->
+<!-- experiment: agent_mesh, follow_work -->
+  - `plexi agent spawn --work-ref` (experiment option; see command help).
+<!-- /experiment -->
 - `plexi agent done`: Validate a worker's structured result against its schema, write completion slots, and exit cleanly
 <!-- experiment: agent_mesh -->
 - `plexi agent result`: Read a completed agent's persisted result (`RESULT.md` or `result.json` with `--json`)
@@ -454,6 +457,9 @@ Outside a pane, context state uses the nearest `.plexi` ancestor of cwd.
 <!-- /experiment -->
 - `plexi agent ask`: Escalate a blocking question to the parent master agent (Tier 1 `Blocked` state)
 - `plexi agent report`: Report agent state for this pane to the host
+<!-- experiment: follow_work -->
+- `plexi agent tree`: Follow work in the caller's context, including workers that reported with follow_work enabled in this host session and then closed
+<!-- /experiment -->
 - `plexi agent status`: Show current agent state for all panes
 <!-- experiment: agent_mesh -->
 - `plexi agent history`: Show closed agent runs and sessions from `~/.plexi-<channel>/agent_history.jsonl`
