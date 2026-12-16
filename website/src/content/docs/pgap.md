@@ -325,6 +325,14 @@ Get all tracked pane agent states. Writes JSON array to response_file.
 |-------|------|----------|
 | `response_file` | `string` | yes |
 
+### `get_agent_tree`
+
+The caller's own context. The wire cannot select a different one.
+
+| Field | Type | Required |
+|-------|------|----------|
+| `response_file` | `string` | yes |
+
 ### `pipe_open`
 
 Open a typed pipe. mode: "json" | "binary" direction: "in" | "out" | "duplex"
