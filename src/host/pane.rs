@@ -1194,6 +1194,8 @@ pub struct TerminalPane {
     pub parent_pane_id: Option<u64>,
     /// Host-derived roll-up of live agent descendants (`refresh_agent_rollups`).
     pub(crate) child_rollup: Option<crate::agent::fleet::ChildRollup>,
+    /// Spawn-time grouping label. Never an authority or a routing key.
+    pub(crate) work_ref: Option<String>,
     /// Header-right pips for live direct children (`refresh_agent_rollups`).
     pub(crate) child_pips: Vec<crate::ui::pane_header::ChildPip>,
     pub(crate) parent_owner: Option<crate::broker::principal::PanePrincipal>,
@@ -1516,6 +1518,7 @@ impl TerminalPane {
             parent_owner: None,
             parent_pane_id,
             child_rollup: None,
+            work_ref: None,
             child_pips: Vec::new(),
             spawned_by,
             pending_child_results: Vec::new(),

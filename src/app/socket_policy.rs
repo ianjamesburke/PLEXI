@@ -301,6 +301,7 @@ pub(crate) fn socket_policy(request: &HostRequest) -> Result<VerbPolicy, Refusal
         | HostRequest::DismissNotification { .. }
         | HostRequest::SetPipStatus { .. }
         | HostRequest::GetAgentStates { .. }
+        | HostRequest::GetAgentTree { .. }
         | HostRequest::LogMarker { .. }
         | HostRequest::SpawnPane { .. }
         | HostRequest::SetPaneTitle { .. }

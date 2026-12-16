@@ -2940,11 +2940,24 @@ pub fn agent_start_cli(
     dispatch_agent_spawn_payload(payload, "agent-start-response", "agent start", mode)
 }
 
+pub(crate) fn attach_work_ref(
+    payload: &mut serde_json::Value,
+    work_ref: Option<&str>,
+) -> Result<(), String> {
+    if let Some(value) = work_ref {
+        let work = crate::app::agent_tree::reference(value)
+            .ok_or_else(|| "--work-ref must be a single line of 1 to 128 bytes".to_string())?;
+        payload["initial_slots"] = serde_json::json!([["work_ref", work]]);
+    }
+    Ok(())
+}
+
 /// `plexi agent spawn <name> --task "<brief>" [--subcontext <name>] [--ephemeral]`
 #[allow(clippy::too_many_arguments)]
 pub fn agent_spawn_cli(
     agent_name: &str,
     task: &str,
+    work_ref: Option<&str>,
     subcontext: Option<&str>,
     ephemeral: bool,
     anchor_pane: Option<u64>,
@@ -2994,6 +3007,10 @@ pub fn agent_spawn_cli(
     }
     if let Some(anchor) = anchor_pane {
         payload["anchor_pane"] = serde_json::json!(anchor);
+    }
+    if let Err(error) = attach_work_ref(&mut payload, work_ref) {
+        eprintln!("error: {error}");
+        return 2;
     }
     dispatch_agent_spawn_payload(payload, "agent-spawn-response", "agent spawn", mode)
 }
@@ -3326,6 +3343,46 @@ fn agent_report(
         }
     }
     code
+}
+
+pub fn agent_tree_cli(mode: OutputMode) -> i32 {
+    log::info!("agent_tree:cli");
+    let content = match super::request(
+        serde_json::json!({"type":"get_agent_tree"}),
+        "plexi-agent-tree",
+        "agent tree",
+        mode,
+    ) {
+        Ok(content) => content,
+        Err(code) => return code,
+    };
+    let tree: serde_json::Value = match serde_json::from_str(&content) {
+        Ok(tree) => tree,
+        Err(e) => {
+            eprintln!("error: could not parse agent tree: {e}");
+            return 1;
+        }
+    };
+    let Some(rows) = tree["rows"].as_array() else {
+        eprintln!("error: missing agent tree rows");
+        return 1;
+    };
+    if mode.is_json() {
+        println!("{tree}");
+    } else if rows.is_empty() {
+        println!("No agents in this context.");
+    } else {
+        println!("PANE\tPARENT\tSTATE\tNEXT\tWORK\tAGENT");
+        for row in rows {
+            let parent = row["parent_pane_id"].as_u64().map(|id| id.to_string());
+            let next = row["attention"].as_str().or_else(|| row["owner"].as_str());
+            println!("{}\t{}\t{}\t{}\t{}\t{}", row["pane_id"],
+                parent.as_deref().unwrap_or("-"), row["state"].as_str().unwrap_or("?"),
+                next.unwrap_or("-"), row["work_ref"].as_str().unwrap_or("-"),
+                row["title"].as_str().unwrap_or("?"));
+        }
+    }
+    0
 }
 
 /// `plexi agent status` — query agent states for all panes.
@@ -6867,6 +6924,7 @@ exit 0
                 "worker",
                 "brief",
                 None,
+                None,
                 false,
                 None,
                 None,
@@ -6875,6 +6933,7 @@ exit 0
             codes.push(super::agent_spawn_cli(
                 "worker",
                 "brief",
+                None,
                 None,
                 false,
                 None,
@@ -7665,6 +7724,7 @@ exit 0
                 "spawn" => super::agent_spawn_cli(
                     "default",
                     "task",
+                    None,
                     None,
                     false,
                     None,

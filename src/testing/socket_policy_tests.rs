@@ -1063,6 +1063,7 @@ const SOCKET_OPERATIONS: &[(Op, VerbPolicy)] = {
         (Request("dismiss_notification"), Operator),
         (Request("set_pip_status"), Operator),
         (Request("get_agent_states"), Operator),
+        (Request("get_agent_tree"), Operator),
         (Request("log_marker"), Operator),
         (Request("spawn_pane"), Operator),
         (Request("set_pane_title"), Operator),

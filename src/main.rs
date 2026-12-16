@@ -822,6 +822,7 @@ fn main() -> eframe::Result {
                         AgentCmd::Spawn {
                             name,
                             task,
+                            work_ref,
                             subcontext,
                             ephemeral,
                             from,
@@ -831,6 +832,7 @@ fn main() -> eframe::Result {
                             cli::trace::exit(cli::agent_spawn_cli(
                                 &name,
                                 &task,
+                                work_ref.as_deref(),
                                 subcontext.as_deref(),
                                 ephemeral,
                                 from,
@@ -877,6 +879,7 @@ fn main() -> eframe::Result {
                             event.as_deref(),
                             blocked_reason,
                         )),
+                        AgentCmd::Tree => cli::trace::exit(cli::agent::agent_tree_cli(mode)),
                         AgentCmd::Status {
                             blocked,
                             working,

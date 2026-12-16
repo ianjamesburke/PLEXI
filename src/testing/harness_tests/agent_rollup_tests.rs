@@ -165,3 +165,70 @@ fn agent_states_and_pane_state_carry_the_rollup() {
         "{state}"
     );
 }
+
+fn read_tree(h: &mut HostHarness) -> serde_json::Value {
+    let path = crate::testing::reply::expect("get-agent-tree");
+    let cmd = serde_json::from_value(serde_json::json!({
+        "type":"get_agent_tree", "response_file":path
+    }))
+    .expect("agent tree wire request");
+    h.inject_ipc(cmd);
+    h.hidden_frame();
+    serde_json::from_str(&crate::testing::reply::text(&path)).unwrap()
+}
+
+#[test]
+fn agent_tree_refuses_when_the_experiment_is_off() {
+    let _x = experiments(true);
+    let mut h = HostHarness::new();
+    agent(&mut h, None, AgentState::Working);
+    let reply = read_tree(&mut h);
+    assert_eq!(reply["ok"], false);
+    assert!(reply.get("rows").is_none());
+}
+
+#[test]
+fn agent_tree_separates_own_state_attention_and_descendant_activity() {
+    let _x = set_test_experiments(&[ReleaseFeature::FollowWork]);
+    let mut h = HostHarness::new();
+    let root = agent(&mut h, None, AgentState::Idle);
+    let lead = agent(&mut h, Some(root), AgentState::Working);
+    let worker = agent(&mut h, Some(lead), AgentState::NeedsYou);
+    h.hidden_frame();
+    let tree = read_tree(&mut h);
+    let rows = tree["rows"].as_array().unwrap();
+    let row = |id| rows.iter().find(|r| r["pane_id"] == id).unwrap();
+    assert_eq!(row(root)["state"], "idle");
+    assert_eq!(row(root)["rollup"]["state"], "needs_you");
+    assert!(row(root)["attention"].is_null());
+    assert_eq!(row(worker)["parent_pane_id"], lead);
+    assert_eq!(row(lead)["parent_pane_id"], root);
+    assert_eq!(row(worker)["attention"], "permission");
+    assert_eq!(
+        h.app.agent_tree_snapshot(u64::MAX)["rows"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn agent_tree_uses_only_the_current_turn_and_projects_public_result_fields() {
+    let _x = set_test_experiments(&[ReleaseFeature::FollowWork]);
+    let mut h = HostHarness::new();
+    let worker = agent(&mut h, None, AgentState::Completed);
+    let result = h.app.pane_results.entry(worker).or_default();
+    result
+        .write_payload(
+            r#"{"work_ref":"pr-5","owner":"day","artifact":"notes.md","private":"UNRELATED"}"#,
+        )
+        .unwrap();
+    let tree = read_tree(&mut h);
+    assert!(!tree.to_string().contains("UNRELATED"));
+    assert_eq!(tree["rows"][0]["work_ref"], "pr-5");
+    assert_eq!(tree["rows"][0]["artifact"], "notes.md");
+    assert_eq!(tree["rows"][0]["turn"], 1);
+    assert!(h.app.pane_results.get_mut(&worker).unwrap().begin_turn());
+    let next = read_tree(&mut h);
+    assert_eq!(next["rows"][0]["turn"], 2);
+    assert!(next["rows"][0]["artifact"].is_null());
+    assert!(next["rows"][0]["owner"].is_null());
+}

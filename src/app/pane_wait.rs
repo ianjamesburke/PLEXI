@@ -1603,6 +1603,9 @@ impl PlexiApp {
                 "finished_at_epoch_secs": item.finished_at_epoch_secs,
             }),
         );
+        if crate::release::feature_enabled(crate::release::ReleaseFeature::FollowWork) {
+            self.remember_work_origin(parent_pane_id, &item);
+        }
         self.child_result_events.insert(child_id, item.clone());
         if let Some(parent_id) = parent_pane_id {
             self.child_parent_panes.insert(child_id, parent_id);

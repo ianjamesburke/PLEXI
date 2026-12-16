@@ -445,6 +445,14 @@ impl PlexiApp {
                     );
                 }
             }
+            plexi_protocol::HostRequest::GetAgentTree { response_file } => {
+                let context_id = origin.socket_caller()
+                    .and_then(crate::broker::caller::SocketCaller::pane)
+                    .map_or_else(|| self.router.active().context_id, |pane| pane.context_id);
+                let tree = self.agent_tree_snapshot(context_id);
+                log::info!("agent_tree: context={context_id} ok={}", tree["ok"]);
+                write_json_response(response_file, tree);
+            }
             plexi_protocol::HostRequest::GetAgentStates { response_file } => {
                 log::info!("pane_ipc: kind=get_agent_states response_file={response_file:?}");
                 self.refresh_agent_rollups();
