@@ -203,7 +203,39 @@ fn agent_tree_separates_own_state_attention_and_descendant_activity() {
     assert!(row(root)["attention"].is_null());
     assert_eq!(row(worker)["parent_pane_id"], lead);
     assert_eq!(row(lead)["parent_pane_id"], root);
-    assert_eq!(row(worker)["attention"], "permission");
+    assert_eq!(row(worker)["attention"], "pane");
+    assert_eq!(
+        h.app.agent_tree_snapshot(u64::MAX)["rows"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn agent_tree_keeps_the_closed_report_in_its_original_context() {
+    let _x = set_test_experiments(&[ReleaseFeature::FollowWork]);
+    let mut h = HostHarness::new();
+    let lead = agent(&mut h, None, AgentState::Working);
+    let worker = agent(&mut h, Some(lead), AgentState::Working);
+    terminal_mut(&mut h, worker).work_ref = Some("pr-6".into());
+    let reply = crate::testing::reply::expect("tree-done");
+    h.inject_ipc(HostRequest::AgentDone {
+        pane_id: worker,
+        summary: Some("Review ready".into()),
+        result: Some(r#"{"artifact":"review.md","work_ref":"spoof","other":"HIDDEN"}"#.into()),
+        response_file: reply.clone(),
+    });
+    h.run_frames(1);
+    assert_eq!(crate::testing::reply::json(&reply)["ok"], true);
+    h.app.close_pane_by_id(worker);
+    let tree = read_tree(&mut h);
+    let rows = tree["rows"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["pane_id"] == worker).unwrap();
+    assert_eq!(row["live"], false);
+    assert_eq!(row["work_ref"], "pr-6");
+    assert_eq!(row["summary"], "Review ready");
+    assert_eq!(row["artifact"], "review.md");
+    assert_eq!(row["parent_pane_id"], lead);
+    assert!(!tree.to_string().contains("HIDDEN"));
     assert_eq!(
         h.app.agent_tree_snapshot(u64::MAX)["rows"],
         serde_json::json!([])

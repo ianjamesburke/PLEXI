@@ -6,7 +6,7 @@ source: local
 
 # Agent Team
 
-A lead runs workers as its own child panes. Every pane is an agent session that nobody watches. Needs `agent_mesh` on (`$PLEXI experiments list`).
+A lead runs workers as its own child panes. Assume the person may be away. This workflow uses `agent_mesh` on (`$PLEXI experiments list`).
 
 ```bash
 PLEXI=plexi${PLEXI_CHANNEL:+-$PLEXI_CHANNEL}   # never bare `plexi`
@@ -17,14 +17,15 @@ PLEXI=plexi${PLEXI_CHANNEL:+-$PLEXI_CHANNEL}   # never bare `plexi`
 - Each unit of work has one ref: a stint id, a PR number, or a branch. Each ref has one owner pane. Only the owner edits its worktree, pushes its branch and reports on it.
 - Every brief opens with a header in this form, and every status line, message and report repeats the ref:
   `Work: stint 2187 · owner: this pane · parent: pane 1043 · worktree: <path>`
-- One worker per ref per worktree, and a fresh worker for each ref. Before you dispatch, check that the branch and PR exist and who owns them. Never start a second agent in a tree someone else owns.
+- Check the current owner, worktree, branch and any PR before dispatch. Only one worker edits each worktree at a time. A reviewer may share the work ref while keeping its own pane and read-only assignment.
 
 ## 2. Brief, spawn, wait
 
 - A brief file gives the goal and why, what is already known, the files to read, what done means, what the worker may do (build, push, open a PR, never merge), and the report format. It also asks for one status line whenever the worker goes quiet for a stretch.
 - Pick a definition from `$PLEXI agent list`:
   `PANE=$($PLEXI agent spawn <definition> --task "Read <brief path> first and do the task it specifies." --cwd <worktree>)`
-- Wait in bounded slices: `$PLEXI agent wait "$PANE" --timeout 600`. Exit 0 means done. Exit 2 means re-run the same wait. Exit 1 means inspect the pane. Never spawn again just because a wait timed out.
+- With `follow_work` enabled add `--work-ref pr-3606` to each related spawn. Use the same ref across reviewers. Inspect `$PLEXI agent tree --json` in this context. A settled result can include `{"work_ref":"pr-3606","owner":"reviewer","artifact":"report.md"}`. These are reported labels. Verify ownership and evidence independently.
+- Wait in bounded slices with `$PLEXI agent wait "$PANE" --timeout 600`. Exit 0 means reported, 3 signals a question, and 4 a child state change. Check the response on other exits. Never spawn again just because a wait timed out.
 - Once the report is in and verified, close the pane: `$PLEXI pane close "$PANE"`.
 
 ## 3. Routing
@@ -40,9 +41,8 @@ PLEXI=plexi${PLEXI_CHANNEL:+-$PLEXI_CHANNEL}   # never bare `plexi`
 
 - Check a child with `$PLEXI pane state <id> --stale-after 600`. `claimed_state` is the child's own claim. `observed_state` and `agent_activity` are what the host sees. A raised `inactive_claim` or `stale_claim` means the claim outlived the turn, so it is not work in progress.
 - Silence is not a stall. A thinking agent changes no files. Message it, then `$PLEXI pane capture <id> --lines 40`, before deciding it is stuck.
-- A message sent during a child's turn is read at its next turn. A reply may answer an older message.
-- A child that has reported cannot report again. Never re-task it; spawn a fresh one.
-- A lead that died mid-turn, for example when the Mac slept, does not wake on a message. Replace it with a new lead and a takeover note listing its live children, branches and PRs. Do not close the dead pane, because its children would be stranded.
+- A queued message still needs a receipt. A reply or `agent wait` result may belong to an earlier turn. When reusing a pane, verify the new turn began and read the matching result with `pane result read <id> --turn <n>`.
+- After sleep or a provider error check whether the lead and children are still live. Before replacing a lead, establish who owns the work and record a takeover note listing live children, branches and PRs. Preserve any pane whose children still depend on it.
 
 ## 5. Evidence
 

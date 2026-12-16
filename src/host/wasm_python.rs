@@ -5464,6 +5464,13 @@ impl LivePythonPane {
         self.consent_then_run(crate::app::permissions::Capability::AgentsFollow, message);
     }
 
+    pub(crate) fn agent_tree_due(&self) -> bool {
+        self.consent.agent_tree.as_ref().is_some_and(|f| {
+            f.checked
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(250))
+        })
+    }
+
     /// Whether this guest holds an agent tree read or watch.
     pub(crate) fn wants_agent_tree(&self) -> bool {
         self.consent.agent_tree.is_some()
@@ -5491,6 +5498,7 @@ impl LivePythonPane {
                 return;
             }
         };
+        follow.checked = Some(std::time::Instant::now());
         let reply = agent_tree_reply(snapshot);
         if follow.last_sent.as_ref() != Some(&reply) {
             log::info!(
@@ -15485,7 +15493,7 @@ default = true
             }
             panic!("{family:?} {id} is neither asked for nor implicit");
         });
-        assert_eq!(checked, 16 * matrix::STATES.len());
+        assert_eq!(checked, 17 * matrix::STATES.len());
     }
 
     /// `insert_path_token` and `command_preview` need `terminal.bindings`

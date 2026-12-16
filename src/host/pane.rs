@@ -3041,6 +3041,10 @@ impl ViewRuntime {
     }
 
     /// Whether this instance holds an agent tree read or watch (stint 2200).
+    pub(crate) fn agent_tree_due(&self) -> bool {
+        matches!(self, ViewRuntime::Python(app) if app.agent_tree_due())
+    }
+
     pub(crate) fn wants_agent_tree(&self) -> bool {
         matches!(self, ViewRuntime::Python(app) if app.wants_agent_tree())
     }

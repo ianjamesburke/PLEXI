@@ -512,6 +512,7 @@ pub(crate) struct AgentTreeFollow {
     pub(crate) watch: bool,
     /// The last tree sent, to send only changes.
     pub(crate) last_sent: Option<Value>,
+    pub(crate) checked: Option<std::time::Instant>,
 }
 
 impl AgentTreeFollow {
@@ -520,6 +521,7 @@ impl AgentTreeFollow {
             admitted: admitted.held(),
             watch,
             last_sent: None,
+            checked: None,
         }
     }
 }

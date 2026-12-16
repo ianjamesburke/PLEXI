@@ -11,7 +11,7 @@ from plexi_sdk.ui import (
 
 Row = dict[str, Any]
 TITLE = "Follow the work"
-ASKS = ("person", "permission")
+ASKS = ("person", "permission", "pane")
 
 
 def init(size, args) -> list:
@@ -45,6 +45,8 @@ def _status(rows: list[Row]) -> tuple[str, BadgeColor]:
         return "Permission in Needs you", "warning"
     if any(r.get("attention") == "person" for r in rows):
         return "Your decision", "warning"
+    if any(r.get("attention") == "pane" for r in rows):
+        return "Check agent pane", "warning"
     if any(r.get("attention") == "parent" for r in rows):
         return "Waiting for parent", "accent"
     if any(r["state"] in ("failed", "exited_unreported", "interrupted") for r in rows):
@@ -96,7 +98,7 @@ def update(event) -> list:
         groups = _groups(rows)
         selected = state.get("selected", "")
         if not _members(groups, selected):
-            selected = next(iter(groups), "")
+            selected = next((_group(r) for r in rows if r.get("attention") in ASKS), next(iter(groups), ""))
         return [SetState({"rows": rows, "error": event.error or "", "selected": selected})]
     if isinstance(event, UiValueChange) and event.handler_id == "select":
         return [SetState({"selected": event.value})]
@@ -140,8 +142,10 @@ def _detail(members: list[Row], index: dict[int, Row]) -> list[Component]:
         Text(members[0].get("work_ref") or _name(members[0]), bold=True, size=18),
         Text(status, color=color if color != "neutral" else "muted"),
     ]
-    if any(r.get("attention") in ASKS for r in members):
-        detail.append(Text("Open Needs you with ⌘I to respond.", bold=True))
+    if any(r.get("attention") in ("person", "permission") for r in members):
+        detail.append(Text("Open Needs you with ⌘I to review.", bold=True))
+    if any(r.get("attention") == "pane" for r in members):
+        detail.append(Text("Open the agent pane to see what it needs.", bold=True))
     for r in members:
         detail.append(Spacer(size=10))
         detail.append(Text(_path(r, index), bold=True))

@@ -170,7 +170,7 @@ class AgentTreeRow:
     ``state`` is one of ``working``, ``idle``, ``blocked``, ``needs_you``,
     ``failed``, ``completed``, ``interrupted``, ``exited_unreported``.
     ``rollup`` is ``{"state": str, "children": int}`` or ``None``.
-    ``attention`` is ``None``, ``"person"``, ``"parent"`` or ``"permission"``.
+    ``attention`` is ``None``, ``"person"``, ``"pane"``, ``"parent"`` or ``"permission"``.
     """
     pane_id: int
     parent_pane_id: Optional[int] = None

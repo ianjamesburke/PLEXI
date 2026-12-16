@@ -3376,10 +3376,15 @@ pub fn agent_tree_cli(mode: OutputMode) -> i32 {
         for row in rows {
             let parent = row["parent_pane_id"].as_u64().map(|id| id.to_string());
             let next = row["attention"].as_str().or_else(|| row["owner"].as_str());
-            println!("{}\t{}\t{}\t{}\t{}\t{}", row["pane_id"],
-                parent.as_deref().unwrap_or("-"), row["state"].as_str().unwrap_or("?"),
-                next.unwrap_or("-"), row["work_ref"].as_str().unwrap_or("-"),
-                row["title"].as_str().unwrap_or("?"));
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                row["pane_id"],
+                parent.as_deref().unwrap_or("-"),
+                row["state"].as_str().unwrap_or("?"),
+                next.unwrap_or("-"),
+                row["work_ref"].as_str().unwrap_or("-"),
+                row["title"].as_str().unwrap_or("?")
+            );
         }
     }
     0

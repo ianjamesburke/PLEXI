@@ -34,8 +34,12 @@ fn label(text: &str) -> String {
 
 pub(crate) fn reference(text: &str) -> Option<String> {
     let text = text.trim();
-    (!text.is_empty() && text.len() <= 128 && !text.chars().any(crate::host::guest_text::is_unsafe_to_print))
-        .then(|| text.to_owned())
+    (!text.is_empty()
+        && text.len() <= 128
+        && !text
+            .chars()
+            .any(crate::host::guest_text::is_unsafe_to_print))
+    .then(|| text.to_owned())
 }
 
 impl Row {
@@ -148,13 +152,19 @@ impl PlexiApp {
                         || matches!(
                             ask.source,
                             QueueSource::BrokerPending { .. }
-                                | QueueSource::AgentState { .. }
                                 | QueueSource::NeedsYou {
                                     is_question: false,
                                     ..
                                 }
                         );
-                    row.attention = Some(if permission { "permission" } else { "person" });
+                    row.attention = Some(if permission {
+                        "permission"
+                    } else if matches!(ask.source, QueueSource::AgentState { .. }) {
+                        // The hook supplies no response endpoint or permission kind.
+                        "pane"
+                    } else {
+                        "person"
+                    });
                     if !permission {
                         row.question = Some(label(&ask.summary));
                     }

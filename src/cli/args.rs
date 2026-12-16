@@ -3591,10 +3591,11 @@ pub enum AgentCmd {
         #[arg(long, value_enum, requires = "state")]
         blocked_reason: Option<plexi_protocol::AgentBlockedReason>,
     },
-    /// Follow work in the caller's context, including closed workers that reported.
+    /// Follow work in the caller's context, including workers that reported
+    /// with follow_work enabled in this host session and then closed.
     ///
     /// Each row has pane_id, parent_pane_id, role, title, state, live, turn and
-    /// a separate live descendant rollup. Only attention=person or permission
+    /// a separate live descendant rollup. Only attention=person, pane or permission
     /// needs a human. Group related agents with spawn --work-ref or return
     /// work_ref, owner and artifact via agent done --result. These labels
     /// describe work and grant no authority. Use --json for the full snapshot.

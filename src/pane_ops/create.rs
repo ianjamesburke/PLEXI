@@ -5296,7 +5296,10 @@ mod tests {
     fn follow_work_experiment_off_refuses_both_view_ids() {
         let _off = crate::release::set_test_experiments(&[]);
         for id in ["follow-work", "follow-work.main"] {
-            assert_eq!(release_feature_for_plugin_id(id), Some(crate::release::ReleaseFeature::FollowWork));
+            assert_eq!(
+                release_feature_for_plugin_id(id),
+                Some(crate::release::ReleaseFeature::FollowWork)
+            );
         }
     }
 
@@ -5306,11 +5309,20 @@ mod tests {
         let original = h.add_test_pane();
         h.focus_pane(original);
         let (app, snapshot) = load_counter();
-        let opened = h.app.open_wasm_view_instance(super::WasmViewInstanceSpec {
-            target_win: 0, plugin_id: "counter-pane", app, snapshot,
-            workspace_root: std::env::temp_dir(), permissions: PluginPermissions::default(),
-            capability_ids: None, layout: Some("zoom"), launch_args: Vec::new(),
-        }).expect("zoomed tab");
+        let opened = h
+            .app
+            .open_wasm_view_instance(super::WasmViewInstanceSpec {
+                target_win: 0,
+                plugin_id: "counter-pane",
+                app,
+                snapshot,
+                workspace_root: std::env::temp_dir(),
+                permissions: PluginPermissions::default(),
+                capability_ids: None,
+                layout: Some("zoom"),
+                launch_args: Vec::new(),
+            })
+            .expect("zoomed tab");
         assert_ne!(opened, original);
         let w = &h.app.windows[0];
         let tab = w.tree.tiles.find_pane(&opened).expect("new pane");

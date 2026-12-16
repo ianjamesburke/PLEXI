@@ -446,7 +446,8 @@ impl PlexiApp {
                 }
             }
             plexi_protocol::HostRequest::GetAgentTree { response_file } => {
-                let context_id = origin.socket_caller()
+                let context_id = origin
+                    .socket_caller()
                     .and_then(crate::broker::caller::SocketCaller::pane)
                     .map_or_else(|| self.router.active().context_id, |pane| pane.context_id);
                 let tree = self.agent_tree_snapshot(context_id);

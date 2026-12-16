@@ -1439,7 +1439,7 @@ impl PlexiApp {
         if !crate::release::feature_enabled(crate::release::ReleaseFeature::FollowWork) {
             return;
         }
-        let followers: Vec<(u64, u64)> = self
+        let mut followers: Vec<(u64, u64)> = self
             .windows
             .iter()
             .flat_map(|w| {
@@ -1452,6 +1452,15 @@ impl PlexiApp {
         if followers.is_empty() {
             return;
         }
+        // Keep a live watch ticking even when an unrelated pane is idle.
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        followers.retain(|(id, _)| {
+            self.windows
+                .iter()
+                .find_map(|w| w.panes.get(id))
+                .and_then(|p| p.as_view())
+                .is_some_and(|v| v.runtime.agent_tree_due())
+        });
         let mut trees = std::collections::HashMap::new();
         for (pane_id, context_id) in followers {
             let tree = trees
@@ -1466,8 +1475,6 @@ impl PlexiApp {
                 view.runtime.offer_agent_tree(tree);
             }
         }
-        // A watch sees agent changes without other input.
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
 
     /// Focus `pane_id` for `sender_pane_id` only if it is a live row of the
@@ -1475,6 +1482,10 @@ impl PlexiApp {
     fn focus_agent_pane(&mut self, sender_pane_id: u64, pane_id: u64) {
         if !crate::release::feature_enabled(crate::release::ReleaseFeature::FollowWork) {
             log::info!("agents.follow: focus pane={pane_id} refused: follow_work is off");
+            return;
+        }
+        if self.active_focused_pane_id() != Some(sender_pane_id) {
+            log::info!("agents.follow: ignored focus from background pane {sender_pane_id}");
             return;
         }
         let context_of = |id: u64| {
