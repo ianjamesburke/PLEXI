@@ -1644,6 +1644,10 @@ fn grant_follow_once(h: &mut PlexiUiHarness, pane: PaneId) {
         h.step();
         std::thread::sleep(Duration::from_millis(25));
     }
+    // Waiting in the broker can precede the first paint of a new prompt.
+    // Present this request before advancing the test-only arming clock.
+    h.run_steps(4);
+    h.harness().get_by_label("Grant once");
     h.with_app_mut(|app| {
         if let Some(p) = follow_work_pane(app, pane) {
             p.backdate_capability_guard(crate::broker::consent::ARM_DELAY);
@@ -1767,6 +1771,7 @@ fn follow_work_enter_focuses_the_selected_agent() {
     h.harness().key_press(egui::Key::Enter);
     // A one-time watch grant does not authorize a later focus.
     grant_follow_once(&mut h, pane);
+    h.run_steps(6);
     let start = Instant::now();
     loop {
         let focused = h.with_app(|app| app.active_focused_pane_id());
