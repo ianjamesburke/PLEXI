@@ -191,7 +191,7 @@ fn read_publish_reply<W: Write, E: Write>(
                     let _ = writeln!(
                         errors,
                         "waiting: the host is asking whether to allow {}. Answer the consent \
-                         prompt in the Plexi window; giving up in {:.0}s (--timeout).",
+                         prompt in the Plexi window (Cmd+I), giving up in {:.0}s (--timeout).",
                         wait.what,
                         remaining.as_secs_f64().ceil()
                     );

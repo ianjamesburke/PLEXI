@@ -287,6 +287,62 @@ impl PlexiApp {
             bars.push(b);
         }
 
+        // Keep the live reply in the subscription service's original request.
+        // The bell holds only its identity and the facts needed for a decision.
+        for consent in &self.pending_event_consents {
+            if consent.is_cancelled() {
+                continue;
+            }
+            let id = consent.queue_id();
+            let owner = crate::broker::principal::RecordOwner::requester(&consent.principal);
+            let hint = match &consent.principal {
+                crate::broker::principal::Principal::Plugin(plugin) => plugin.instance_id,
+                _ => None,
+            };
+            let (context_id, pane_id, mut pane_name, context_path) = self
+                .resolve_queue_item_origin(
+                    self.record_source_pane(&owner, hint),
+                    Some(consent.subscriber_context_id),
+                );
+            let actor = crate::host::guest_text::escape_untrusted(
+                &self.approval_actor_label(&owner),
+                false,
+            );
+            if pane_id == 0 {
+                pane_name = actor.clone();
+            }
+            let ask = consent.ask();
+            let summary = format!("{actor} wants to {}", consent.description());
+            let options = consent
+                .choices()
+                .into_iter()
+                .map(|(choice, label)| QueueOption {
+                    key: choice.decision_key().into(),
+                    label: label.into(),
+                    recommended: choice
+                        == crate::host::event_subscriptions::ConsentChoice::AllowOnce,
+                })
+                .collect();
+            seen_ids.insert(id.clone());
+            bars.push(QueueBar {
+                id,
+                category: QueueCategory::Ask,
+                pane_id,
+                pane_name,
+                context_id,
+                context_path,
+                summary,
+                command_text: ask.lines().join("\n"),
+                options,
+                created_at_ms: consent.request_id,
+                locked: false,
+                source: QueueSource::EventConsent {
+                    request_id: consent.request_id,
+                },
+                ask: Some(ask),
+            });
+        }
+
         // 2. PermissionMonitor pending requests & open_needs_you items.
         // Display only. Outside the host there are no broker items to show.
         let monitor =
@@ -387,6 +443,21 @@ impl PlexiApp {
                         "{} stopped waiting. Approve, then retry {}.",
                         self.approval_actor_label(&pending.owner),
                         pending.tool.replace("__", " / ")
+                    )
+                } else if let Some(send) = self
+                    .pending_send_approvals
+                    .iter()
+                    .find(|send| send.pending_request_id == req_id)
+                {
+                    let action = if send.submit {
+                        "send and submit text"
+                    } else {
+                        "send text"
+                    };
+                    format!(
+                        "{} wants to {action} to pane {}",
+                        self.approval_actor_label(&pending.owner),
+                        send.pane_id
                     )
                 } else if is_secret {
                     format!(
@@ -962,7 +1033,9 @@ impl PlexiApp {
             let unbound_host_decision = overlay.pane_id == 0
                 && matches!(
                     overlay.source,
-                    QueueSource::BrokerPending { .. } | QueueSource::NeedsYou { .. }
+                    QueueSource::BrokerPending { .. }
+                        | QueueSource::EventConsent { .. }
+                        | QueueSource::NeedsYou { .. }
                 )
                 && self
                     .attention_queue
@@ -981,13 +1054,17 @@ impl PlexiApp {
                 || unbound_host_decision
                 || uncertain_notification
                 || self.find_pane_in_any_window(overlay.pane_id).is_some();
-            let grouped_withdrawn = overlay.grouped.is_some()
+            let withdrawn = (overlay.grouped.is_some()
+                || matches!(
+                    overlay.source,
+                    QueueSource::EventConsent { .. } | QueueSource::BrokerPending { .. }
+                ))
                 && !self
                     .attention_queue
                     .items
                     .iter()
                     .any(|bar| bar.id == overlay.ask_id);
-            if grouped_withdrawn {
+            if withdrawn {
                 self.attention_queue.decision_overlay = None;
                 self.sync_attention_queue_layer();
             } else if !pane_alive {

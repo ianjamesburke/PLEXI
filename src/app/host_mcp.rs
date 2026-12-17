@@ -508,6 +508,7 @@ fn handle_connection(
         .peer_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "unknown".to_string());
+    let connection = stream.try_clone()?;
     crate::mcp_http::handle_connection(stream, authenticate, |json, caller| {
         let Some(principal) = caller.principal() else {
             log::info!("host_mcp: refused bearer without a requester principal");
@@ -567,6 +568,7 @@ fn handle_connection(
                     &dispatcher,
                     subscribe_tx,
                     profile,
+                    connection,
                 );
                 return match result {
                     Ok(reply) => reply.stage(&id),
@@ -686,6 +688,7 @@ fn call_route(
     dispatcher: &crate::plexi_ai::tool_dispatch::ToolDispatcher,
     subscribe_tx: &UiMailbox<HostSubscribeRequest>,
     profile: &std::path::Path,
+    connection: std::net::TcpStream,
 ) -> Result<McpToolReply, String> {
     let ceiling = caller.ceiling().map_err(|sealed| {
         log::info!("host_mcp: pane {} is sealed; refused", caller.pane_id);
@@ -709,7 +712,9 @@ fn call_route(
             tool_permissions(op, arguments, profile, caller).map(McpToolReply::Text)
         }
         McpRoute::ListEventStreams => tool_list_event_streams(caller).map(McpToolReply::Text),
-        McpRoute::SubscribeAndWait => tool_subscribe_and_wait(arguments, subscribe_tx, caller),
+        McpRoute::SubscribeAndWait => {
+            tool_subscribe_and_wait(arguments, subscribe_tx, caller, Some(connection))
+        }
         McpRoute::Agents(tool) => {
             let input_json = serde_json::to_string(arguments)
                 .map_err(|error| format!("serialize tool arguments: {error}"))?;
@@ -819,6 +824,7 @@ fn tool_subscribe_and_wait(
     args: &serde_json::Value,
     subscribe_tx: &UiMailbox<HostSubscribeRequest>,
     caller: &McpCaller,
+    connection: Option<std::net::TcpStream>,
 ) -> Result<McpToolReply, String> {
     let plugin_id = args
         .get("plugin_id")
@@ -880,27 +886,26 @@ fn tool_subscribe_and_wait(
         // registration — see `register_pane_credential`); there is no raw
         // socket peer to independently verify here.
         socket_caller: None,
-        cancelled: None,
+        cancelled: connection.map(|stream| {
+            Box::new(move || !crate::platform::ipc::peer_connected(&stream))
+                as Box<dyn Fn() -> bool + Send>
+        }),
         reply: reply_tx,
     };
     subscribe_tx
         .send(req)
         .map_err(|_| "host not accepting subscriptions".to_string())?;
 
-    // A first-time MCP subscribe under default `Ask` posture blocks here until
-    // the user answers the host consent modal. Kept short enough that the
-    // consent wait plus the long-poll stay under common MCP client timeouts;
-    // once the user picks "Always" the grant persists and this is instant.
-    let (subscription_id, subscriber_type, subscriber_id) =
-        match reply_rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(HostSubscribeReply::Ok {
-                subscription_id,
-                subscriber_type,
-                subscriber_id,
-            }) => (subscription_id, subscriber_type, subscriber_id),
-            Ok(HostSubscribeReply::Err { message }) => return Err(message),
-            Err(_) => return Err("subscribe consent timed out".to_string()),
-        };
+    // Consent follows the caller. The requested event timeout starts after approval.
+    let (subscription_id, subscriber_type, subscriber_id) = match reply_rx.recv() {
+        Ok(HostSubscribeReply::Ok {
+            subscription_id,
+            subscriber_type,
+            subscriber_id,
+        }) => (subscription_id, subscriber_type, subscriber_id),
+        Ok(HostSubscribeReply::Err { message }) => return Err(message),
+        Err(_) => return Err("host subscription service stopped".to_string()),
+    };
 
     // Long-poll the global timeline for the next delivery.
     let timeline = crate::host::plugin_timeline::global();
@@ -1563,6 +1568,64 @@ mod tests {
     }
 
     #[test]
+    fn mcp_subscription_lives_until_the_client_disconnects() {
+        use crate::host::event_subscriptions::HostSubscriptionService;
+        use crate::host::plugin_timeline::PluginTimeline;
+        use std::net::{TcpListener, TcpStream};
+
+        let context = crate::testing::reserve_test_context_id();
+        let pane = crate::testing::reserve_pane_id_block();
+        let workspace = tempfile::tempdir().unwrap();
+        let token = register_pane_credential_for_test(pane, context, workspace.path().into());
+        let caller = authenticate(&token).unwrap();
+        let mut timeline = PluginTimeline::default();
+        timeline
+            .declare_streams(
+                context,
+                "build",
+                vec![plexi_protocol::EventStreamDecl {
+                    name: "done".into(),
+                    schema: serde_json::json!({}),
+                    description: None,
+                }],
+            )
+            .unwrap();
+        let service = HostSubscriptionService::new_for_test([], Arc::new(Mutex::new(timeline)));
+        let (subscribe, requests) = UiMailbox::channel(
+            Arc::new(crate::app::ui_mailbox::RecordingWake::new()),
+            "mcp-disconnect",
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let worker = std::thread::spawn(move || {
+            tool_subscribe_and_wait(
+                &serde_json::json!({"plugin_id":"build", "stream":"done"}),
+                &subscribe,
+                &caller,
+                Some(server),
+            )
+            .is_err()
+        });
+        let consent = service
+            .classify_subscribe_request(requests.recv().unwrap())
+            .unwrap();
+        assert!(!consent.is_cancelled());
+        drop(client);
+        let limit = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(2));
+        while !consent.is_cancelled() {
+            assert!(
+                Instant::now() < limit,
+                "disconnected MCP caller still waiting"
+            );
+            std::thread::yield_now();
+        }
+        drop(consent);
+        assert!(worker.join().unwrap());
+        revoke_pane_bearer(&token);
+    }
+
+    #[test]
     fn dispatch_permit_rechecks_mcp_timeout_after_subscription_cleanup() {
         use crate::broker::{ActorScope, GrantDuration, GrantRecord, GrantSource};
         use crate::host::event_subscriptions::HostSubscriptionService;
@@ -1613,6 +1676,7 @@ mod tests {
                 &json!({"plugin_id":app, "all":true, "timeout_secs":1}),
                 &subscribe,
                 &caller,
+                None,
             )
             .unwrap()
         });

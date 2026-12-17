@@ -116,27 +116,60 @@ pub(crate) fn first_modal_action(h: &HostHarness) -> Pos2 {
     })
 }
 
-fn open_event_consent(h: &mut HostHarness, pane: PaneId) -> Connection {
+fn queue_event_consent(h: &mut HostHarness, pane: PaneId) -> Connection {
     let connection = Connection::open(h, wait_request(pane, pane, "blocked", 5.0));
     pump_until(h, |h| !h.app.pending_event_consents.is_empty());
     connection
 }
 
+fn open_event_consent(h: &mut HostHarness, pane: PaneId) -> Connection {
+    let connection = queue_event_consent(h, pane);
+    h.app.open_attention_queue_list();
+    tap(h, Key::Enter);
+    assert!(h.app.attention_queue.decision_overlay.is_some());
+    connection
+}
+
 #[test]
-fn event_consent_takes_only_a_fresh_real_enter_after_the_arm_delay() {
+fn event_consent_arrival_keeps_terminal_input_and_queues_the_request() {
     let mut h = HostHarness::new();
     let pane = h.add_focused_terminal();
     h.focus_pane(pane);
     h.run_frames(1);
-    let connection = open_event_consent(&mut h, pane);
-
-    hold(&mut h, Key::Enter);
-    assert_eq!(
-        h.app.pending_event_consents.len(),
-        1,
-        "Enter inside the arm delay granted"
+    h.terminal_backend(pane).enable_input_tap();
+    let _connection = queue_event_consent(&mut h, pane);
+    h.run_frames(2);
+    tap(&mut h, Key::Enter);
+    assert_eq!(h.terminal_backend(pane).take_input_tap(), b"\r");
+    h.app.sync_attention_queue();
+    assert!(h.app.attention_queue.decision_overlay.is_none());
+    let ask = h
+        .app
+        .attention_queue
+        .approval_wait_for_pane(pane)
+        .expect("subscription in attention");
+    assert!(
+        ask.command_text.contains("lifecycle"),
+        "{}",
+        ask.command_text
     );
-    h.app.event_consent_guard.backdate(ARM_DELAY);
+    assert!(
+        ask.command_text.contains(&pane.to_string()),
+        "missing target pane"
+    );
+    assert_eq!(subscriptions(pane), 0);
+}
+
+#[test]
+fn event_consent_takes_only_a_fresh_real_enter_in_the_open_decision() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    h.focus_pane(pane);
+    h.run_frames(1);
+    let connection = queue_event_consent(&mut h, pane);
+    h.app.open_attention_queue_list();
+    hold(&mut h, Key::Enter);
+    assert!(h.app.attention_queue.decision_overlay.is_some());
     repeat_then_release(&mut h, Key::Enter);
     assert_eq!(
         h.app.pending_event_consents.len(),
@@ -150,11 +183,11 @@ fn event_consent_takes_only_a_fresh_real_enter_after_the_arm_delay() {
         1,
         "an injected Enter granted"
     );
-    inject_key(&mut h, pane, Key::A);
+    inject_key(&mut h, pane, Key::Num2);
     assert_eq!(
         h.app.pending_event_consents.len(),
         1,
-        "an injected A granted always"
+        "an injected digit granted for the pane"
     );
 
     tap(&mut h, Key::Enter);
@@ -171,24 +204,18 @@ fn event_consent_takes_only_a_fresh_real_enter_after_the_arm_delay() {
 }
 
 #[test]
-fn event_consent_appearing_under_a_focused_terminal_ignores_the_keystroke_in_flight() {
+fn event_consent_escape_defers_and_a_later_enter_resumes() {
     let mut h = HostHarness::new();
     let term = h.add_focused_terminal();
-    let connection = open_event_consent(&mut h, term);
-
-    tap(&mut h, Key::Enter);
-    assert_eq!(
-        h.app.pending_event_consents.len(),
-        1,
-        "the Enter typed for the shell answered the prompt that just appeared"
-    );
+    let _connection = open_event_consent(&mut h, term);
     tap(&mut h, Key::Escape);
-    assert!(
-        h.app.pending_event_consents.is_empty(),
-        "a real Esc denies even before the prompt arms"
-    );
+    assert!(h.app.attention_queue.decision_overlay.is_none());
+    assert_eq!(h.app.pending_event_consents.len(), 1);
     assert_eq!(subscriptions(term), 0);
-    drop(connection);
+    h.app.open_attention_queue_list();
+    tap(&mut h, Key::Enter);
+    tap(&mut h, Key::Enter);
+    assert_eq!(subscriptions(term), 1);
 }
 
 #[test]
@@ -199,9 +226,14 @@ fn event_consent_ignores_a_click_on_a_synthetic_frame() {
     h.run_frames(1);
     let connection = open_event_consent(&mut h, pane);
     h.run_frames(2);
-    h.app.event_consent_guard.backdate(ARM_DELAY);
-    h.run_frames(1);
-    let allow = first_modal_action(&h);
+    let button = h
+        .app
+        .approval_buttons
+        .iter()
+        .find(|button| button.label == "Allow once")
+        .unwrap();
+    let [x, y, right, bottom] = button.bounds;
+    let allow = egui::pos2((x + right) / 2.0, (y + bottom) / 2.0);
 
     let frames = h.app.pending_pane_pointer_frames.entry(pane).or_default();
     frames.push_back(pointer(allow, true));
@@ -288,30 +320,29 @@ fn event_consent_refusal_works_at_once_from_real_input_but_not_injected() {
     let connection = open_event_consent(&mut h, pane);
     h.run_frames(1);
 
-    inject_key(&mut h, pane, Key::Escape);
+    inject_key(&mut h, pane, Key::Num3);
     assert_eq!(
         h.app.pending_event_consents.len(),
         1,
-        "an injected Esc denied"
+        "an injected digit denied"
     );
-    tap(&mut h, Key::Escape);
+    tap(&mut h, Key::Num3);
     assert!(
         h.app.pending_event_consents.is_empty(),
-        "a real Esc denies inside the arm delay"
+        "the real Deny must answer the caller"
     );
     assert_eq!(subscriptions(pane), 0);
-    drop(connection);
+    assert_eq!(connection.next(&mut h)["type"], "error");
 }
 
 #[test]
-fn identical_event_consents_queued_together_each_arm_on_their_own() {
+fn identical_event_consents_can_be_answered_out_of_order() {
     let mut h = HostHarness::new();
     let pane = h.add_focused_terminal();
     h.focus_pane(pane);
     h.run_frames(1);
     // Two identical publish requests from the same pane: same actor id, verb
     // and target, so a guard keyed on content could not tell them apart.
-    // Pumped with visible frames only, so the dialog is never off screen.
     let declare = serde_json::json!({
         "type": "events_declare",
         "plugin_id": "guard-check",
@@ -334,27 +365,24 @@ fn identical_event_consents_queued_together_each_arm_on_their_own() {
     pump(&mut h, 1);
     let second = Connection::open(&mut h, declare);
     pump(&mut h, 2);
-    h.app.event_consent_guard.backdate(ARM_DELAY);
-
+    h.app.sync_attention_queue();
+    let ids: Vec<_> = h
+        .app
+        .pending_event_consents
+        .iter()
+        .map(|c| c.queue_id())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    assert!(h.app.open_decision_overlay_for_ask(&ids[1]));
     tap(&mut h, Key::Enter);
-    assert_eq!(
-        h.app.pending_event_consents.len(),
-        1,
-        "the armed first request is granted"
-    );
-    tap(&mut h, Key::Enter);
-    assert_eq!(
-        h.app.pending_event_consents.len(),
-        1,
-        "the identical second request inherited the first one's arm state"
-    );
-    tap(&mut h, Key::Escape);
-    assert!(
-        h.app.pending_event_consents.is_empty(),
-        "a real Esc denies the second"
-    );
-    drop(first);
-    drop(second);
+    assert_eq!(h.app.pending_event_consents.len(), 1);
+    assert!(h.app.attention_queue.decision_overlay.is_none());
+    assert!(h.app.open_decision_overlay_for_ask(&ids[0]));
+    tap(&mut h, Key::Num3);
+    assert!(h.app.pending_event_consents.is_empty());
+    assert_eq!(second.next(&mut h)["type"], "ok");
+    assert_eq!(first.next(&mut h)["type"], "error");
 }
 
 #[test]
@@ -456,34 +484,24 @@ fn raw_wasm_review_ignores_a_real_click_inside_the_arm_delay() {
     );
 }
 
-/// ActionModal stacks the full-width event consent actions when they overflow
-/// one row. The armed and unarmed screenshots show Allow once, Allow until
-/// this pane closes, and Deny from top to bottom.
 #[test]
-fn screenshot_event_consent_button_row() {
+fn screenshot_event_consent_in_attention() {
     let mut h = HostHarness::new();
     let pane = h.add_focused_terminal();
     h.focus_pane(pane);
     h.run_frames(1);
-    let connection = open_event_consent(&mut h, pane);
+    let _connection = queue_event_consent(&mut h, pane);
+    h.app.open_attention_queue_list();
     h.run_frames(2);
-    h.render_png(crate::ui_tests::evidence_png!("_arming"))
+    h.render_png(crate::ui_tests::evidence_png!("_list"))
         .unwrap();
-    h.app.event_consent_guard.backdate(ARM_DELAY);
+    tap(&mut h, Key::Enter);
     h.run_frames(2);
-    h.render_png(crate::ui_tests::evidence_png!("_armed"))
+    h.render_png(crate::ui_tests::evidence_png!("_decision"))
         .unwrap();
-    let rows: Vec<(String, egui::Rect)> = crate::ui::layout_report::snapshot(&h.app.ctx)
-        .into_iter()
-        .filter(|r| r.surface == "modal_action")
-        .flat_map(|r| r.actions)
-        .map(|a| (a.id, a.hit))
-        .collect();
-    let ids: Vec<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
-    assert_eq!(ids, ["allow_once", "allow_pane", "deny"], "paint order");
-    assert!(rows.iter().all(|(_, hit)| hit.left() == rows[0].1.left()));
-    assert!(rows[0].1.top() < rows[1].1.top() && rows[1].1.top() < rows[2].1.top());
-    drop(connection);
+    let overlay = h.app.attention_queue.decision_overlay.as_ref().unwrap();
+    let ids: Vec<_> = overlay.options.iter().map(|o| o.key.as_str()).collect();
+    assert_eq!(ids, ["allow_once", "allow_pane", "deny"]);
 }
 
 /// File the keychain recovery record startup files when it could not read
@@ -611,8 +629,7 @@ fn keychain_recovery_enter_continues_only_once_armed() {
 }
 
 /// Stint 1573: on an occluded host, `host key` and `pane key` reach the modal
-/// through a hidden UI pass, still marked synthetic. Esc (a refusal, admitted
-/// at once from real input) and Enter after the arm delay both decide nothing.
+/// through a hidden UI pass, still marked synthetic. Deny and Enter both decide nothing.
 #[test]
 fn an_occluded_host_refuses_consent_by_injected_host_key_and_pane_key() {
     use crate::broker::caller::RequestOrigin;
@@ -625,7 +642,7 @@ fn an_occluded_host_refuses_consent_by_injected_host_key_and_pane_key() {
     let connection = open_event_consent(&mut h, term);
     h.run_frames(2);
 
-    for key in ["escape", "enter"] {
+    for key in ["3", "enter"] {
         let token = crate::testing::reply::expect(&format!("host-key-{key}"));
         h.app.handle_pane_ipc_request(
             RequestOrigin::HostSystem,
@@ -634,7 +651,6 @@ fn an_occluded_host_refuses_consent_by_injected_host_key_and_pane_key() {
                 response_file: token.clone(),
             },
         );
-        h.app.event_consent_guard.backdate(ARM_DELAY);
         h.run_hidden_frames(2);
         assert_eq!(
             crate::testing::reply::json(&token),
@@ -655,7 +671,6 @@ fn an_occluded_host_refuses_consent_by_injected_host_key_and_pane_key() {
                 response_file: None,
             },
         );
-        h.app.event_consent_guard.backdate(ARM_DELAY);
         h.run_hidden_frames(2);
         assert!(
             !eframe::App::wants_hidden_ui_pass(&h.app),
@@ -667,10 +682,10 @@ fn an_occluded_host_refuses_consent_by_injected_host_key_and_pane_key() {
             "an injected pane key {key} decided consent on an occluded host"
         );
     }
-    tap(&mut h, Key::Escape);
+    tap(&mut h, Key::Num3);
     assert!(
         h.app.pending_event_consents.is_empty(),
-        "a real Esc still refuses"
+        "a real Deny still refuses"
     );
     assert_eq!(subscriptions(term), 0);
     drop(connection);

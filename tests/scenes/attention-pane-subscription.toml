@@ -1,0 +1,22 @@
+sizes = [[800.0, 600.0], [1280.0, 800.0]]
+
+[[steps]]
+open = { kind = "builtin", id = "agents", as = "agents" }
+
+[[steps]]
+seed_pane_subscription = true
+
+[[steps]]
+shot = "subscription-arrived.png"
+
+[[steps]]
+key = { target = "host", value = "cmd+i" }
+
+[[steps]]
+shot = "subscription-queue.png"
+
+[[steps]]
+key = { target = "host", value = "enter" }
+
+[[steps]]
+shot = "subscription-decision.png"

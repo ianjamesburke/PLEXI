@@ -309,8 +309,10 @@ impl PlexiApp {
                                         .socket_caller()
                                         .and_then(crate::broker::caller::SocketCaller::pane)
                                         .map(|pane| pane.authority.scope().revision),
-                                    expires_at: std::time::Instant::now()
-                                        + crate::app::pane_wait::SEND_APPROVAL_WAIT_TIMEOUT,
+                                    registered_socket: response_file
+                                        .as_deref()
+                                        .and_then(crate::rpc::ReplyRegistry::connected)
+                                        .is_some(),
                                 },
                             );
                             deferred = true;

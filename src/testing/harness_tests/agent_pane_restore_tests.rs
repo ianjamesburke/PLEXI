@@ -279,7 +279,15 @@ ask = ["pane.send"]
 }
 
 #[test]
-fn pane_send_allow_once_retry_consumes_grant_and_succeeds() {
+fn pane_send_approval_has_no_wall_clock_deadline() {
+    crate::testing::approval_clock::assert_no_direct_clock(
+        include_str!("../../app/pane_wait.rs"),
+        &["service_pending_send_approvals"],
+    );
+}
+
+#[test]
+fn pane_send_approval_resumes_original_call_after_long_wait() {
     let mut h = HostHarness::new();
     let target_pane = h.add_focused_terminal();
     h.terminal_backend(target_pane).enable_input_tap();
@@ -341,80 +349,19 @@ ask = ["pane.send"]
     );
     h.hidden_frame();
 
-    // Simulate wait expiry before the user clicks Allow once.
-    h.app.pending_send_approvals[0].expires_at =
-        std::time::Instant::now() - std::time::Duration::from_secs(1);
-    h.hidden_frame();
-
-    let json_1 = crate::testing::reply::json(&reply_1);
-    assert!(
-        json_1["error"]
-            .as_str()
-            .is_some_and(|e| e.contains("approval_wait_timeout")),
-        "expired wait must report its actual timeout: {json_1}"
-    );
     let monitor =
         crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir()).unwrap();
-    let pending = monitor.host_records().pending();
-    assert_eq!(
-        pending.len(),
-        1,
-        "pending request must remain open for late approval"
-    );
-    let req_id = pending[0].pending_request_id.clone();
+    let req_id = h.app.pending_send_approvals[0].pending_request_id.clone();
+    crate::testing::approval_clock::advance(&monitor);
+    h.hidden_frame();
+    assert!(!crate::testing::reply::answered(&reply_1));
+    assert!(h.app.open_decision_overlay_for_ask(&req_id));
+    assert!(h.app.pick_decision_overlay_option(0));
+    h.hidden_frame();
+    let original = crate::testing::reply::json(&reply_1);
+    assert_eq!(original["ok"], true, "{original}");
 
-    let reconciliation = crate::testing::reply::expect("sender-reconcile");
-    let origin = h.app.socket_origin_for_pids(&[lead_pid]);
-    h.app.handle_needs_you_api(
-        "reconcile",
-        &serde_json::json!({"id":"op-pane-send-1"}),
-        &origin,
-        &reconciliation,
-    );
-    let reconciled = crate::testing::reply::json(&reconciliation);
-    assert_eq!(reconciled["items"][0]["id"], req_id, "{reconciled}");
-    assert_eq!(reconciled["continuations"][0]["needs_you_id"], req_id);
-    assert_eq!(
-        reconciled["continuations"][0]["run_outcome"],
-        "retry_required"
-    );
-    let timed_out = monitor
-        .host_records()
-        .run(&req_id)
-        .expect("reconcilable request");
-    assert_eq!(timed_out.operation_id.as_deref(), Some("op-pane-send-1"));
-    assert_eq!(
-        timed_out.state,
-        crate::broker::gate::ContinuationState::Paused
-    );
-    assert_eq!(timed_out.run_outcome.as_deref(), Some("retry_required"));
-    h.app.sync_attention_queue();
-    let item = h
-        .app
-        .attention_queue
-        .items
-        .iter()
-        .find(|item| item.id == req_id)
-        .unwrap();
-    assert!(
-        item.summary.contains("retry"),
-        "the approval card must tell the person the caller stopped waiting: {}",
-        item.summary
-    );
-
-    // User approves Allow once after the initial CLI call timed out.
-    monitor
-        .approve_pending(&req_id, crate::broker::gate::ApprovalChoice::Once)
-        .expect("approve once");
-    let late = monitor
-        .host_records()
-        .run(&req_id)
-        .expect("late decision receipt");
-    assert_eq!(late.state, crate::broker::gate::ContinuationState::Paused);
-    assert_eq!(late.run_outcome.as_deref(), Some("retry_required"));
-
-    // Approval of one payload must not authorize a different payload to the
-    // same pane, even when the earlier caller has already timed out.
+    // Another message must not consume the original decision.
     let unrelated_reply = crate::testing::reply::expect("send-retry-unrelated");
     h.inject_socket(
         HostRequest::SendToPane {
@@ -436,39 +383,6 @@ ask = ["pane.send"]
         "a different payload must require its own approval"
     );
     assert_eq!(monitor.host_records().pending().len(), 1);
-
-    // Agent retries `pane send` — must consume the Once grant and succeed without asking again.
-    let reply_2 = crate::testing::reply::expect("send-retry-2");
-    h.inject_socket(
-        HostRequest::SendToPane {
-            generated_operation_id: false,
-            pane_id: target_pane,
-            text: "attempt 1".to_string(),
-            submit: false,
-            paste: false,
-            response_file: Some(reply_2.clone()),
-            operation_id: Some("op-pane-send-1".into()),
-        },
-        Some(crate::broker::caller::PeerWitness::for_live_pids(&[
-            lead_pid,
-        ])),
-    );
-    h.hidden_frame();
-
-    let json_2 = crate::testing::reply::json(&reply_2);
-    assert_eq!(
-        json_2["ok"], true,
-        "retry after Allow once must consume the Once grant and succeed: {json_2}"
-    );
-    assert!(
-        monitor.host_records().pending().len() == 1,
-        "the unrelated request must remain pending after an exact retry"
-    );
-    assert_eq!(
-        h.app.pending_send_approvals.len(),
-        1,
-        "an unrelated request must keep its own live waiter"
-    );
 
     // A transport retry of an already executed operation must return a
     // duplicate receipt, not write the same terminal input a second time.
@@ -539,7 +453,7 @@ ask = ["pane.send"]
         "a conflicting retry must not write terminal input"
     );
 
-    // A third call after the retry consumed the Once grant must ask again.
+    // A third call after the original send consumed the Once grant must ask again.
     let reply_3 = crate::testing::reply::expect("send-retry-3");
     h.inject_socket(
         HostRequest::SendToPane {
@@ -593,7 +507,7 @@ ask = ["pane.send"]
     );
     assert_eq!(
         monitor.host_records().run(&disconnected_id).unwrap().state,
-        crate::broker::gate::ContinuationState::Paused
+        crate::broker::gate::ContinuationState::Canceled
     );
 
     let denied_id = h

@@ -63,7 +63,7 @@ impl Connection {
         }
     }
 
-    fn next(&self, h: &mut HostHarness) -> Value {
+    pub(super) fn next(&self, h: &mut HostHarness) -> Value {
         let until = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(5));
         loop {
             h.hidden_frame();
@@ -299,6 +299,91 @@ fn pane_consumer_follow_connections_do_not_steal_or_cancel_each_other() {
     assert_eq!(second.next(&mut h)["payload"]["reason"], "usage-limit");
     drop(second);
     assert_eq!(subscriptions(pane), 0);
+}
+
+#[test]
+fn publish_consent_disconnect_removes_card_without_declaring() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    let connection = Connection::open(
+        &mut h,
+        json!({
+            "type":"events_declare", "from_pane_id":pane,
+            "plugin_id":"cancelled-publisher", "streams":[{"name":"cancelled.tick", "schema":{}}]
+        }),
+    );
+    pump_until(&mut h, |h| !h.app.pending_event_consents.is_empty());
+    let id = h.app.pending_event_consents[0].queue_id();
+    assert!(h.app.open_decision_overlay_for_ask(&id));
+    connection
+        .socket
+        .shutdown(std::net::Shutdown::Both)
+        .unwrap();
+    assert!(!h.app.pick_decision_overlay_option(1));
+    h.hidden_frame();
+    assert!(h.app.pending_event_consents.is_empty());
+    assert!(!h.app.open_decision_overlay_for_ask(&id));
+    assert!(!h.app.host_subscriptions.stream_is_declared(
+        h.app.windows[0].context_id,
+        "cancelled-publisher",
+        "cancelled.tick"
+    ));
+    drop(connection);
+}
+
+#[test]
+fn event_consent_closed_connection_withdraws_open_decision() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    let connection = Connection::open(&mut h, wait_request(pane, pane, "blocked", 5.0));
+    pump_until(&mut h, |h| !h.app.pending_event_consents.is_empty());
+    h.app.sync_attention_queue();
+    let id = h
+        .app
+        .attention_queue
+        .approval_wait_for_pane(pane)
+        .unwrap()
+        .id
+        .clone();
+    assert!(h.app.open_decision_overlay_for_ask(&id));
+    drop(connection);
+    assert!(
+        !h.app.pick_decision_overlay_option(1),
+        "stale click granted"
+    );
+    h.hidden_frame();
+    h.app.sync_attention_queue();
+    assert!(h.app.attention_queue.decision_overlay.is_none());
+    assert!(!h.app.open_decision_overlay_for_ask(&id));
+    assert_eq!(subscriptions(pane), 0);
+}
+
+#[test]
+fn event_consent_pane_grant_continues_original_wait_and_covers_next_subscription() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    let connection = Connection::open(&mut h, wait_request(pane, pane, "blocked", 5.0));
+    pump_until(&mut h, |h| !h.app.pending_event_consents.is_empty());
+    h.app.sync_attention_queue();
+    let id = h
+        .app
+        .attention_queue
+        .approval_wait_for_pane(pane)
+        .unwrap()
+        .id
+        .clone();
+    assert!(h.app.open_decision_overlay_for_ask(&id));
+    assert!(h.app.pick_decision_overlay_option(1));
+    assert_eq!(subscriptions(pane), 1);
+    report(&mut h, pane, "blocked", "PermissionRequest");
+    assert_eq!(connection.next(&mut h)["payload"]["kind"], "agent_blocked");
+    drop(connection);
+    let _again = Connection::open(&mut h, wait_request(pane, pane, "idle", 5.0));
+    pump_until(&mut h, |h| {
+        subscriptions(pane) == 1 || !h.app.pending_event_consents.is_empty()
+    });
+    assert!(h.app.pending_event_consents.is_empty());
+    assert_eq!(subscriptions(pane), 1);
 }
 
 #[test]

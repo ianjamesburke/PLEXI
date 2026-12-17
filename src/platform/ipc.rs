@@ -43,9 +43,8 @@ pub use std::os::unix::net::{UnixListener as IpcListener, UnixStream as IpcStrea
 
 /// Check whether a retained reply stream still has a peer without consuming data.
 #[cfg(unix)]
-pub(crate) fn peer_connected(stream: &IpcStream) -> bool {
+pub(crate) fn peer_connected(stream: &impl std::os::fd::AsRawFd) -> bool {
     use std::io::ErrorKind;
-    use std::os::fd::AsRawFd;
     let mut byte = 0u8;
     loop {
         // SAFETY: the buffer is valid for one byte and the fd is owned by stream.

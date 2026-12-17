@@ -501,6 +501,10 @@ pub enum Step {
     SeedNotification {
         seed_notification: NotificationSeedSpec,
     },
+    /// Park a real event subscription without opening the queue (headless).
+    SeedPaneSubscription {
+        seed_pane_subscription: bool,
+    },
     /// Seed a pane-send approval whose caller has stopped waiting (headless).
     SeedPaneSendTimeout {
         seed_pane_send_timeout: bool,
@@ -2300,6 +2304,10 @@ impl LiveBackend {
                 "unsupported_live_verb",
                 "seed_failed_agent is headless-only",
             )),
+            Step::SeedPaneSubscription { .. } => Err(SceneError::new(
+                "unsupported_live_verb",
+                "seed_pane_subscription is headless-only",
+            )),
             Step::SeedPaneSendTimeout { .. } => Err(SceneError::new(
                 "unsupported_live_verb",
                 "seed_pane_send_timeout is headless-only",
@@ -2847,6 +2855,9 @@ fn step_label(step: &Step) -> String {
         Step::SeedFailedAgent { seed_failed_agent } => {
             format!("seed_failed_agent {seed_failed_agent}")
         }
+        Step::SeedPaneSubscription {
+            seed_pane_subscription,
+        } => format!("seed_pane_subscription {seed_pane_subscription}"),
         Step::SeedPaneSendTimeout {
             seed_pane_send_timeout,
         } => format!("seed_pane_send_timeout {seed_pane_send_timeout}"),
@@ -3481,6 +3492,19 @@ impl HeadlessBackend {
                         "failed agent bar was not created",
                     ));
                 }
+                self.h.run_steps(2);
+                Ok(None)
+            }
+            Step::SeedPaneSubscription {
+                seed_pane_subscription,
+            } => {
+                if !seed_pane_subscription {
+                    return Err(SceneError::new(
+                        "seed_failed",
+                        "seed_pane_subscription must be true",
+                    ));
+                }
+                self.h.seed_pane_subscription();
                 self.h.run_steps(2);
                 Ok(None)
             }
