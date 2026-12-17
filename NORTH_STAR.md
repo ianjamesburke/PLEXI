@@ -2,7 +2,7 @@
 
 > **Plexi — the last app you'll need.**
 
-This is the compass, a north star. Use it to guide development decisions in Plexi.
+This is the long-term direction. The [v1 scope freeze](#v1-scope-freeze) decides what can hold up the first stable release.
 
 ---
 
@@ -97,11 +97,40 @@ Now (v1): developers running several CLI coding agents (Claude Code, Codex) on a
 
 ---
 
+## V1 scope freeze
+
+**Run several CLI agents without losing your place.**
+
+I’m editing a file while two agents work in separate terminals. One needs a decision. I finish typing, open the question when I’m ready, answer it and go straight back to my file. The right agent continues. Tomorrow I open the project and pick up the same conversations.
+
+### What must work
+
+- **Stay in control.** Launch the CLI agents you already use and tile them beside a shell. Switch panes from the keyboard. An arriving request never takes focus or consumes a keystroke meant for another pane.
+- **Answer in context.** See which agent and project need you. Dismiss a question and find it again. Answer once, see the requesting agent continue and verify the other agent got nothing. Keep permission approvals distinct from answers. A closed requester cannot receive a late approval.
+- **Inspect the work.** Find, open, create, edit and save a project file alongside the terminal. Keep the shell, agent and file in reach when switching projects. Agents can use the Plexi CLI to open work for review without taking focus.
+- **Come back.** On quit, protect unsaved edits. On reopen, restore the layout and files. Resume a supported conversation with its history and persona intact. If resume fails, say so and offer a fresh start explicitly. A local restart carries no promise of uninterrupted processes.
+- **Make one local tool.** Have an agent use the public SDK to build, check and open a small local plugin, such as a panel listing this project's test commands. Change it and reopen it in the same project. A denied operation stays denied.
+
+### What counts as a pass
+
+An independent tester on a clean profile and Ian in daily use must complete this story on the same installed Apple Silicon Mac release candidate. Use the [Workbench walkthrough](docs/walkthrough-core.md) for the detailed interactions. Start with default Plexi settings and the advertised agent CLIs installed and signed in. A required experiment, a source patch or a developer-only workaround fails the run. Record the build and observed outcomes in Stint.
+
+Stable also requires the release test suite, signed and notarized installation and update, a published licence and verified protection of secrets, scoped permissions and user data. Preserve each agent vendor’s sandbox. Only a human click in Plexi can grant a protected request.
+
+### What stays out
+
+Full editor extensibility, converting Explorer and Notes to plugins, third-party plugin distribution, a marketplace, advanced media tooling, voice, the global Assistant, agent teams and remote sessions can all wait. Existing experiments may stay behind their switches. The core plugin architecture above remains the destination.
+
+**Freeze rule.** A change enters v1 only if it fixes a reproducible failure of this story or satisfies a release requirement above. Name the failing interaction and the evidence that will prove it fixed. Everything else waits for after 1.0. Only Ian can reopen scope, by explicitly changing this section. Earlier milestones and backlog tags alone cannot expand it.
+
+---
+
 ## The Progression
 
 - **Foundation** *(shipped)* — tiling layout, terminal + plugin panes, PGAP v4 + Python SDK, typed pipes, contexts, capability system with audit trail, CLI, bundled plugins.
 - **Phase 2 — The Protocol** — declarative host-rendered UI; a polished plugin in under 100 lines of Python.
-- **v1** *(now)* — a thin, authoritative core plus bundled core plugins built only on the same public capability API third parties get; the core plugins are today's day-to-day features, extracted, and double as example code. Stable host + CLI agents driving Plexi through the `plexi` CLI and skill, building Python plugins; Apple Silicon Mac. Security: Plexi guards what it owns (secrets stay out of agent panes, approvals only by a click in the Plexi window) and switches on each agent vendor's own sandbox; it builds no sandbox of its own.
+- **v1** *(now)* — [The frozen release story](#v1-scope-freeze).
+- **Rex compatibility** *(after v1)* — Aim to become a client partner of Superlogical by following the [Rex server protocol](https://www.superlogical.com/rex/docs/reference/api). Open a running Rex terminal in a Plexi pane, stream its output, send input and reconnect from another device without restarting the work. Rex owns the remote session. Plexi owns the local workspace and its permissions. Local terminals work independently of Rex.
 - **Phase 3 — Intelligence** — ships only once it replaces Ian's own agent setup day to day. The host Assistant, an ordinary boxed agent with no private back door, becomes a full workspace operator: typed host tools behind the permission broker, named agent personas, skills, plugin connectors, AI onboarding for non-technical users.
 - **Phase 4 — The Platform** — WASM runtime (same plugin contract, true sandboxing, mobile-viable), marketplace with review flow and revenue sharing.
 - **Phase 5 — The Portable Instance** — your environment runs as a server, local or cloud, same architecture; thin clients attach from anywhere; SpacetimeDB persistence/sync.
