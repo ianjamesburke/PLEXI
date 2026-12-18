@@ -1312,7 +1312,8 @@ fn screenshot_descriptor_kit_dropdown() {
 #[test]
 fn screenshot_shared_host_controls() {
     use crate::ui::button::{ButtonKind, KitButton};
-    use crate::ui::{overlay::ModalShell, style, theme, typography};
+    use crate::ui::dialog::{ActionModal, DialogAction};
+    use crate::ui::{style, theme, typography};
 
     for preset in ["plexi-dusk", "plexi-dawn"] {
         for width in [720.0, 320.0] {
@@ -1326,8 +1327,11 @@ fn screenshot_shared_host_controls() {
                         theme::setup_style(ui.ctx(), &colors);
                         return;
                     }
-                    ModalShell::centered("shared_host_controls")
-                        .title("Workspace preferences")
+                    let actions = [
+                        DialogAction::new("save", "Save", ButtonKind::Primary),
+                        DialogAction::new("cancel", "Cancel", ButtonKind::Secondary),
+                    ];
+                    ActionModal::new("shared_host_controls", "Workspace preferences", &actions)
                         .width(style::MODAL_WIDTH_SM)
                         .show(ui.ctx(), &colors, |ui| {
                             typography::body(ui, "Choose how Plexi opens new panes.", &colors);
@@ -1345,9 +1349,8 @@ fn screenshot_shared_host_controls() {
                                 tab.request_focus();
                                 ui.add_enabled(
                                     false,
-                                    KitButton::new("Restore", &colors).kind(ButtonKind::Secondary),
+                                    KitButton::new("Window", &colors).kind(ButtonKind::Ghost),
                                 );
-                                ui.add(KitButton::new("Save", &colors));
                             });
                         });
                 });
