@@ -62,8 +62,8 @@ impl PlexiApp {
         let pos = Pos2::new(
             screen.max.x - panel_w - style::SPACE_MD,
             screen.min.y
-                + (style::PATH_BAR_H + style::SPACE_SM)
-                    .max(crate::platform::titlebar::toolbar_height(ctx) + style::SPACE_SM),
+                + crate::platform::titlebar::toolbar_height(ctx)
+                + style::SPACE_SM,
         );
 
         let mut clicked_id = None;

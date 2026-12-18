@@ -215,7 +215,6 @@ pub const CHIP_ARROW: f32 = 6.0;
 
 // ── Zoom / Niri Column / Atlas geometry tokens ─────────────────────────────
 pub const TOOLBAR_H: f32 = 28.0;
-pub const PATH_BAR_H: f32 = 34.0;
 pub const STRIP_PEEK_W: f32 = 28.0;
 pub const ATLAS_NODE_W: f32 = 216.0;
 pub const ATLAS_NODE_H: f32 = 84.0;

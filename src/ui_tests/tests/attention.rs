@@ -1038,32 +1038,12 @@ fn attention_result_enter_and_click_use_live_parent_activation_paths() {
 }
 
 #[test]
-fn attention_mailbox_states_and_absence_of_second_queue_bar() {
+fn attention_mailbox_states() {
     let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
     h.step();
 
-    let path_bar_shape_count = |h: &mut PlexiUiHarness| {
-        let path_bar = egui::Rect::from_min_size(
-            egui::pos2(0.0, crate::ui::style::TOOLBAR_H + 1.0),
-            egui::vec2(
-                h.with_app(|app| app.ctx.content_rect().width()),
-                crate::ui::style::PATH_BAR_H,
-            ),
-        );
-        h.harness()
-            .output()
-            .shapes
-            .iter()
-            .filter(|shape| {
-                let painted = shape.shape.visual_bounding_rect();
-                painted.is_positive() && path_bar.contains_rect(painted)
-            })
-            .count()
-    };
-
     // 1. Empty state
     h.run_steps(4);
-    let empty_path_bar_shape_count = path_bar_shape_count(&mut h);
     h.with_app(|app| {
         let mailbox_rect = app
             .ctx
@@ -1085,11 +1065,6 @@ fn attention_mailbox_states_and_absence_of_second_queue_bar() {
         pid
     });
     h.run_steps(4);
-    assert_eq!(
-        path_bar_shape_count(&mut h),
-        empty_path_bar_shape_count,
-        "the path bar paint must not gain a second attention queue affordance when asks arrive"
-    );
     h.with_app(|app| {
         let mailbox_rect = app
             .ctx
@@ -1119,11 +1094,6 @@ fn attention_mailbox_states_and_absence_of_second_queue_bar() {
         app.sync_attention_queue();
     });
     h.run_steps(4);
-    assert_eq!(
-        path_bar_shape_count(&mut h),
-        empty_path_bar_shape_count,
-        "the path bar paint must not gain a second attention queue affordance for failures"
-    );
     h.with_app(|app| {
         let mailbox_rect = app
             .ctx

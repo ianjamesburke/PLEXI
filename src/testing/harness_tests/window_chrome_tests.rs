@@ -346,7 +346,7 @@ fn titlebar_drag_and_exclusions_preserve_pointer_routing() {
         commands
     }
     let mut h = HostHarness::new();
-    h.app.last_sent_window_title = Some("A visible title".to_owned());
+    h.app.router.get_mut(0).name = "A visible title".to_owned().into();
     h.ctx.data_mut(|d| {
         d.insert_temp(
             egui::Id::new("titlebar_test_action"),
