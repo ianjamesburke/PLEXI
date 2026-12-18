@@ -312,14 +312,9 @@ pub const TABLE_HEADER_H: f32 = 28.0;
 /// workspace is dimmed.
 pub const SCRIM_ALPHA: u8 = 190;
 
-/// Inner padding of a modal frame (horizontal, vertical). Applied via
-/// `egui::Margin::symmetric`. Judged by screenshot at ppp 1.0 and 2.0 across
-/// the command palette, the notes picker, and a confirm modal: the frame's
-/// own border and shadow already separate it from the scrim, so the padding
-/// only has to keep text off the edge. Past ~12/10 the gap reads as dead air
-/// rather than as breathing room.
-pub const MODAL_PADDING_H: i8 = 12;
-pub const MODAL_PADDING_V: i8 = 10;
+/// Modal frame insets. The shell budgets for them before allocating its content.
+pub const MODAL_PADDING_H: i8 = 16;
+pub const MODAL_PADDING_V: i8 = 12;
 
 /// Floor for a modal's scrolling body when the window is shorter than the
 /// modal chrome; below this the body scrolls in a usable strip.

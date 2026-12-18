@@ -28,7 +28,7 @@ pub(crate) fn modal_body(ui: &mut Ui, text: &str, colors: &Colors) -> Response {
 pub(crate) fn body(ui: &mut Ui, text: impl Into<String>, colors: &Colors) -> Response {
     ui.add(wrapped_label(
         RichText::new(text.into())
-            .size(style::TEXT_HINT)
+            .size(style::TEXT_BODY)
             .color(colors.text_primary),
     ))
 }
