@@ -56,6 +56,14 @@ Eng `done` is not Mac `pass`.
 `alpha` is the starting branch for all feature branches, worktrees, and PRs. Never branch from `main` or `beta`. Feature branch naming: `feature/<issue-number>-short-description`.
 `alpha` is the main checkout; `beta` and `main` are standing worktrees under `worktrees/`. Never remove them during cleanup. `beta` is moved only by `just promote beta`.
 
+## Batch stints into pull requests
+
+**Default to one PR for as many stints in the requested work as can ship together.** Split only when the user asks or a concrete constraint requires separate merges. Explain the constraint before opening another PR.
+
+- Implement prerequisites first in the same batch whenever possible. Subagents return tested commits to one integrator, who owns the combined branch and PR.
+- Keep each stint's acceptance criteria. Validate the combined head against all applicable checks, including the strictest [risk requirements](.agents/create-stint.md) in the batch.
+- List all stints the merge completes on one `Stint:` line using the [merge script's format](scripts/AGENTS.md). Leave pending human walks open.
+
 ## Git Rules
 
 Never add `Co-Authored-By: Claude ...` trailers. Never push directly to `main` or `beta`. Never pass `--delete-branch` to `gh pr merge`.
