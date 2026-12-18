@@ -553,61 +553,39 @@ fn push_sidebar_context(h: &mut PlexiUiHarness, name: &str, root: &str) -> (usiz
     (idx, context_id, window_idx)
 }
 
-fn seeded_notification(
-    notify_id: &str,
-    source_context_id: u64,
-    source_window_id: u64,
-) -> crate::app::PendingNotification {
-    crate::app::PendingNotification {
-        notify_id: notify_id.to_string(),
-        sender_pane_id: 0,
-        dismiss_owner_pane_id: 0,
-        source_context_id,
-        source_window_id,
-        title: "Preview badge".to_string(),
-        body: "Seeded sidebar notification".to_string(),
-        kind: plexi_protocol::NotifyKind::Message,
-        options: vec![],
-        input_prompt: None,
-        required: false,
-        scope: plexi_protocol::NotifyScope::Context,
-        image_inline: None,
-        image_pipe_id: None,
-        response_file: None,
-        timeout_secs: None,
-        on_dismiss: None,
-        enqueued_at: std::time::Instant::now(),
-        tombstoned: false,
-        delivery_unknown: false,
-        host_integrity: false,
-        deliver_after: None,
+/// Active and inactive context rows with paths, multiple windows, pane
+/// activity, overflow, notifications and hover at native and fractional scales.
+#[test]
+fn screenshot_sidebar_row_states() {
+    for preset in ["plexi-dusk", "plexi-dawn"] {
+        for (width, ppp, scale) in [(520.0, 1.0, 1.0), (1100.0, 2.0, 1.0), (1100.0, 1.0, 1.2)] {
+            let config = crate::config::PlexiConfig {
+                theme_preset: Some(preset.to_owned()),
+                ..Default::default()
+            };
+            let path = evidence_png!(format!("_{preset}_{ppp}x_zoom{scale}"));
+            capture_sidebar_row_states(config, width, ppp, scale, &path);
+        }
     }
 }
 
-/// Stint 0717: the whole vocabulary of the rebuilt two-tier context row in
-/// one frame, at HiDPI. Identity tier — index number, context name, and
-/// the close action pinned top-right. Pane-state tier — per-window pip
-/// capsules with the return-target pin and agent activity colors, the
-/// overflow count, the notification badge, and the root path trailing.
-/// Read the PNG: the number must sit on the name's optical center; the
-/// badge must read as a different kind of thing from the collapsed pips
-/// beside it; the capsule's top edge must be unbroken except where the pin
-/// meets it; and nothing on either tier may touch its neighbour.
-#[test]
-fn screenshot_sidebar_row_states() {
-    const SHOT_PPP: f32 = 2.0;
-    let mut h = PlexiUiHarness::new_sized_ppp(1100.0, 700.0, SHOT_PPP);
+fn capture_sidebar_row_states(
+    config: crate::config::PlexiConfig,
+    width: f32,
+    ppp: f32,
+    scale: f32,
+    path: &str,
+) {
+    let mut h = PlexiUiHarness::new_sized_config(width, 700.0, ppp, config);
+    h.with_app_mut(|app| app.set_ui_scale(scale));
     h.step();
 
-    let (active_context_id, active_window_id) = h.with_app_mut(|app| {
+    let active_context_id = h.with_app_mut(|app| {
         app.sidebar_visible = true;
         let idx = app.router.active_idx();
         app.router.get_mut(idx).name = "PLEXI Workspace".to_string().into();
         app.router.get_mut(idx).root = std::path::PathBuf::from("/projects/PLEXI");
-        (
-            app.router.get(idx).context_id,
-            app.windows[app.active_window].window_id,
-        )
+        app.router.get(idx).context_id
     });
 
     // Active context: two spatial windows, so the row carries two capsules
@@ -625,9 +603,12 @@ fn screenshot_sidebar_row_states() {
         "/projects/narrator-site",
     );
     fill_window_with_panes(&mut h, narrator_window, 11);
-    let narrator_window_id = h.with_app(|app| app.windows[narrator_window].window_id);
 
-    let (_, _, scratch_window) = push_sidebar_context(&mut h, "scratch", "/tmp/scratch");
+    let (_, _, scratch_window) = push_sidebar_context(
+        &mut h,
+        "scratch",
+        "/projects/archives/production/études/scratch",
+    );
     fill_window_with_panes(&mut h, scratch_window, 1);
 
     // Agent activity across the pips, and badges on two rows.
@@ -642,13 +623,22 @@ fn screenshot_sidebar_row_states() {
                 view_pane.pip_status = Some(statuses[i % statuses.len()]);
             }
         }
-        app.pending_notifications.extend([
-            seeded_notification("active-one", active_context_id, active_window_id),
-            seeded_notification("active-two", active_context_id, active_window_id),
-            seeded_notification("active-three", active_context_id, active_window_id),
-            seeded_notification("narrator-one", narrator_id, narrator_window_id),
-            seeded_notification("narrator-two", narrator_id, narrator_window_id),
-        ]);
+        for (window, count) in [(active_window, 3), (narrator_window, 2)] {
+            let mut panes: Vec<_> = app.windows[window].panes.keys().copied().collect();
+            panes.sort_unstable();
+            for pane in panes.into_iter().take(count) {
+                app.enqueue_ask(
+                    format!("review-{pane}"),
+                    pane,
+                    "Review test output",
+                    1_000,
+                    Vec::new(),
+                );
+            }
+        }
+        app.sync_attention_queue();
+        assert_eq!(app.sidebar_context_badge_count(active_context_id), 3);
+        assert_eq!(app.sidebar_context_badge_count(narrator_id), 2);
     });
     h.run_steps(3);
 
@@ -657,7 +647,7 @@ fn screenshot_sidebar_row_states() {
     // share a single trailing zone.
     // kittest reports node rects in physical pixels; pointer events are in
     // points, so the HiDPI scale has to come back out.
-    let scratch_row = h.harness().get_by_label("scratch").rect().center() / SHOT_PPP;
+    let scratch_row = h.harness().get_by_label("scratch").rect().center() / (ppp * scale);
     h.harness()
         .input_mut()
         .events
@@ -665,7 +655,10 @@ fn screenshot_sidebar_row_states() {
     h.step();
 
     assert_long_context_name_elides(&mut h, "Narrator Video Production Workspace");
-    h.save_screenshot(&evidence_png!()).expect("render failed");
+    let texts = painted_texts(&mut h);
+    assert!(texts.iter().any(|(_, text)| text.ends_with("études/scratch")));
+    assert!(texts.iter().any(|(_, text)| text.ends_with("narrator-site")));
+    h.save_screenshot(path).expect("render failed");
 }
 
 /// A sidebar row paints a name too long for its identity tier with a
@@ -1009,7 +1002,13 @@ fn screenshot_sidebar_pane_pip_hover_names_pane() {
     name_window_panes(&mut h, active_window, "plexi");
     let (_, _, other_window) = push_sidebar_context(&mut h, "narrator", "/projects/narrator");
     fill_window_with_panes(&mut h, other_window, 4);
-    name_window_panes(&mut h, other_window, "narrator");
+    let panes = name_window_panes(&mut h, other_window, "narrator");
+    h.with_app_mut(|app| {
+        let Some(Pane::View(pane)) = app.windows[other_window].panes.get_mut(&panes[1]) else {
+            panic!("fixture has a view pane");
+        };
+        pane.pip_status = Some(plexi_protocol::PipStatus::Red);
+    });
     h.run_steps(3);
 
     let pip = h.harness().get_by_label("Go to pane narrator-2").rect();
@@ -1019,8 +1018,8 @@ fn screenshot_sidebar_pane_pip_hover_names_pane() {
         .push(egui::Event::PointerMoved(pip.center()));
     h.run_steps(8);
     assert!(
-        h.harness().query_by_label("narrator-2").is_some(),
-        "hover tooltip names the pane"
+        h.harness().query_by_label("narrator-2 · blocked").is_some(),
+        "hover tooltip names the pane and describes its status"
     );
     h.save_screenshot(&evidence_png!()).expect("render failed");
 }
