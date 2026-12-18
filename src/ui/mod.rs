@@ -47,5 +47,6 @@ pub mod text;
 pub mod text_field;
 pub mod theme;
 pub mod toast;
+pub(crate) mod transcript;
 pub mod typography;
 pub mod view_chrome;

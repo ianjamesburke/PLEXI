@@ -17,7 +17,12 @@ const DEFAULT_THEME_LIGHT: &str = "base16-ocean.light";
 #[cfg(feature = "better_syntax_highlighting")]
 const DEFAULT_THEME_DARK: &str = "base16-ocean.dark";
 
+/// PLEXI PATCH: allow a host to own code interaction while retaining
+/// CommonMark parsing and syntax highlighting.
+pub type RenderCode<'a> = dyn Fn(&mut Ui, f32, LayoutJob) + 'a;
+
 pub struct CommonMarkOptions<'f> {
+    pub code_fn: Option<&'f RenderCode<'f>>,
     pub indentation_spaces: usize,
     pub max_image_width: Option<usize>,
     pub show_alt_text_on_hover: bool,
@@ -81,6 +86,7 @@ impl Default for CommonMarkOptions<'_> {
             mutable: false,
             math_fn: None,
             html_fn: None,
+            code_fn: None,
             inert: false,
         }
     }
@@ -280,13 +286,21 @@ impl CodeBlock {
         ui.scope(|ui| {
             Self::pre_syntax_highlighting(cache, options, ui);
 
-            let mut layout = |ui: &Ui, string: &dyn TextBuffer, wrap_width: f32| {
-                let mut job = if let Some(lang) = &self.lang {
-                    self.syntax_highlighting(cache, options, lang, ui, string.as_str())
+            let mut highlight = |ui: &Ui, text: &str| {
+                if let Some(lang) = &self.lang {
+                    self.syntax_highlighting(cache, options, lang, ui, text)
                 } else {
-                    plain_highlighting(ui, string.as_str())
-                };
-
+                    plain_highlighting(ui, text)
+                }
+            };
+            if let Some(render) = options.code_fn {
+                let text = self.content.strip_suffix('\n').unwrap_or(&self.content);
+                let job = highlight(ui, text);
+                render(ui, max_width, job);
+                return;
+            }
+            let mut layout = |ui: &Ui, string: &dyn TextBuffer, wrap_width: f32| {
+                let mut job = highlight(ui, string.as_str());
                 job.wrap.max_width = wrap_width;
                 ui.fonts_mut(|f| f.layout_job(job))
             };

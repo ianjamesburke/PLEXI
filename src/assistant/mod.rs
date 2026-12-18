@@ -4583,9 +4583,9 @@ impl AssistantView {
         let events = self.audit.tail(AUDIT_TAIL);
         log::info!("assistant: /audit — showing {} event(s)", events.len());
         let text = if events.is_empty() {
-            "No audit events yet.".to_string()
+            audit::EMPTY.to_string()
         } else {
-            let mut out = format!("Last {} audit event(s):\n", events.len());
+            let mut out = format!("Last {}{}\n", events.len(), audit::HEADING);
             for ev in events {
                 out.push_str(&format!(
                     "{} {} {} = {}{}\n",

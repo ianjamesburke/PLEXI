@@ -12,6 +12,7 @@ pub enum GatePath {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum ReleaseFeature {
     Assistant,
+    AssistantTranscript,
     AiSetup,
     AgentsDashboard,
     ChangeSets,
@@ -35,6 +36,7 @@ pub enum ReleaseFeature {
 impl ReleaseFeature {
     pub const ALL: &'static [ReleaseFeature] = &[
         Self::Assistant,
+        Self::AssistantTranscript,
         Self::AiSetup,
         Self::AgentsDashboard,
         Self::ChangeSets,
@@ -59,6 +61,7 @@ impl ReleaseFeature {
     pub fn key(self) -> &'static str {
         match self {
             Self::Assistant => "assistant",
+            Self::AssistantTranscript => "assistant_transcript",
             Self::AiSetup => "ai_setup",
             Self::AgentsDashboard => "command_view",
             Self::ChangeSets => "change_sets",
@@ -87,6 +90,7 @@ impl ReleaseFeature {
     pub fn description(self) -> &'static str {
         match self {
             Self::Assistant => "Host AI assistant pane and the `assistant` commands",
+            Self::AssistantTranscript => "Select and copy across Assistant messages and gaps",
             Self::AiSetup => "Guided AI backend setup (`ai setup`, `ai onboard`)",
             Self::AgentsDashboard => "Agent runs dashboard pane and `agents-dashboard`",
             Self::ChangeSets => "Preview and accept agent edits (`changes`)",
@@ -112,7 +116,10 @@ impl ReleaseFeature {
     /// AgentMesh reads current global config at each admission; pure CLI gates
     /// read it on each invocation.
     pub fn requires_restart(self) -> bool {
-        !matches!(self, Self::AiSetup | Self::Ledger | Self::AgentMesh)
+        !matches!(
+            self,
+            Self::AiSetup | Self::Ledger | Self::AgentMesh | Self::AssistantTranscript
+        )
     }
 
     /// The clap paths this experiment owns. Empty for runtime-only surfaces
@@ -155,7 +162,8 @@ impl ReleaseFeature {
                 Sub(&["agent", "team"]),
                 Sub(&["agent", "wait"]),
             ],
-            Self::CliOperations
+            Self::AssistantTranscript
+            | Self::CliOperations
             | Self::WasmApps
             | Self::TreeAtlas
             | Self::Daw

@@ -31,10 +31,20 @@ pub fn show(
     text: &str,
     text_color: egui::Color32,
     base_size: f32,
+    selectable_transcript: bool,
 ) {
     // Replies sit in a `bg_active` bubble, so code takes the terminal surface.
     styled(ui, colors, colors.code_bg, text_color, base_size, |ui| {
-        egui_commonmark::CommonMarkViewer::new().show(ui, cache, text);
+        let viewer = egui_commonmark::CommonMarkViewer::new();
+        if selectable_transcript {
+            viewer
+                .render_code_fn(&|ui, width, job| {
+                    super::transcript::copy_block(ui, colors, width, job);
+                })
+                .show(ui, cache, text);
+        } else {
+            viewer.show(ui, cache, text);
+        }
     });
 }
 
@@ -145,6 +155,7 @@ mod tests {
                     "Run:\n\n```\nls -la src/\n```\n\n```sh\necho hi\n```\n\nIt accepts `--color`.",
                     colors.text_primary,
                     16.0,
+                    false,
                 );
             });
             let mut rects = Vec::new();

@@ -1,0 +1,42 @@
+# layout-surface: src/ui/transcript.rs
+# layout-states: Assistant command history and literal audit copy action on both theme polarities
+# layout-minimum: 640 x 560
+size = [640.0, 560.0]
+themes = ["plexi-day", "plexi-night"]
+experiments = ["assistant", "assistant_transcript"]
+
+[[steps]]
+open = { kind = "builtin", id = "assistant", as = "assistant" }
+
+[[steps]]
+run_steps = 3
+
+[[steps]]
+text = { target = "assistant", value = "/settings" }
+
+[[steps]]
+key = { target = "assistant", value = "enter" }
+
+[[steps]]
+run_steps = 3
+
+[[steps]]
+text = { target = "assistant", value = "/audit" }
+
+[[steps]]
+key = { target = "assistant", value = "enter" }
+
+[[steps]]
+run_steps = 4
+
+[[steps]]
+assert_label = { target = "assistant", label = "No audit events yet." }
+
+[[steps]]
+assert_label = { target = "assistant", label = "Copy" }
+
+[[steps]]
+assert = { layout_valid = true, layout_surfaces = ["assistant_transcript"] }
+
+[[steps]]
+shot = "assistant-transcript.png"
