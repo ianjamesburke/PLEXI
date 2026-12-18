@@ -280,7 +280,9 @@ fn screenshot_titlebar_navigation_scales() {
                         assert_eq!(visible, "attention demo");
                     } else {
                         assert!(visible.ends_with("1 / 2"), "{visible:?}");
-                        if width == 1600.0 {
+                        if width == 400.0 && scale == 1.0 {
+                            assert!(visible.contains("Review attention"), "{visible:?}");
+                        } else if width == 1600.0 {
                             assert!(visible.contains("› Review attention"), "{visible:?}");
                         }
                     }

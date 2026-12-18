@@ -45,7 +45,23 @@ impl PlexiApp {
                 0.0
             }
             + ui.spacing().item_spacing.x * 2.0;
-        let compact = row.width() < full_width + style::PANE_HEADER_TITLE_MIN;
+        let (breadcrumb, position) = self.toolbar_navigation();
+        let font = crate::ui::theme::font_medium(style::TEXT_CAPTION);
+        let measure_text = |ui: &egui::Ui, text: &str| {
+            ui.fonts_mut(|fonts| {
+                // layout-raw: src/overlays/toolbar.rs::draw_toolbar: Measure navigation in its painted font before choosing which controls fit.
+                fonts.layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
+            })
+            .size()
+            .x
+        };
+        // Reserve space for the current context and its window before showing
+        // secondary controls. A long ancestry alone cannot force overflow on a wide window.
+        let path_reserve = measure_text(ui, &breadcrumb)
+            .clamp(style::PANE_HEADER_TITLE_MIN, 2.0 * style::PANE_HEADER_TITLE_MIN);
+        let position_width = measure_text(ui, &position);
+        let navigation_width = style::SPACE_MD + path_reserve + position_width + style::SPACE_SM;
+        let compact = row.width() < full_width + ui.spacing().item_spacing.x + navigation_width;
         if compact {
             ui.ctx().data_mut(|d| {
                 for name in ["gallery", "help", "version"] {
@@ -197,24 +213,14 @@ impl PlexiApp {
             // Keep a strip of background next to the native controls for window drag.
             navigation_row.min.x = (row.left() + style::SPACE_MD).min(row.right());
             let available = (right - navigation_row.left()).max(0.0);
-            let font = crate::ui::theme::font_medium(style::TEXT_CAPTION);
-            let (breadcrumb, position) = self.toolbar_navigation();
             let title = format!("{breadcrumb}{position}");
             let accessible_title = format!("Context: {title}");
-            let measure_text = |text: &str| {
-                ui.fonts_mut(|fonts| {
-                    // layout-raw: src/overlays/toolbar.rs::draw_toolbar: Reserve the measured window position before eliding the breadcrumb.
-                    fonts.layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
-                })
-                .size()
-                .x
-            };
-            let position = if available - measure_text(&position) < style::PANE_HEADER_TITLE_MIN {
+            let position = if available - position_width < path_reserve {
                 position.replace(" · Window ", " · ")
             } else {
                 position
             };
-            let path_width = available - measure_text(&position) - style::SPACE_SM;
+            let path_width = available - measure_text(ui, &position) - style::SPACE_SM;
             let path = crate::ui::text::elide(
                 ui,
                 &breadcrumb,
