@@ -1545,7 +1545,13 @@ fn expected(entry: Entry, probe: usize) -> Named {
 /// Run one probe through one entry point; returns which pane got named.
 fn run_probe(entry: Entry, probe: usize) -> Option<Result<Named, String>> {
     let mut h = HostHarness::new();
-    let (b, invoker) = two_panes(&mut h);
+    let (b, invoker) = {
+        // ShellRun expects an idle invoker. A foreground job in a login
+        // profile makes dispatch_single_line_user_command open a split.
+        let _shell = matches!(entry, Entry::ShellRun)
+            .then(|| crate::host::shell::set_test_shell_override("/bin/sh"));
+        two_panes(&mut h)
+    };
     let definition = probe_definition(entry, probe, b)?;
     h.write_saved_command_fixture("probe", definition);
     h.focus_pane(invoker);
