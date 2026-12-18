@@ -22,6 +22,15 @@ impl<'a> ToastShell<'a> {
         }
     }
 
+    pub(crate) fn top(id: &'a str) -> Self {
+        Self {
+            id,
+            anchor: Align2::CENTER_TOP,
+            offset: egui::Vec2::ZERO,
+            max_width: style::TOAST_MAX_WIDTH,
+        }
+    }
+
     /// A one-line bar (`TOAST_BAR_MAX_WIDTH`) is wider than a stacked notice.
     pub(crate) fn max_width(mut self, max_width: f32) -> Self {
         self.max_width = max_width;

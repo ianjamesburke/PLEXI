@@ -222,21 +222,13 @@ impl PlexiApp {
                 path_width,
                 crate::ui::text::Side::Leading,
             );
-            let mut visible = if !path.is_empty() || (!position.is_empty() && path_width >= 0.0) {
+            let visible = if !path.is_empty() || (!position.is_empty() && path_width >= 0.0) {
                 format!("{path}{position}")
                     .trim_start_matches(" · ")
                     .to_owned()
             } else {
                 String::new()
             };
-            if let Some((hint, at)) = &self.attention_queue.transient_hint {
-                if at.elapsed() < std::time::Duration::from_millis(1600) {
-                    let with_hint = format!("{visible} · {hint}");
-                    if !visible.is_empty() && measure_text(&with_hint) <= available {
-                        visible = with_hint;
-                    }
-                }
-            }
             let galley = ui.fonts_mut(|fonts| {
                 fonts.layout_no_wrap(visible.clone(), font, egui::Color32::PLACEHOLDER)
             });
@@ -328,6 +320,22 @@ impl PlexiApp {
             vec![],
             vec![excluded],
         );
+        if let Some((hint, at)) = &self.attention_queue.transient_hint {
+            let remaining = std::time::Duration::from_millis(1600).saturating_sub(at.elapsed());
+            if !remaining.is_zero() {
+                let ctx = ui.ctx();
+                let offset = crate::platform::titlebar::toolbar_height(ctx) + style::SPACE_SM;
+                crate::ui::toast::ToastShell::top("toolbar_feedback")
+                    .offset(egui::vec2(0.0, offset))
+                    .max_width(style::TOAST_BAR_MAX_WIDTH)
+                    .show(ctx, &self.colors, |ui| {
+                        crate::ui::typography::body(ui, hint, &self.colors);
+                    });
+                ctx.request_repaint_after(
+                    remaining + std::time::Duration::from_secs_f32(ctx.input(|i| i.predicted_dt)),
+                );
+            }
+        }
     }
 
     fn toolbar_navigation(&self) -> (String, String) {
