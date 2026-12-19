@@ -2,7 +2,47 @@
 
 use super::*;
 
+impl crate::workspace::QueuedChildResult {
+    /// Completion is enough for waiters. A person needs a summary or payload.
+    pub(in crate::app) fn display_content(&self) -> Option<&str> {
+        if let Some(summary) = self.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+            return Some(summary);
+        }
+        // Producers serialize validated JSON compactly. A schema may also
+        // admit scalars, including false and zero, which are real answers.
+        match self.result_json.trim() {
+            "" | "{}" | "[]" | "null" => None,
+            s if s.starts_with('"')
+                && serde_json::from_str::<String>(s).is_ok_and(|v| v.trim().is_empty()) =>
+            {
+                None
+            }
+            s => Some(s),
+        }
+    }
+}
+
 impl PlexiApp {
+    pub(in crate::app) fn has_completion_content(
+        &self,
+        pane_id: u64,
+        detail: Option<&str>,
+    ) -> bool {
+        // Fleet refreshes can report Completed without forwarding the pane's detail.
+        let detail = detail.or_else(|| {
+            self.terminal_incarnation(pane_id)?
+                .agent
+                .as_ref()?
+                .detail
+                .as_deref()
+        });
+        detail.is_some_and(|s| !s.trim().is_empty())
+            || self
+                .child_result_events
+                .get(&pane_id)
+                .is_some_and(|ev| ev.display_content().is_some())
+    }
+
     /// Returns the currently focused pane ID at the active context/window.
     pub fn active_focused_pane_id(&self) -> Option<u64> {
         let win = self.windows.get(self.active_window)?;
@@ -814,6 +854,9 @@ impl PlexiApp {
 
         // 4. Child result events -> QueueCategory::Result / Failed.
         for (&res_pane_id, ev) in &self.child_result_events {
+            if ev.display_content().is_none() {
+                continue;
+            }
             let bar_id = format!("child-result-{res_pane_id}");
             if self.attention_queue.dismissed_ids.contains(&bar_id) || seen_ids.contains(&bar_id) {
                 continue;
@@ -910,7 +953,9 @@ impl PlexiApp {
                     (QueueCategory::Failed, "agent-failed")
                 }
                 plexi_protocol::AgentState::Completed => {
-                    if bars.iter().any(|b| b.pane_id == pid) {
+                    if bars.iter().any(|b| b.pane_id == pid)
+                        || !self.has_completion_content(pid, ag.detail.as_deref())
+                    {
                         continue;
                     }
                     (QueueCategory::Done, "agent-done")
