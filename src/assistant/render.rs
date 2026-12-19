@@ -16,6 +16,7 @@ use std::hash::{Hash, Hasher};
 use egui::RichText;
 
 use crate::ui::button::{ButtonKind, KitButton};
+use crate::ui::focus::{self, SurfaceKey};
 use crate::ui::hints::{HintBar, HintGroup};
 use crate::ui::list::ListRow;
 use crate::ui::style;
@@ -175,6 +176,7 @@ impl AssistantRenderer {
     ) -> Option<ComposerEvent> {
         let colors = ctx.colors;
         let host_pane_id = ctx.pane_id;
+        let surface = SurfaceKey::Pane(host_pane_id);
         // Match the terminal/editor surface, not the darker plugin-pane base
         // fill — the assistant is host chrome, same as the scratchpad.
         ui.painter()
@@ -195,11 +197,7 @@ impl AssistantRenderer {
         // reconciler (stint 0429) grants it egui focus while the pane owns
         // input and surrenders it the moment ownership moves elsewhere.
         if !permission_open {
-            crate::ui::focus::register_default_text_surface(
-                ui.ctx(),
-                crate::ui::focus::SurfaceKey::Pane(host_pane_id),
-                te_id,
-            );
+            focus::register_default_text_surface(ui.ctx(), surface, te_id);
         }
 
         // Picker shows up to 10 command rows, clamped so it never overruns
@@ -228,15 +226,12 @@ impl AssistantRenderer {
                 // keys and the composer stays inert. The sheet takes
                 // priority over the overlay — a permission ask can interrupt
                 // an open overlay's underlying turn.
-                let owns_keys = crate::app::input_owner::published_frame_owner_holds(
-                    ui.ctx(),
-                    crate::ui::focus::SurfaceKey::Pane(host_pane_id),
-                )
-                .unwrap_or(true);
-                if permission_open && owns_keys {
-                    if let Some(perm_event) = Self::handle_permission_keys(ui, model) {
-                        event = Some(perm_event);
-                    }
+                let owns_keys =
+                    crate::app::input_owner::published_frame_owner_holds(ui.ctx(), surface)
+                        .unwrap_or(true);
+                if permission_open {
+                    event = Self::draw_permission_sheet(ui, model, colors, surface, owns_keys)
+                        .map(ComposerEvent::Permission);
                 } else if model.overlay_active() {
                     if let Some(overlay_event) = Self::handle_overlay_keys(ui, model) {
                         event = Some(overlay_event);
@@ -244,11 +239,7 @@ impl AssistantRenderer {
                 } else if let Some(key_event) = Self::handle_composer_keys(ui, model, te_id) {
                     event = Some(key_event);
                 }
-                if permission_open {
-                    if let Some(choice) = Self::draw_permission_sheet(ui, model, colors) {
-                        event = Some(ComposerEvent::Permission(choice));
-                    }
-                } else if let Some(pending) = model.pending_permission.as_mut() {
+                if let Some(pending) = model.pending_permission.as_mut().filter(|p| !p.review_open) {
                     let review = ui.add(
                         KitButton::new("Review permission request", colors)
                             .kind(ButtonKind::Secondary)
@@ -318,7 +309,7 @@ impl AssistantRenderer {
             event = transcript_event;
         }
 
-        if let Some(rect) = composer_rect {
+        if let Some(rect) = composer_rect.filter(|_| !permission_open) {
             if model.overlay_active() {
                 Self::draw_overlay_popup(ui, model, pane_id, colors, rect, picker_max_h);
             } else if model.picker_active() {
@@ -733,7 +724,7 @@ impl AssistantRenderer {
     /// the composer. Returns the user's decision, if any, this frame.
     ///
     /// Sizing is responsive: the action row wraps onto a second line
-    /// instead of overflowing once the pane is too narrow to fit all four
+    /// instead of overflowing once the pane is too narrow to fit all five
     /// buttons, and the summary text wraps within the available width
     /// rather than clipping — so the sheet scales down to a small pane and
     /// up to an ultra-wide one without layout breakage.
@@ -741,9 +732,10 @@ impl AssistantRenderer {
         ui: &mut egui::Ui,
         model: &AssistantModel,
         colors: &Colors,
+        surface: SurfaceKey,
+        owns_keys: bool,
     ) -> Option<PermissionChoice> {
         let pending = model.pending_permission.as_ref()?;
-        let selected = pending.selected;
         let mut choice = None;
         egui::Frame::new()
             .fill(colors.bg_active)
@@ -807,10 +799,11 @@ impl AssistantRenderer {
                 // rows instead of clipping or forcing the frame wider than
                 // the pane, so the sheet stays usable at small window sizes.
                 let mut painted: Vec<(&str, [f64; 4])> = Vec::new();
+                let mut ids = Vec::with_capacity(actions.len());
                 ui.horizontal_wrapped(|ui| {
-                    for (i, (label, kind, value)) in actions.into_iter().enumerate() {
-                        let resp =
-                            ui.add(KitButton::new(label, colors).kind(kind).focusable(false));
+                    for (label, kind, value) in actions {
+                        let resp = ui.add(KitButton::new(label, colors).kind(kind));
+                        ids.push(resp.id);
                         let rect = resp.rect;
                         // Pane state reads accesskit. The chrome button's
                         // glyph runs are not a labeled button, so the click
@@ -834,19 +827,19 @@ impl AssistantRenderer {
                                 f64::from(rect.bottom()),
                             ],
                         ));
-                        if i == selected {
-                            ui.painter().rect_stroke(
-                                resp.rect.expand(2.0),
-                                style::RADIUS_MD,
-                                egui::Stroke::new(2.0_f32, colors.accent),
-                                egui::StrokeKind::Outside,
-                            );
-                        }
-                        if resp.clicked() {
+                        // egui's generic clicked() includes Space and repeated Enter.
+                        if resp.clicked_by(egui::PointerButton::Primary) {
                             choice = Some(value);
                         }
                     }
                 });
+                focus::register_focus_trap(ui.ctx(), surface, &ids);
+                if owns_keys {
+                    let keyboard = Self::permission_keys(ui, surface, &ids);
+                    if let Some(index) = keyboard {
+                        choice = Some(actions[index].2);
+                    }
+                }
                 // The click driver reads these bounds from `assistant permission
                 // list` when pane state has no labeled button. Window points,
                 // same space as the accesskit rect above.
@@ -860,34 +853,46 @@ impl AssistantRenderer {
         choice
     }
 
-    /// Consume the permission sheet's keyboard-nav keys before the composer
-    /// TextEdit renders, mirroring `handle_overlay_keys`: Tab/Shift-Tab and
-    /// the arrow keys move the selected action and Enter confirms it.
-    fn handle_permission_keys(
-        ui: &mut egui::Ui,
-        model: &mut AssistantModel,
-    ) -> Option<ComposerEvent> {
-        let mut next = false;
-        let mut prev = false;
+    /// Tab belongs to the host trap. Use the same button ids for arrows and
+    /// Enter so the action that has focus is the only one a key can confirm.
+    fn permission_keys(ui: &egui::Ui, surface: SurfaceKey, ids: &[egui::Id]) -> Option<usize> {
+        let focused = ui.memory(|m| m.focused());
         let mut confirm = false;
+        let mut backwards = None;
         ui.input_mut(|input| {
-            next = input.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
-                || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
-            prev = input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)
-                || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
-            confirm = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-            input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+            input.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                match key {
+                    egui::Key::Enter => confirm |= !*repeat && modifiers.is_none(),
+                    egui::Key::Space => {}
+                    egui::Key::ArrowLeft | egui::Key::ArrowRight if modifiers.is_none() => {
+                        backwards = Some(*key == egui::Key::ArrowLeft);
+                    }
+                    _ => return true,
+                }
+                false
+            });
         });
-        if next {
-            model.permission_move_next();
+        // egui applies spatial arrow navigation after host reconciliation.
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        // Deny is the last button and the safe default on open or refocus.
+        focus::register_default_text_surface(ui.ctx(), surface, *ids.last()?);
+        if let Some(reverse) = backwards {
+            let target = focus::trap_step(ids, focused, reverse)?;
+            focus::claim_text_surface(ui.ctx(), surface, target);
+            return None;
         }
-        if prev {
-            model.permission_move_prev();
-        }
-        if confirm {
-            return model
-                .permission_selected_choice()
-                .map(ComposerEvent::Permission);
+        if confirm && ui.input(|input| input.focused && !input.key_pressed(egui::Key::Tab)) {
+            return ids.iter().position(|id| Some(*id) == focused);
         }
         None
     }

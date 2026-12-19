@@ -279,7 +279,6 @@ fn assistant_send_returns_pending_permission_without_hanging() {
         assistant.model.pending_permission = Some(PendingPermission {
             tool: "host.files.write".to_string(),
             input_summary: "path=x".to_string(),
-            selected: 0,
             review_open: false,
             actor_id: String::new(),
             resource_id: String::new(),

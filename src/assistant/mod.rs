@@ -5363,7 +5363,6 @@ impl View for AssistantView {
         {
             if input.key_pressed(egui::Key::Escape) {
                 pending.review_open = false;
-                pending.selected = PermissionChoice::ORDER.len() - 1;
                 return KeyDisposition::Consumed;
             }
             return KeyDisposition::Passthrough;
