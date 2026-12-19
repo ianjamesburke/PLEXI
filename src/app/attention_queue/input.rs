@@ -472,6 +472,7 @@ impl PlexiApp {
             | QueueSource::AgentState { .. }
             | QueueSource::BrokerPending { .. }
             | QueueSource::EventConsent { .. }
+            | QueueSource::RawWasmReview { .. }
             | QueueSource::Synthetic { .. } => {}
         }
         self.sync_attention_queue();

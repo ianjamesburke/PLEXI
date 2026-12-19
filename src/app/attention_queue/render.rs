@@ -173,7 +173,9 @@ impl PlexiApp {
                                                 format!(
                                                     "{} ▸ {}{}",
                                                     crate::ui::shortcuts::key_text(&["Enter"]),
-                                                    if bar.options.is_empty() {
+                                                    if matches!(bar.source, QueueSource::RawWasmReview { .. }) {
+                                                        "Review"
+                                                    } else if bar.options.is_empty() {
                                                         if self
                                                             .find_pane_in_any_window(bar.pane_id)
                                                             .is_some()

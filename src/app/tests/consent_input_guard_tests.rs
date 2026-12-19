@@ -260,12 +260,13 @@ fn event_consent_ignores_a_click_on_a_synthetic_frame() {
     drop(connection);
 }
 
-fn queue_raw_wasm_review(h: &mut HostHarness) {
+fn queue_raw_wasm_review(h: &mut HostHarness) -> u64 {
+    let request_id = crate::broker::consent::next_consent_request_id();
     let root = std::path::PathBuf::from("/nonexistent/raw-guard-test");
     h.app
         .pending_raw_wasm_launches
         .push_back(crate::app::focus::PendingRawWasmLaunch {
-            request_id: crate::broker::consent::next_consent_request_id(),
+            request_id,
             plugin_id: "raw-guard-test".to_string(),
             wasm_path: root.join("missing.wasm"),
             workspace_root: root.clone(),
@@ -273,6 +274,28 @@ fn queue_raw_wasm_review(h: &mut HostHarness) {
             package: String::new(),
             launch_args: Vec::new(),
         });
+    request_id
+}
+
+fn open_raw_wasm_review(h: &mut HostHarness) {
+    let id = queue_raw_wasm_review(h);
+    assert!(h.app.open_decision_overlay_for_ask(&format!("raw-wasm-review:{id}")));
+}
+
+#[test]
+fn queued_raw_wasm_review_keeps_terminal_input() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    h.focus_pane(pane);
+    h.run_frames(1);
+    h.terminal_backend(pane).enable_input_tap();
+    queue_raw_wasm_review(&mut h);
+    h.run_frames(2);
+
+    tap(&mut h, Key::Enter);
+
+    assert_eq!(h.terminal_backend(pane).take_input_tap(), b"\r");
+    assert_eq!(h.app.pending_raw_wasm_launches.len(), 1);
 }
 
 #[test]
@@ -281,7 +304,7 @@ fn raw_wasm_review_takes_only_a_fresh_real_enter_after_the_arm_delay() {
     let pane = h.add_focused_terminal();
     h.focus_pane(pane);
     h.run_frames(1);
-    queue_raw_wasm_review(&mut h);
+    open_raw_wasm_review(&mut h);
 
     hold(&mut h, Key::Enter);
     assert_eq!(
@@ -391,18 +414,19 @@ fn identical_raw_wasm_reviews_queued_together_each_arm_on_their_own() {
     let pane = h.add_focused_terminal();
     h.focus_pane(pane);
     h.run_frames(1);
-    queue_raw_wasm_review(&mut h);
-    queue_raw_wasm_review(&mut h);
+    open_raw_wasm_review(&mut h);
+    let second = queue_raw_wasm_review(&mut h);
     h.run_frames(1);
     h.app.raw_wasm_review_guard.backdate(ARM_DELAY);
 
-    // The first is denied; the identical second shows on the very next frame.
+    // The second stays queued until explicitly opened.
     tap(&mut h, Key::Escape);
     assert_eq!(
         h.app.pending_raw_wasm_launches.len(),
         1,
         "Esc denies the first"
     );
+    assert!(h.app.open_decision_overlay_for_ask(&format!("raw-wasm-review:{second}")));
     tap(&mut h, Key::Enter);
     assert_eq!(
         h.app.pending_raw_wasm_launches.len(),
@@ -417,7 +441,7 @@ fn raw_wasm_review_re_arms_after_the_window_was_hidden() {
     let pane = h.add_focused_terminal();
     h.focus_pane(pane);
     h.run_frames(1);
-    queue_raw_wasm_review(&mut h);
+    open_raw_wasm_review(&mut h);
     h.run_frames(1);
     h.app.raw_wasm_review_guard.backdate(ARM_DELAY);
     h.run_hidden_frames(3);
@@ -436,7 +460,7 @@ fn raw_wasm_review_ignores_a_click_on_a_synthetic_frame() {
     let pane = h.add_focused_terminal();
     h.focus_pane(pane);
     h.run_frames(1);
-    queue_raw_wasm_review(&mut h);
+    open_raw_wasm_review(&mut h);
     h.run_frames(2);
     h.app.raw_wasm_review_guard.backdate(ARM_DELAY);
     h.run_frames(1);
@@ -471,7 +495,7 @@ fn raw_wasm_review_ignores_a_real_click_inside_the_arm_delay() {
     let pane = h.add_focused_terminal();
     h.focus_pane(pane);
     h.run_frames(1);
-    queue_raw_wasm_review(&mut h);
+    open_raw_wasm_review(&mut h);
     h.run_frames(1);
     let allow = first_modal_action(&h);
 

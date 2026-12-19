@@ -68,6 +68,15 @@ impl PlexiApp {
         else {
             return false;
         };
+        if let QueueSource::RawWasmReview { request_id } = bar.source {
+            if !self.open_raw_wasm_review(request_id) {
+                return false;
+            }
+            self.attention_queue.open = false;
+            self.attention_queue.decision_overlay = None;
+            self.sync_attention_queue_layer();
+            return true;
+        }
         if bar.category == QueueCategory::Ask && bar.options.is_empty() {
             self.attention_queue.decision_overlay = None;
             self.sync_attention_queue_layer();
@@ -295,6 +304,9 @@ impl PlexiApp {
     ///   - `SourcePane(pane_id)` if the source pane is still live.
     ///   - `ResultArtifact(path)` if the source pane is closed.
     pub fn resolve_attention_destination(&self, bar: &QueueBar) -> AttentionDestination {
+        if matches!(bar.source, QueueSource::RawWasmReview { .. }) {
+            return AttentionDestination::DecisionOverlay(bar.id.clone());
+        }
         if bar.category == QueueCategory::Ask && bar.options.is_empty() {
             return AttentionDestination::SourcePane(bar.pane_id);
         }

@@ -287,6 +287,30 @@ impl PlexiApp {
             bars.push(b);
         }
 
+        for review in &self.pending_raw_wasm_launches {
+            let id = format!("raw-wasm-review:{}", review.request_id);
+            seen_ids.insert(id.clone());
+            bars.push(QueueBar {
+                id,
+                category: QueueCategory::Ask,
+                pane_id: 0,
+                pane_name: crate::host::guest_text::shown(&review.plugin_id),
+                context_id: 0,
+                context_path: crate::host::guest_text::shown(
+                    &review.workspace_root.to_string_lossy(),
+                ),
+                summary: "Review WASM host imports".into(),
+                command_text: String::new(),
+                options: Vec::new(),
+                created_at_ms: review.request_id,
+                locked: false,
+                source: QueueSource::RawWasmReview {
+                    request_id: review.request_id,
+                },
+                ask: None,
+            });
+        }
+
         // Keep the live reply in the subscription service's original request.
         // The bell holds only its identity and the facts needed for a decision.
         for consent in &self.pending_event_consents {

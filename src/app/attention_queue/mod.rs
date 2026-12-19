@@ -135,6 +135,9 @@ pub struct QueueOption {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum QueueSource {
+    RawWasmReview {
+        request_id: u64,
+    },
     EventConsent {
         request_id: u64,
     },

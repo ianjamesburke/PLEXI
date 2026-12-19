@@ -1544,9 +1544,35 @@ impl PlexiApp {
         self.reconcile_promoted_focus_layer(FocusKind::CapabilityModal, should_own);
     }
 
+    pub(crate) fn open_raw_wasm_review(&mut self, request_id: u64) -> bool {
+        if self.synthetic_input_frame
+            || !self
+                .pending_raw_wasm_launches
+                .iter()
+                .any(|review| review.request_id == request_id)
+        {
+            return false;
+        }
+        self.focus_stack.open(FocusKind::RawWasmReview, Some(request_id.to_string()));
+        log::info!("raw_wasm_review: opened request_id={request_id}");
+        true
+    }
+
     pub(crate) fn sync_raw_wasm_review_focus(&mut self) {
-        let should_own = !self.pending_raw_wasm_launches.is_empty();
-        self.reconcile_promoted_focus_layer(FocusKind::RawWasmReview, should_own);
+        let kind = FocusKind::RawWasmReview;
+        if let Some(opening) = self.focus_stack.opening(kind) {
+            let request = opening
+                .request
+                .as_deref()
+                .and_then(|id| id.parse::<u64>().ok());
+            if !self
+                .pending_raw_wasm_launches
+                .iter()
+                .any(|review| Some(review.request_id) == request)
+            {
+                self.focus_stack.dismiss(kind);
+            }
+        }
     }
 
     /// Returns true when the focused view pane has at least one pending prompt.
