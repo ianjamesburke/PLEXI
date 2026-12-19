@@ -488,10 +488,7 @@ pub(crate) fn raw_wasm_review_actions() -> [crate::ui::dialog::DialogAction<'sta
     ]
 }
 
-/// Consent and quit-without-saving dialogs do not trap Tab or route Enter to a
-/// focused action (stint 1493 critic): an approving or destructive action
-/// must never be one stray Tab and Enter away. Keyboard reach for consent is
-/// stint 1498's guard.
+/// The quit-without-saving dialog keeps its destructive action off the Tab path.
 pub(crate) fn quit_save_failure_modal<'a>(
     actions: &'a [crate::ui::dialog::DialogAction<'a>],
 ) -> crate::ui::dialog::ActionModal<'a> {

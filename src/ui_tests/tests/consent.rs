@@ -25,6 +25,16 @@ fn screenshot_pane_event_consent_offers_pane_lifetime() {
     assert!(h.host_has_label("Deny"));
     assert!(!h.host_has_label("Always"));
     h.save_screenshot(&evidence_png!()).unwrap();
+
+    let labels = ["Allow once", "Allow until this pane closes", "Deny"];
+    for (reverse, expected) in [(false, 1), (false, 2), (false, 0), (true, 2)] {
+        tab(&mut h, reverse);
+        assert_eq!(focused_label(&mut h, &labels).as_deref(), Some(labels[expected]));
+        h.harness().key_press(egui::Key::Space);
+        h.run_steps(2);
+        assert_eq!(focused_label(&mut h, &labels).as_deref(), Some(labels[expected]));
+        assert_eq!(h.with_app(|app| app.pending_event_consents.len()), 1);
+    }
 }
 
 impl PlexiUiHarness {
@@ -130,11 +140,14 @@ fn raw_wasm_review_tab_then_space_allows_nothing() {
     h.run_steps(2);
     h.harness().key_press(egui::Key::Space);
     h.run_steps(3);
+    assert_eq!(focused_label(&mut h, &["Deny"]).as_deref(), Some("Deny"));
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(2);
 
     assert_eq!(
         h.with_app(|app| app.pending_raw_wasm_launches.len()),
         1,
-        "Tab then Space allowed the raw WASM review"
+        "Space or Enter granted while Deny had focus"
     );
     let monitor =
         crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
@@ -221,10 +234,14 @@ fn screenshot_python_consent_prompt_then_refusal() {
         .get_by_label("Hosts: api.kraken.com and their subdomains");
     h.harness()
         .get_by_label("net.http: Make outbound HTTP requests");
-    for reverse in [false, true] {
+    for reverse in [false, true, false] {
         tab(&mut h, reverse);
         assert!(focused_label(&mut h, &["Grant once", "Always allow", "Deny once", "Always deny"]).is_some());
     }
+    assert_eq!(focused_label(&mut h, &["Deny once"]).as_deref(), Some("Deny once"));
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert!(h.with_app_mut(|app| python_pane(app, pane).unwrap().has_pending_capability_prompt()));
     h.harness().key_press(egui::Key::Space);
     h.run_steps(2);
     assert!(h.with_app_mut(|app| python_pane(app, pane).unwrap().has_pending_capability_prompt()));

@@ -442,7 +442,17 @@ impl<'a> ActionModal<'a> {
             });
         let mut pressed_keys = None;
         if selected.is_none() && owns_keys {
+            // A consent shortcut may grant only the action it names. Tab
+            // moves focus at frame end, so a simultaneous grant is ambiguous.
+            let trapped_consent = trap_key.is_some() && self.consent_input.is_some();
+            let tabbing = trapped_consent && ctx.input(|input| input.key_pressed(egui::Key::Tab));
             selected = self.actions.iter().find_map(|action| {
+                if trapped_consent
+                    && !action.refuses
+                    && (tabbing || focused_action.is_some_and(|focused| focused.id != action.id))
+                {
+                    return None;
+                }
                 action
                     .shortcut
                     .iter()
