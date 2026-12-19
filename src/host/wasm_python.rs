@@ -8622,9 +8622,10 @@ fn plugin_command_from_python_message(
             .ok()
             .map(|tools| ViewCommand::ExposeTools {
                 tools,
-                pane_id: None,
+                emitter: None,
             }),
         "tool_result" => Some(ViewCommand::ToolResult {
+            emitter: None,
             call_id: text("call_id"),
             output_json: message
                 .get("output_json")

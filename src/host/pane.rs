@@ -3559,8 +3559,8 @@ impl Default for ViewIncarnation {
 }
 
 impl ViewPane {
-    /// The plugin identity this pane's tools are registered, named and
-    /// granted under (stint 1733): the broker package of every call to them.
+    /// The public namespace for this pane's tools. The broker separately
+    /// binds calls to the running guest's captured package.
     /// A pane that owns its declared id uses that id. A development copy
     /// declaring a bundled plugin's id is `dev:<id>:<pane>`: `:` never appears
     /// in a plugin id (`validate_plugin_id`), and a bundled instance's

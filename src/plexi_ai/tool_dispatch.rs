@@ -10,7 +10,7 @@
 //!   3. Blocks (up to `timeout_ms`) on a `SyncReceiver` for the result.
 //!   4. Returns `ToolCallResult { output_json, error }`.
 //!
-//! Pending-call state lives in `PENDING_CALLS`. `WASM plugin runtime::routing` feeds
+//! Pending calls belong to their provider's incarnation. The command drain feeds
 //! `DrawCommand::ToolResult` back here to unblock the waiting broker thread.
 //!
 //! # Authorization model (#1182, re-scoped stint 0724 Phase C)
@@ -119,11 +119,7 @@ impl PluginEventSender {
 struct RegistryEntry {
     tools: Vec<AiTool>,
     sender: PluginEventSender,
-    /// App type id (manifest `plugin.id`) — used to group tools by plugin for `/plugins`.
-    plugin_id: String,
-    /// The view instance that exposed these tools. Overlays share a pane id,
-    /// so only the owner's drop may release this entry.
-    owner: ViewInstanceKey,
+    provider: Arc<Provider>,
     /// Host-established origin of the pane that exposed these tools, captured
     /// once at registration time via `PlexiApp::origin_for_pane` — stint 0724
     /// Phase C. Reachability is decided from `origin.context_id`, never from
@@ -141,35 +137,44 @@ impl RegistryEntry {
     fn owner_scope(&self, pane_id: u64) -> crate::host::scope::Scope {
         crate::host::scope::Scope::PluginInstance {
             pane_id,
-            plugin_id: self.plugin_id.clone(),
+            plugin_id: self.provider.plugin_id.clone(),
             context_id: self.origin.context_id,
         }
     }
 }
 
-/// Identity of one live view instance, distinct from its pane id.
-///
-/// An overlay view reuses the pane id of the pane it covers (`place_view_pane`
-/// with `hint = "overlay"`), so a pane id alone cannot say which of the stacked
-/// views owns a registration. The key is the address of the view's heap
-/// allocation: `Pane::View` holds a `Box<ViewPane>`, which does not move while
-/// the view lives, and `ViewPane::drop` releases the key's registrations before
-/// that allocation is freed, so a later view at a reused address never matches
-/// a stale entry.
+/// The public namespace stays stable across edits. The broker authorizes the
+/// captured package, and only this incarnation can answer a call.
+struct Provider {
+    plugin_id: String,
+    package: String,
+    owner: ViewInstanceKey,
+}
+
+/// The host renews the incarnation on reload, even in the same view allocation.
+/// Overlays also have their own incarnation despite sharing the pane id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ViewInstanceKey(usize);
+pub(crate) struct ViewInstanceKey(Option<crate::app::view_trait::ViewEmitter>);
 
 impl ViewInstanceKey {
     pub(crate) fn of(view: &crate::host::pane::ViewPane) -> Self {
-        Self(view as *const crate::host::pane::ViewPane as usize)
+        Self(Some(crate::app::view_trait::ViewEmitter {
+            pane_id: view.id,
+            incarnation: view.incarnation,
+        }))
     }
 
-    /// Owner for registrations a test makes without a live view. The null
-    /// address never belongs to a view, so `release_view` never matches it;
-    /// such entries go only through `unregister`.
     #[cfg(test)]
     pub(crate) fn detached() -> Self {
-        Self(0)
+        Self(None)
+    }
+
+    #[cfg(test)]
+    fn fresh(pane_id: u64) -> Self {
+        Self(Some(crate::app::view_trait::ViewEmitter {
+            pane_id,
+            incarnation: Default::default(),
+        }))
     }
 }
 
@@ -189,6 +194,7 @@ enum Release {
 struct ToolRegistry {
     /// The live registration per pane: what callers see and dispatch reaches.
     entries: HashMap<u64, RegistryEntry>,
+    pending: HashMap<String, PendingCall>,
     /// Registrations of views covered by an overlay that registered its own
     /// tools on the same pane id, oldest first. The newest comes back when the
     /// overlay above it releases the pane.
@@ -199,13 +205,12 @@ impl ToolRegistry {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            pending: HashMap::new(),
             shelved: HashMap::new(),
         }
     }
 
-    /// Install `owner`'s tools as the pane's live tools. A different view's
-    /// live registration is shelved, not lost; it is returned by plugin id for
-    /// the caller's trace. The same owner registering again replaces its tools.
+    #[cfg(test)]
     fn register(
         &mut self,
         pane_id: u64,
@@ -215,18 +220,35 @@ impl ToolRegistry {
         sender: PluginEventSender,
         origin: ScopeOrigin,
     ) -> Option<String> {
+        let provider = Provider {
+            package: plugin_id.clone(),
+            plugin_id,
+            owner,
+        };
+        self.install(pane_id, provider, tools, sender, origin)
+    }
+
+    /// Re-exposure replaces a view's own tools. An overlay shelves them.
+    fn install(
+        &mut self,
+        pane_id: u64,
+        provider: Provider,
+        tools: Vec<AiTool>,
+        sender: PluginEventSender,
+        origin: ScopeOrigin,
+    ) -> Option<String> {
+        let owner = provider.owner;
         let entry = RegistryEntry {
             tools,
             sender,
-            plugin_id,
-            owner,
+            provider: Arc::new(provider),
             origin,
         };
         let previous = self.entries.insert(pane_id, entry)?;
-        if previous.owner == owner {
+        if previous.provider.owner == owner {
             return None;
         }
-        let shelved_plugin = previous.plugin_id.clone();
+        let shelved_plugin = previous.provider.plugin_id.clone();
         self.shelved.entry(pane_id).or_default().push(previous);
         Some(shelved_plugin)
     }
@@ -234,17 +256,24 @@ impl ToolRegistry {
     /// Drop exactly `owner`'s registration on `pane_id`. When it was live, the
     /// most recently shelved registration on that pane becomes live again.
     fn release(&mut self, pane_id: u64, owner: ViewInstanceKey) -> Release {
+        // Disconnect waiters on close/reload, including a covered view. The
+        // worker owns the call id until it observes the terminal outcome.
+        for call in self.pending.values_mut().filter(|call| call.owner == owner) {
+            call.reply.take();
+        }
         if self
             .entries
             .get(&pane_id)
-            .is_some_and(|entry| entry.owner == owner)
+            .is_some_and(|entry| entry.provider.owner == owner)
         {
             self.entries.remove(&pane_id);
             let restored = self.shelved.get_mut(&pane_id).and_then(Vec::pop);
             if self.shelved.get(&pane_id).is_some_and(Vec::is_empty) {
                 self.shelved.remove(&pane_id);
             }
-            let restored_plugin = restored.as_ref().map(|entry| entry.plugin_id.clone());
+            let restored_plugin = restored
+                .as_ref()
+                .map(|entry| entry.provider.plugin_id.clone());
             if let Some(entry) = restored {
                 self.entries.insert(pane_id, entry);
             }
@@ -256,7 +285,7 @@ impl ToolRegistry {
             return Release::NotOwned;
         };
         let before = stack.len();
-        stack.retain(|entry| entry.owner != owner);
+        stack.retain(|entry| entry.provider.owner != owner);
         let removed = stack.len() != before;
         if stack.is_empty() {
             self.shelved.remove(&pane_id);
@@ -331,6 +360,7 @@ impl ToolRegistry {
                 owners.into_iter().partition(|(pane_id, _)| {
                     self.entries.get(pane_id).is_some_and(|entry| {
                         entry
+                            .provider
                             .plugin_id
                             .starts_with(crate::host::pane::DEVELOPMENT_TOOL_IDENTITY)
                     })
@@ -389,7 +419,7 @@ impl ToolRegistry {
                 continue;
             };
             for tool in &entry.tools {
-                let external_name = format!("{}__{}", entry.plugin_id, tool.name);
+                let external_name = format!("{}__{}", entry.provider.plugin_id, tool.name);
                 let mut external_tool = tool.clone();
                 external_tool.name = external_name.clone();
                 candidates.entry(external_name).or_default().push((
@@ -438,7 +468,7 @@ impl ToolRegistry {
                 continue;
             }
             by_plugin
-                .entry(entry.plugin_id.clone())
+                .entry(entry.provider.plugin_id.clone())
                 .or_default()
                 .extend(entry.tools.iter().cloned());
         }
@@ -457,7 +487,7 @@ impl ToolRegistry {
                 Some(LiveToolEntry {
                     name: exposed_name,
                     provider_name,
-                    plugin_id: entry.plugin_id.clone(),
+                    plugin_id: entry.provider.plugin_id.clone(),
                     pane_id,
                     context_id: entry.origin.context_id,
                     description: tool.description,
@@ -514,15 +544,29 @@ fn global_registry() -> &'static Arc<Mutex<ToolRegistry>> {
     GLOBAL_REGISTRY.get_or_init(|| Arc::new(Mutex::new(ToolRegistry::new())))
 }
 
-/// Register (or replace) the tools for `pane_id`. Called by routing when
-/// `DrawCommand::ExposeTools` arrives. `origin` is the host-established
-/// `ScopeOrigin` for `pane_id`, resolved by the caller via
-/// `PlexiApp::origin_for_pane` — never derived from the pane's own
-/// `workspace_root` field, which `sync_plugin_cwd` can mutate live.
-///
-/// `owner` is the view that exposed the tools. When another view on the same
-/// pane id (an overlay and the pane it covers) already owns the live tools,
-/// those are shelved and come back when `owner` releases the pane.
+/// Capture both the sender and its authority from the same live guest.
+pub(crate) fn register_view(
+    view: &crate::host::pane::ViewPane,
+    tools: Vec<AiTool>,
+    origin: ScopeOrigin,
+    ctx: &egui::Context,
+) -> bool {
+    let crate::host::pane::PaneOrigin::Guest(guest) = view.runtime.origin() else {
+        return false;
+    };
+    let Some(sender) = view.runtime.tool_event_sender(ctx.clone()) else {
+        return false;
+    };
+    let provider = Provider {
+        owner: ViewInstanceKey::of(view),
+        plugin_id: view.tool_identity(),
+        package: guest.package().to_owned(),
+    };
+    install(view.id, provider, tools, sender, origin);
+    true
+}
+
+#[cfg(test)]
 pub(crate) fn register(
     pane_id: u64,
     owner: ViewInstanceKey,
@@ -531,12 +575,27 @@ pub(crate) fn register(
     sender: PluginEventSender,
     origin: ScopeOrigin,
 ) {
+    let provider = Provider {
+        package: plugin_id.clone(),
+        plugin_id,
+        owner,
+    };
+    install(pane_id, provider, tools, sender, origin);
+}
+
+fn install(
+    pane_id: u64,
+    provider: Provider,
+    tools: Vec<AiTool>,
+    sender: PluginEventSender,
+    origin: ScopeOrigin,
+) {
     let count = tools.len();
-    let trace_plugin = plugin_id.clone();
+    let trace_plugin = provider.plugin_id.clone();
     let shelved = global_registry()
         .lock()
         .unwrap()
-        .register(pane_id, owner, plugin_id, tools, sender, origin);
+        .install(pane_id, provider, tools, sender, origin);
     match shelved {
         Some(covered) => log::info!(
             "tool_dispatch: registered {count} tool(s) for pane {pane_id} view {trace_plugin}; shelved the tools of covered view {covered}"
@@ -589,7 +648,7 @@ pub(crate) fn live_exposed_tools() -> Vec<(String, u64, String, String)> {
     for (pane_id, entry) in &registry.entries {
         for tool in &entry.tools {
             tools.push((
-                entry.plugin_id.clone(),
+                entry.provider.plugin_id.clone(),
                 *pane_id,
                 tool.name.clone(),
                 tool.description.clone(),
@@ -827,30 +886,39 @@ fn dispatch_refusal(error: PermitError) -> ToolCallResult {
     result
 }
 
-/// Map from `call_id` → sender that will receive the `ToolCallResult` once
-/// `DrawCommand::ToolResult` arrives.
-type PendingCallMap = Arc<Mutex<HashMap<String, std::sync::mpsc::SyncSender<ToolCallResult>>>>;
-
-static PENDING_CALLS: OnceLock<PendingCallMap> = OnceLock::new();
-
-fn pending_calls() -> &'static PendingCallMap {
-    PENDING_CALLS.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+struct PendingCall {
+    owner: ViewInstanceKey,
+    reply: Option<std::sync::mpsc::SyncSender<ToolCallResult>>,
 }
 
-/// Called by `routing.rs` when `DrawCommand::ToolResult` arrives for a pane.
-/// Resolves the pending `call_id` so the blocking broker thread can continue.
+pub(crate) fn resolve_from_view(
+    emitter: crate::app::view_trait::ViewEmitter,
+    call_id: &str,
+    result: ToolCallResult,
+) {
+    resolve_from(ViewInstanceKey(Some(emitter)), call_id, result);
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_pending(call_id: &str, result: ToolCallResult) {
-    let tx = pending_calls().lock().unwrap().remove(call_id);
-    match tx {
-        Some(t) => {
-            let _ = t.send(result);
-        }
-        None => {
-            log::warn!(
-                "tool_dispatch: ToolResult for unknown call_id={call_id} — dropped",
-                call_id = crate::host::guest_text::shown(call_id)
-            );
-        }
+    resolve_from(ViewInstanceKey::detached(), call_id, result);
+}
+
+fn resolve_from(owner: ViewInstanceKey, call_id: &str, result: ToolCallResult) {
+    let tx = global_registry()
+        .lock()
+        .unwrap()
+        .pending
+        .get_mut(call_id)
+        .filter(|call| call.owner == owner)
+        .and_then(|call| call.reply.take());
+    if let Some(tx) = tx {
+        let _ = tx.send(result);
+    } else {
+        log::warn!(
+            "tool_dispatch: dropped unknown or mismatched ToolResult call_id={}",
+            crate::host::guest_text::shown(call_id)
+        );
     }
 }
 
@@ -952,7 +1020,7 @@ pub struct ToolDispatcher {
     /// Already filtered to the caller's context.
     tools: HashMap<String, (u64, String, AiTool)>,
     /// Host-established package identity at snapshot time, not inferred from tool names.
-    provider_apps: HashMap<u64, String>,
+    providers: HashMap<u64, Arc<Provider>>,
     /// Caller-local host tools. Dispatched through `host_handler`, never sent
     /// to a pane. Still admitted by the permission monitor.
     host_tools: HashMap<String, AiTool>,
@@ -1047,18 +1115,18 @@ impl ToolDispatcher {
         registry: &ToolRegistry,
     ) -> Self {
         let caller_pane_id = scope.caller_pane_id;
-        let provider_apps = tools
+        let providers = tools
             .values()
             .filter_map(|(pane, _, _)| {
                 registry
                     .entries
                     .get(pane)
-                    .map(|entry| (*pane, entry.plugin_id.clone()))
+                    .map(|entry| (*pane, Arc::clone(&entry.provider)))
             })
             .collect();
         Self {
             tools,
-            provider_apps,
+            providers,
             host_tools: HashMap::new(),
             host_handler: None,
             host_input_check: None,
@@ -1240,9 +1308,22 @@ impl ToolDispatcher {
                 return Err(ToolCallResult::err(message));
             }
         }
-        let (package, instance) = self.provider_of(name);
-        let request = self.tool_request(&call_id, name, &input_json, &package, instance);
-        let mut admission = self.monitor.admit_tool(&request, &self.scope.subject);
+        let (plugin_id, instance) = self.provider_of(name);
+        let package = if host_tool {
+            "host"
+        } else {
+            &self.providers[&instance].package
+        };
+        let request = self.tool_request(&call_id, name, &input_json, package, instance);
+        // A stale snapshot must not raise an ask or consume a fresh Once.
+        // Repeat under the commit lock after any wait or intervening reload.
+        let admit = || {
+            if !host_tool {
+                self.check_provider(&global_registry().lock().unwrap(), name, &call_id)?;
+            }
+            Ok::<_, ToolCallResult>(self.monitor.admit_tool(&request, &self.scope.subject))
+        };
+        let mut admission = admit()?;
         if let Err(ToolRefusal::Required(pending_request_id)) = &admission {
             if let Some(presenter) = &self.presenter {
                 let (_, resource_id) = crate::broker::gate::resource_of(name, &input_json);
@@ -1322,7 +1403,7 @@ impl ToolDispatcher {
                     log::error!("tool_dispatch: {error}");
                     return Err(ToolCallResult::err(error));
                 }
-                admission = self.monitor.admit_tool(&request, &self.scope.subject);
+                admission = admit()?;
             }
         }
         let ToolAdmission {
@@ -1383,7 +1464,7 @@ impl ToolDispatcher {
                 let envelope = authorization_envelope(
                     &grant_id,
                     self.scope.principal.actor_id(),
-                    &package,
+                    &plugin_id,
                     resource_id.as_deref(),
                     &call_id,
                     resource_scope,
@@ -1527,25 +1608,42 @@ impl ToolDispatcher {
         ))
     }
 
-    /// The broker package and instance of a plugin tool. A development
-    /// copy's calls carry its registered `dev:<id>:<pane>` identity, never a
-    /// package parsed from the exposed name, so they never match a bundled
-    /// instance's grant (stint 1733). Other panes keep the name-derived
-    /// package their stored grants are keyed by.
+    /// Keep the public name in the SDK envelope and flight recorder. Only the
+    /// host uses the package key, which includes a local filesystem path.
     fn provider_of(&self, name: &str) -> (String, u64) {
-        if let Some((pane, provider_name, _)) = self.tools.get(name) {
-            if let Some(identity) = self.provider_apps.get(pane).filter(|identity| {
-                identity.starts_with(crate::host::pane::DEVELOPMENT_TOOL_IDENTITY)
-            }) {
-                return (identity.clone(), *pane);
+        if !self.host_tools.contains_key(name) {
+            if let Some((pane, _, _)) = self.tools.get(name) {
+                return (self.providers[pane].plugin_id.clone(), *pane);
             }
-            let package = name
-                .split_once("__")
-                .map(|(app, _)| app.split(':').next().unwrap_or(app).to_string())
-                .unwrap_or_else(|| provider_name.split('.').next().unwrap_or("app").to_string());
-            return (package, *pane);
         }
         ("host".to_string(), self.caller_pane_id)
+    }
+
+    fn check_provider(
+        &self,
+        registry: &ToolRegistry,
+        name: &str,
+        call_id: &str,
+    ) -> Result<(), ToolCallResult> {
+        let (pane, _, _) = &self.tools[name];
+        let Some(entry) = registry.entries.get(pane) else {
+            return Err(ToolCallResult::err(format!(
+                "tool_pane_gone: pane {pane} for tool {name:?} is no longer registered"
+            )));
+        };
+        // Every declaration installs a new immutable registration. A snapshot
+        // pins its identity without keeping the old runtime or sender alive.
+        if !Arc::ptr_eq(&self.providers[pane], &entry.provider)
+            || entry.origin.context_id != self.scope.context_id
+        {
+            log::info!(
+                "tool_dispatch: target changed before dispatch pane={pane} tool={} call_id={}",
+                crate::host::guest_text::shown(name),
+                crate::host::guest_text::shown(call_id)
+            );
+            return Err(ToolCallResult::coded("tool_target_changed", call_id, None));
+        }
+        Ok(())
     }
 
     fn dispatch_inner(
@@ -1580,54 +1678,52 @@ impl ToolDispatcher {
         {
             // The broker lock comes first. Do not hold either lock while
             // waiting for the provider's ToolResult.
-            let (_guard, registry) = dispatch
+            let (_guard, mut registry) = dispatch
                 .commit(request, || global_registry().lock().unwrap())
                 .map_err(dispatch_refusal)?;
             if self.cancel.is_cancelled() {
                 return Err(ToolCallResult::coded("cancelled", call_id, None));
             }
-            let gone = || {
-                ToolCallResult::err(format!(
-                    "tool_pane_gone: pane {pane_id} for tool {name:?} is no longer registered"
-                ))
-            };
-            let entry = registry.entries.get(pane_id).ok_or_else(gone)?;
-            // Recheck the live provider snapshot under the same lock as send.
-            if self.provider_apps.get(pane_id) != Some(&entry.plugin_id)
-                || entry.origin.context_id != self.scope.context_id
-                || !entry
-                    .tools
-                    .iter()
-                    .any(|current| current.name == *provider_tool_name)
-            {
-                log::info!("tool_dispatch: target changed before send pane={pane_id} tool={name} call_id={call_id}", name = crate::host::guest_text::shown(name), call_id = crate::host::guest_text::shown(call_id));
-                return Err(ToolCallResult::coded("tool_target_changed", call_id, None));
-            }
+            self.check_provider(&registry, name, call_id)?;
             // Register before sending so even an immediate result has a receiver.
-            pending_calls()
-                .lock()
-                .unwrap()
-                .insert(call_id.to_owned(), result_tx);
-            if let Err(error) = entry.sender.send_event(&event) {
-                pending_calls().lock().unwrap().remove(call_id);
+            let owner = self.providers[pane_id].owner;
+            let std::collections::hash_map::Entry::Vacant(slot) =
+                registry.pending.entry(call_id.to_owned())
+            else {
+                return Err(ToolCallResult::coded("operation_conflict", call_id, None));
+            };
+            slot.insert(PendingCall {
+                owner,
+                reply: Some(result_tx),
+            });
+            if let Err(error) = registry.entries[pane_id].sender.send_event(&event) {
+                registry.pending.remove(call_id);
                 log::warn!("tool_dispatch: provider pane {pane_id} rejected ToolCall: {error}");
-                return Err(gone());
+                return Err(ToolCallResult::err(format!(
+                    "tool_pane_gone: pane {pane_id} for tool {name:?} rejected the call"
+                )));
             }
         }
         let reply = dispatch.into_reply();
 
         // Block until the plugin sends ToolResult or the timeout fires.
-        match self
+        let result = self
             .cancel
-            .recv_timeout(&result_rx, Duration::from_millis(timeout_ms))
-        {
+            .recv_timeout(&result_rx, Duration::from_millis(timeout_ms));
+        global_registry().lock().unwrap().pending.remove(call_id);
+        match result {
             Ok(result) => Ok(ToolReply::returned(result, reply)),
-            Err(_) => {
-                // Clean up the stale pending entry.
-                pending_calls().lock().unwrap().remove(call_id);
+            Err(error) => {
                 if self.cancel.is_cancelled() {
                     return Ok(ToolReply::after_handoff(ToolCallResult::coded(
                         "cancelled",
+                        call_id,
+                        None,
+                    )));
+                }
+                if error == std::sync::mpsc::RecvTimeoutError::Disconnected {
+                    return Ok(ToolReply::after_handoff(ToolCallResult::coded(
+                        "outcome_unknown",
                         call_id,
                         None,
                     )));
@@ -1785,9 +1881,9 @@ mod tests {
     /// view; releasing a view that registered nothing changes nothing.
     #[test]
     fn stacked_views_release_only_their_own_tools() {
-        let covered = ViewInstanceKey(0x1000);
-        let overlay = ViewInstanceKey(0x2000);
-        let silent = ViewInstanceKey(0x3000);
+        let covered = ViewInstanceKey::fresh(7);
+        let overlay = ViewInstanceKey::fresh(7);
+        let silent = ViewInstanceKey::fresh(7);
         let mut reg = ToolRegistry::new();
         let (tx, _rx) = std::sync::mpsc::channel();
         assert_eq!(
@@ -1849,8 +1945,8 @@ mod tests {
     /// tile closed) discards its shelved tools and leaves the overlay's live.
     #[test]
     fn releasing_a_covered_view_discards_its_shelved_tools() {
-        let covered = ViewInstanceKey(0x1000);
-        let overlay = ViewInstanceKey(0x2000);
+        let covered = ViewInstanceKey::fresh(8);
+        let overlay = ViewInstanceKey::fresh(8);
         let mut reg = ToolRegistry::new();
         let (tx, _rx) = std::sync::mpsc::channel();
         reg.register(
@@ -1988,6 +2084,7 @@ mod tests {
             ("replacement", 9792, "todo.list"),
             ("todo", 9793, "todo.list"),
             ("todo", 9792, "todo.other"),
+            ("todo", 9792, "todo.list"), // Same names and pane, replacement guest.
         ] {
             let (original, _original_rx) = std::sync::mpsc::channel();
             register(
@@ -2007,6 +2104,9 @@ mod tests {
                 ),
                 crate::broker::gate::PermissionMonitor::ephemeral(),
             );
+            let name = "todo__todo.list";
+            let request_id = format!("stale-{app}-{context}-{tool}");
+            let pending = dispatcher.dispatch_call(request_id.clone(), name, "{}".into());
             let (replacement, replacement_rx) = std::sync::mpsc::channel();
             register(
                 pane,
@@ -2016,9 +2116,6 @@ mod tests {
                 PluginEventSender::Channel(replacement),
                 origin(context, pane),
             );
-            let name = "todo__todo.list";
-            let request_id = format!("stale-{app}-{context}-{tool}");
-            let pending = dispatcher.dispatch_call(request_id.clone(), name, "{}".into());
             dispatcher
                 .monitor
                 .approve_pending(
@@ -2683,6 +2780,68 @@ mod tests {
     }
 
     #[test]
+    fn tool_reload_between_admission_and_send_refuses_the_new_guest() {
+        struct Reload(u64, std::sync::mpsc::Sender<String>);
+        impl ToolCallHooks for Reload {
+            fn before_call(&self, _: &str, _: &str) {
+                register(
+                    self.0,
+                    ViewInstanceKey::fresh(self.0),
+                    "permit".into(),
+                    vec![make_tool("permit.probe")],
+                    PluginEventSender::Channel(self.1.clone()),
+                    origin(self.0, self.0),
+                );
+            }
+            fn after_call(&self, _: &str, _: Option<&str>, _: Option<&str>) {}
+        }
+
+        let mut fixture = DispatchFixture::new(901_748, crate::broker::GrantDuration::Once);
+        let reload = Reload(fixture.pane, fixture.sender.clone());
+        fixture.dispatcher.set_hooks(Arc::new(reload));
+        let result = fixture.call("reloaded-before-send");
+        assert_eq!(result.error_code.as_deref(), Some("tool_target_changed"));
+        assert!(fixture.provider.try_recv().is_err());
+    }
+
+    #[test]
+    fn tool_reply_belongs_to_the_incarnation_that_received_the_call() {
+        let fixture = DispatchFixture::new(901_747, crate::broker::GrantDuration::Session);
+        let pane = fixture.pane;
+        let owner = ViewInstanceKey::fresh(pane);
+        let other = ViewInstanceKey::fresh(pane);
+        register(
+            pane,
+            owner,
+            "permit".into(),
+            fixture.dispatcher.all_tools(),
+            PluginEventSender::Channel(fixture.sender.clone()),
+            origin(pane, pane),
+        );
+        let dispatcher = ToolDispatcher::from_registry(
+            fixture.dispatcher.scope.clone(),
+            Arc::clone(&fixture.monitor),
+        );
+        let call = |id: &str| dispatcher.dispatch_call(id.into(), "permit.probe", "{}".into());
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| call("owned-answer"));
+            fixture.receive();
+            resolve_from(other, "owned-answer", ToolCallResult::ok("wrong"));
+            resolve_from(owner, "owned-answer", ToolCallResult::ok("right"));
+            assert_eq!(worker.join().unwrap().output_json.as_deref(), Some("right"));
+
+            let worker = scope.spawn(|| call("retired-answer"));
+            fixture.receive();
+            release_view(pane, owner, "permit");
+            resolve_from(other, "retired-answer", ToolCallResult::ok("replacement"));
+            resolve_from(owner, "retired-answer", ToolCallResult::ok("late"));
+            let result = worker.join().unwrap();
+            assert_eq!(result.error_code.as_deref(), Some("outcome_unknown"));
+            assert!(result.output_json.is_none());
+        });
+    }
+
+    #[test]
     fn dispatch_permit_withholds_the_reply_after_its_grant_is_revoked() {
         let fixture = DispatchFixture::new(901_722, crate::broker::GrantDuration::Session);
         let result = std::thread::scope(|scope| {
@@ -2741,7 +2900,7 @@ mod tests {
                     resource_id: None,
                     args_fingerprint: fp,
                     session_id: Some(monitor.session_id().to_string()),
-                    package_id: "wasm".to_string(),
+                    package_id: "wasm-tools".to_string(),
                     instance_id: Some(997),
                     context_id: Some(80),
                     call_id: "wasm-call-1".to_string(),
