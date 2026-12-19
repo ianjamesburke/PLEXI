@@ -172,6 +172,7 @@ impl AssistantRenderer {
         model: &mut AssistantModel,
         md_cache: &mut egui_commonmark::CommonMarkCache,
         text_cache: &mut MarkdownTextCache,
+        pi_review: Option<&mut bool>,
         ctx: &crate::app::view_trait::ViewRenderContext<'_>,
     ) -> Option<ComposerEvent> {
         let colors = ctx.colors;
@@ -189,6 +190,7 @@ impl AssistantRenderer {
         // (flash) the moment the conversation switches.
         let pane_id = ui.id();
         let te_id = pane_id.with("assistant_composer");
+        let pi_open = pi_review.as_deref().copied().unwrap_or(false);
         let permission_open = model
             .pending_permission
             .as_ref()
@@ -196,7 +198,7 @@ impl AssistantRenderer {
         // The composer is this pane's default text surface: the post-frame
         // reconciler (stint 0429) grants it egui focus while the pane owns
         // input and surrenders it the moment ownership moves elsewhere.
-        if !permission_open {
+        if !permission_open && !pi_open {
             focus::register_default_text_surface(ui.ctx(), surface, te_id);
         }
 
@@ -229,7 +231,9 @@ impl AssistantRenderer {
                 let owns_keys =
                     crate::app::input_owner::published_frame_owner_holds(ui.ctx(), surface)
                         .unwrap_or(true);
-                if permission_open {
+                if pi_open {
+                    // Pi draws its own modal after the pane. Leave it the keys.
+                } else if permission_open {
                     event = Self::draw_permission_sheet(ui, model, colors, surface, owns_keys)
                         .map(ComposerEvent::Permission);
                 } else if model.overlay_active() {
@@ -239,7 +243,10 @@ impl AssistantRenderer {
                 } else if let Some(key_event) = Self::handle_composer_keys(ui, model, te_id) {
                     event = Some(key_event);
                 }
-                if let Some(pending) = model.pending_permission.as_mut().filter(|p| !p.review_open) {
+                let review_open = pi_review.or_else(|| {
+                    model.pending_permission.as_mut().map(|pending| &mut pending.review_open)
+                });
+                if let Some(open) = review_open.filter(|open| !**open) {
                     let review = ui.add(
                         KitButton::new("Review permission request", colors)
                             .kind(ButtonKind::Secondary)
@@ -250,13 +257,13 @@ impl AssistantRenderer {
                         node.set_label("Review permission request");
                     });
                     if review.clicked() && !ctx.synthetic_input {
-                        pending.review_open = true;
+                        *open = true;
                         model.cancel_overlay();
                         log::info!("assistant: permission review opened pane={host_pane_id}");
                     }
                 }
                 composer_rect = Some(
-                    ui.add_enabled_ui(!permission_open, |ui| {
+                    ui.add_enabled_ui(!permission_open && !pi_open, |ui| {
                         Self::draw_composer(
                             ui,
                             model,
@@ -309,7 +316,7 @@ impl AssistantRenderer {
             event = transcript_event;
         }
 
-        if let Some(rect) = composer_rect.filter(|_| !permission_open) {
+        if let Some(rect) = composer_rect.filter(|_| !permission_open && !pi_open) {
             if model.overlay_active() {
                 Self::draw_overlay_popup(ui, model, pane_id, colors, rect, picker_max_h);
             } else if model.picker_active() {

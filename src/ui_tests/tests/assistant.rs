@@ -47,8 +47,22 @@ fn with_pi_approval_fixture(check: impl FnOnce(&mut PlexiUiHarness)) {
 }
 
 #[test]
+fn queued_pi_approval_leaves_enter_in_the_composer() {
+    with_pi_approval_fixture(|h| {
+        let review = h.harness().get_by_label("Review permission request").rect();
+        let click = injected_click(h, review);
+        injected(h, click);
+        h.harness().key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert!(h.host_has_label("Review permission request"), "composer Enter lost the request");
+        assert!(!h.host_has_label("Allow once"));
+    });
+}
+
+#[test]
 fn pi_assistant_approval_uses_action_modal() {
     with_pi_approval_fixture(|h| {
+        review_permission(h);
         let texts = painted_texts(h);
         painted_rect(&texts, "I’ll put the outline");
         painted_rect(&texts, "Allow write?");
@@ -67,6 +81,7 @@ fn screenshot_pi_assistant_approval_key_hints() {
     let enter = crate::ui::shortcuts::display_tokens(&["Enter"]).concat();
     for theme in ["plexi-dawn", "plexi-dusk"] {
         with_pi_approval_fixture(|h| {
+            review_permission(h);
             apply_fixture_theme(h, theme);
             h.run_steps(2);
             h.save_screenshot(&evidence_png!(&format!("_{theme}")))
@@ -1324,6 +1339,7 @@ fn assistant_tool_header_is_inert_under_pi_approval_and_host_palette() {
         });
     };
     with_pi_approval_fixture(|h| {
+        review_permission(h);
         painted_rect(&painted_texts(h), "Allow write?");
         assert_inert(h);
     });

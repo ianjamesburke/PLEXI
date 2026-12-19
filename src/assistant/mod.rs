@@ -5309,11 +5309,13 @@ impl View for AssistantView {
             }
             return KeyDisposition::Passthrough;
         }
-        if let Some(pi) = &self.pi {
-            if !pi.dialogs.is_empty() {
+        if let Some(pi) = &mut self.pi {
+            if let Some(dialog) = pi.dialogs.front_mut().filter(|d| d.review_open) {
                 if input.key_pressed(egui::Key::Escape) {
                     // Esc leaves an approval pending (stint 2038's keys); it cancels a question.
-                    if !pi.dialogs.front().is_some_and(pi_ui::Dialog::is_approval) {
+                    if dialog.is_approval() {
+                        dialog.review_open = false;
+                    } else {
                         self.answer_pi_dialog(pi_events::DialogAnswer::Cancel);
                     }
                     return KeyDisposition::Consumed;
@@ -5450,6 +5452,9 @@ impl View for AssistantView {
             &mut self.model,
             &mut self.commonmark_cache,
             &mut self.markdown_text_cache,
+            self.pi.as_mut().and_then(|pi| pi.dialogs.front_mut())
+                .filter(|dialog| dialog.is_approval())
+                .map(|dialog| &mut dialog.review_open),
             ctx,
         )
         .or_else(|| header.map(ComposerEvent::ToolMode));
@@ -5459,7 +5464,7 @@ impl View for AssistantView {
         if self.pi.is_some() && self.draw_trust_offer(ui, ctx) {
             return;
         }
-        if self.pi.as_ref().is_some_and(|pi| !pi.dialogs.is_empty()) {
+        if self.pi.as_ref().and_then(|pi| pi.dialogs.front()).is_some_and(|d| d.review_open) {
             self.draw_pi_prompt(ui, ctx);
             return;
         }

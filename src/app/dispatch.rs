@@ -950,6 +950,12 @@ impl PlexiApp {
                         self.dismiss_fleet_agent(Some(id), false);
                     }
                     crate::app::agents_view::FleetAction::ReviewAttention { pane_id } => {
+                        // Direct pane keys can queue in logic, while clicks and
+                        // routed keys may drain on the following pass.
+                        if self.synthetic_input_frame || self.prior_frame_synthetic_input {
+                            log::info!("agents: refused synthetic review for pane {pane_id}");
+                            continue;
+                        }
                         self.sync_attention_queue();
                         if let Some(ask_id) = self
                             .attention_queue

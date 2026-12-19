@@ -24,6 +24,7 @@ pub(super) struct Dialog {
     answer: String,
     guard: ConsentGuard,
     shown: bool,
+    pub(super) review_open: bool,
     session: OpenSession,
 }
 
@@ -447,6 +448,7 @@ impl AssistantView {
             answer,
             guard: Default::default(),
             shown: false,
+            review_open: !approval,
             session: OpenSession::new(),
         });
         if let Some(turn_id) = self.model.active_turn_id.clone().filter(|_| approval) {
@@ -722,6 +724,10 @@ impl AssistantView {
                 .ok()
                 .and_then(|index| options.get(index))
                 .map(|value| DialogAnswer::Value(value.clone())),
+            None if response.dismissed && dialog.is_approval() => {
+                dialog.review_open = false;
+                None
+            }
             None => response.dismissed.then_some(DialogAnswer::Cancel),
         };
         if let Some(answer) = answer {

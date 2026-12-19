@@ -1692,6 +1692,14 @@ fn screenshot_agents_pane_states_and_keys() {
     h.save_screenshot(&evidence_png!("_narrow")).unwrap();
     h.harness().set_size(egui::vec2(1200.0, 850.0));
     h.run_steps(2);
+    // ReviewAttention is dispatched a frame after the key. It must still
+    // distinguish a pane injection from a desktop press.
+    injected(&mut h, key_tap(egui::Key::A));
+    h.run_steps(2);
+    h.with_app(|app| {
+        assert_eq!(app.active_focused_pane_id(), Some(agents_id), "injected A followed a request");
+        assert!(!app.attention_queue.open && app.attention_queue.decision_overlay.is_none());
+    });
     // The selection starts at human attention, then the parent-routed question.
     h.harness().key_press(egui::Key::J);
     h.step();
