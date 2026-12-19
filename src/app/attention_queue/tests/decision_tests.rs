@@ -25,25 +25,7 @@ pub(super) struct BrokerDecision {
 }
 
 impl BrokerDecision {
-    /// Open and armed, so a refusal in a test can only come from the
-    /// input being synthetic, never from how fast the test ran.
     fn new() -> Self {
-        let mut f = Self::just_opened();
-        f.h.app.arm_decision_overlay_for_test();
-        f
-    }
-
-    /// The overlay the host raised on its own, inside the arm delay.
-    fn just_opened() -> Self {
-        Self::opened(true)
-    }
-
-    /// The overlay the person opened themselves with real input.
-    fn person_opened() -> Self {
-        Self::opened(false)
-    }
-
-    fn opened(host_raised: bool) -> Self {
         let mut h = HostHarness::new();
         let pane_id = h.add_focused_terminal();
         let root = tempfile::tempdir().unwrap();
@@ -66,9 +48,11 @@ impl BrokerDecision {
             panic!("expected a pending approval, got {first:?}");
         };
         h.app.sync_attention_queue();
-        h.app.synthetic_input_frame = host_raised;
-        assert!(h.app.open_decision_overlay_for_ask(&pending_id));
+        h.app.synthetic_input_frame = true;
+        assert!(!h.app.open_decision_overlay_for_ask(&pending_id));
+        assert!(h.app.attention_queue.decision_overlay.is_none());
         h.app.synthetic_input_frame = false;
+        assert!(h.app.open_decision_overlay_for_ask(&pending_id));
         h.run_frames(2);
         let overlay = h.app.attention_queue.decision_overlay.as_ref().unwrap();
         assert!(
@@ -557,44 +541,22 @@ fn assert_option(f: &BrokerDecision, option_idx: usize, key: &str) {
 }
 
 #[test]
-fn armed_overlay_takes_a_physical_approval_at_once() {
+fn person_opened_overlay_takes_the_first_physical_input() {
     let mut f = BrokerDecision::new();
     f.physical_key(egui::Key::Num1);
     f.assert_decided(crate::broker::gate::ApprovalChoice::Once);
 }
 
 #[test]
-fn person_opened_overlay_takes_the_first_physical_input() {
-    let mut f = BrokerDecision::person_opened();
-    f.physical_key(egui::Key::Num1);
-    f.assert_decided(crate::broker::gate::ApprovalChoice::Once);
-}
-
-#[test]
-fn synthetic_open_then_physical_pick_is_held_until_armed() {
-    let mut f = BrokerDecision::just_opened();
-    f.physical_key(egui::Key::Num1);
-    f.assert_undecided("physical pick on a host-raised overlay inside the arm delay");
-    f.release_keys();
-    f.h.app.arm_decision_overlay_for_test();
-    f.physical_key(egui::Key::Num1);
-    f.assert_decided(crate::broker::gate::ApprovalChoice::Once);
-}
-
-#[test]
 fn person_opened_overlay_still_refuses_a_synthetic_pick() {
-    let mut f = BrokerDecision::person_opened();
+    let mut f = BrokerDecision::new();
     f.synthetic_barrage(0, egui::Key::Num1);
     f.assert_undecided("synthetic pick on a person-opened overlay");
 }
 
 #[test]
-fn approval_inside_the_arm_delay_is_held_and_can_be_retried() {
-    let mut f = BrokerDecision::just_opened();
-    f.physical_key(egui::Key::Num2);
-    f.assert_undecided("physical approval inside the arm delay");
-    f.release_keys();
-    f.h.app.arm_decision_overlay_for_test();
+fn the_first_physical_pick_can_choose_a_remembered_grant() {
+    let mut f = BrokerDecision::new();
     f.physical_key(egui::Key::Num2);
     f.assert_decided(crate::broker::gate::ApprovalChoice::Always);
 }
@@ -980,7 +942,6 @@ fn permission_with_unknown_outcome_does_not_report_success() {
     // No workspace or run is available to receive the grant.
     h.app.sync_attention_queue();
     assert!(h.app.open_decision_overlay_for_ask(&id));
-    h.app.arm_decision_overlay_for_test();
     assert!(!h.app.pick_decision_overlay_option(0));
     assert_eq!(
         h.app
@@ -1438,7 +1399,6 @@ fn unbound_question_does_not_inherit_focused_pane() {
     assert_eq!(bar.context_id, context);
     assert_eq!(bar.pane_id, 0);
     assert!(h.app.open_decision_overlay_for_ask(&id));
-    h.app.arm_decision_overlay_for_test();
     assert!(h.app.pick_decision_overlay_option(0));
     assert_eq!(
         monitor
@@ -1654,7 +1614,6 @@ fn needs_you_failed_audit_is_retryable(with_choices: bool) {
         matches!(bar.source, QueueSource::NeedsYou { is_question, .. } if is_question == with_choices)
     );
     assert!(h.app.open_decision_overlay_for_ask(&id));
-    h.app.arm_decision_overlay_for_test();
 
     monitor.fail_audit(true);
     let accepted = h.app.pick_decision_overlay_option(0);
@@ -1839,7 +1798,6 @@ fn every_needs_you_kind_is_decided_from_the_bell() {
         };
         h.app.sync_attention_queue();
         assert!(h.app.open_decision_overlay_for_ask(&id), "{kind:?} opens");
-        h.app.arm_decision_overlay_for_test();
         // A hand-filed permission ask resolves with an unknown outcome: nothing
         // stands behind it to apply. The record's resolution is the decision.
         h.app.pick_decision_overlay_option(0);

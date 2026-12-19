@@ -536,7 +536,7 @@ impl PlexiApp {
             let asks = crate::ui::permission::gallery_asks();
             let fixture = &asks[index.min(asks.len() - 1)];
             let input = crate::broker::consent::ConsentInput {
-                armed: true,
+                opening: false,
                 synthetic: false,
             };
             let choice = crate::ui::permission::PermissionModal::new(

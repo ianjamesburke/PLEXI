@@ -1077,10 +1077,7 @@ impl PlexiApp {
     /// approval: it reloads or rotates the host seal and never grants a plugin
     /// capability. It stays a non-blocking banner (stint 1560): Enter and Esc
     /// reach it only while nothing owns input, so it shows its key chips only
-    /// then. It is consent-guarded (stint 1498): Continue, which lets macOS
-    /// prompt, counts only once armed, and the guard re-arms whenever the keys
-    /// go live, so Enter typed into a pane never carries over; Not now counts
-    /// at once.
+    /// then. Changing input owners drops the handoff gesture.
     // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_keychain_recovery_dialog(&mut self, ctx: &egui::Context) {
         use crate::ui::dialog::ActionModal;
@@ -1088,21 +1085,14 @@ impl PlexiApp {
             return;
         };
         let keys_live = self.host_input_owner() == crate::app::input_owner::InputOwner::Nobody;
-        let now = std::time::Instant::now();
         let request = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             (&item.id, keys_live).hash(&mut hasher);
             hasher.finish()
         };
-        self.keychain_recovery_guard
-            .present(request, ctx.cumulative_pass_nr(), now);
-        let input = self
-            .keychain_recovery_guard
-            .input(now, self.synthetic_input_frame);
-        if !input.armed {
-            ctx.request_repaint_after(self.keychain_recovery_guard.remaining(now));
-        }
+        let input = self.keychain_recovery_guard
+            .present(request, ctx.cumulative_pass_nr(), self.synthetic_input_frame);
         let colors = self.colors;
         let actions = keychain_recovery_actions(keys_live);
         let response = ActionModal::new("keychain_recovery", "Keychain access needed", &actions)
@@ -1132,8 +1122,6 @@ impl PlexiApp {
                     displayed: request,
                     target: &item.id,
                     choice: "approve",
-                    refuses: false,
-                    now,
                     synthetic: self.synthetic_input_frame,
                 })
                 .map_err(|refusal| refusal.to_string())
@@ -1163,7 +1151,7 @@ impl PlexiApp {
     }
 
     /// Refuse or dismiss a Needs-you record at the desktop. It narrows, so
-    /// it needs real input but no arm delay and no evidence.
+    /// it needs real input but no evidence.
     pub(crate) fn refuse_from_desktop(&mut self, id: &str, label: &str) -> Result<(), String> {
         if self.synthetic_input_frame {
             log::info!("permission_seal: ignored synthetic {label} refusal id={id}");

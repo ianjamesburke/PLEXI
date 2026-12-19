@@ -98,7 +98,7 @@ impl PlexiUiHarness {
 }
 
 /// Tab starts on Deny. Neither Space nor the other button's shortcut
-/// may approve while the refusal has focus, even after arming.
+/// may approve while the refusal has focus.
 #[test]
 fn raw_wasm_review_tab_then_space_allows_nothing() {
     let _experiments =
@@ -130,10 +130,6 @@ fn raw_wasm_review_tab_then_space_allows_nothing() {
         )
     });
     assert!(!caps.is_empty());
-    h.with_app_mut(|app| {
-        app.raw_wasm_review_guard
-            .backdate(crate::broker::consent::ARM_DELAY)
-    });
 
     h.harness().key_press(egui::Key::Tab);
     h.run_steps(2);
@@ -162,7 +158,7 @@ fn raw_wasm_review_tab_then_space_allows_nothing() {
 }
 
 /// Stint 1489: the bundled Kraken plugin on a fresh profile asks for
-/// `net.http` in its pane (naming the hosts), and after "Deny once" (Esc)
+/// `net.http` in its pane (naming the hosts), and after Deny (X)
 /// shows a refusal that says how to be asked again, not an empty ticker.
 #[test]
 fn screenshot_python_consent_prompt_then_refusal() {
@@ -205,39 +201,15 @@ fn screenshot_python_consent_prompt_then_refusal() {
         assert!(app.open_decision_overlay_for_ask(&prompt.pending_request_id));
     });
     h.run_steps(2);
-    h.with_app_mut(|app| {
-        if let Some(p) = python_pane(app, pane) {
-            p.backdate_capability_guard(crate::broker::consent::ARM_DELAY);
-        }
-    });
-    // Arming fades the approving buttons in; let the fade finish before
-    // measuring contrast. Under load the fade can outlast a fixed step
-    // count, so step until the report is clean or the deadline passes.
-    let start = Instant::now();
-    loop {
-        h.run_steps(5);
-        let errors: Vec<String> = h.with_app(|app| {
-            crate::ui::layout_report::snapshot(&app.ctx)
-                .iter()
-                .flat_map(|r| r.violations())
-                .collect()
-        });
-        if errors.is_empty() {
-            break;
-        }
-        assert!(start.elapsed() < Duration::from_secs(10), "{errors:?}");
-        std::thread::sleep(Duration::from_millis(25));
+    assert_layout_surface(&h, "modal_action");
+    for label in ["Allow", "Once", "30 days", "api.kraken.com", "Includes subdomains of the listed hosts."] {
+        h.harness().get_by_label(label);
     }
-    h.harness().get_by_label("Grant once");
-    h.harness()
-        .get_by_label("Hosts: api.kraken.com and their subdomains");
-    h.harness()
-        .get_by_label("net.http: Make outbound HTTP requests");
     for reverse in [false, true, false] {
         tab(&mut h, reverse);
-        assert!(focused_label(&mut h, &["Grant once", "Always allow", "Deny once", "Always deny"]).is_some());
+        assert!(focused_label(&mut h, &["Allow", "Deny", "Always deny"]).is_some());
     }
-    assert_eq!(focused_label(&mut h, &["Deny once"]).as_deref(), Some("Deny once"));
+    assert_eq!(focused_label(&mut h, &["Deny"]).as_deref(), Some("Deny"));
     h.harness().key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
     h.run_steps(2);
     assert!(h.with_app_mut(|app| python_pane(app, pane).unwrap().has_pending_capability_prompt()));
@@ -247,15 +219,8 @@ fn screenshot_python_consent_prompt_then_refusal() {
     h.harness().key_press(egui::Key::Space);
     h.run_steps(2);
     assert!(h.with_app_mut(|app| python_pane(app, pane).unwrap().has_pending_capability_prompt()));
-    tab(&mut h, true);
-    assert_eq!(focused_label(&mut h, &["Always allow"]).as_deref(), Some("Always allow"));
-    // A plain Enter must not silently choose a different lifetime.
-    h.harness().key_press(egui::Key::Enter);
-    h.run_steps(2);
-    assert!(h.with_app_mut(|app| python_pane(app, pane).unwrap().has_pending_capability_prompt()));
     h.save_screenshot(&evidence_png!("_prompt")).unwrap();
-
-    h.harness().key_press(egui::Key::Escape);
+    h.harness().key_press(egui::Key::X);
     // Python plugin text is painted, not in the accessibility tree, so
     // read the plugin's semantic state.
     let refusal = "net.http was denied for this request. kraken asks again next time.";
@@ -291,10 +256,8 @@ fn screenshot_python_consent_prompt_then_refusal() {
     h.save_screenshot(&evidence_png!("_refused")).unwrap();
 }
 
-/// Stint 1498: a consent prompt that has just appeared draws its approving
-/// action disabled and its refusal enabled; once armed, both are enabled.
 #[test]
-fn screenshot_raw_wasm_review_arming_then_armed() {
+fn screenshot_raw_wasm_review_is_ready_on_open() {
     let _experiments =
         crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -314,30 +277,16 @@ fn screenshot_raw_wasm_review_arming_then_armed() {
     .expect("unreviewed wasm launch queues a review");
     open_first_raw_wasm_review(&mut h);
     h.run_steps(3);
-    assert!(h.harness().get_by_label("Allow and remember").accesskit_node().is_disabled());
     assert!(!h.harness().get_by_label("Deny").accesskit_node().is_disabled());
-    h.save_screenshot(&evidence_png!("_arming")).unwrap();
-
-    h.with_app_mut(|app| {
-        app.raw_wasm_review_guard
-            .backdate(crate::broker::consent::ARM_DELAY)
-    });
-    h.run_steps(2);
     assert!(!h.harness().get_by_label("Allow and remember").accesskit_node().is_disabled());
     h.with_app(|app| {
         let reports = crate::ui::layout_report::snapshot(&app.ctx);
         let errors: Vec<_> = reports.iter().flat_map(|r| r.violations()).collect();
         assert!(errors.is_empty(), "{errors:?}");
     });
-    h.save_screenshot(&evidence_png!("_armed")).unwrap();
+    h.save_screenshot(&evidence_png!()).unwrap();
 }
 
-/// Stint 1558: the raw WASM review renders as ActionModal's one button
-/// row (Allow and remember rightmost, Deny on its left, one top edge) and
-/// keeps its consent guard: Allow is disabled until armed, a real click
-/// on it inside the arm delay allows nothing, Tab stays within the
-/// dialog, and once
-/// armed the same click allows.
 #[test]
 fn raw_wasm_review_button_row_keeps_its_consent_guard() {
     let _experiments =
@@ -381,17 +330,7 @@ fn raw_wasm_review_button_row_keeps_its_consent_guard() {
             .accesskit_node()
             .is_disabled()
     };
-    assert!(disabled(&mut h, "Allow and remember"));
     assert!(!disabled(&mut h, "Deny"));
-
-    click_at(&mut h, allow.center());
-    assert_eq!(pending(&mut h), 1, "a click inside the arm delay allowed");
-
-    h.with_app_mut(|app| {
-        app.raw_wasm_review_guard
-            .backdate(crate::broker::consent::ARM_DELAY)
-    });
-    h.run_steps(2);
     h.harness().key_press(egui::Key::Tab);
     h.run_steps(2);
     let focused = focused_label(&mut h, &["Allow and remember", "Deny"]);
@@ -399,7 +338,7 @@ fn raw_wasm_review_button_row_keeps_its_consent_guard() {
     assert!(!disabled(&mut h, "Allow and remember"));
     h.save_screenshot(&evidence_png!()).unwrap();
     click_at(&mut h, allow.center());
-    assert_eq!(pending(&mut h), 0, "a real click once armed must allow");
+    assert_eq!(pending(&mut h), 0, "the first real click must allow");
 }
 
 /// A real pointer press and release at `pos`, each in its own frame.
@@ -567,11 +506,6 @@ fn wasm_path_launch_queues_review_before_spawning() {
         "unreviewed .wasm path launch must not spawn a WASM pane"
     );
 
-    // A deliberate approval comes after the consent arm delay (stint 1498).
-    h.with_app_mut(|app| {
-        app.raw_wasm_review_guard
-            .backdate(crate::broker::consent::ARM_DELAY)
-    });
     h.harness().key_press(egui::Key::Enter);
     h.step();
     let queued = h.with_app(|app| app.pending_raw_wasm_launches.len());
@@ -673,10 +607,6 @@ fn raw_wasm_review_traps_focus_across_reflow() {
     .expect("unreviewed wasm launch queues a review");
     open_first_raw_wasm_review(&mut h);
     h.run_steps(3);
-    h.with_app_mut(|app| {
-        app.raw_wasm_review_guard
-            .backdate(crate::broker::consent::ARM_DELAY)
-    });
     h.run_steps(2);
     let labels = ["Allow and remember", "Deny"];
     for (width, stacks) in [

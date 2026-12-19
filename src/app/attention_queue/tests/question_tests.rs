@@ -382,7 +382,6 @@ fn claude_question_hook_files_one_answerable_card() {
         AttentionDestination::DecisionOverlay(id.clone())
     );
     assert!(h.app.open_decision_overlay_for_ask(id));
-    h.app.arm_decision_overlay_for_test();
     assert!(h.app.pick_decision_overlay_option(1));
     assert!(!h.app.pick_decision_overlay_option(0));
     let ctx = h.app.ctx.clone();
@@ -431,7 +430,6 @@ fn claude_question_tui_wins_before_hook_reply() {
         let id = monitor.host_records().questions(true)[0].id.clone();
         assert!(h.app.open_decision_overlay_for_ask(&id));
         if submit_desktop_in_same_frame {
-            h.app.arm_decision_overlay_for_test();
             assert!(h.app.pick_decision_overlay_option(1));
         }
         pre["hook_event_name"] = json!("PostToolUse");
@@ -483,7 +481,6 @@ fn claude_question_group_submits_choices_in_order_and_other_text() {
     let response = send_claude_question_event(&mut h, &origin, &permission);
     let id = monitor.host_records().questions(true)[0].id.clone();
     assert!(h.app.open_decision_overlay_for_ask(&id));
-    h.app.arm_decision_overlay_for_test();
     assert!(
         !h.app.pick_decision_overlay_option(1),
         "first choice is a draft"
@@ -592,7 +589,6 @@ fn claude_question_group_submits_choices_in_order_and_other_text() {
         )
         .unwrap();
     assert!(h.app.open_decision_overlay_for_ask(&desktop_id));
-    h.app.arm_decision_overlay_for_test();
     let before_answer = capture.records().len();
     h.app.request_decision_overlay_option(0);
     assert_eq!(
@@ -682,7 +678,6 @@ fn claude_question_restart_retires_open_and_never_replays_submitted() {
     let reply = send_claude_question_event(&mut h, &origin, &permission);
     let answered = monitor.host_records().questions(true)[0].id.clone();
     assert!(h.app.open_decision_overlay_for_ask(&answered));
-    h.app.arm_decision_overlay_for_test();
     assert!(h.app.pick_decision_overlay_option(1));
     let ctx = h.app.ctx.clone();
     h.app.service_claude_questions(&monitor, &ctx);

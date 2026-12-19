@@ -62,9 +62,7 @@ pub(crate) struct DialogAction<'a> {
     pub(crate) kind: ButtonKind,
     pub(crate) shortcut: Option<DialogShortcut<'a>>,
     alternate: Option<DialogShortcut<'a>>,
-    /// A refusal (deny, cancel): in a consent dialog it works from real input
-    /// even before the dialog arms (stint 1498); in a focus trap with no Enter
-    /// default, keyboard focus enters at the first refusal (stint 1505).
+    /// Without an Enter default, keyboard focus enters at the first refusal.
     refuses: bool,
     /// Loses work (discard, quit without saving, close, overwrite): under
     /// [`ActionModal::destructive_input`] it acts on the first press, and
@@ -272,10 +270,7 @@ impl<'a> ActionModal<'a> {
         self.focus_surface.is_some()
     }
 
-    /// Guard this dialog's decisions with the consent input guard (stint
-    /// 1498): keys must be fresh presses; nothing counts on a synthetic frame;
-    /// a refusal or dismiss counts from real input at once; an approving
-    /// action counts only once armed, and is drawn disabled until then.
+    /// Require a fresh desktop gesture after presentation, for every action.
     pub(crate) fn consent_input(
         mut self,
         input: crate::broker::consent::ConsentInput,
@@ -536,9 +531,6 @@ impl<'a> ActionModal<'a> {
                     // 1498, 1513).
                     focusable: trap_key.is_some()
                         || (self.consent_input.is_none() && self.destructive_synthetic.is_none()),
-                    // A consent dialog draws its approving actions disabled until
-                    // it arms (stint 1498).
-                    consent: self.consent_input,
                     surface: None,
                     leading,
                 };
@@ -576,28 +568,12 @@ impl<'a> ActionModal<'a> {
         ctx.data_mut(|d| d.insert_temp(action_ids_slot(self.id), action_ids));
 
         let mut dismissed = response.dismissed;
-        if let Some(input) = self.consent_input {
-            let refuses = |id: &str| self.actions.iter().any(|a| a.id == id && a.refuses);
-            if selected.is_some_and(|id| !input.admits(refuses(id))) {
-                log::info!(
-                    "consent_guard: modal {} ignored {:?} ({})",
-                    self.id,
-                    selected,
-                    if input.synthetic {
-                        "synthetic input"
-                    } else {
-                        "not armed"
-                    }
-                );
-                selected = None;
+        if self.consent_input.is_some_and(|input| !input.admits()) {
+            if selected.is_some() || dismissed {
+                log::info!("consent_guard: ignored opening or synthetic input on {}", self.id);
             }
-            if dismissed && !input.admits(true) {
-                log::info!(
-                    "consent_guard: modal {} ignored dismiss (synthetic input)",
-                    self.id
-                );
-                dismissed = false;
-            }
+            selected = None;
+            dismissed = false;
         }
         // An injected key or click never runs a destructive action (stint 1513).
         if self.destructive_synthetic == Some(true) {
@@ -680,7 +656,6 @@ struct ButtonRow<'a, 'c> {
     actions: &'a [DialogAction<'a>],
     colors: &'c Colors,
     focusable: bool,
-    consent: Option<crate::broker::consent::ConsentInput>,
     /// The fill the row sits on, when it is not the modal shell's.
     surface: Option<egui::Color32>,
     leading: Option<Leading<'a>>,
@@ -708,7 +683,6 @@ pub(crate) fn action_row<'a>(
         actions,
         colors,
         focusable: true,
-        consent: None,
         surface: Some(surface),
         leading: None,
     }
@@ -723,7 +697,6 @@ impl<'a> ButtonRow<'a, '_> {
             actions,
             colors,
             focusable,
-            consent,
             surface,
             mut leading,
         } = self;
@@ -761,7 +734,6 @@ impl<'a> ButtonRow<'a, '_> {
             ui.add_space(style::SPACE_SM);
         }
         let mut add = |ui: &mut egui::Ui, action: &'a DialogAction<'a>, hint: &str| {
-            let enabled = consent.is_none_or(|input| action.refuses || input.armed);
             let mut button = confirm_button(action, hint, colors, surface).focusable(focusable);
             if stacked {
                 button = button.min_width(ui.available_width());
@@ -772,7 +744,7 @@ impl<'a> ButtonRow<'a, '_> {
             let id = egui::Id::new(("plexi_action_modal_button", modal, action.id));
             let response = ui
                 .scope_builder(egui::UiBuilder::new().id(id), |ui| {
-                    ui.add_enabled(enabled, button)
+                    ui.add(button)
                 })
                 .inner;
             action_ids.push((action.id.to_string(), response.id));
@@ -782,7 +754,7 @@ impl<'a> ButtonRow<'a, '_> {
                 painted_label: action.label.into(),
                 hit: response.rect,
                 minimum: egui::Vec2::splat(style::BUTTON_H_MD),
-                inactive: !enabled,
+                inactive: false,
             });
             if response.clicked() {
                 selected = Some(action.id);

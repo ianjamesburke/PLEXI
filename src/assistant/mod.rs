@@ -2800,25 +2800,15 @@ impl AssistantView {
             .unwrap_or_default()
     }
 
-    /// Test hook: the sheet has been on screen past the arm delay.
-    #[cfg(test)]
-    pub(crate) fn arm_permission_sheet_for_test(&mut self) {
-        self.permission_guard
-            .backdate(crate::broker::consent::ARM_DELAY * 2);
-    }
-
     /// A click on the sheet this frame: its guard's evidence for this ask
     /// and this choice, or nothing happens (stint 1285). A refusal needs none.
     fn permission_click(&mut self, choice: PermissionChoice, synthetic: bool) {
         let target = self.permission_sheet_target();
-        let refuses = choice == PermissionChoice::Deny;
         let approval = format!("{:?}", approval_of(choice));
         let witnessed = self.permission_guard.witness(crate::broker::consent::ConsentDecision {
             displayed: crate::broker::consent::consent_request_key(&target),
             target: &target,
             choice: &approval,
-            refuses,
-            now: std::time::Instant::now(),
             synthetic,
         });
         match witnessed {
@@ -5435,7 +5425,6 @@ impl View for AssistantView {
         ctx: &ViewRenderContext<'_>,
     ) {
         self.pump_turn_io();
-        let now = std::time::Instant::now();
         if self
             .model
             .pending_permission
@@ -5443,16 +5432,13 @@ impl View for AssistantView {
             .is_some_and(|pending| pending.review_open)
         {
             let key = crate::broker::consent::consent_request_key(&self.permission_sheet_target());
-            self.permission_guard.present(key, ui.ctx().cumulative_pass_nr(), now);
-            if !self.permission_guard.input(now, false).armed {
-                ui.ctx().request_repaint_after(self.permission_guard.remaining(now));
-            }
+            self.permission_guard.present(key, ui.ctx().cumulative_pass_nr(), ctx.synthetic_input);
         }
         if matches!(self.model.overlay, AssistantOverlay::PermissionsManager { .. }) {
             self.permissions_manager_guard.present(
                 crate::broker::consent::consent_request_key("permissions-manager"),
                 ui.ctx().cumulative_pass_nr(),
-                now,
+                ctx.synthetic_input,
             );
         }
         // Active panes do not receive `background_tick`; defer until after
@@ -5518,8 +5504,6 @@ impl View for AssistantView {
                         ),
                         target: "permissions-manager",
                         choice: "apply",
-                        refuses: false,
-                        now,
                         synthetic: ctx.synthetic_input,
                     })
                 })

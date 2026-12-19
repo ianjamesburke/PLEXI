@@ -605,7 +605,6 @@ fn review_permission(h: &mut PlexiUiHarness) {
     // before comparing the focused widget with the accessibility tree.
     h.step();
     h.harness().get_by_label("Allow once");
-    permission_assistant(h, |a| a.arm_permission_sheet_for_test());
 }
 
 #[test]

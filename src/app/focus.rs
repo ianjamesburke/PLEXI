@@ -1561,6 +1561,7 @@ impl PlexiApp {
         {
             return false;
         }
+        self.capability_lifetime = 0;
         self.focus_stack.open(
             FocusKind::CapabilityModal,
             Some(format!("{pane}:{request_id}")),

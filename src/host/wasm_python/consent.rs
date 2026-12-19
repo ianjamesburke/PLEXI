@@ -17,7 +17,6 @@ use crate::broker::gate::{AdmitRequest, PendingView, PermissionMonitor, UseDecis
 use crate::broker::permit::{mint_unbound, Coverage, Permit, UsePluginCapability};
 use crate::broker::principal::{AdmissionTrace, Principal};
 use crate::broker::{ActorScope, TargetType};
-use crate::host::guest_text;
 
 /// The capabilities a Python plugin is asked about in its pane, at use. None
 /// of them enters the launch set, and declaring one mints no grant. A
@@ -611,43 +610,4 @@ impl PaneConsent {
                 .map(|view| (waiting, view))
         })
     }
-}
-
-/// The words of the in-pane prompt. Every interpolated value is escaped.
-fn describe(plugin_id: &str, capability: &str, host_scope: Option<&str>) -> Vec<String> {
-    let plugin = guest_text::shown(plugin_id);
-    let mut lines = vec![format!("{plugin} requests:")];
-    match Capability::try_from(capability) {
-        Ok(known) => lines.push(format!("{capability}: {}", known.description())),
-        Err(_) => lines.push(guest_text::shown(capability)),
-    }
-    let days = crate::broker::gate::ALWAYS_TTL_SECS / (24 * 60 * 60);
-    match host_scope {
-        None => lines.push(format!(
-            "Always allow saves this for {days} days, for {plugin} in this workspace."
-        )),
-        Some("*") => {
-            lines.push("Hosts: any host (the manifest lists none)".to_string());
-            lines.push(format!(
-                "Always allow saves this for {days} days, for {plugin} in this workspace and any host."
-            ));
-        }
-        Some(scope) => {
-            let hosts: Vec<String> = scope.split(',').map(guest_text::shown).collect();
-            // `http_host_allowed` also admits each host's subdomains.
-            lines.push(format!("Hosts: {} and their subdomains", hosts.join(", ")));
-            lines.push(format!(
-                "Always allow saves this for {days} days, for {plugin} in this workspace and these hosts only."
-            ));
-        }
-    }
-    lines
-}
-
-/// The prompt body, one caption per line, read from the pending row: the
-/// plugin, capability and host list the grant will be built from.
-pub(crate) fn prompt_lines(view: &PendingView) -> Vec<String> {
-    let scope = (view.tool == Capability::NetHttp.as_str())
-        .then(|| view.resource_id.as_deref().unwrap_or_default());
-    describe(&view.actor_id, &view.tool, scope)
 }

@@ -93,18 +93,13 @@ impl PlexiApp {
         if bar.category == QueueCategory::Notice {
             self.attention_queue.seen_notice_ids.insert(bar.id.clone());
         }
-        // The person opening the overlay on real input is the evidence that
-        // nothing appeared by surprise (stint 1954); one the host raises, or
-        // any open on an injected frame, keeps the arm delay.
-        let request = crate::broker::consent::consent_request_key(&bar.id);
-        let now = self.attention_queue.decision_time();
         if self.synthetic_input_frame {
-            self.attention_queue.decision_guard.focus(request, now);
-        } else {
-            self.attention_queue
-                .decision_guard
-                .focus_armed(request, now);
+            log::info!("attention_queue: rejected synthetic review open");
+            return false;
         }
+        self.attention_queue.decision_guard.focus(
+            crate::broker::consent::consent_request_key(&bar.id),
+        );
         let mut overlay = DecisionOverlayState::from_bar(&bar);
         if matches!(bar.source, QueueSource::EventConsent { .. })
             || self

@@ -1,7 +1,7 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::app::view_trait::{ViewCommand, ViewRenderContext};
-use crate::broker::consent::{consent_request_key, ConsentDecision, ConsentGuard, ConsentInput};
+use crate::broker::consent::{consent_request_key, ConsentDecision, ConsentGuard};
 use crate::broker::gate::{ApprovalChoice, ASSISTANT_CROSS_CONTEXT_TOOL};
 use crate::broker::principal::Principal;
 use crate::ui::button::ButtonKind;
@@ -513,13 +513,8 @@ impl AssistantView {
         }
         let id = format!("pi-trust-offer-{context}");
         let key = consent_request_key(&id);
-        let now = Instant::now();
         let guard = &mut pi.trust_offer_guard;
-        guard.present(key, ui.ctx().cumulative_pass_nr(), now);
-        let input = guard.input(now, ctx.synthetic_input);
-        if !input.armed {
-            ui.ctx().request_repaint_after(guard.remaining(now));
-        }
+        let input = guard.present(key, ui.ctx().cumulative_pass_nr(), ctx.synthetic_input);
         let body = format!(
             "Pi's tools, file edits and shell commands in {} will run without asking. \
              A file tool aimed outside this folder still asks.\n\n\
@@ -545,8 +540,6 @@ impl AssistantView {
                     displayed: key,
                     target: &id,
                     choice: "trust",
-                    refuses: false,
-                    now,
                     synthetic: ctx.synthetic_input,
                 })
                 .ok()
@@ -586,13 +579,8 @@ impl AssistantView {
 
         let id = &pending.pending_request_id;
         let key = consent_request_key(id);
-        let now = Instant::now();
         let guard = &mut pi.context_consent_guard;
-        guard.present(key, ui.ctx().cumulative_pass_nr(), now);
-        let input = guard.input(now, ctx.synthetic_input);
-        if !input.armed {
-            ui.ctx().request_repaint_after(guard.remaining(now));
-        }
+        let input = guard.present(key, ui.ctx().cumulative_pass_nr(), ctx.synthetic_input);
         let actions = [
             DialogAction::new("deny", "Deny", ButtonKind::Secondary).refuses(),
             DialogAction::new("once", "Allow once", ButtonKind::Secondary),
@@ -617,8 +605,6 @@ impl AssistantView {
                     displayed: key,
                     target: id,
                     choice: &format!("{choice:?}"),
-                    refuses: choice == ApprovalChoice::Deny,
-                    now,
                     synthetic: ctx.synthetic_input,
                 })
                 .map_err(|error| error.to_string())
@@ -637,7 +623,6 @@ impl AssistantView {
         let Some(dialog) = pi.dialogs.front_mut() else {
             return;
         };
-        let now = Instant::now();
         let key = consent_request_key(&dialog.id);
         if !dialog.shown {
             dialog.shown = true;
@@ -647,9 +632,7 @@ impl AssistantView {
                 dialog.id
             );
         }
-        dialog
-            .guard
-            .present(key, ui.ctx().cumulative_pass_nr(), now);
+        let input = dialog.guard.present(key, ui.ctx().cumulative_pass_nr(), ctx.synthetic_input);
         let colors = ctx.colors;
         let surface = SurfaceKey::Pane(ctx.pane_id);
         let modal_id = format!("pi-prompt-{}-{}", ctx.pane_id, dialog.id);
@@ -683,14 +666,6 @@ impl AssistantView {
                 cancel,
                 DialogAction::new("send", "Send answer", ButtonKind::Primary),
             ],
-        };
-        let input = if matches!(dialog.kind, DialogKind::Approval(_)) {
-            dialog.guard.input(now, ctx.synthetic_input)
-        } else {
-            ConsentInput {
-                armed: true,
-                synthetic: ctx.synthetic_input,
-            }
         };
         let modal = ActionModal::new(&modal_id, &dialog.title, &actions)
             .width(style::MODAL_WIDTH_SM)
@@ -736,8 +711,6 @@ impl AssistantView {
                     displayed: key,
                     target: &dialog.id,
                     choice: "allow_once",
-                    refuses: false,
-                    now,
                     synthetic: ctx.synthetic_input,
                 })
                 .ok()

@@ -48,14 +48,6 @@ impl PlexiApp {
         true
     }
 
-    /// Test hook: the overlay has been on screen past the arm delay.
-    #[cfg(test)]
-    pub(crate) fn arm_decision_overlay_for_test(&mut self) {
-        self.attention_queue
-            .decision_guard
-            .backdate(crate::broker::consent::ARM_DELAY * 2);
-    }
-
     /// Test hook: the refusal or failure the overlay is showing.
     #[cfg(test)]
     pub(crate) fn decision_overlay_error_for_test(&self) -> Option<String> {
@@ -71,7 +63,6 @@ impl PlexiApp {
         ask_id: &str,
         target: &str,
         choice: &str,
-        refuses: bool,
     ) -> Result<crate::broker::consent::DecisionEvidence, crate::broker::consent::ConsentRefusal>
     {
         self.attention_queue
@@ -80,8 +71,6 @@ impl PlexiApp {
                 displayed: crate::broker::consent::consent_request_key(ask_id),
                 target,
                 choice,
-                refuses,
-                now: self.attention_queue.decision_time(),
                 synthetic: self.synthetic_input_frame,
             })
     }
@@ -148,7 +137,7 @@ impl PlexiApp {
         let answer = serde_json::json!(answers).to_string();
         let id = overlay.ask_id.clone();
         let result = self
-            .witness_overlay_decision(&id, &id, &answer, false)
+            .witness_overlay_decision(&id, &id, &answer)
             .map_err(DecisionFailure::from)
             .and_then(|evidence| {
                 self.answer_from_desktop(evidence, &id, &answer, "decision overlay")
@@ -215,7 +204,6 @@ impl PlexiApp {
         // Dispatch through the underlying host approval / notification channel.
         match &overlay.source {
             QueueSource::EventConsent { request_id } => {
-                use crate::host::event_subscriptions::ConsentChoice;
                 let Some((index, choice)) = self
                     .pending_event_consents
                     .iter()
@@ -238,7 +226,6 @@ impl PlexiApp {
                     &overlay.ask_id,
                     &request_id.to_string(),
                     choice.decision_key(),
-                    choice == ConsentChoice::Deny,
                 ) {
                     Ok(evidence) => evidence,
                     Err(error) => {
@@ -279,7 +266,6 @@ impl PlexiApp {
                         &overlay.ask_id,
                         request_id,
                         &format!("{choice:?}"),
-                        matches!(choice, ApprovalChoice::Deny | ApprovalChoice::DenyAlways),
                     )
                     .map_err(DecisionFailure::from)
                     .and_then(|evidence| {
@@ -317,7 +303,6 @@ impl PlexiApp {
                             &overlay.ask_id,
                             request_id,
                             &option.label,
-                            false,
                         )
                         .map_err(DecisionFailure::from)
                         .and_then(|evidence| {
@@ -333,7 +318,7 @@ impl PlexiApp {
                         && !option.label.eq_ignore_ascii_case("deny")
                         && !option.label.eq_ignore_ascii_case("dismiss")
                     {
-                        self.witness_overlay_decision(&overlay.ask_id, request_id, "approve", false)
+                        self.witness_overlay_decision(&overlay.ask_id, request_id, "approve")
                             .map_err(DecisionFailure::from)
                             .and_then(|evidence| {
                                 self.approve_from_desktop(evidence, request_id, "decision overlay")

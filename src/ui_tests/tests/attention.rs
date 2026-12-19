@@ -312,7 +312,6 @@ fn needs_you_failed_audit_error_is_visible_in_decision_overlay() {
         .unwrap();
     h.with_app_mut(|app| {
         assert!(app.open_decision_overlay_for_ask(&id));
-        app.arm_decision_overlay_for_test();
     });
     monitor.fail_audit(true);
     h.with_app_mut(|app| {
@@ -331,10 +330,8 @@ fn needs_you_failed_audit_error_is_visible_in_decision_overlay() {
     monitor.fail_audit(false);
 }
 
-/// Stint 1735: a real press during the arm delay is told to wait; only a
-/// synthetic press hears "only the person at the desktop".
 #[test]
-fn decision_overlay_refusal_names_the_arm_delay_or_synthetic_input() {
+fn decision_overlay_refusal_names_synthetic_input() {
     let mut h = PlexiUiHarness::new_sized(1100.0, 760.0);
     let pane_id = add_focused_pane(&mut h);
     let monitor =
@@ -367,40 +364,14 @@ fn decision_overlay_refusal_names_the_arm_delay_or_synthetic_input() {
                 .expect("a refusal is shown")
         })
     };
-    // The host raised it: an injected frame opens it, so the delay stands.
-    let opened = std::time::Instant::now();
-    let armed = opened + crate::broker::consent::ARM_DELAY;
-    h.with_app_mut(|app| {
-        app.attention_queue.decision_time_for_test = Some(opened);
-        app.synthetic_input_frame = true;
-        assert!(app.open_decision_overlay_for_ask(&id));
-        app.synthetic_input_frame = false;
-        let guard = &app.attention_queue.decision_guard;
-        assert!(!guard.input(opened, false).armed);
-        assert!(guard.input(armed, false).armed);
-    });
+    h.with_app_mut(|app| assert!(app.open_decision_overlay_for_ask(&id)));
     h.run_steps(3);
-    h.save_screenshot(&crate::ui_tests::evidence_png!("_unarmed"))
-        .unwrap();
-    let waiting = refusal(&mut h, false);
-    assert_eq!(waiting, "Wait a moment, then press again.");
-    h.run_steps(3);
-    assert!(h.host_has_label(&waiting), "the wait wording is painted");
-    assert!(
-        !h.host_has_label(&format!("Decision failed: {waiting}")),
-        "waiting out the delay is not a failed decision"
-    );
-    h.save_screenshot(&crate::ui_tests::evidence_png!())
-        .unwrap();
-    h.with_app_mut(|app| app.attention_queue.decision_time_for_test = Some(armed));
-    h.run_steps(3);
-    h.save_screenshot(&crate::ui_tests::evidence_png!("_armed"))
-        .unwrap();
     assert_eq!(
         refusal(&mut h, true),
-        "Ignored: only the person at the desktop can do this.",
-        "synthetic input keeps its refusal once armed"
+        "Ignored: only the person at the desktop can do this."
     );
+    h.run_steps(3);
+    h.save_screenshot(&crate::ui_tests::evidence_png!()).unwrap();
 }
 
 /// Review of #3579: each plugin ask names what Allow covers, the folder's
@@ -1627,14 +1598,9 @@ fn grant_follow_once(h: &mut PlexiUiHarness, pane: PaneId) {
         assert!(app.open_decision_overlay_for_ask(&prompt.pending_request_id));
     });
     h.run_steps(4);
-    h.harness().get_by_label("Grant once");
-    h.with_app_mut(|app| {
-        if let Some(p) = follow_work_pane(app, pane) {
-            p.backdate_capability_guard(crate::broker::consent::ARM_DELAY);
-        }
-    });
+    h.harness().get_by_label("Allow");
     h.run_steps(5);
-    h.harness().get_by_label("Grant once").click();
+    h.harness().get_by_label("Allow").click();
 }
 
 /// Seeds lead › reviewer › worker, the worker asking the person, and opens

@@ -48,6 +48,7 @@ pub(crate) struct Requester {
 pub(crate) enum PermissionChoice {
     Allow(Lifetime),
     Deny,
+    DenyAlways,
     /// Closed without deciding; the request stays under the bell.
     Later,
 }
@@ -172,6 +173,8 @@ pub(crate) struct PermissionModal<'a> {
     reason: Option<&'a str>,
     ask: &'a Ask,
     consent: ConsentInput,
+    capability: bool,
+    error: Option<&'a str>,
 }
 
 impl<'a> PermissionModal<'a> {
@@ -188,7 +191,16 @@ impl<'a> PermissionModal<'a> {
             reason,
             ask,
             consent,
+            capability: false,
+            error: None,
         }
+    }
+
+    /// A plugin capability can also be blocked until explicitly revoked.
+    pub(crate) fn capability(mut self, error: Option<&'a str>) -> Self {
+        self.capability = true;
+        self.error = error;
+        self
     }
 
     /// Draw the modal. `picked` indexes `ask.lifetimes` and starts at 0, the
@@ -207,9 +219,9 @@ impl<'a> PermissionModal<'a> {
         let segmented = Segmented::new((self.id, "lifetime"), &labels);
         *picked = (*picked).min(lifetimes.len().saturating_sub(1));
         let mut later = false;
-        // Picker keys decide nothing, so they work before the dialog arms;
-        // never on an injected frame, and never from a key repeat.
-        if !self.consent.synthetic {
+        // An injected picker click must not widen a subsequent desktop grant.
+        let original = *picked;
+        if self.consent.admits() {
             ctx.input_mut(|input| {
                 input.events.retain(|event| {
                     let egui::Event::Key {
@@ -263,6 +275,18 @@ impl<'a> PermissionModal<'a> {
                 .refuses(),
         );
 
+        if self.capability {
+            actions.push(
+                DialogAction::new("deny_always", "Always deny", ButtonKind::Ghost)
+                    .shortcut(DialogShortcut::new(
+                        &["Shift", "X"],
+                        egui::Modifiers::SHIFT,
+                        egui::Key::X,
+                    ))
+                    .refuses(),
+            );
+        }
+
         let programs: Vec<String> = self
             .ask
             .scopes
@@ -296,19 +320,29 @@ impl<'a> PermissionModal<'a> {
             Segmented::new((self.id, "lifetime"), &labels).show(ui, picked, colors)
         };
         let title = escape_untrusted(&self.requester.name, false);
-        let response = ActionModal::new(self.id, &title, &actions)
+        let mut modal = ActionModal::new(self.id, &title, &actions)
             .width(style::MODAL_WIDTH_MD)
             .consent_input(self.consent)
             .footer(&mut footer)
             .leading(Leading {
                 measure: &measure,
                 draw: &mut draw_picker,
-            })
-            .show(ctx, colors, |ui| self.body(ui, colors));
+            });
+        if self.capability {
+            modal = modal.focus_surface(super::focus::SurfaceKey::Overlay(
+                crate::app::input_owner::OverlaySurface::Layer(crate::app::FocusKind::CapabilityModal),
+            ));
+        }
+        let response = modal.show(ctx, colors, |ui| self.body(ui, colors));
+        if !self.consent.admits() {
+            *picked = original;
+            return None;
+        }
 
         let choice = match response.selected {
             Some("allow") => lifetimes.get(*picked).copied().map(PermissionChoice::Allow),
             Some("deny") => Some(PermissionChoice::Deny),
+            Some("deny_always") => Some(PermissionChoice::DenyAlways),
             _ if later || response.dismissed => Some(PermissionChoice::Later),
             _ => None,
         };
@@ -375,6 +409,18 @@ impl<'a> PermissionModal<'a> {
                     ui.end_row();
                 }
             });
+        if self.capability && self.ask.scopes.iter().any(|scope| {
+            matches!(scope, Scope::Connect { hosts } if !hosts.iter().any(|host| host == "*"))
+        }) {
+            typography::caption(ui, "Includes subdomains of the listed hosts.", colors);
+        }
+        if let Some(error) = self.error {
+            typography::body(
+                ui,
+                format!("Your choice was not saved: {}", escape_untrusted(error, false)),
+                colors,
+            );
+        }
         for advice in self.ask.scopes.iter().filter_map(advice) {
             ui.add_space(style::SPACE_SM);
             typography::caption(ui, advice, colors);
@@ -670,7 +716,7 @@ mod tests {
                             fixture.reason,
                             &fixture.ask,
                             ConsentInput {
-                                armed: true,
+                                opening: false,
                                 synthetic,
                             },
                         )

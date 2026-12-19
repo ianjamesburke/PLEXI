@@ -729,6 +729,7 @@ pub struct PlexiApp {
     /// keychain recovery dialogs (stints 1498, 1560); the capability prompt
     /// keeps its own on its pane.
     pub(crate) raw_wasm_review_guard: crate::broker::consent::ConsentGuard,
+    pub(crate) capability_lifetime: usize,
     pub(crate) keychain_recovery_guard: crate::broker::consent::ConsentGuard,
     // Drop after the host resources that may still refer to these test paths.
     #[cfg(test)]
@@ -2166,6 +2167,7 @@ impl PlexiApp {
                     attention_queue: attention_queue::AttentionQueueState::default(),
                     claude_questions: Default::default(),
                     raw_wasm_review_guard: Default::default(),
+                    capability_lifetime: 0,
                     keychain_recovery_guard: Default::default(),
                     last_new_context_timing: None,
                 };
@@ -2463,6 +2465,7 @@ impl PlexiApp {
             attention_queue: attention_queue::AttentionQueueState::default(),
             claude_questions: Default::default(),
             raw_wasm_review_guard: Default::default(),
+            capability_lifetime: 0,
             keychain_recovery_guard: Default::default(),
             last_new_context_timing: None,
         };
@@ -3447,6 +3450,7 @@ impl PlexiApp {
             attention_queue: attention_queue::AttentionQueueState::default(),
             claude_questions: Default::default(),
             raw_wasm_review_guard: Default::default(),
+            capability_lifetime: 0,
             keychain_recovery_guard: Default::default(),
             last_new_context_timing: None,
         };

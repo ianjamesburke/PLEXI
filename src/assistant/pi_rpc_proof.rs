@@ -597,8 +597,6 @@ fn assistant_pi_approval_answers_by_key_and_never_by_synthetic_input() {
                 });
             assert!(harness.app.pane_navigate(pane));
             harness.run_frames(2);
-            std::thread::sleep(crate::broker::consent::ARM_DELAY);
-            harness.run_frames(1);
         };
         let pending = |harness: &mut crate::testing::HostHarness| {
             harness
@@ -2132,8 +2130,6 @@ fn approval_enter_with_focus(
             });
         assert!(harness.app.pane_navigate(pane));
         harness.run_frames(2);
-        std::thread::sleep(crate::broker::consent::ARM_DELAY);
-        harness.run_frames(1);
         let focused = focus(harness, pane);
         assert!(harness.app.pane_navigate(focused));
         harness.run_frames(2);
