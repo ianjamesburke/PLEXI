@@ -173,7 +173,7 @@ impl PlexiApp {
                                                 format!(
                                                     "{} ▸ {}{}",
                                                     crate::ui::shortcuts::key_text(&["Enter"]),
-                                                    if matches!(bar.source, QueueSource::RawWasmReview { .. }) {
+                                                    if matches!(bar.source, QueueSource::RawWasmReview { .. } | QueueSource::CapabilityReview { .. }) {
                                                         "Review"
                                                     } else if bar.options.is_empty() {
                                                         if self

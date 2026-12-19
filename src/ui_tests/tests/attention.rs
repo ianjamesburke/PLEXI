@@ -1616,8 +1616,10 @@ fn grant_follow_once(h: &mut PlexiUiHarness, pane: PaneId) {
         h.step();
         std::thread::sleep(Duration::from_millis(25));
     }
-    // Waiting in the broker can precede the first paint of a new prompt.
-    // Present this request before advancing the test-only arming clock.
+    h.with_app_mut(|app| {
+        let (_, prompt) = follow_work_pane(app, pane).unwrap().pending_capability_prompt().unwrap();
+        assert!(app.open_decision_overlay_for_ask(&prompt.pending_request_id));
+    });
     h.run_steps(4);
     h.harness().get_by_label("Grant once");
     h.with_app_mut(|app| {

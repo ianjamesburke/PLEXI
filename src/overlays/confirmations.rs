@@ -529,6 +529,6 @@ mod keyboard_reach_tests {
         let review = super::raw_wasm_review_actions();
         assert!(super::raw_wasm_review_modal(&review).traps_focus());
         let capability = crate::host::wasm_pane::capability_prompt_actions();
-        assert!(!crate::host::wasm_pane::capability_prompt_modal(&capability).traps_focus());
+        assert!(crate::host::wasm_pane::capability_prompt_modal(&capability).traps_focus());
     }
 }

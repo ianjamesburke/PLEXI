@@ -127,6 +127,7 @@ pub struct PendingPermission {
     /// Keyboard cursor over `PermissionChoice::ORDER`, so Tab/arrow nav can
     /// move it and Enter can activate whatever it lands on.
     pub selected: usize,
+    pub review_open: bool,
     pub actor_id: String,
     pub resource_id: String,
     pub pending_request_id: String,
@@ -1113,6 +1114,7 @@ impl AssistantModel {
             tool: tool.to_string(),
             input_summary: input_summary.to_string(),
             selected: PermissionChoice::ORDER.len() - 1,
+            review_open: false,
             actor_id: actor_id.to_string(),
             resource_id: resource_id.to_string(),
             pending_request_id: pending_request_id.to_string(),

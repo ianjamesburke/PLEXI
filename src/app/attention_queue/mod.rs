@@ -138,6 +138,9 @@ pub enum QueueSource {
     RawWasmReview {
         request_id: u64,
     },
+    CapabilityReview {
+        request_id: u64,
+    },
     EventConsent {
         request_id: u64,
     },

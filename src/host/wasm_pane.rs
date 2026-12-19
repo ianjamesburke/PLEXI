@@ -770,6 +770,7 @@ impl WasmPane {
         self.drain(now_ms)
     }
 
+    #[cfg(test)]
     pub fn has_pending_capability_prompt(&self) -> bool {
         !self.pending_capability_prompts.is_empty()
     }
@@ -2435,8 +2436,15 @@ impl LiveWasmPane {
         );
     }
 
+    #[cfg(test)]
     pub fn has_pending_capability_prompt(&self) -> bool {
         self.inner.has_pending_capability_prompt()
+    }
+
+    pub(crate) fn pending_capability_prompt_id(&self) -> Option<u64> {
+        self.inner
+            .pending_capability_prompt()
+            .map(|prompt| prompt.request_id())
     }
 
     /// Test hook: the current capability prompt appeared `ago` before now.
@@ -3478,8 +3486,6 @@ pub(crate) fn capability_prompt_choice(
     })
 }
 
-/// The capability prompt does not trap Tab or route Enter to a focused action
-/// (stint 1493 critic): "Always allow" must never be Tab, Tab, Enter away.
 pub(crate) fn capability_prompt_modal<'a>(
     actions: &'a [crate::ui::dialog::DialogAction<'a>],
 ) -> crate::ui::dialog::ActionModal<'a> {
@@ -3488,6 +3494,9 @@ pub(crate) fn capability_prompt_modal<'a>(
         "Capability request",
         actions,
     )
+    .focus_surface(crate::ui::focus::SurfaceKey::Overlay(
+        crate::app::input_owner::OverlaySurface::Layer(crate::app::FocusKind::CapabilityModal),
+    ))
     .width(crate::overlays::MODAL_WIDTH)
 }
 
@@ -6442,6 +6451,14 @@ mod tests {
         Ok(())
     }
 
+    fn open_test_capability_review(h: &mut crate::testing::HostHarness, pane: u64) {
+        let (request, _) = crate::app::PlexiApp::capability_review(
+            h.app.windows[h.app.active_window].panes.get(&pane).unwrap(),
+        )
+        .unwrap();
+        assert!(h.app.open_decision_overlay_for_ask(&format!("capability-review:{pane}:{request}")));
+    }
+
     /// Stint 1498: the capability prompt takes a decision only from a fresh,
     /// real Enter made after the arm delay; an Enter inside the delay, a held
     /// key's repeat and an injected (synthetic-frame) Enter grant nothing.
@@ -6495,6 +6512,13 @@ mod tests {
             ..Default::default()
         };
 
+        h.run_frames(2);
+        h.frame(key(egui::Key::Enter, true, false));
+        h.frame(key(egui::Key::Enter, false, false));
+        assert_eq!(h.app.focused_pane_id(), Some(pane_id));
+        assert_ne!(h.app.focus_stack.top(), Some(crate::app::FocusKind::CapabilityModal));
+        assert!(wasm_of(&mut h, pane_id).has_pending_capability_prompt());
+        open_test_capability_review(&mut h, pane_id);
         h.frame(key(egui::Key::Enter, true, false));
         assert!(
             wasm_of(&mut h, pane_id).has_pending_capability_prompt(),
@@ -6540,11 +6564,8 @@ mod tests {
         );
     }
 
-    /// Stint 1498: the capability prompt draws only while its pane is
-    /// focused. Focus moving away and back (an agent can move it) re-arms
-    /// the prompt, so the next Enter does not grant; a real Esc denies at once.
     #[test]
-    fn capability_prompt_re_arms_when_its_pane_regains_focus() {
+    fn capability_prompt_requires_reopening_after_pane_focus_changes() {
         use crate::broker::consent::ARM_DELAY;
         use crate::host::pane::ViewRuntime;
         let mut h = crate::testing::HostHarness::new();
@@ -6595,6 +6616,7 @@ mod tests {
         };
 
         h.focus_pane(pane_id);
+        open_test_capability_review(&mut h, pane_id);
         h.run_frames(1);
         wasm_of(&mut h, pane_id).backdate_capability_guard(ARM_DELAY);
         assert_eq!(h.app.focused_pane_id(), Some(pane_id));
@@ -6609,6 +6631,7 @@ mod tests {
             "the prompt was armed the instant its pane regained focus"
         );
 
+        open_test_capability_review(&mut h, pane_id);
         h.frame(key(egui::Key::Escape, true));
         h.frame(key(egui::Key::Escape, false));
         assert!(
@@ -6640,6 +6663,7 @@ mod tests {
             .expect("test pane is a view pane")
             .runtime = ViewRuntime::Wasm(Box::new(live));
         h.focus_pane(pane_id);
+        open_test_capability_review(&mut h, pane_id);
         h.run_frames(2);
         h.render_png(crate::ui_tests::evidence_png!()).unwrap();
         let rows: Vec<(String, egui::Rect, bool)> = crate::ui::layout_report::snapshot(&h.app.ctx)
@@ -6694,6 +6718,7 @@ mod tests {
                 _ => panic!("expected a WASM runtime"),
             }
         }
+        open_test_capability_review(&mut h, pane_id);
         h.run_frames(1);
         let window = h.app.active_window;
         if let Some(ViewRuntime::Wasm(live)) = h.app.windows[window]

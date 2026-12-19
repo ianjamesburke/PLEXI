@@ -311,6 +311,35 @@ impl PlexiApp {
             });
         }
 
+        for win in &self.windows {
+            for (pane_id, pane) in win.panes.iter() {
+                let Some((request_id, pending_id)) = Self::capability_review(pane) else {
+                    continue;
+                };
+                let id = pending_id
+                    .unwrap_or_else(|| format!("capability-review:{pane_id}:{request_id}"));
+                if !seen_ids.insert(id.clone()) {
+                    continue;
+                }
+                let (context_id, pane_name, context_path) = self.describe_pane_for_queue(*pane_id);
+                bars.push(QueueBar {
+                    id,
+                    category: QueueCategory::Ask,
+                    pane_id: *pane_id,
+                    pane_name,
+                    context_id,
+                    context_path,
+                    summary: "Review capability request".into(),
+                    command_text: String::new(),
+                    options: Vec::new(),
+                    created_at_ms: request_id,
+                    locked: false,
+                    source: QueueSource::CapabilityReview { request_id },
+                    ask: None,
+                });
+            }
+        }
+
         // Keep the live reply in the subscription service's original request.
         // The bell holds only its identity and the facts needed for a decision.
         for consent in &self.pending_event_consents {

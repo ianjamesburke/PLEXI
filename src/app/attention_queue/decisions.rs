@@ -459,7 +459,7 @@ impl PlexiApp {
                     return false;
                 }
             }
-            QueueSource::RawWasmReview { .. } => {
+            QueueSource::RawWasmReview { .. } | QueueSource::CapabilityReview { .. } => {
                 self.attention_queue.answered_ask_ids.remove(&overlay.ask_id);
                 return false;
             }

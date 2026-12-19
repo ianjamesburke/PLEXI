@@ -5091,6 +5091,7 @@ impl LivePythonPane {
             .map(|(waiting, view)| (waiting.prompt_seq, view))
     }
 
+    #[cfg(test)]
     pub fn has_pending_capability_prompt(&self) -> bool {
         self.consent.prompt(&self.principal()).is_some()
     }
@@ -5154,8 +5155,7 @@ impl LivePythonPane {
         }
     }
 
-    /// The in-pane consent prompt for the first waiting ask. Shown while this
-    /// pane is focused; `FocusKind::CapabilityModal` owns the keyboard.
+    /// The first waiting ask, after the person opens its capability review.
     pub fn draw_capability_modal(
         &mut self,
         ctx: &egui::Context,

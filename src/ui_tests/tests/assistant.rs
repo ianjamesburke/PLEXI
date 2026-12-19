@@ -574,6 +574,11 @@ fn assistant_permission_sheet_renders() {
     h.open_assistant_built(assistant, ws.path().to_path_buf());
     h.run_steps(2);
 
+    assert!(h.harness().query_by_label("Allow once").is_none());
+    let review = h.harness().get_by_label("Review permission request").rect();
+    click_at(&mut h, review.center());
+    h.harness().get_by_label("Allow once");
+
     let assistant_panes = h.with_app(|app| {
         app.windows[app.active_window]
             .panes

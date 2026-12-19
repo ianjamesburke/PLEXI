@@ -171,9 +171,10 @@ impl AssistantRenderer {
         model: &mut AssistantModel,
         md_cache: &mut egui_commonmark::CommonMarkCache,
         text_cache: &mut MarkdownTextCache,
-        colors: &Colors,
-        host_pane_id: u64,
+        ctx: &crate::app::view_trait::ViewRenderContext<'_>,
     ) -> Option<ComposerEvent> {
+        let colors = ctx.colors;
+        let host_pane_id = ctx.pane_id;
         // Match the terminal/editor surface, not the darker plugin-pane base
         // fill — the assistant is host chrome, same as the scratchpad.
         ui.painter()
@@ -186,14 +187,20 @@ impl AssistantRenderer {
         // (flash) the moment the conversation switches.
         let pane_id = ui.id();
         let te_id = pane_id.with("assistant_composer");
+        let permission_open = model
+            .pending_permission
+            .as_ref()
+            .is_some_and(|pending| pending.review_open);
         // The composer is this pane's default text surface: the post-frame
         // reconciler (stint 0429) grants it egui focus while the pane owns
         // input and surrenders it the moment ownership moves elsewhere.
-        crate::ui::focus::register_default_text_surface(
-            ui.ctx(),
-            crate::ui::focus::SurfaceKey::Pane(host_pane_id),
-            te_id,
-        );
+        if !permission_open {
+            crate::ui::focus::register_default_text_surface(
+                ui.ctx(),
+                crate::ui::focus::SurfaceKey::Pane(host_pane_id),
+                te_id,
+            );
+        }
 
         // Picker shows up to 10 command rows, clamped so it never overruns
         // the transcript area in a short pane (but always fits at least 3).
@@ -221,8 +228,12 @@ impl AssistantRenderer {
                 // keys and the composer stays inert. The sheet takes
                 // priority over the overlay — a permission ask can interrupt
                 // an open overlay's underlying turn.
-                let permission_pending = model.pending_permission.is_some();
-                if permission_pending {
+                let owns_keys = crate::app::input_owner::published_frame_owner_holds(
+                    ui.ctx(),
+                    crate::ui::focus::SurfaceKey::Pane(host_pane_id),
+                )
+                .unwrap_or(true);
+                if permission_open && owns_keys {
                     if let Some(perm_event) = Self::handle_permission_keys(ui, model) {
                         event = Some(perm_event);
                     }
@@ -233,21 +244,43 @@ impl AssistantRenderer {
                 } else if let Some(key_event) = Self::handle_composer_keys(ui, model, te_id) {
                     event = Some(key_event);
                 }
-                if let Some(choice) = Self::draw_permission_sheet(ui, model, colors) {
-                    event = Some(ComposerEvent::Permission(choice));
+                if permission_open {
+                    if let Some(choice) = Self::draw_permission_sheet(ui, model, colors) {
+                        event = Some(ComposerEvent::Permission(choice));
+                    }
+                } else if let Some(pending) = model.pending_permission.as_mut() {
+                    let review = ui.add(
+                        KitButton::new("Review permission request", colors)
+                            .kind(ButtonKind::Secondary)
+                            .focusable(false),
+                    );
+                    ui.ctx().accesskit_node_builder(review.id, |node| {
+                        node.set_role(egui::accesskit::Role::Button);
+                        node.set_label("Review permission request");
+                    });
+                    if review.clicked() && !ctx.synthetic_input {
+                        pending.review_open = true;
+                        model.cancel_overlay();
+                        log::info!("assistant: permission review opened pane={host_pane_id}");
+                    }
                 }
-                composer_rect = Some(Self::draw_composer(
-                    ui,
-                    model,
-                    te_id,
-                    colors,
-                    total_h * Self::COMPOSER_MAX_FRACTION,
-                ));
-                if permission_pending {
+                composer_rect = Some(
+                    ui.add_enabled_ui(!permission_open, |ui| {
+                        Self::draw_composer(
+                            ui,
+                            model,
+                            te_id,
+                            colors,
+                            total_h * Self::COMPOSER_MAX_FRACTION,
+                        )
+                    })
+                    .inner,
+                );
+                if permission_open && owns_keys {
                     HintBar::new(&[
                         HintGroup::new(&["\u{21e5}"], "navigate"),
                         HintGroup::new(&["\u{21b5}"], "confirm"),
-                        HintGroup::new(&["Esc"], "deny"),
+                        HintGroup::new(&["Esc"], "close"),
                     ])
                     .show(ui, colors);
                 } else if model.overlay_active() {
@@ -776,7 +809,8 @@ impl AssistantRenderer {
                 let mut painted: Vec<(&str, [f64; 4])> = Vec::new();
                 ui.horizontal_wrapped(|ui| {
                     for (i, (label, kind, value)) in actions.into_iter().enumerate() {
-                        let resp = ui.add(KitButton::new(label, colors).kind(kind));
+                        let resp =
+                            ui.add(KitButton::new(label, colors).kind(kind).focusable(false));
                         let rect = resp.rect;
                         // Pane state reads accesskit. The chrome button's
                         // glyph runs are not a labeled button, so the click
@@ -828,10 +862,7 @@ impl AssistantRenderer {
 
     /// Consume the permission sheet's keyboard-nav keys before the composer
     /// TextEdit renders, mirroring `handle_overlay_keys`: Tab/Shift-Tab and
-    /// the arrow keys move the focused action, Enter activates it, and Esc
-    /// denies outright (the safe default) rather than merely dismissing the
-    /// sheet, since a pending ask-gated tool call has nothing safe to fall
-    /// back to.
+    /// the arrow keys move the selected action and Enter confirms it.
     fn handle_permission_keys(
         ui: &mut egui::Ui,
         model: &mut AssistantModel,
@@ -839,23 +870,19 @@ impl AssistantRenderer {
         let mut next = false;
         let mut prev = false;
         let mut confirm = false;
-        let mut deny = false;
         ui.input_mut(|input| {
             next = input.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
                 || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
             prev = input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)
                 || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
             confirm = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-            deny = input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
         });
         if next {
             model.permission_move_next();
         }
         if prev {
             model.permission_move_prev();
-        }
-        if deny {
-            return Some(ComposerEvent::Permission(PermissionChoice::Deny));
         }
         if confirm {
             return model

@@ -187,6 +187,13 @@ fn screenshot_python_consent_prompt_then_refusal() {
         std::thread::sleep(Duration::from_millis(25));
     }
     h.with_app_mut(|app| {
+        assert_ne!(app.focus_stack.top(), Some(FocusKind::CapabilityModal));
+        assert_eq!(app.active_focused_pane_id(), Some(pane));
+        let (_, prompt) = python_pane(app, pane).unwrap().pending_capability_prompt().unwrap();
+        assert!(app.open_decision_overlay_for_ask(&prompt.pending_request_id));
+    });
+    h.run_steps(2);
+    h.with_app_mut(|app| {
         if let Some(p) = python_pane(app, pane) {
             p.backdate_capability_guard(crate::broker::consent::ARM_DELAY);
         }
@@ -214,6 +221,13 @@ fn screenshot_python_consent_prompt_then_refusal() {
         .get_by_label("Hosts: api.kraken.com and their subdomains");
     h.harness()
         .get_by_label("net.http: Make outbound HTTP requests");
+    for reverse in [false, true] {
+        tab(&mut h, reverse);
+        assert!(focused_label(&mut h, &["Grant once", "Always allow", "Deny once", "Always deny"]).is_some());
+    }
+    h.harness().key_press(egui::Key::Space);
+    h.run_steps(2);
+    assert!(h.with_app_mut(|app| python_pane(app, pane).unwrap().has_pending_capability_prompt()));
     h.save_screenshot(&evidence_png!("_prompt")).unwrap();
 
     h.harness().key_press(egui::Key::Escape);

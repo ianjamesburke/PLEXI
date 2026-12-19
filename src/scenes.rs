@@ -3992,15 +3992,35 @@ impl HeadlessBackend {
                         .expect("assistant accepts the scripted turn");
                 });
                 let started = Instant::now();
-                while !self.h.pane_has_label(assistant, "Permission required") {
+                while !self.h.pane_has_label(assistant, "Review permission request") {
                     self.h.step();
                     if started.elapsed() > Duration::from_secs(40) {
                         return Err(SceneError::new(
                             "approval_timeout",
-                            "permission sheet did not appear",
+                            "permission request did not appear",
                         ));
                     }
                 }
+                use egui_kittest::kittest::Queryable;
+                let pos = self
+                    .h
+                    .harness()
+                    .get_by_label("Review permission request")
+                    .rect()
+                    .center();
+                for pressed in [true, false] {
+                    self.h.harness().input_mut().events.extend([
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]);
+                    self.h.step();
+                }
+                self.h.run_steps(2);
                 log::info!("scene: chess approval pending move={mv} revision={revision}");
                 Ok(Some(StepDetail::Message {
                     message: format!("pending {mv}"),

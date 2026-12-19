@@ -161,6 +161,23 @@ fn event_consent_arrival_keeps_terminal_input_and_queues_the_request() {
 }
 
 #[test]
+fn event_consent_tab_cycles_choices_and_space_keeps_the_request_open() {
+    let mut h = HostHarness::new();
+    let pane = h.add_focused_terminal();
+    let _connection = open_event_consent(&mut h, pane);
+    let selected = |h: &HostHarness| h.app.attention_queue.decision_overlay.as_ref().unwrap().selected_idx;
+    let first = selected(&h);
+    tap(&mut h, Key::Tab);
+    assert_eq!(selected(&h), first + 1);
+    h.press_key(Key::Tab, Modifiers::SHIFT);
+    h.frame(keys(vec![key_event(Key::Tab, false, false)]));
+    assert_eq!(selected(&h), first);
+    tap(&mut h, Key::Space);
+    assert_eq!(h.app.pending_event_consents.len(), 1);
+    assert_eq!(selected(&h), first);
+}
+
+#[test]
 fn event_consent_takes_only_a_fresh_real_enter_in_the_open_decision() {
     let mut h = HostHarness::new();
     let pane = h.add_focused_terminal();
@@ -296,6 +313,20 @@ fn queued_raw_wasm_review_keeps_terminal_input() {
 
     assert_eq!(h.terminal_backend(pane).take_input_tap(), b"\r");
     assert_eq!(h.app.pending_raw_wasm_launches.len(), 1);
+}
+
+#[test]
+fn queued_assistant_permission_leaves_enter_in_its_pane() {
+    let mut h = HostHarness::new();
+    let pane = h.add_assistant_pane();
+    h.focus_pane(pane);
+    h.assistant_mut(pane).model.permission_requested("host.files.write", "path=x");
+    h.run_frames(2);
+
+    tap(&mut h, Key::Enter);
+
+    let pending = h.assistant_mut(pane).model.pending_permission.as_ref().unwrap();
+    assert!(!pending.review_open);
 }
 
 #[test]

@@ -5355,13 +5355,15 @@ impl View for AssistantView {
             }
             return KeyDisposition::Passthrough;
         }
-        // The permission sheet also owns Escape while open — same rationale
-        // as the overlay case above: resolve it as a deny here so `Escape`
-        // never falls through to `CloseView`, and leave Tab/arrows/Enter in
-        // the buffer for `render.rs`'s `handle_permission_keys` to consume.
-        if self.model.pending_permission.is_some() {
+        if let Some(pending) = self
+            .model
+            .pending_permission
+            .as_mut()
+            .filter(|pending| pending.review_open)
+        {
             if input.key_pressed(egui::Key::Escape) {
-                self.resolve_permission_decided(PermissionChoice::Deny, None);
+                pending.review_open = false;
+                pending.selected = PermissionChoice::ORDER.len() - 1;
                 return KeyDisposition::Consumed;
             }
             return KeyDisposition::Passthrough;
@@ -5435,7 +5437,12 @@ impl View for AssistantView {
     ) {
         self.pump_turn_io();
         let now = std::time::Instant::now();
-        if self.model.pending_permission.is_some() {
+        if self
+            .model
+            .pending_permission
+            .as_ref()
+            .is_some_and(|pending| pending.review_open)
+        {
             let key = crate::broker::consent::consent_request_key(&self.permission_sheet_target());
             self.permission_guard.present(key, ui.ctx().cumulative_pass_nr(), now);
             if !self.permission_guard.input(now, false).armed {
@@ -5458,8 +5465,7 @@ impl View for AssistantView {
             &mut self.model,
             &mut self.commonmark_cache,
             &mut self.markdown_text_cache,
-            ctx.colors,
-            ctx.pane_id,
+            ctx,
         )
         .or_else(|| header.map(ComposerEvent::ToolMode));
         if self.draw_context_consent(ui, ctx) {

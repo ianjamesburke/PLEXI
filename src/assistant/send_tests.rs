@@ -280,6 +280,7 @@ fn assistant_send_returns_pending_permission_without_hanging() {
             tool: "host.files.write".to_string(),
             input_summary: "path=x".to_string(),
             selected: 0,
+            review_open: false,
             actor_id: String::new(),
             resource_id: String::new(),
             pending_request_id: "turn-desktop-blocked".to_string(),
