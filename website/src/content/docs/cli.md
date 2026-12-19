@@ -342,6 +342,8 @@ Resolution and precedence rules:
 
 Multi-step commands (`steps = [...]`) execute each Plexi CLI invocation or shell snippet sequentially, substituting `$1`, `$2`, … and `$@` from extra arguments, and stop at the first failing step with `step <i>/<n> failed: <cmd> (exit <code>)`.
 
+Cmd+P and key bindings run Plexi steps such as `open $1` with the same command syntax as `plexi run`. By default, `open` and `file open` place the editor beside the invoking pane. Use `--from` to choose another pane. Child processes run without a terminal, so supply any required arguments up front. Injected input cannot launch child processes.
+
 Arguments: optional `args = [...]` names `$1`..`$N` in order (`Argument N` per position the steps read when absent; naming fewer than the steps read is a parse error). The command palette collects them in fields before running; `--json` adds `args` when non-empty. A global script gets fields through an entry of another name, for example `new-wt = { run = "plexi run wt -- $1", args = ["branch"] }`. A multi-step example: `worktree = { args = ["branch"], steps = ["pane new --worktree $1 -n $1", "pane focus $1"] }`.
 
 Example: plexi run dev Example: plexi run play Example: plexi run --json
@@ -1766,6 +1768,8 @@ If the pane was created with `plexi pane new --worktree <BRANCH>`, the host auto
 ### `plexi pane send`
 
 Type text into another pane as if it came from the keyboard, or pass `--submit` for host-confirmed prompt submission.
+
+If approval is needed, leave this command running. Open the attention queue (Cmd+I) and allow it to finish the original send. Ctrl+C cancels a pending request.
 
 Pass `--submit` (`-s`) when briefing an agent or submitting a prompt in a terminal pane: the host settles the pane, presses Enter (re-sending once if the text was parked as a collapsed paste), and exits 0 only once the prompt has left the input line — no `sleep` or `pane key <id> enter` needed.
 

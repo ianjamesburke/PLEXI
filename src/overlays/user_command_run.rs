@@ -1,7 +1,7 @@
 //! Resumable runner for a saved command's host steps.
 //!
-//! Plexi CLI steps act on host state, so they run on the logic thread. Shell
-//! steps run on a worker thread so a slow command never holds `App::logic`
+//! In-process verbs run on the logic thread. A worker waits for shell and
+//! Plexi children so a slow command never holds `App::logic`
 //! (stint 1625); the run parks until the worker reports the exit code, which
 //! `drain_user_command_runs` picks up in logic. A host verb that answers
 //! later (an approval, a confirmation) parks the run the same way until its
@@ -18,7 +18,7 @@ use crate::app::PlexiApp;
 use crate::cli::{ParsedStep, StepRunReport};
 
 /// How a finished step ended: its exit code, why in one sentence when it
-/// failed, and what a successful shell step printed. Every step returns one;
+/// failed, and what a successful child process printed. Every step returns one;
 /// a failure is never discarded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StepExit {
@@ -76,7 +76,7 @@ pub(crate) enum HostStepOutcome {
 
 /// A step the run waits on.
 pub(crate) enum ParkedStep {
-    Shell(ShellStep),
+    Process(ProcessStep),
     Reply(ReplyStep),
 }
 
@@ -114,13 +114,18 @@ impl ReplyStep {
     }
 }
 
-/// A shell step in flight on its worker thread.
-pub(crate) struct ShellStep {
+/// A child process in flight on its worker thread.
+pub(crate) struct ProcessStep {
     exit: mpsc::Receiver<StepExit>,
     started: std::time::Instant,
 }
 
-/// Start `sh -c <script>` as a helper waited for on a worker thread. The
+pub(crate) enum StepProgram<'a> {
+    Shell(&'a str),
+    Plexi(&'a [String]),
+}
+
+/// Start a helper and wait for it on a worker thread. The
 /// step is the user's own command and runs off `App::logic`, so it has no
 /// wall-clock limit (`Deadline::HostSession`): a long build or server step
 /// runs until it exits. It belongs to the host session instead: it is
@@ -133,14 +138,14 @@ pub(crate) struct ShellStep {
 /// so a bare `plexi` in it reaches this host's channel. The last
 /// `OUTPUT_TAIL` bytes of its stderr name why it failed, and the last
 /// `OUTPUT_TAIL` bytes of its stdout are what the finished toast shows.
-pub(crate) fn spawn_shell_step(
-    script: &str,
+pub(crate) fn spawn_process_step(
+    process: StepProgram<'_>,
     cwd: Option<&Path>,
     pane_id: Option<u64>,
     wake: std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
 ) -> HostStepOutcome {
-    spawn_marked_shell_step(
-        script,
+    spawn_marked_step(
+        process,
         cwd,
         pane_id,
         crate::host::process_cleanup::session_marker(),
@@ -149,23 +154,47 @@ pub(crate) fn spawn_shell_step(
     )
 }
 
-/// How much of a shell step's stderr (its failure reason) and stdout (what
+/// How much of a child step's stderr (its failure reason) and stdout (what
 /// the finished toast shows) is kept.
 const OUTPUT_TAIL: usize = 4096;
 
-fn spawn_marked_shell_step(
-    script: &str,
+fn spawn_marked_step(
+    process: StepProgram<'_>,
     cwd: Option<&Path>,
     pane_id: Option<u64>,
     marker: &str,
     register: impl FnOnce(u32) -> crate::host::process_cleanup::PaneProcessGroup,
     wake: std::sync::Arc<dyn crate::app::ui_mailbox::UiWake>,
 ) -> HostStepOutcome {
-    let command_chars = script.chars().count();
-    let mut helper = crate::host::env::helper("sh");
+    let mut helper = match process {
+        StepProgram::Shell(script) => {
+            let mut helper = crate::host::env::helper("sh");
+            helper.arg("-c").arg(script);
+            helper
+        }
+        StepProgram::Plexi(args) => {
+            #[cfg(not(test))]
+            let exe = match std::env::current_exe() {
+                Ok(path) => path,
+                Err(error) => {
+                    log::error!("user_command: cannot locate Plexi executable: {error}");
+                    return step_failed(1, format!("cannot locate Plexi executable: {error}"));
+                }
+            };
+            // The unit-test binary runs libtest, not the CLI.
+            #[cfg(test)]
+            let exe = crate::config::config_dir().join("step-cli");
+            let mut helper = crate::host::env::helper(exe);
+            if let Some(profile) = crate::config::explicit_profile() {
+                helper.args(["--profile", profile]);
+            }
+            helper
+                .args(args)
+                .env("PLEXI_SOCKET", crate::platform::ipc::endpoint());
+            helper
+        }
+    };
     helper
-        .arg("-c")
-        .arg(script)
         .env(crate::host::process_cleanup::SESSION_ENV, marker)
         .env("PLEXI_CONFIG_DIR", crate::config::config_dir())
         // Output size must not fail the step; only the tails are read.
@@ -183,18 +212,18 @@ fn spawn_marked_shell_step(
     if let Some(pid) = pane_id {
         helper.env("PLEXI_PANE_ID", pid.to_string());
     }
-    let started = match helper.start("user command shell step") {
+    let started = match helper.start("user command child step") {
         Ok(started) => started,
         Err(e) => {
-            log::error!("user_command: shell step failed command_chars={command_chars} error={e}");
+            log::error!("user_command: child step failed error={e}");
             return HostStepOutcome::Exited(StepExit::failed(
                 1,
-                format!("the shell step did not start: {e}"),
+                format!("the child step did not start: {e}"),
             ));
         }
     };
     let pid = started.id();
-    log::info!("user_command: shell step started pid={pid} command_chars={command_chars}");
+    log::info!("user_command: child step started pid={pid}");
     // Held until the step ends; quit cleanup stops every registered group.
     let registration = register(pid);
     let (tx, exit) = mpsc::channel();
@@ -211,14 +240,14 @@ fn spawn_marked_shell_step(
                         Some(0) => {
                             let output = printed_output(&exited.output.stdout);
                             log::info!(
-                                "user_command: shell step exited pid={pid} code=0 output_bytes={}",
+                                "user_command: child step exited pid={pid} code=0 output_bytes={}",
                                 exited.output.stdout.len()
                             );
                             StepExit::printed(output)
                         }
                         Some(code) => {
-                            log::info!("user_command: shell step exited pid={pid} code={code}");
-                            StepExit::failed(code, shell_failure_reason(&stderr, code))
+                            log::info!("user_command: child step exited pid={pid} code={code}");
+                            StepExit::failed(code, process_failure_reason(&stderr, code))
                         }
                         None => {
                             #[cfg(unix)]
@@ -227,17 +256,21 @@ fn spawn_marked_shell_step(
                             #[cfg(not(unix))]
                             let signal: Option<i32> = None;
                             log::info!(
-                                "user_command: shell step killed pid={pid} signal={signal:?}"
+                                "user_command: child step killed pid={pid} signal={signal:?}"
                             );
-                            StepExit::failed(1, format!("the shell step was killed by signal {}", signal.unwrap_or(0)))
+                            StepExit::failed(
+                                1,
+                                format!(
+                                    "the child step was killed by signal {}",
+                                    signal.unwrap_or(0)
+                                ),
+                            )
                         }
                     }
                 }
                 Err(e) => {
-                    log::error!(
-                        "user_command: shell step failed pid={pid} command_chars={command_chars} error={e}"
-                    );
-                    StepExit::failed(1, format!("the shell step failed: {e}"))
+                    log::error!("user_command: child step failed pid={pid} error={e}");
+                    StepExit::failed(1, format!("the child step failed: {e}"))
                 }
             };
             // The receiver is gone only when the host dropped the run; the
@@ -246,25 +279,23 @@ fn spawn_marked_shell_step(
             wake.wake("user_command_step");
         });
     match spawned {
-        Ok(_) => HostStepOutcome::Running(ParkedStep::Shell(ShellStep {
+        Ok(_) => HostStepOutcome::Running(ParkedStep::Process(ProcessStep {
             exit,
             started: std::time::Instant::now(),
         })),
         Err(e) => {
-            log::error!(
-                "user_command: could not start shell step thread command_chars={command_chars} error={e}"
-            );
+            log::error!("user_command: could not start child step thread error={e}");
             HostStepOutcome::Exited(StepExit::failed(
                 1,
-                format!("the shell step did not start: {e}"),
+                format!("the child step did not start: {e}"),
             ))
         }
     }
 }
 
-/// A failed shell step's reason: the last line it wrote to stderr, or its
+/// A failed child step's reason: the last line it wrote to stderr, or its
 /// exit code when it wrote nothing.
-fn shell_failure_reason(stderr: &str, code: i32) -> String {
+fn process_failure_reason(stderr: &str, code: i32) -> String {
     stderr
         .lines()
         .rev()
@@ -524,7 +555,7 @@ impl UserCommandRun {
 }
 
 impl PlexiApp {
-    /// Start a saved command's steps. Steps up to the first shell step run
+    /// Start a saved command's steps. Steps up to the first child step run
     /// now; the rest resume from `drain_user_command_runs`.
     pub(crate) fn start_user_command_run(&mut self, run: UserCommandRun) {
         log::info!(
@@ -551,27 +582,27 @@ impl PlexiApp {
     pub(crate) fn drain_user_command_runs(&mut self) {
         for mut run in std::mem::take(&mut self.user_command_runs) {
             let outcome = match run.parked.take() {
-                Some(ParkedStep::Shell(shell)) => {
-                    let step = match shell.exit.try_recv() {
+                Some(ParkedStep::Process(child)) => {
+                    let step = match child.exit.try_recv() {
                         Err(mpsc::TryRecvError::Empty) => {
-                            run.parked = Some(ParkedStep::Shell(shell));
+                            run.parked = Some(ParkedStep::Process(child));
                             self.user_command_runs.push(run);
                             continue;
                         }
                         Ok(step) => step,
                         Err(mpsc::TryRecvError::Disconnected) => {
                             log::error!(
-                                "user_command: shell step worker ended without an exit code name={}",
+                                "user_command: child step worker ended without an exit code name={}",
                                 run.command.name
                             );
-                            StepExit::failed(1, "the shell step ended without an exit code")
+                            StepExit::failed(1, "the child step ended without an exit code")
                         }
                     };
                     log::info!(
-                        "user_command: shell step exited name={} code={} elapsed_ms={}",
+                        "user_command: child step exited name={} code={} elapsed_ms={}",
                         run.command.name,
                         step.code,
-                        shell.started.elapsed().as_millis()
+                        child.started.elapsed().as_millis()
                     );
                     HostStepOutcome::Exited(step)
                 }
@@ -752,7 +783,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn recv(outcome: HostStepOutcome, within: Duration) -> Option<i32> {
-        let HostStepOutcome::Running(ParkedStep::Shell(step)) = outcome else {
+        let HostStepOutcome::Running(ParkedStep::Process(step)) = outcome else {
             panic!("the shell step did not start");
         };
         step.exit.recv_timeout(within).ok().map(|exit| exit.code)
@@ -775,8 +806,8 @@ mod tests {
             step_pid.display(),
             sleeper.display()
         );
-        let outcome = spawn_marked_shell_step(
-            &script,
+        let outcome = spawn_marked_step(
+            StepProgram::Shell(&script),
             None,
             None,
             &marker,
@@ -840,11 +871,9 @@ mod tests {
         };
         let line = finished.last_line().expect("a last line");
         assert_eq!(line, "last\\u{7} line");
-        assert!(
-            !line
-                .chars()
-                .any(crate::host::guest_text::is_unsafe_to_print)
-        );
+        assert!(!line
+            .chars()
+            .any(crate::host::guest_text::is_unsafe_to_print));
         assert_eq!(printed_output(b" \n\t\n"), None);
         // A tail cut inside a long title starts at its first complete line.
         let mut cut = b"title text cut mid-OSC\x07\n".to_vec();
@@ -880,8 +909,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let script = "test \"$PLEXI_PANE_ID\" = 7 && test -f here && exit 3";
         std::fs::write(dir.path().join("here"), "").unwrap();
-        let outcome = spawn_marked_shell_step(
-            script,
+        let outcome = spawn_marked_step(
+            StepProgram::Shell(script),
             Some(dir.path()),
             Some(7),
             &marker,

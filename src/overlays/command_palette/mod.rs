@@ -1,5 +1,6 @@
 use super::user_command_run::{
-    spawn_shell_step, step_failed, HostStepOutcome, ParkedStep, ReplyStep, StepExit, UserCommandRun,
+    spawn_process_step, step_failed, HostStepOutcome, ParkedStep, ReplyStep, StepExit, StepProgram,
+    UserCommandRun,
 };
 use crate::app::PlexiApp;
 #[cfg(test)]

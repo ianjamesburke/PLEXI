@@ -889,3 +889,66 @@ fn agent_mesh_gate_palette_admission_runs_in_logic() {
         }
     }
 }
+
+#[test]
+fn saved_cli_step_reports_child_error_and_stops() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = crate::testing::HostHarness::new();
+    let child = crate::config::config_dir().join("step-cli");
+    std::fs::write(&child, "#!/bin/sh\necho 'no such pane' >&2\nexit 4\n").unwrap();
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+    run_shell_command(&mut h, "lookup", vec!["pane info 42", "touch never"]);
+    let failure = h.app.command_toasts.get("lookup").expect("failure toast");
+    assert_eq!(
+        (failure.step.as_str(), failure.exit, failure.reason.as_str()),
+        ("1/2", 4, "no such pane")
+    );
+    assert!(!h.workspace_root().join("never").exists());
+}
+
+#[test]
+fn saved_cli_step_refuses_injected_input_before_spawning() {
+    for step in ["open test.md", "pane info 42"] {
+        let mut h = crate::testing::HostHarness::new();
+        let pane = h.add_test_pane();
+        h.focus_pane(pane);
+        stepped_command(&mut h, vec![step.into()]);
+        h.app.pending_user_commands[0].input = InputOrigin::Synthetic(Some(pane));
+        h.app.drain_pending_user_commands();
+        assert!(h.app.user_command_runs.is_empty());
+        let failure = h.app.command_toasts.get("slow").expect("failure toast");
+        assert_eq!(
+            failure.reason,
+            "injected input cannot run a Plexi child process"
+        );
+    }
+}
+
+#[test]
+fn saved_cli_step_preserves_explicit_anchor_and_literal_paths() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = crate::testing::HostHarness::new();
+    let child = crate::config::config_dir().join("step-cli");
+    std::fs::write(&child, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+    run_shell_command(&mut h, "explicit", vec!["file open --from=42 -- --from"]);
+    assert_eq!(
+        h.app
+            .command_toasts
+            .finished("explicit")
+            .unwrap()
+            .output
+            .as_deref(),
+        Some("file\nopen\n--from=42\n--\n--from")
+    );
+    let (invoker, _) = side_by_side(&mut h);
+    stepped_command(&mut h, vec!["file open -- --from".into()]);
+    h.app.drain_pending_user_commands();
+    frames_until(&mut h, std::time::Duration::from_secs(10), |h| {
+        h.app.user_command_runs.is_empty()
+    });
+    assert_eq!(
+        h.app.command_toasts.finished("slow").unwrap().output,
+        Some(format!("file\nopen\n--from\n{invoker}\n--\n--from"))
+    );
+}
