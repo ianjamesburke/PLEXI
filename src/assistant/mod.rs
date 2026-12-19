@@ -5302,6 +5302,14 @@ impl View for AssistantView {
     }
 
     fn handle_key(&mut self, input: &crate::app::input_router::PlexiInput) -> KeyDisposition {
+        // A held Esc that closed review must not also stop the turn underneath.
+        if input.key_pressed(egui::Key::Escape)
+            && !input.events().iter().any(|event| matches!(event,
+                egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }
+            ))
+        {
+            return KeyDisposition::Consumed;
+        }
         if self.pi.as_ref().is_some_and(pi_runtime::PiSession::trust_offer_due) {
             if input.key_pressed(egui::Key::Escape) {
                 self.choose_tool_mode(crate::config::AssistantToolMode::Ask);

@@ -60,6 +60,21 @@ fn queued_pi_approval_leaves_enter_in_the_composer() {
 }
 
 #[test]
+fn holding_escape_after_pi_review_preserves_the_pending_turn() {
+    with_pi_approval_fixture(|h| {
+        review_permission(h);
+        for _ in 0..3 {
+            h.harness().key_down(egui::Key::Escape);
+            h.run_steps(2);
+            assert!(h.host_has_label("Review permission request"), "held Esc aborted the turn");
+        }
+        h.harness().key_up(egui::Key::Escape);
+        h.run_steps(2);
+        review_permission(h);
+    });
+}
+
+#[test]
 fn pi_assistant_approval_uses_action_modal() {
     with_pi_approval_fixture(|h| {
         review_permission(h);
