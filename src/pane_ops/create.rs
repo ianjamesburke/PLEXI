@@ -1906,6 +1906,11 @@ impl PlexiApp {
             incarnation: view_pane.incarnation,
         };
         let plugin_id = view_pane.manifest_id.clone();
+        crate::plexi_ai::tool_dispatch::release_view(
+            pane_id,
+            crate::plexi_ai::tool_dispatch::ViewInstanceKey::of(view_pane),
+            &plugin_id,
+        );
         view_pane.incarnation = Default::default();
         self.retire_commands_from(retired);
         // Nor does the new guest inherit the old one's directed pipes.

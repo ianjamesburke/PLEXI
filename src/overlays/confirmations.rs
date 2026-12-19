@@ -324,7 +324,18 @@ impl PlexiApp {
 
     // layout-gap: no layout-report matrix yet
     pub(crate) fn draw_raw_wasm_review_modal(&mut self, ctx: &egui::Context) {
-        let Some(review) = self.pending_raw_wasm_launches.front().cloned() else {
+        let request = self
+            .focus_stack
+            .opening(crate::app::FocusKind::RawWasmReview)
+            .and_then(|opening| opening.request.as_deref())
+            .and_then(|id| id.parse::<u64>().ok());
+        let Some((index, review)) = self
+            .pending_raw_wasm_launches
+            .iter()
+            .enumerate()
+            .find(|(_, review)| Some(review.request_id) == request)
+            .map(|(index, review)| (index, review.clone()))
+        else {
             return;
         };
         let now = std::time::Instant::now();
@@ -372,7 +383,7 @@ impl PlexiApp {
                     return;
                 }
             };
-            let Some(review) = self.pending_raw_wasm_launches.pop_front() else {
+            let Some(review) = self.pending_raw_wasm_launches.remove(index) else {
                 return;
             };
             let Ok(decision) = evidence.admit(&review.plugin_id, "allow") else {
@@ -405,7 +416,7 @@ impl PlexiApp {
                 );
             }
         } else if response.dismissed || response.selected == Some("deny") {
-            if let Some(review) = self.pending_raw_wasm_launches.pop_front() {
+            if let Some(review) = self.pending_raw_wasm_launches.remove(index) {
                 log::info!(
                     "raw_wasm_review: denied plugin_id={} path={}",
                     review.plugin_id,
@@ -413,6 +424,7 @@ impl PlexiApp {
                 );
             }
         }
+        self.sync_raw_wasm_review_focus();
     }
 
     pub(crate) fn raw_wasm_review_handle_key(
@@ -476,10 +488,7 @@ pub(crate) fn raw_wasm_review_actions() -> [crate::ui::dialog::DialogAction<'sta
     ]
 }
 
-/// Consent and quit-without-saving dialogs do not trap Tab or route Enter to a
-/// focused action (stint 1493 critic): an approving or destructive action
-/// must never be one stray Tab and Enter away. Keyboard reach for consent is
-/// stint 1498's guard.
+/// The quit-without-saving dialog keeps its destructive action off the Tab path.
 pub(crate) fn quit_save_failure_modal<'a>(
     actions: &'a [crate::ui::dialog::DialogAction<'a>],
 ) -> crate::ui::dialog::ActionModal<'a> {
@@ -500,22 +509,23 @@ pub(crate) fn raw_wasm_review_modal<'a>(
         "Raw WASM import review",
         actions,
     )
+    .focus_surface(crate::ui::focus::SurfaceKey::Overlay(
+        crate::app::input_owner::OverlaySurface::Layer(
+            crate::app::FocusKind::RawWasmReview,
+        ),
+    ))
     .width(super::MODAL_WIDTH)
 }
 
 #[cfg(test)]
 mod keyboard_reach_tests {
-    /// Stint 1493 critic: the consent dialogs and "Workspace could not be
-    /// saved" never trap Tab or route Enter or Space to a focused action, so
-    /// an approving or destructive action is never one stray Tab and Enter
-    /// away. These are the builders the dialogs draw with.
     #[test]
-    fn consent_and_quit_without_saving_dialogs_do_not_trap_focus() {
+    fn review_dialog_registers_its_focus_boundary() {
         let quit = super::quit_save_failure_actions();
         assert!(!super::quit_save_failure_modal(&quit).traps_focus());
         let review = super::raw_wasm_review_actions();
-        assert!(!super::raw_wasm_review_modal(&review).traps_focus());
+        assert!(super::raw_wasm_review_modal(&review).traps_focus());
         let capability = crate::host::wasm_pane::capability_prompt_actions();
-        assert!(!crate::host::wasm_pane::capability_prompt_modal(&capability).traps_focus());
+        assert!(crate::host::wasm_pane::capability_prompt_modal(&capability).traps_focus());
     }
 }

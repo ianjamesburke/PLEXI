@@ -1371,31 +1371,6 @@ fn image_path_error(path: &Path, error: io::Error) -> io::Error {
     )
 }
 
-/// Deterministic identity of an installed package's content: SHA-256 over the
-/// sorted `(relative path, file sha256, size)` of every regular file that
-/// package building includes, excluding host metadata. A symlink in included
-/// content is an error. Grants bind this value, so any file change, addition or
-/// removal produces a new identity and requires a new decision.
-pub(crate) fn content_digest(plugin_dir: &Path) -> Result<String, PackageError> {
-    let mut hasher = Sha256::new();
-    for (rel, size) in collect_files(plugin_dir)? {
-        if rel.parent().is_none_or(|p| p.as_os_str().is_empty())
-            && rel
-                .to_str()
-                .is_some_and(|name| HOST_METADATA_FILES.contains(&name))
-        {
-            continue;
-        }
-        let digest = sha256_file(&plugin_dir.join(&rel))?;
-        hasher.update(rel.to_string_lossy().as_bytes());
-        hasher.update([0]);
-        hasher.update(digest.as_bytes());
-        hasher.update([0]);
-        hasher.update(size.to_le_bytes());
-    }
-    Ok(hex_string(&hasher.finalize()))
-}
-
 fn hex_string(bytes: &[u8]) -> String {
     use std::fmt::Write;
     bytes
@@ -1919,18 +1894,19 @@ values = ["hi"]
     }
 
     #[test]
-    fn content_digest_tracks_content_and_ignores_host_metadata() {
+    fn image_digest_tracks_content_and_ignores_host_metadata() {
+        let digest = |root: &Path| image_digest(root).unwrap().0;
         let tmp = TempDir::new().unwrap();
         write_plugin(tmp.path(), "digest", "");
-        let base = content_digest(tmp.path()).unwrap();
-        assert_eq!(base, content_digest(tmp.path()).unwrap());
+        let base = digest(tmp.path());
+        assert_eq!(base, digest(tmp.path()));
 
         for name in HOST_METADATA_FILES {
             fs::write(tmp.path().join(name), "metadata").unwrap();
         }
         assert_eq!(
             base,
-            content_digest(tmp.path()).unwrap(),
+            digest(tmp.path()),
             "host metadata must not change identity"
         );
 
@@ -1938,24 +1914,24 @@ values = ["hi"]
         fs::write(tmp.path().join("__pycache__/x.pyc"), "bytecode").unwrap();
         assert_eq!(
             base,
-            content_digest(tmp.path()).unwrap(),
+            digest(tmp.path()),
             "caches must not change identity"
         );
 
         fs::write(tmp.path().join("main.py"), "# entry\nprint('changed')\n").unwrap();
-        let edited = content_digest(tmp.path()).unwrap();
+        let edited = digest(tmp.path());
         assert_ne!(base, edited);
         fs::write(tmp.path().join("extra.py"), "x").unwrap();
         assert_ne!(
             edited,
-            content_digest(tmp.path()).unwrap(),
+            digest(tmp.path()),
             "an added file changes identity"
         );
         fs::write(tmp.path().join("main.py"), "# entry\nprint('hi')\n").unwrap();
         fs::remove_file(tmp.path().join("extra.py")).unwrap();
         assert_eq!(
             base,
-            content_digest(tmp.path()).unwrap(),
+            digest(tmp.path()),
             "restored content restores identity"
         );
     }

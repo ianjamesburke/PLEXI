@@ -12,13 +12,12 @@
 //! - A profile install root holding a bundled id runs when its files match the
 //!   copy built into this binary (the packager's file selection); otherwise it
 //!   is refused with a reinstall hint. Other profile installs need one Allow
-//!   in the Plexi window, keyed to the plugin id in this profile.
+//!   in the Plexi window for the exact image in its install folder.
 //! - Other plugins need trust for the folder holding them (a standalone
 //!   component's own folder). Folder trust cannot override a bundled id, an
 //!   occupied profile slot, or a different owner discovered in the workspace.
 //!
-//! The load allow is NOT content binding: later edits, reinstalls, `.pyc` files
-//! and lazy imports run under it. Capability grants are: each start carries the
+//! Folder trust permits later edits to start. Each start carries the
 //! host-derived [`GuestOrigin::package`], and a remembered allow answers only the
 //! package it was given to (stint 1279 A2b). The guest runs a [`PluginImage`]:
 //! a host-private copy of the package captured at its start, from the same
@@ -300,7 +299,7 @@ pub(crate) fn admit_local_install(
 pub(crate) enum Basis {
     /// A profile install root identical to the copy built into this binary.
     Bundled,
-    /// The person allowed this plugin id in the profile.
+    /// The person allowed this installed image in the profile.
     ProfileAllow,
     /// The person trusted the folder holding the plugin.
     TrustedFolder,
@@ -451,8 +450,12 @@ pub(crate) fn guest_starts_for_test() -> usize {
 
 /// The grant subject a start needs.
 enum Subject {
-    /// A profile install root: the plugin id in this profile.
-    Copy { id: String, dir: PathBuf },
+    /// The installed image captured for this start.
+    Copy {
+        id: String,
+        dir: PathBuf,
+        package: String,
+    },
     /// Any other tree: the folder holding it.
     Folder { id: String, folder: PathBuf },
 }
@@ -470,9 +473,9 @@ impl Subject {
         profile_plugins: &'a Path,
         principal: &'a Principal,
     ) -> AdmitRequest<'a> {
-        let (tool, workspace_root) = match self {
-            Self::Copy { .. } => (LOAD_INSTALLED_TOOL, profile_plugins),
-            Self::Folder { folder, .. } => (TRUST_FOLDER_TOOL, folder.as_path()),
+        let (tool, workspace_root, package_id) = match self {
+            Self::Copy { package, .. } => (LOAD_INSTALLED_TOOL, profile_plugins, package.as_str()),
+            Self::Folder { folder, .. } => (TRUST_FOLDER_TOOL, folder.as_path(), ""),
         };
         AdmitRequest {
             call_id: "",
@@ -483,22 +486,28 @@ impl Subject {
             trust_origin: "host",
             workspace_root,
             context_id: 0,
-            package_id: "",
+            package_id,
             instance_id: 0,
             target_type: TargetType::Package,
         }
     }
 
-    /// The ask a load files (stint 2038), naming what the allow covers: this
-    /// plugin id in the profile's plugin folder, or every plugin in the folder
-    /// to trust, with the plugin that asked as a fact.
-    fn ask(&self, profile_plugins: &Path) -> crate::broker::ask::Ask {
+    /// Name the installed copy or the folder covered by a load decision.
+    fn ask(&self) -> crate::broker::ask::Ask {
         use crate::broker::ask::{Ask, Fact, Plugins, Scope};
         match self {
-            Self::Copy { id, .. } => Ask::new(vec![Scope::Load {
-                plugins: Plugins::Id(id.clone()),
-                path: profile_plugins.to_path_buf(),
-            }]),
+            Self::Copy { id, dir, package } => {
+                let mut ask = Ask::new(vec![Scope::Load {
+                    plugins: Plugins::Id(id.clone()),
+                    path: dir.clone(),
+                }]);
+                // Two versions can be awaiting a decision at the same path.
+                let digest = package.split_once(':').map_or(package.as_str(), |(_, hash)| hash);
+                ask.facts.push(Fact::PluginImage {
+                    fingerprint: digest.chars().take(12).collect(),
+                });
+                ask
+            }
             Self::Folder { id, folder } => {
                 let mut ask = Ask::new(vec![Scope::Load {
                     plugins: Plugins::Every,
@@ -512,7 +521,7 @@ impl Subject {
 
     fn waiting(&self) -> Refusal {
         match self {
-            Self::Copy { id, dir } => Refusal::NotAllowed {
+            Self::Copy { id, dir, .. } => Refusal::NotAllowed {
                 id: id.clone(),
                 dir: dir.clone(),
             },
@@ -525,7 +534,7 @@ impl Subject {
 
     fn denied(&self) -> Refusal {
         let (id, dir) = match self {
-            Self::Copy { id, dir } => (id, dir),
+            Self::Copy { id, dir, .. } => (id, dir),
             Self::Folder { id, folder } => (id, folder),
         };
         Refusal::Denied {
@@ -551,7 +560,7 @@ fn component_key(sha256: &str, entry: &Path) -> String {
     format!("component:{sha256}@{}", entry.display())
 }
 
-fn tree_key(image: &crate::app::package::ImageDigest, root: &Path) -> String {
+pub(super) fn tree_key(image: &crate::app::package::ImageDigest, root: &Path) -> String {
     format!(
         "image-v{}:{}@{}",
         image.projection_version,
@@ -939,7 +948,7 @@ impl PluginAdmission {
             Subject::Folder { .. } => Basis::TrustedFolder,
         };
         let decision =
-            monitor.begin_plugin_start(subject.admit_request(&plugins, &principal), &subject.ask(&plugins));
+            monitor.begin_plugin_start(subject.admit_request(&plugins, &principal), &subject.ask());
         match decision {
             PluginStartDecision::Allowed(guard) => {
                 start(mint(plugin, image, basis, Some(guard)))
@@ -960,7 +969,7 @@ impl PluginAdmission {
     }
 
     /// What `plugin` needs: nothing (`None`: a verified bundle), the profile
-    /// Allow for its id (a profile install root), or trust for the folder
+    /// Allow for its captured image (a profile install root), or trust for the folder
     /// holding it (anywhere else).
     fn subject_for(
         plugin: &ResolvedPlugin,
@@ -998,6 +1007,7 @@ impl PluginAdmission {
         Ok(Some(Subject::Copy {
             id: plugin.owner.clone(),
             dir: plugin.root.clone(),
+            package: image.package().to_owned(),
         }))
     }
 }
@@ -1114,7 +1124,7 @@ impl PluginAdmission {
         let plugins = self.plugins_folder();
         let decision = monitor.begin_plugin_start(
             subject.admit_request(&plugins, &principal),
-            &subject.ask(&plugins),
+            &subject.ask(),
         );
         match decision {
             PluginStartDecision::Allowed(_) => {}
@@ -1130,9 +1140,12 @@ impl PluginAdmission {
 
     /// Allow profile plugin `id` the way a desktop click does.
     pub(crate) fn allow_copy_for_test(&self, id: &str, plugin_dir: &Path) {
+        let plugin = crate::app::registry::resolve_plugin_dir(plugin_dir).expect("fixture plugin");
+        let image = self.capture(&plugin).expect("fixture image");
         self.allow_for_test(Subject::Copy {
             id: id.to_string(),
-            dir: crate::platform::path::canonical_or_self(plugin_dir),
+            dir: plugin.root,
+            package: image.package().to_owned(),
         });
     }
 

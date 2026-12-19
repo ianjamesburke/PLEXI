@@ -3,17 +3,32 @@ Status: active
 
 # Workbench walkthrough on an installed build
 
-Step numbers follow `.stint/runs/workbench-plan/PLAN.md` section 1 (ledger row 176). Keys come from `KeyBindings::default` in `src/host/keys.rs`, the Explorer's `EXPLORER_KEYS` in `src/file_browser/mod.rs` and the palette's `picker_key` in `src/ui/picker.rs`.
+Run the [v1 story](../NORTH_STAR.md#v1-scope-freeze) first. The numbered Workbench steps below also serve the earlier 0.7 milestone. Its named-agent checks require a separate run with an experiment enabled.
 
 ## Before you start
 
 - An installed alpha, in a profile that has never run Plexi: a fresh macOS account, or no `~/.plexi-alpha`. Alpha publishes nothing: on a checkout of the audited revision of `alpha`, run `just install` (`scripts/RELEASE_CHANNELS.md`), then open a new Plexi pane. Run the CLI as `plexi-alpha`, never bare `plexi`. An agent's dry run uses a PR build instead: `just pr-install <N>` and `plexi-pr-<N>`, with that channel name in every command below.
-- Agent definitions need the `agent_mesh` experiment: `plexi-alpha experiments enable agent_mesh`. It is read at each use, no restart.
-- One defined agent: `plexi-alpha agent create walker --cli claude --persona "You are a test agent."` (any harness you have installed). Use the same name in steps 1, 2 and 12. For the Pi persona check in step 12, also `plexi-alpha agent create pip --cli pi --persona "Always end each reply with the word pip."`.
+- Start with default Plexi settings and the advertised CLI agents installed and signed in. Record the installed build, source revision, running host, agent versions and `plexi-alpha experiments list` in stint 1401. Use a disposable project with a nested folder and a second project for switching contexts.
 - A workspace folder with a `README.md` in it. The terminal's working directory is that folder, and it is the context root: in that terminal press Cmd+Shift+I once. A fresh profile roots the Default context at your home folder; the Explorer refuses to open files outside the root ("The selected file is outside this context") and the palette's Files stop indexes the whole home folder.
 - Every key press is yours. The host ignores synthetic input on consent and destructive prompts. A press that lands too early on one reads "Wait a moment, then press again."
 
-Record each step as pass, fail or blocked, with what you saw. A step passes only if every expected result happens.
+Record each step as pass, fail or blocked, with what you saw. A step passes only if every expected result happens. Capture any experiment, setup step or workaround needed to proceed. Requiring one outside the stated prerequisites fails the default run.
+
+## V1 on default settings
+
+An independent tester on a clean profile and Ian in daily use run this on the same installed candidate. Keep the original project open through the restart. Record the first point where you lose your place, even if you can recover.
+
+1. **Tile two agents and a shell.** Use Cmd+\\ to split right and Cmd+Shift+\\ to split down. Start `claude` and `codex` in separate terminals in the project. Use Cmd+H/J/K/L to move left/down/up/right. Give each conversation a different marker and a distinct instruction for how to reply. Confirm each follows its own instruction.
+2. **Finish typing.** Ask Claude Code to use `AskUserQuestion` with two choices while Codex waits. Type half of `echo still-here` in the shell before the request arrives and finish it afterward. The whole line must reach the shell once.
+3. **Answer once.** Use Cmd+I to find the project and requester. Open the question, dismiss with Esc, find it again and answer. Verify Claude resumes with that answer, Codex receives nothing and you can continue editing where you left off. A missing question or missing answer controls fail this step. Record whether hooks were already installed or required setup. Test the reverse direction separately if available and record what the Codex integration actually offers.
+4. **Work on files.** Run Workbench steps 3–6 below. Repeat the question and answer while typing in the editor. Check focus, caret and text. Save a distinctive edit and verify it from the shell. Close the file. While you type in the shell, have an agent run `plexi-alpha open README.md --no-focus`. The file opens and the rest of your typing stays in the shell. Switch to the second project and back. Check the shell, conversations and file are still in reach.
+5. **Build one local tool.** Ask an agent to use the [public SDK](../sdk/python/AUTHORING.md) to make a panel listing this project's test commands. From the project use `plexi-alpha plugin init testpanel`, `plexi-alpha plugin check testpanel` and `plexi-alpha view open ./testpanel`. Include a button that requests a workspace write to an absent scratch file using `fs.write`. Trigger it and check that the prompt identifies the operation separately from agent questions. Close the requesting pane while it waits. Verify the stale request cannot approve anything and the file is still absent.
+6. **Reopen and deny.** Reopen the panel and request the write again. Deny it, retry without granting it and check from the shell that the file is absent. Change a visible label, check again, close and reopen the panel in the same project. Verify the new label and repeat the denial check.
+7. **Quit and return.** Run the unsaved edit and layout checks in Workbench step 12. Verify the saved text on disk. Ask both restored agents for their earlier markers without supplying them again. Check history, reply instructions and any configured persona. Record the actual resume result for each. A silent fresh chat fails. If a session is unavailable, check for an explanation and an explicit choice to start fresh, and record the missing successful resume.
+
+## Named-agent setup for 0.7 only
+
+Use a separate profile after the default run. Enable `agent_mesh` with `plexi-alpha experiments enable agent_mesh` and approve the request in Plexi. Create `walker` with `plexi-alpha agent create walker --cli claude --persona "You are a test agent."` and `pip` with `plexi-alpha agent create pip --cli pi --persona "Always end each reply with the word pip."`. Record the physical palette launches and named Pi restart in stints 1798 and 1891 respectively.
 
 ## 0.7 Workbench gate: steps 1 to 6 and 12
 
@@ -24,7 +39,7 @@ The numbers skip 10: Check spelling left the journey on 2026-11-29.
 | 1 | Cmd+P. Tab, Tab (chip reads Agents). Type `walker`. Enter. | The row shows `walker`, "not running". Enter opens a new chat beside the terminal. Close that pane, repeat: the last chat resumes. Repeat with the pane open: focus jumps to it. Repeat with an editor focused before Cmd+P: the agent pane has no banner about refused permissions. |
 | 2 | In the agent pane, ask: "Ask me a question with two choices, then wait for my answer." Click the terminal pane. When the agent has asked, press Cmd+I. | Repeat for each harness you have. Nothing took focus when the question arrived. The queue lists the question. Enter on it opens the answer card. Press 1 or 2 (or move with J, K or the arrows, then Enter). The agent continues with your choice. Esc closes the card and leaves the question queued. |
 | 3 | Focus the terminal. Cmd+E. Click the terminal, Cmd+E again. Type `rea`. Press Cmd+Shift+. . | Explorer opens as a split to the right of the terminal, in the terminal's folder, and the terminal stays in view. The second Cmd+E focuses the same Explorer; no second one opens. The field reads `rea` and the list shows only matching names, letters in order, with no key needed first. Cmd+Shift+. toggles hidden files. Close Explorer with Cmd+W, focus a terminal in another folder, Cmd+E: the hidden-files choice is the same. |
-| 4 | With `rea` still filtering, select `README.md` and press Enter. Click the Explorer, press Esc twice. | The file opens in the editor to the right of the Explorer, the text shows, and the Explorer stays open on the same folder. The first Esc clears `rea`. The second goes up one folder, unless the Explorer is already at the context root, where it does nothing. The Explorer stays open after each. |
+| 4 | Return to the original terminal, reopen Explorer and filter for `rea`. Select `README.md` and press Enter. Click the Explorer, press Esc twice. | The file opens in the editor to the right of the Explorer, the text shows, and the Explorer stays open on the same folder. The first Esc clears `rea`. The second goes up one folder, unless the Explorer is already at the context root, where it does nothing. The Explorer stays open after each. |
 | 5 | Close the Explorer. Cmd+P. Tab (chip reads Files). Type `readme`. | The list shows files under the workspace folder with a preview on the right, and no Explorer is open. Enter opens the file in the editor beside the focused pane. Tab again is Agents, a third Tab is Commands, Shift+Tab goes back. The query stays across stops. |
 | 6 | In a nested Explorer folder, Cmd+P, New File, type `t.md`, Return. | That file exists and opens beside the Explorer. Cmd+N opens a new window: the host reserves that chord. |
 | | Cmd+P, New File, type `cancel.md`, Esc. Then Cmd+P, New File, `t.md`, Return. | Esc creates nothing: no `cancel.md` exists. The existing name reports a collision: the form says `t.md already exists` and stays open, and the file's contents do not change. |
@@ -37,7 +52,6 @@ The numbers skip 10: Check spelling left the journey on 2026-11-29.
 ## Where a step depends on this build
 
 - Step 2: the installed two-choice round trip needs a person. If the queue shows the question but offers no choices, record that.
-- Step 6: the journey says Cmd+N. The Explorer's command line is the only file-creation entry until inline palette fields exist (stint 1393).
 
 ## Pass
 
@@ -45,7 +59,7 @@ Each gate step must pass for a tester on a clean profile and again for Ian. Reco
 
 ## Plugin steps: 7, 8, 9 and 11
 
-These belong to the plugin release (ledger row 176). Run them to record the gap; they do not block the gate.
+These are additional plugin-release observations (ledger row 176). The v1 local tool check above is required independently of these steps.
 
 | # | Do | Expect |
 |---|---|---|

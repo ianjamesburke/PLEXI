@@ -287,6 +287,59 @@ impl PlexiApp {
             bars.push(b);
         }
 
+        for review in &self.pending_raw_wasm_launches {
+            let id = format!("raw-wasm-review:{}", review.request_id);
+            seen_ids.insert(id.clone());
+            bars.push(QueueBar {
+                id,
+                category: QueueCategory::Ask,
+                pane_id: 0,
+                pane_name: crate::host::guest_text::shown(&review.plugin_id),
+                context_id: 0,
+                context_path: crate::host::guest_text::shown(
+                    &review.workspace_root.to_string_lossy(),
+                ),
+                summary: "Review WASM host imports".into(),
+                command_text: String::new(),
+                options: Vec::new(),
+                created_at_ms: review.request_id,
+                locked: false,
+                source: QueueSource::RawWasmReview {
+                    request_id: review.request_id,
+                },
+                ask: None,
+            });
+        }
+
+        for win in &self.windows {
+            for (pane_id, pane) in win.panes.iter() {
+                let Some((request_id, pending_id)) = Self::capability_review(pane) else {
+                    continue;
+                };
+                let id = pending_id
+                    .unwrap_or_else(|| format!("capability-review:{pane_id}:{request_id}"));
+                if !seen_ids.insert(id.clone()) {
+                    continue;
+                }
+                let (context_id, pane_name, context_path) = self.describe_pane_for_queue(*pane_id);
+                bars.push(QueueBar {
+                    id,
+                    category: QueueCategory::Ask,
+                    pane_id: *pane_id,
+                    pane_name,
+                    context_id,
+                    context_path,
+                    summary: "Review capability request".into(),
+                    command_text: String::new(),
+                    options: Vec::new(),
+                    created_at_ms: request_id,
+                    locked: false,
+                    source: QueueSource::CapabilityReview { request_id },
+                    ask: None,
+                });
+            }
+        }
+
         // Keep the live reply in the subscription service's original request.
         // The bell holds only its identity and the facts needed for a decision.
         for consent in &self.pending_event_consents {
@@ -376,11 +429,12 @@ impl PlexiApp {
             let (context_id, pane_id, pane_name, context_path) =
                 self.resolve_queue_item_origin(explicit_pane, explicit_ctx);
             let created_ms = 500_000 + p_idx as u64;
-            // No pane asked: the folder did.
-            let pane_name = if pending.tool == crate::broker::secret_folder::USE_FOLDER_TOOL {
-                "Saved secrets".to_string()
-            } else {
-                pane_name
+            // These host requests precede the pane they would open.
+            let pane_name = match pending.tool.as_str() {
+                crate::broker::secret_folder::USE_FOLDER_TOOL => "Saved secrets".to_string(),
+                crate::host::plugin_admission::LOAD_INSTALLED_TOOL => "Installed plugin".to_string(),
+                crate::host::plugin_admission::TRUST_FOLDER_TOOL => "Plugin folder".to_string(),
+                _ => pane_name,
             };
             let is_cli_operation = pending
                 .tool
@@ -407,6 +461,10 @@ impl PlexiApp {
             };
             let plugin = actor_type == Some(crate::broker::ActorType::Plugin);
             let header = (actor_type != Some(crate::broker::ActorType::User)).then(|| {
+                // The load scope already gives the name and full package path.
+                if pending.tool == crate::host::plugin_admission::LOAD_INSTALLED_TOOL {
+                    return "The plugin name is self-declared.".to_string();
+                }
                 format!(
                     "{}{} in {}",
                     self.approval_actor_label(&pending.owner),

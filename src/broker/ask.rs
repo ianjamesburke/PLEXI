@@ -80,7 +80,7 @@ pub enum Scope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum Plugins {
-    /// This plugin id, including later edits or reinstalls of it.
+    /// This installed plugin, bound to its captured image.
     Id(String),
     /// Every plugin in the folder, including later changes.
     Every,
@@ -154,6 +154,8 @@ pub enum Fact {
     SameIdAs { folder: PathBuf, present: bool },
     /// The plugin whose load filed the ask. Its id is self-declared.
     AskedToLoad { plugin: String },
+    /// Distinguishes pending starts of different contents in the same folder.
+    PluginImage { fingerprint: String },
     /// Terminals open in the folder before the allow do not get its secrets.
     ReopenTerminals,
     /// The name of the context the target is in.
@@ -171,7 +173,7 @@ pub enum Lifetime {
     Session,
     #[serde(rename = "days_30")]
     Days30,
-    /// Until revoked: a plugin id, or a folder.
+    /// Until revoked: an installed image or a folder.
     Standing,
 }
 
@@ -511,7 +513,7 @@ impl Scope {
                 let path = cell(&path.display().to_string());
                 match plugins {
                     Plugins::Id(id) => format!(
-                        "plugin {} from {path}, including later edits or reinstalls of it",
+                        "plugin {} from {path} with these contents only",
                         cell(id)
                     ),
                     Plugins::Every => {
@@ -580,6 +582,9 @@ impl Fact {
                 "{} (name is self-declared) asked to load from there.",
                 cell(plugin)
             ),
+            Self::PluginImage { fingerprint } => {
+                format!("Package {}. Changes require a new approval.", cell(fingerprint))
+            }
             Self::ReopenTerminals => {
                 "Reopen terminals already open in it to give them the secrets.".to_string()
             }

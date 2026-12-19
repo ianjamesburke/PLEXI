@@ -557,9 +557,7 @@ fn native_builtin_pane_state_retains_committed_semantics() {
     assert!(!files_state.nodes.is_empty());
 }
 
-/// Assistant pane with a pending permission sheet renders (Phase D2).
-#[test]
-fn assistant_permission_sheet_renders() {
+fn queued_assistant_permission() -> (tempfile::TempDir, PlexiUiHarness) {
     let ws = tempfile::tempdir().unwrap();
     let mut h = PlexiUiHarness::new_sized(1000.0, 720.0);
     h.step();
@@ -573,6 +571,163 @@ fn assistant_permission_sheet_renders() {
         .permission_requested("csv.write_range", r#"{"range": "A1:B2"}"#);
     h.open_assistant_built(assistant, ws.path().to_path_buf());
     h.run_steps(2);
+
+    (ws, h)
+}
+
+fn permission_assistant<R>(
+    h: &mut PlexiUiHarness,
+    f: impl FnOnce(&mut crate::assistant::AssistantView) -> R,
+) -> R {
+    h.with_app_mut(|app| {
+        let id = app.active_focused_pane_id().expect("focused Assistant");
+        let pane = app.windows[app.active_window]
+            .panes
+            .get_mut(&id)
+            .unwrap()
+            .as_view_mut()
+            .unwrap();
+        let ViewRuntime::Builtin(view) = &mut pane.runtime else {
+            panic!("expected builtin")
+        };
+        f(view
+            .as_any_mut()
+            .downcast_mut()
+            .expect("expected Assistant"))
+    })
+}
+
+fn review_permission(h: &mut PlexiUiHarness) {
+    assert!(h.harness().query_by_label("Allow once").is_none());
+    let review = h.harness().get_by_label("Review permission request").rect();
+    click_at(h, review.center());
+    // read_response uses the previous layout. Let the bottom panel grow
+    // before comparing the focused widget with the accessibility tree.
+    h.step();
+    h.harness().get_by_label("Allow once");
+    permission_assistant(h, |a| a.arm_permission_sheet_for_test());
+}
+
+#[test]
+fn assistant_permission_requires_fresh_enter() {
+    let (ws, mut h) = queued_assistant_permission();
+    let audit = crate::assistant::audit::AuditLog::new(ws.path().join("audit.jsonl"));
+    let review = h.harness().get_by_label("Review permission request").rect();
+    let click = injected_click(&h, review);
+    injected(&mut h, click);
+    // Hold Enter in the composer across the pointer opening the sheet.
+    h.harness().key_down(egui::Key::Enter);
+    h.run_steps(2);
+    review_permission(&mut h);
+    h.harness().key_press(egui::Key::ArrowRight);
+    h.run_steps(2);
+    h.harness().key_down(egui::Key::Enter);
+    h.run_steps(2);
+    assert!(
+        permission_assistant(&mut h, |a| a.model.pending_permission.is_some()),
+        "held Enter answered the request"
+    );
+    h.harness().key_up(egui::Key::Enter);
+    h.run_steps(2);
+    h.harness()
+        .key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+    h.run_steps(2);
+    injected(&mut h, key_tap(egui::Key::Enter));
+    assert!(permission_assistant(&mut h, |a| a
+        .model
+        .pending_permission
+        .is_some()));
+    assert!(audit.tail(1).is_empty());
+    assert_eq!(
+        focused_label(&mut h, &["Allow once"]).as_deref(),
+        Some("Allow once")
+    );
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert!(permission_assistant(&mut h, |a| a
+        .model
+        .pending_permission
+        .is_none()));
+    let decisions = audit.tail(2);
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].decision, "allow_once");
+}
+
+#[test]
+fn assistant_permission_traps_focus_only_during_review() {
+    let (_ws, mut h) = queued_assistant_permission();
+    h.harness()
+        .input_mut()
+        .events
+        .push(egui::Event::Text("draft".into()));
+    h.run_steps(2);
+    assert_eq!(
+        permission_assistant(&mut h, |a| a.model.composer.clone()),
+        "draft"
+    );
+    review_permission(&mut h);
+    let labels = [
+        "Allow once",
+        "Allow this session",
+        "Always allow",
+        "Always deny",
+        "Deny",
+        "UI",
+    ];
+    assert_eq!(focused_label(&mut h, &labels).as_deref(), Some("Deny"));
+    for (reverse, index) in [
+        (false, 0),
+        (true, 4),
+        (true, 3),
+        (true, 2),
+        (true, 1),
+        (true, 0),
+        (true, 4),
+        (false, 0),
+    ] {
+        tab(&mut h, reverse);
+        let focused = focused_label(&mut h, &labels);
+        h.harness().key_press(egui::Key::Space);
+        h.run_steps(2);
+        assert!(
+            !h.with_app(|app| app.show_ui_gallery),
+            "Space opened the toolbar gallery after Tab focused {focused:?}"
+        );
+        assert_eq!(focused.as_deref(), Some(labels[index]));
+        assert_eq!(
+            focused_label(&mut h, &labels).as_deref(),
+            Some(labels[index])
+        );
+    }
+    for (key, expected) in [
+        (egui::Key::ArrowLeft, "Deny"),
+        (egui::Key::ArrowUp, "Deny"),
+        (egui::Key::ArrowRight, "Allow once"),
+        (egui::Key::ArrowDown, "Allow once"),
+    ] {
+        h.harness().key_press(key);
+        h.run_steps(2);
+        assert_eq!(focused_label(&mut h, &labels).as_deref(), Some(expected));
+    }
+    h.harness().key_press(egui::Key::Escape);
+    h.run_steps(2);
+    h.harness()
+        .input_mut()
+        .events
+        .push(egui::Event::Text(" text".into()));
+    h.run_steps(2);
+    assert_eq!(
+        permission_assistant(&mut h, |a| a.model.composer.clone()),
+        "draft text"
+    );
+    review_permission(&mut h);
+    assert_eq!(focused_label(&mut h, &labels).as_deref(), Some("Deny"));
+}
+
+#[test]
+fn assistant_permission_sheet_renders() {
+    let (_ws, mut h) = queued_assistant_permission();
+    review_permission(&mut h);
 
     let assistant_panes = h.with_app(|app| {
         app.windows[app.active_window]
@@ -588,6 +743,19 @@ fn assistant_permission_sheet_renders() {
     assert_eq!(assistant_panes, 1, "assistant pane should be open");
     h.save_screenshot(&evidence_png!()).expect("render failed");
     println!("Screenshot saved to {}", evidence_png!());
+
+    let allow = h.harness().get_by_label("Allow once").rect();
+    let click = injected_click(&h, allow);
+    injected(&mut h, click);
+    assert!(permission_assistant(&mut h, |a| a
+        .model
+        .pending_permission
+        .is_some()));
+    click_at(&mut h, allow.center());
+    assert!(permission_assistant(&mut h, |a| a
+        .model
+        .pending_permission
+        .is_none()));
 }
 
 /// Seeded transcript (user bubble right, assistant plain left) with the

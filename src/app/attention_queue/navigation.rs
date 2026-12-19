@@ -68,6 +68,22 @@ impl PlexiApp {
         else {
             return false;
         };
+        let opened_review = match bar.source {
+            QueueSource::RawWasmReview { request_id } => Some(self.open_raw_wasm_review(request_id)),
+            QueueSource::CapabilityReview { request_id } => {
+                Some(self.open_capability_review(bar.pane_id, request_id))
+            }
+            _ => None,
+        };
+        if let Some(opened) = opened_review {
+            if !opened {
+                return false;
+            }
+            self.attention_queue.open = false;
+            self.attention_queue.decision_overlay = None;
+            self.sync_attention_queue_layer();
+            return true;
+        }
         if bar.category == QueueCategory::Ask && bar.options.is_empty() {
             self.attention_queue.decision_overlay = None;
             self.sync_attention_queue_layer();
@@ -99,11 +115,21 @@ impl PlexiApp {
             overlay.question = bar.summary.clone();
         }
         if let QueueSource::BrokerPending { request_id } = &bar.source {
-            if PermissionMonitor::loaded(&crate::config::config_dir())
+            if let Some(ask) = PermissionMonitor::loaded(&crate::config::config_dir())
                 .and_then(|monitor| monitor.host_records().pending_id(request_id))
-                .is_some_and(|ask| ask.tool == crate::broker::secret_folder::USE_FOLDER_TOOL)
             {
-                overlay.question = SECRET_FOLDER_QUESTION.to_string();
+                match ask.tool.as_str() {
+                    crate::broker::secret_folder::USE_FOLDER_TOOL => {
+                        overlay.question = SECRET_FOLDER_QUESTION.to_string();
+                    }
+                    crate::host::plugin_admission::LOAD_INSTALLED_TOOL => {
+                        overlay.question = "Allow this installed plugin to load?".to_string();
+                    }
+                    crate::host::plugin_admission::TRUST_FOLDER_TOOL => {
+                        overlay.question = "Trust this folder to load plugins?".to_string();
+                    }
+                    _ => {}
+                }
             }
         }
         if let QueueSource::NeedsYou {
@@ -295,6 +321,9 @@ impl PlexiApp {
     ///   - `SourcePane(pane_id)` if the source pane is still live.
     ///   - `ResultArtifact(path)` if the source pane is closed.
     pub fn resolve_attention_destination(&self, bar: &QueueBar) -> AttentionDestination {
+        if matches!(bar.source, QueueSource::RawWasmReview { .. } | QueueSource::CapabilityReview { .. }) {
+            return AttentionDestination::DecisionOverlay(bar.id.clone());
+        }
         if bar.category == QueueCategory::Ask && bar.options.is_empty() {
             return AttentionDestination::SourcePane(bar.pane_id);
         }

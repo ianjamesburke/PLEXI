@@ -201,6 +201,11 @@ impl PlexiApp {
         let mut move_delta: i32 = 0;
         let mut pick_enter = false;
         let mut pick_digit: Option<usize> = None;
+        let event_consent = self
+            .attention_queue
+            .decision_overlay
+            .as_ref()
+            .is_some_and(|overlay| matches!(overlay.source, QueueSource::EventConsent { .. }));
 
         for ev in input.events() {
             if let egui::Event::Key {
@@ -215,6 +220,15 @@ impl PlexiApp {
                     continue;
                 }
                 match key {
+                    Key::Tab if event_consent => {
+                        if let Some(overlay) = self.attention_queue.decision_overlay.as_mut() {
+                            let len = overlay.options.len();
+                            if len != 0 {
+                                let step = if modifiers.shift { len - 1 } else { 1 };
+                                overlay.selected_idx = (overlay.selected_idx + step) % len;
+                            }
+                        }
+                    }
                     Key::J | Key::ArrowDown => {
                         move_delta = 1;
                     }
@@ -472,6 +486,8 @@ impl PlexiApp {
             | QueueSource::AgentState { .. }
             | QueueSource::BrokerPending { .. }
             | QueueSource::EventConsent { .. }
+            | QueueSource::RawWasmReview { .. }
+            | QueueSource::CapabilityReview { .. }
             | QueueSource::Synthetic { .. } => {}
         }
         self.sync_attention_queue();

@@ -5091,6 +5091,7 @@ impl LivePythonPane {
             .map(|(waiting, view)| (waiting.prompt_seq, view))
     }
 
+    #[cfg(test)]
     pub fn has_pending_capability_prompt(&self) -> bool {
         self.consent.prompt(&self.principal()).is_some()
     }
@@ -5154,8 +5155,7 @@ impl LivePythonPane {
         }
     }
 
-    /// The in-pane consent prompt for the first waiting ask. Shown while this
-    /// pane is focused; `FocusKind::CapabilityModal` owns the keyboard.
+    /// The first waiting ask, after the person opens its capability review.
     pub fn draw_capability_modal(
         &mut self,
         ctx: &egui::Context,
@@ -6166,8 +6166,9 @@ impl LivePythonPane {
     fn cli_identity(&self) -> crate::host::cli_ops::service::PaneIdentity {
         let (pane_id, context_id) = self.pane_owner.unwrap_or((0, 0));
         crate::host::cli_ops::service::PaneIdentity {
-            plugin_id: self.plugin_id.clone(),
-            plugin_dir: self.config.plugin_dir.clone(),
+            plugin_id: self.origin.owner().to_owned(),
+            plugin_dir: self.origin.root().to_owned(),
+            package: self.origin.package().to_owned(),
             workspace_root: self.config.workspace_root.clone(),
             pane_id,
             context_id,
@@ -8621,9 +8622,10 @@ fn plugin_command_from_python_message(
             .ok()
             .map(|tools| ViewCommand::ExposeTools {
                 tools,
-                pane_id: None,
+                emitter: None,
             }),
         "tool_result" => Some(ViewCommand::ToolResult {
+            emitter: None,
             call_id: text("call_id"),
             output_json: message
                 .get("output_json")

@@ -2836,6 +2836,28 @@ fn drive_provenance(runtime: Runtime, bundled: bool, probe: Probe, content: Cont
             (open_over_wire(&mut h, &slot, Some(&granted)), slot.clone())
         }
     };
+    // A changed install must first ask to load. Approve just that image and
+    // continue through the same route to measure the separate effect grant.
+    let pane = if content == Changed && candidate == slot {
+        assert!(pane.is_err(), "changed install started on the old approval");
+        let load = monitor
+            .host_records()
+            .pending()
+            .into_iter()
+            .find(|ask| ask.tool == crate::host::plugin_admission::LOAD_INSTALLED_TOOL
+                && ask.actor_id == PROBE_ID)
+            .expect("changed install must ask to load");
+        monitor
+            .approve_pending(&load.pending_request_id, ApprovalChoice::Always)
+            .unwrap();
+        if probe == Probe::WireClaimedWorkspace {
+            open_over_wire(&mut h, &slot, Some(&granted))
+        } else {
+            open_by_id(&mut h, PROBE_ID, &workspace)
+        }
+    } else {
+        pane
+    };
     let Ok(pane) = pane else {
         return Reached::LaunchRefused;
     };

@@ -1535,45 +1535,82 @@ impl PlexiApp {
         self.reconcile_focus_layer(FocusKind::TextInput, self.text_overlay.is_some());
     }
 
-    /// Push/pop `FocusKind::CapabilityModal` based on whether the focused plugin
-    /// pane has pending prompts. Called every frame (both before and after the
-    /// overlay render block) so the layer tracks prompt state without polling
-    /// lag.
+    pub(crate) fn capability_review(
+        pane: &crate::host::pane::Pane,
+    ) -> Option<(u64, Option<String>)> {
+        match &pane.as_view()?.runtime {
+            crate::host::pane::ViewRuntime::Wasm(wasm) => {
+                wasm.pending_capability_prompt_id().map(|id| (id, None))
+            }
+            crate::host::pane::ViewRuntime::Python(python) => python
+                .pending_capability_prompt()
+                .map(|(id, prompt)| (id, Some(prompt.pending_request_id))),
+            crate::host::pane::ViewRuntime::Builtin(_) => None,
+        }
+    }
+
+    pub(crate) fn open_capability_review(&mut self, pane: u64, request_id: u64) -> bool {
+        if self.synthetic_input_frame
+            || !self
+                .windows
+                .iter()
+                .find_map(|win| win.panes.get(&pane))
+                .and_then(Self::capability_review)
+                .is_some_and(|(id, _)| id == request_id)
+            || !self.jump_to_pane_at_columns(pane)
+        {
+            return false;
+        }
+        self.focus_stack.open(
+            FocusKind::CapabilityModal,
+            Some(format!("{pane}:{request_id}")),
+        );
+        log::info!("capability_review: opened pane={pane} request_id={request_id}");
+        true
+    }
+
     pub(crate) fn sync_capability_modal_focus(&mut self) {
-        let should_own = self.focused_pane_has_pending_prompts();
-        self.reconcile_promoted_focus_layer(FocusKind::CapabilityModal, should_own);
+        let kind = FocusKind::CapabilityModal;
+        if let Some(opening) = self.focus_stack.opening(kind) {
+            let current = self.active_focused_pane_id().and_then(|pane| {
+                let pane_state = self.windows[self.active_window].panes.get(&pane)?;
+                let (request_id, _) = Self::capability_review(pane_state)?;
+                Some(format!("{pane}:{request_id}"))
+            });
+            if current.is_none() || current != opening.request {
+                self.focus_stack.dismiss(kind);
+            }
+        }
+    }
+
+    pub(crate) fn open_raw_wasm_review(&mut self, request_id: u64) -> bool {
+        if self.synthetic_input_frame
+            || !self
+                .pending_raw_wasm_launches
+                .iter()
+                .any(|review| review.request_id == request_id)
+        {
+            return false;
+        }
+        self.focus_stack.open(FocusKind::RawWasmReview, Some(request_id.to_string()));
+        log::info!("raw_wasm_review: opened request_id={request_id}");
+        true
     }
 
     pub(crate) fn sync_raw_wasm_review_focus(&mut self) {
-        let should_own = !self.pending_raw_wasm_launches.is_empty();
-        self.reconcile_promoted_focus_layer(FocusKind::RawWasmReview, should_own);
-    }
-
-    /// Returns true when the focused view pane has at least one pending prompt.
-    ///
-    /// `win.focused_pane` holds a `TileId`. After egui_tiles renders a bare-pane
-    /// root for the first time it wraps that tile in a Container, so the stored
-    /// TileId may now refer to a Container instead of a Pane. `find_pane_in_tile`
-    /// descends through any Container layer to reach the actual pane.
-    fn focused_pane_has_pending_prompts(&self) -> bool {
-        let win = &self.windows[self.active_window];
-        let focused_tile = match win.focused_pane {
-            Some(t) => t,
-            None => return false,
-        };
-        let pane_id = match Self::find_pane_in_tile(&win.tree, focused_tile) {
-            Some(id) => id,
-            None => return false,
-        };
-        match win.panes.get(&pane_id) {
-            Some(crate::host::pane::Pane::View(view_pane)) => match &view_pane.runtime {
-                crate::host::pane::ViewRuntime::Builtin(_) => false,
-                crate::host::pane::ViewRuntime::Python(python) => {
-                    python.has_pending_capability_prompt()
-                }
-                crate::host::pane::ViewRuntime::Wasm(wasm) => wasm.has_pending_capability_prompt(),
-            },
-            _ => false,
+        let kind = FocusKind::RawWasmReview;
+        if let Some(opening) = self.focus_stack.opening(kind) {
+            let request = opening
+                .request
+                .as_deref()
+                .and_then(|id| id.parse::<u64>().ok());
+            if !self
+                .pending_raw_wasm_launches
+                .iter()
+                .any(|review| Some(review.request_id) == request)
+            {
+                self.focus_stack.dismiss(kind);
+            }
         }
     }
 

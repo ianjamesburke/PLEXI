@@ -173,7 +173,9 @@ impl PlexiApp {
                                                 format!(
                                                     "{} ▸ {}{}",
                                                     crate::ui::shortcuts::key_text(&["Enter"]),
-                                                    if bar.options.is_empty() {
+                                                    if matches!(bar.source, QueueSource::RawWasmReview { .. } | QueueSource::CapabilityReview { .. }) {
+                                                        "Review"
+                                                    } else if bar.options.is_empty() {
                                                         if self
                                                             .find_pane_in_any_window(bar.pane_id)
                                                             .is_some()
@@ -467,6 +469,16 @@ impl PlexiApp {
                                         })
                                         .response
                                         .interact(Sense::click());
+
+                                    if is_sel && matches!(overlay.source, QueueSource::EventConsent { .. }) {
+                                        // Tab, J/K and the arrows share one selection.
+                                        // Only the selected row participates in egui focus.
+                                        let surface = crate::ui::focus::SurfaceKey::Overlay(
+                                            crate::app::input_owner::OverlaySurface::DecisionOverlay,
+                                        );
+                                        crate::ui::focus::register_focus_trap(ctx, surface, &[resp.id]);
+                                        crate::ui::focus::claim_text_surface(ctx, surface, resp.id);
+                                    }
 
                                     // These rows paint their own text, so every decision needs
                                     // an explicit accessible button label.

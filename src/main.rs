@@ -2626,14 +2626,17 @@ mod cli_tests {
         // The gate builds release before tests (including macOS/Linux CI).
         // Never re-exec libtest: its extra threads can print an EPIPE panic
         // while macOS is still delivering process-wide SIGPIPE termination.
-        let test_exe = std::env::current_exe().unwrap();
-        let binary = test_exe
-            .parent()
-            .unwrap() // deps
-            .parent()
-            .unwrap() // debug or release
-            .with_file_name("release")
-            .join("plexi");
+        // Cargo can put libtest on a separate build volume. Only the
+        // target directory contains the executable published by just build.
+        let metadata = Command::new(env!("CARGO"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args(["metadata", "--offline", "--no-deps", "--format-version", "1"])
+            .output()
+            .expect("resolve Cargo target directory");
+        assert!(metadata.status.success(), "{metadata:?}");
+        let paths: serde_json::Value = serde_json::from_slice(&metadata.stdout).unwrap();
+        let binary = std::path::Path::new(paths["target_directory"].as_str().unwrap())
+            .join("release/plexi");
         assert!(
             binary.is_file(),
             "run `just build` before tests: {}",

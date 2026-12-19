@@ -182,12 +182,13 @@ pub(super) fn wait_for_title(h: &mut HostHarness, pane: PaneId, prefix: &str) ->
     title(h, pane)
 }
 
-/// Answer `pane`'s prompt the way a person does: focus the pane so its
-/// prompt owns the keyboard, let it arm, then press the dialog's key on a
+/// Answer `pane`'s prompt the way a person does: open the review,
+/// let it arm, then press the dialog's key on a
 /// real frame. Enter is "Grant once", Shift+Enter "Always allow", Esc "Deny
 /// once", Shift+Esc "Always deny".
 pub(super) fn press_on_prompt(h: &mut HostHarness, pane: PaneId, key: egui::Key, shift: bool) {
-    h.focus_pane(pane);
+    let (_, prompt) = python(h, pane).pending_capability_prompt().expect("no prompt to answer");
+    assert!(h.app.open_decision_overlay_for_ask(&prompt.pending_request_id));
     h.run_frames(2);
     assert!(
         python(h, pane).has_pending_capability_prompt(),

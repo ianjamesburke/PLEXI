@@ -80,10 +80,11 @@ pub enum ViewCommand {
     /// Register the plugin's v3.7 connector tools with the host broker.
     ExposeTools {
         tools: Vec<plexi_protocol::AiTool>,
-        pane_id: Option<u64>,
+        emitter: Option<ViewEmitter>,
     },
     /// Resolve a pending v3.7 connector tool call.
     ToolResult {
+        emitter: Option<ViewEmitter>,
         call_id: String,
         output_json: Option<String>,
         error: Option<String>,

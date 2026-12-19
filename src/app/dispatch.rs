@@ -1,7 +1,7 @@
 //! App command dispatch — keyboard routing + command drain from view panes.
 
 use crate::app::notifications::PendingNotification;
-use crate::app::view_trait::ViewCommand;
+use crate::app::view_trait::{ViewCommand, ViewEmitter};
 
 use super::{is_overlay_unsafe_cmd, overlay_unsafe_cmd_name, register_directed_pipe_on, PlexiApp};
 
@@ -10,6 +10,27 @@ pub(crate) fn native_wasm_notification_contract_error(icon: Option<&str>) -> Opt
 }
 
 impl PlexiApp {
+    /// A queued declaration cannot borrow a replacement guest's sender or package.
+    fn register_view_tools(
+        &self,
+        emitter: ViewEmitter,
+        tools: Vec<plexi_protocol::AiTool>,
+        ctx: &egui::Context,
+    ) -> bool {
+        let pane_id = emitter.pane_id;
+        let view = self
+            .windows
+            .iter()
+            .find_map(|window| window.panes.get(&pane_id))
+            .and_then(|pane| pane.as_view())
+            .filter(|view| view.incarnation == emitter.incarnation);
+        if let (Some(view), Some(origin)) = (view, self.origin_for_pane(pane_id)) {
+            return crate::plexi_ai::tool_dispatch::register_view(view, tools, origin, ctx);
+        }
+        log::info!("tool_dispatch: dropped stale tool declaration for pane {pane_id}");
+        false
+    }
+
     /// Feed keyboard input to the focused view pane. Keys only go to the
     /// focused pane (that's the whole point of focus). Command drain
     /// happens separately via [`drain_all_view_commands`] so background
@@ -631,33 +652,11 @@ impl PlexiApp {
                         }
                         WasmHostEffect::DeclareTools { tools } => {
                             let names = tools.iter().map(|tool| tool.name.clone()).collect();
-                            let provider = self.windows.iter().find_map(|window| {
-                                window.panes.get(&pane_id).and_then(|pane| {
-                                    pane.as_view().and_then(|app| {
-                                        app.runtime.tool_event_sender(ctx.clone()).map(|sender| {
-                                            (
-                                                app.tool_identity(),
-                                                sender,
-                                                crate::plexi_ai::tool_dispatch::ViewInstanceKey::of(
-                                                    app,
-                                                ),
-                                            )
-                                        })
-                                    })
-                                })
-                            });
-                            if let (Some((plugin_id, sender, owner)), Some(origin)) =
-                                (provider, self.origin_for_pane(pane_id))
-                            {
-                                crate::plexi_ai::tool_dispatch::register(
-                                    pane_id, owner, plugin_id, tools, sender, origin,
-                                );
-                                Some(InputEvent::DeclareToolsResult(Ok(names)))
-                            } else {
-                                Some(InputEvent::DeclareToolsResult(Err(format!(
-                                    "source pane {pane_id} is closed"
-                                ))))
+                            let Some(emitter) = emitter else { continue };
+                            if !self.register_view_tools(emitter, tools, ctx) {
+                                continue;
                             }
+                            Some(InputEvent::DeclareToolsResult(Ok(names)))
                         }
                         WasmHostEffect::ToolResult {
                             call_id,
@@ -665,7 +664,9 @@ impl PlexiApp {
                             error,
                             error_code,
                         } => {
-                            crate::plexi_ai::tool_dispatch::resolve_pending(
+                            let Some(emitter) = emitter else { continue };
+                            crate::plexi_ai::tool_dispatch::resolve_from_view(
+                                emitter,
                                 &call_id,
                                 crate::plexi_ai::tool_dispatch::ToolCallResult {
                                     output_json,
@@ -683,42 +684,22 @@ impl PlexiApp {
                 }
                 ViewCommand::ExposeTools {
                     tools,
-                    pane_id: Some(pane_id),
+                    emitter: Some(emitter),
                 } => {
-                    let provider = self.windows.iter().find_map(|window| {
-                        window.panes.get(&pane_id).and_then(|pane| {
-                            pane.as_view().and_then(|app| {
-                                app.runtime.tool_event_sender(ctx.clone()).map(|sender| {
-                                    (
-                                        app.tool_identity(),
-                                        sender,
-                                        crate::plexi_ai::tool_dispatch::ViewInstanceKey::of(app),
-                                    )
-                                })
-                            })
-                        })
-                    });
-                    if let (Some((plugin_id, sender, owner)), Some(origin)) =
-                        (provider, self.origin_for_pane(pane_id))
-                    {
-                        crate::plexi_ai::tool_dispatch::register(
-                            pane_id, owner, plugin_id, tools, sender, origin,
-                        );
-                    } else {
-                        log::warn!(
-                            "tool_dispatch: ignore ExposeTools from unsupported pane {pane_id}"
-                        );
-                    }
+                    self.register_view_tools(emitter, tools, ctx);
                 }
-                ViewCommand::ExposeTools { pane_id: None, .. } => {
-                    log::warn!("tool_dispatch: ExposeTools missing source pane")
+                ViewCommand::ExposeTools { emitter: None, .. }
+                | ViewCommand::ToolResult { emitter: None, .. } => {
+                    log::warn!("tool_dispatch: dropped tool command without an emitter");
                 }
                 ViewCommand::ToolResult {
+                    emitter: Some(emitter),
                     call_id,
                     output_json,
                     error,
                     error_code,
-                } => crate::plexi_ai::tool_dispatch::resolve_pending(
+                } => crate::plexi_ai::tool_dispatch::resolve_from_view(
+                    emitter,
                     &call_id,
                     crate::plexi_ai::tool_dispatch::ToolCallResult {
                         output_json,
@@ -1621,7 +1602,22 @@ impl PlexiApp {
                     ViewCommand::ExposeTools { tools, .. } => {
                         deferred.push(ViewCommand::ExposeTools {
                             tools,
-                            pane_id: Some(pane_id),
+                            emitter: Some(emitter),
+                        });
+                    }
+                    ViewCommand::ToolResult {
+                        call_id,
+                        output_json,
+                        error,
+                        error_code,
+                        ..
+                    } => {
+                        deferred.push(ViewCommand::ToolResult {
+                            emitter: Some(emitter),
+                            call_id,
+                            output_json,
+                            error,
+                            error_code,
                         });
                     }
                     ViewCommand::SetAssistantToolMode { mode, .. } => {
@@ -1638,8 +1634,7 @@ impl PlexiApp {
                         });
                     }
                     ViewCommand::Fleet(_)
-                    | ViewCommand::SetExplorerPrefs(_)
-                    | ViewCommand::ToolResult { .. } => deferred.push(cmd),
+                    | ViewCommand::SetExplorerPrefs(_) => deferred.push(cmd),
                     ViewCommand::PluginEventRequest { request, .. } => {
                         deferred.push(ViewCommand::PluginEventRequest {
                             request,

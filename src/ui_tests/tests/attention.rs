@@ -404,7 +404,7 @@ fn decision_overlay_refusal_names_the_arm_delay_or_synthetic_input() {
 }
 
 /// Review of #3579: each plugin ask names what Allow covers, the folder's
-/// every plugin or the installed id with its reinstalls, as alpha's did.
+/// every plugin or the exact contents of an installed plugin.
 #[test]
 fn plugin_load_asks_name_what_allow_covers() {
     let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
@@ -449,6 +449,8 @@ fn plugin_load_asks_name_what_allow_covers() {
     assert!(error.contains("are not trusted"), "{error}");
     let folder = crate::platform::path::canonical_or_self(outside.path());
     let text = painted(&mut h, &pending(crate::host::plugin_admission::TRUST_FOLDER_TOOL));
+    assert!(text.contains("Trust this folder to load plugins?"), "{text}");
+    assert!(!text.contains("Unknown source"), "{text}");
     for shown in [
         format!("Load every plugin in {}, including later changes", folder.display()),
         "probe (name is self-declared) asked to load from there.".to_string(),
@@ -466,8 +468,14 @@ fn plugin_load_asks_name_what_allow_covers() {
     })
     .unwrap_err();
     let text = painted(&mut h, &pending(crate::host::plugin_admission::LOAD_INSTALLED_TOOL));
+    assert!(text.contains("Allow this installed plugin to load?"), "{text}");
+    assert!(text.contains("plugin name is self-declared"), "{text}");
+    assert!(!text.contains("Unknown source"), "{text}");
+    assert_eq!(text.matches("/plugins").count(), 1, "{text}");
     assert!(
-        text.contains("Load plugin installed-probe from") && text.contains("including later edits or reinstalls of it"),
+        text.contains("Load plugin installed-probe from")
+            && text.contains("with these contents only")
+            && text.contains("Changes require a new approval."),
         "{text}"
     );
     h.save_screenshot(&evidence_png!("_installed")).unwrap();
@@ -1614,8 +1622,10 @@ fn grant_follow_once(h: &mut PlexiUiHarness, pane: PaneId) {
         h.step();
         std::thread::sleep(Duration::from_millis(25));
     }
-    // Waiting in the broker can precede the first paint of a new prompt.
-    // Present this request before advancing the test-only arming clock.
+    h.with_app_mut(|app| {
+        let (_, prompt) = follow_work_pane(app, pane).unwrap().pending_capability_prompt().unwrap();
+        assert!(app.open_decision_overlay_for_ask(&prompt.pending_request_id));
+    });
     h.run_steps(4);
     h.harness().get_by_label("Grant once");
     h.with_app_mut(|app| {

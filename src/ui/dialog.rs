@@ -421,7 +421,7 @@ impl<'a> ActionModal<'a> {
         // Only a modal that traps focus explicitly routes Enter or Space to
         // the focused action.
         let mut selected = focused_action
-            .filter(|_| trap_key.is_some() && owns_keys)
+            .filter(|_| trap_key.is_some() && owns_keys && self.consent_input.is_none())
             .filter(|action| {
                 if guarded_destructive(action) {
                     take_fresh_activation(ctx)
@@ -442,7 +442,17 @@ impl<'a> ActionModal<'a> {
             });
         let mut pressed_keys = None;
         if selected.is_none() && owns_keys {
+            // A consent shortcut may grant only the action it names. Tab
+            // moves focus at frame end, so a simultaneous grant is ambiguous.
+            let trapped_consent = trap_key.is_some() && self.consent_input.is_some();
+            let tabbing = trapped_consent && ctx.input(|input| input.key_pressed(egui::Key::Tab));
             selected = self.actions.iter().find_map(|action| {
+                if trapped_consent
+                    && !action.refuses
+                    && (tabbing || focused_action.is_some_and(|focused| focused.id != action.id))
+                {
+                    return None;
+                }
                 action
                     .shortcut
                     .iter()
@@ -461,6 +471,22 @@ impl<'a> ActionModal<'a> {
             && default_shortcut.pressed(ctx)
         {
             selected = self.default_action;
+        }
+
+        if trap_key.is_some() && owns_keys && self.consent_input.is_some() {
+            // Consent buttons participate in Tab navigation, but only the
+            // dialog's declared shortcuts can make a keyboard decision.
+            ctx.input_mut(|input| {
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Enter | egui::Key::Space,
+                            ..
+                        }
+                    )
+                });
+            });
         }
 
         let mut shell = ModalShell::centered(self.id)

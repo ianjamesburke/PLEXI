@@ -459,6 +459,10 @@ impl PlexiApp {
                     return false;
                 }
             }
+            QueueSource::RawWasmReview { .. } | QueueSource::CapabilityReview { .. } => {
+                self.attention_queue.answered_ask_ids.remove(&overlay.ask_id);
+                return false;
+            }
             QueueSource::AgentState { pane_id } => {
                 log::warn!(
                     "decision_overlay: agent state has no response endpoint pane_id={pane_id}"

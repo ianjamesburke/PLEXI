@@ -1,5 +1,12 @@
 use super::*;
 
+fn open_first_raw_wasm_review(h: &mut PlexiUiHarness) {
+    h.with_app_mut(|app| {
+        let id = app.pending_raw_wasm_launches.front().unwrap().request_id;
+        assert!(app.open_decision_overlay_for_ask(&format!("raw-wasm-review:{id}")));
+    });
+}
+
 /// Render the same pane consent the host parks for an event subscription.
 #[test]
 fn screenshot_pane_event_consent_offers_pane_lifetime() {
@@ -18,6 +25,16 @@ fn screenshot_pane_event_consent_offers_pane_lifetime() {
     assert!(h.host_has_label("Deny"));
     assert!(!h.host_has_label("Always"));
     h.save_screenshot(&evidence_png!()).unwrap();
+
+    let labels = ["Allow once", "Allow until this pane closes", "Deny"];
+    for (reverse, expected) in [(false, 1), (false, 2), (false, 0), (true, 2)] {
+        tab(&mut h, reverse);
+        assert_eq!(focused_label(&mut h, &labels).as_deref(), Some(labels[expected]));
+        h.harness().key_press(egui::Key::Space);
+        h.run_steps(2);
+        assert_eq!(focused_label(&mut h, &labels).as_deref(), Some(labels[expected]));
+        assert_eq!(h.with_app(|app| app.pending_event_consents.len()), 1);
+    }
 }
 
 impl PlexiUiHarness {
@@ -80,9 +97,8 @@ impl PlexiUiHarness {
     }
 }
 
-/// Stint 1498: dialog action rows take no Tab focus, so egui's keyboard
-/// click on a focused row cannot press a consent action. Even with the
-/// review armed, Tab then Space allows nothing and writes no grant.
+/// Tab starts on Deny. Neither Space nor the other button's shortcut
+/// may approve while the refusal has focus, even after arming.
 #[test]
 fn raw_wasm_review_tab_then_space_allows_nothing() {
     let _experiments =
@@ -100,6 +116,7 @@ fn raw_wasm_review_tab_then_space_allows_nothing() {
         )
     })
     .expect("unreviewed wasm launch queues a review");
+    open_first_raw_wasm_review(&mut h);
     h.run_steps(3);
     let (plugin, root, caps) = h.with_app(|app| {
         let review = app
@@ -122,11 +139,14 @@ fn raw_wasm_review_tab_then_space_allows_nothing() {
     h.run_steps(2);
     h.harness().key_press(egui::Key::Space);
     h.run_steps(3);
+    assert_eq!(focused_label(&mut h, &["Deny"]).as_deref(), Some("Deny"));
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(2);
 
     assert_eq!(
         h.with_app(|app| app.pending_raw_wasm_launches.len()),
         1,
-        "Tab then Space allowed the raw WASM review"
+        "Space or Enter granted while Deny had focus"
     );
     let monitor =
         crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
@@ -179,6 +199,13 @@ fn screenshot_python_consent_prompt_then_refusal() {
         std::thread::sleep(Duration::from_millis(25));
     }
     h.with_app_mut(|app| {
+        assert_ne!(app.focus_stack.top(), Some(FocusKind::CapabilityModal));
+        assert_eq!(app.active_focused_pane_id(), Some(pane));
+        let (_, prompt) = python_pane(app, pane).unwrap().pending_capability_prompt().unwrap();
+        assert!(app.open_decision_overlay_for_ask(&prompt.pending_request_id));
+    });
+    h.run_steps(2);
+    h.with_app_mut(|app| {
         if let Some(p) = python_pane(app, pane) {
             p.backdate_capability_guard(crate::broker::consent::ARM_DELAY);
         }
@@ -206,6 +233,26 @@ fn screenshot_python_consent_prompt_then_refusal() {
         .get_by_label("Hosts: api.kraken.com and their subdomains");
     h.harness()
         .get_by_label("net.http: Make outbound HTTP requests");
+    for reverse in [false, true, false] {
+        tab(&mut h, reverse);
+        assert!(focused_label(&mut h, &["Grant once", "Always allow", "Deny once", "Always deny"]).is_some());
+    }
+    assert_eq!(focused_label(&mut h, &["Deny once"]).as_deref(), Some("Deny once"));
+    h.harness().key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+    h.run_steps(2);
+    assert!(h.with_app_mut(|app| python_pane(app, pane).unwrap().has_pending_capability_prompt()));
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert!(h.with_app_mut(|app| python_pane(app, pane).unwrap().has_pending_capability_prompt()));
+    h.harness().key_press(egui::Key::Space);
+    h.run_steps(2);
+    assert!(h.with_app_mut(|app| python_pane(app, pane).unwrap().has_pending_capability_prompt()));
+    tab(&mut h, true);
+    assert_eq!(focused_label(&mut h, &["Always allow"]).as_deref(), Some("Always allow"));
+    // A plain Enter must not silently choose a different lifetime.
+    h.harness().key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert!(h.with_app_mut(|app| python_pane(app, pane).unwrap().has_pending_capability_prompt()));
     h.save_screenshot(&evidence_png!("_prompt")).unwrap();
 
     h.harness().key_press(egui::Key::Escape);
@@ -265,6 +312,7 @@ fn screenshot_raw_wasm_review_arming_then_armed() {
         )
     })
     .expect("unreviewed wasm launch queues a review");
+    open_first_raw_wasm_review(&mut h);
     h.run_steps(3);
     assert!(h.harness().get_by_label("Allow and remember").accesskit_node().is_disabled());
     assert!(!h.harness().get_by_label("Deny").accesskit_node().is_disabled());
@@ -287,8 +335,8 @@ fn screenshot_raw_wasm_review_arming_then_armed() {
 /// Stint 1558: the raw WASM review renders as ActionModal's one button
 /// row (Allow and remember rightmost, Deny on its left, one top edge) and
 /// keeps its consent guard: Allow is disabled until armed, a real click
-/// on it inside the arm delay allows nothing, Tab never focuses its
-/// buttons (so egui's Space/Enter click cannot bypass the guard), and once
+/// on it inside the arm delay allows nothing, Tab stays within the
+/// dialog, and once
 /// armed the same click allows.
 #[test]
 fn raw_wasm_review_button_row_keeps_its_consent_guard() {
@@ -316,6 +364,7 @@ fn raw_wasm_review_button_row_keeps_its_consent_guard() {
         )
     })
     .expect("unreviewed wasm launch queues a review");
+    open_first_raw_wasm_review(&mut h);
     h.run_steps(3);
     let pending =
         |h: &mut PlexiUiHarness| h.with_app(|app| app.pending_raw_wasm_launches.len());
@@ -346,7 +395,7 @@ fn raw_wasm_review_button_row_keeps_its_consent_guard() {
     h.harness().key_press(egui::Key::Tab);
     h.run_steps(2);
     let focused = focused_label(&mut h, &["Allow and remember", "Deny"]);
-    assert!(focused.is_none(), "Tab focused the review's {focused:?}");
+    assert!(focused.is_some(), "Tab left the review");
     assert!(!disabled(&mut h, "Allow and remember"));
     h.save_screenshot(&evidence_png!()).unwrap();
     click_at(&mut h, allow.center());
@@ -504,7 +553,9 @@ fn wasm_path_launch_queues_review_before_spawning() {
     assert_eq!(queued, 1, "raw .wasm path launch should queue one review");
     let has_review_focus =
         h.with_app(|app| matches!(app.focus_stack.top().as_ref(), Some(FocusKind::RawWasmReview)));
-    assert!(has_review_focus, "raw WASM review should own focus");
+    assert!(!has_review_focus, "queued raw WASM review took focus");
+    open_first_raw_wasm_review(&mut h);
+    h.run_steps(2);
     let has_wasm = h.with_app(|app| {
         app.windows[app.active_window]
             .panes
@@ -598,7 +649,7 @@ fn wasm_path_launch_opens_wasm_pane_after_review() {
 /// Stint 1558 review: a consent dialog's buttons never take Tab focus,
 /// whether laid out as a row or a stack and across the reflow between them.
 #[test]
-fn raw_wasm_review_buttons_take_no_focus_across_reflow() {
+fn raw_wasm_review_traps_focus_across_reflow() {
     let _experiments =
         crate::release::set_test_experiments(&[crate::release::ReleaseFeature::WasmApps]);
     let dir = tempfile::tempdir().unwrap();
@@ -620,6 +671,7 @@ fn raw_wasm_review_buttons_take_no_focus_across_reflow() {
         )
     })
     .expect("unreviewed wasm launch queues a review");
+    open_first_raw_wasm_review(&mut h);
     h.run_steps(3);
     h.with_app_mut(|app| {
         app.raw_wasm_review_guard
@@ -634,12 +686,12 @@ fn raw_wasm_review_buttons_take_no_focus_across_reflow() {
         (240.0, true),
     ] {
         assert_eq!(resize_settle(&mut h, width), stacks, "width {width}");
-        for _ in 0..3 {
-            tab(&mut h, false);
+        for reverse in [false, false, true, true] {
+            tab(&mut h, reverse);
             let focused = focused_label(&mut h, &labels);
             assert!(
-                focused.is_none(),
-                "Tab focused {focused:?} at width {width}"
+                focused.is_some(),
+                "Tab left the review at width {width}"
             );
         }
     }

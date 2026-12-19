@@ -3639,10 +3639,32 @@ fn a_bundled_checkout_under_a_dev_id_runs_with_its_own_empty_grants() {
     assert_eq!(asked["error_code"], "permission_required", "{asked}");
     mon.approve_pending(
         asked["pending_request_id"].as_str().unwrap(),
-        ApprovalChoice::Once,
+        ApprovalChoice::Session,
     )
     .unwrap();
     let ran = state(&mut h, "chess-dev", dev_pane);
     assert_eq!(ran["output"]["revision"], 0, "{ran}");
     log::info!("permission_gate: chess-dev checkout ran chess.state under its own id");
+
+    // The live provider owns the captured package until a successful reload.
+    // An edit on disk cannot retarget a grant or a registration.
+    h.app.hot_reload.unwatch(dev_pane);
+    let package = crate::host::plugin_admission::package_of_dir_for_test(&checkout);
+    assert!(mon.grant_store().records().iter().any(|row| {
+        row.target_type == TargetType::PluginConnector
+            && row.instance_id == Some(dev_pane)
+            && row.package_id == package
+    }));
+    std::fs::write(&manifest_path, "invalid manifest").unwrap();
+    assert!(!h.app.reload_view_pane(dev_pane, "failed reload"));
+    assert!(tool_dispatch::pane_has_registered_tools(dev_pane));
+    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+    std::fs::write(checkout.join("edited.py"), "# changed image\n").unwrap();
+    let still_running = state(&mut h, "chess-dev", dev_pane);
+    assert_eq!(still_running["output"]["revision"], 0, "{still_running}");
+    assert!(h.app.reload_view_pane(dev_pane, "tool provider changed"));
+    assert!(!tool_dispatch::pane_has_registered_tools(dev_pane));
+    h.wait_for_exposed_tools(dev_pane);
+    let replacement = state(&mut h, "chess-dev", dev_pane);
+    assert_eq!(replacement["error_code"], "permission_required", "{replacement}");
 }

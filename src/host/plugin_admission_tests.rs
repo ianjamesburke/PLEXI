@@ -220,8 +220,7 @@ fn a_profile_plugin_in_a_case_folded_slot_owns_its_id() {
 }
 
 /// The CLI cannot bypass the host: a tree written straight into the profile
-/// plugins folder (as a git clone would) does not start until its id is
-/// allowed by a click. The allow is keyed to the id, not content (stint 1279).
+/// plugins folder does not start until a person approves its contents.
 #[test]
 fn planted_profile_plugin_starts_only_after_it_is_allowed() {
     let rig = Rig::new();
@@ -240,6 +239,39 @@ fn planted_profile_plugin_starts_only_after_it_is_allowed() {
         Ok(Basis::ProfileAllow),
         "the allow is sealed on disk and survives a restart"
     );
+}
+
+#[test]
+fn a_remembered_load_denial_survives_an_edit_and_restart() {
+    let rig = Rig::new();
+    let dir = write_plugin(&rig.plugins(), "probe");
+    assert!(rig.start(&dir).is_err());
+    rig.click(ApprovalChoice::DenyAlways).unwrap();
+    std::fs::write(dir.join("main.py"), "print('new')\n").unwrap();
+    PermissionMonitor::reload_for_test(rig.profile.path());
+    assert!(rig.start(&dir).is_err());
+    assert!(rig.pending_ask().is_none(), "an edit cannot shed a denial");
+}
+
+#[test]
+fn an_installed_load_decision_covers_only_the_image_that_asked() {
+    let rig = Rig::new();
+    let dir = write_plugin(&rig.plugins(), "probe");
+    let entry = dir.join("main.py");
+    let original = std::fs::read(&entry).unwrap();
+    assert!(rig.start(&dir).is_err());
+    let old = rig.pending_ask().unwrap();
+    std::fs::write(&entry, "print('replacement')\n").unwrap();
+    rig.click(ApprovalChoice::Always).unwrap();
+    assert!(rig.start(&dir).is_err(), "the old click cannot load new code");
+    assert_ne!(rig.pending_ask().unwrap(), old);
+    rig.click(ApprovalChoice::Deny).unwrap();
+    std::fs::write(&entry, original).unwrap();
+    assert_eq!(rig.start(&dir), Ok(Basis::ProfileAllow));
+    std::fs::write(&entry, "print('replacement')\n").unwrap();
+    assert!(rig.start(&dir).is_err());
+    rig.click(ApprovalChoice::Always).unwrap();
+    assert_eq!(rig.start(&dir), Ok(Basis::ProfileAllow));
 }
 
 /// A bundled plugin at its install root starts with no click. A profile copy
@@ -375,22 +407,19 @@ fn host_launches_from_untrusted_folders_are_refused_and_ask() {
     }
 }
 
-/// An installed copy's allow covers its id, including later edits or
-/// reinstalls, and its ask says so.
 #[test]
-fn an_installed_plugin_ask_names_the_id_and_its_later_reinstalls() {
+fn an_installed_plugin_ask_names_the_exact_copy() {
     let subject = Subject::Copy {
         id: "probe".into(),
         dir: PathBuf::from("/profile/plugins/probe"),
+        package: "image-v1:123456789abcdef@/profile/plugins/probe".into(),
     };
     let text = subject
-        .ask(Path::new("/profile/plugins"))
+        .ask()
         .lines()
         .join("\n");
-    assert_eq!(
-        text,
-        "Load plugin probe from /profile/plugins, including later edits or reinstalls of it"
-    );
+    assert!(text.contains("Load plugin probe from /profile/plugins/probe with these contents only"));
+    assert!(text.contains("123456789abc"));
 }
 
 /// Remove every `__pycache__` folder and `.pyc` under `dir`, as the packager's
