@@ -97,9 +97,8 @@ impl PlexiUiHarness {
     }
 }
 
-/// Stint 1498: dialog action rows take no Tab focus, so egui's keyboard
-/// click on a focused row cannot press a consent action. Even with the
-/// review armed, Tab then Space allows nothing and writes no grant.
+/// Tab starts on Deny. Neither Space nor the other button's shortcut
+/// may approve while the refusal has focus, even after arming.
 #[test]
 fn raw_wasm_review_tab_then_space_allows_nothing() {
     let _experiments =
@@ -239,10 +238,19 @@ fn screenshot_python_consent_prompt_then_refusal() {
         assert!(focused_label(&mut h, &["Grant once", "Always allow", "Deny once", "Always deny"]).is_some());
     }
     assert_eq!(focused_label(&mut h, &["Deny once"]).as_deref(), Some("Deny once"));
+    h.harness().key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+    h.run_steps(2);
+    assert!(h.with_app_mut(|app| python_pane(app, pane).unwrap().has_pending_capability_prompt()));
     h.harness().key_press(egui::Key::Enter);
     h.run_steps(2);
     assert!(h.with_app_mut(|app| python_pane(app, pane).unwrap().has_pending_capability_prompt()));
     h.harness().key_press(egui::Key::Space);
+    h.run_steps(2);
+    assert!(h.with_app_mut(|app| python_pane(app, pane).unwrap().has_pending_capability_prompt()));
+    tab(&mut h, true);
+    assert_eq!(focused_label(&mut h, &["Always allow"]).as_deref(), Some("Always allow"));
+    // A plain Enter must not silently choose a different lifetime.
+    h.harness().key_press(egui::Key::Enter);
     h.run_steps(2);
     assert!(h.with_app_mut(|app| python_pane(app, pane).unwrap().has_pending_capability_prompt()));
     h.save_screenshot(&evidence_png!("_prompt")).unwrap();
