@@ -3,10 +3,6 @@
 
 use super::{list::ListRow, style, theme::Colors};
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the kit dropdown is the sole ComboBox construction boundary"
-)]
 /// `options` is built only while the popup is open, so callers may resolve
 /// them from disk without paying for it on every closed frame.
 pub(crate) fn select_value<'a, T: PartialEq, O: IntoIterator<Item = (T, &'a str)>>(
@@ -17,14 +13,40 @@ pub(crate) fn select_value<'a, T: PartialEq, O: IntoIterator<Item = (T, &'a str)
     options: impl FnOnce() -> O,
     colors: &Colors,
 ) -> egui::Response {
+    select_with_width(ui, id_salt, selected_text, value, options, colors, None)
+}
+
+/// The compact trigger uses the header's measured slot. Popup rows retain
+/// their regular width and typography even in a narrow pane.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the kit dropdown is the sole ComboBox construction boundary"
+)]
+pub(super) fn select_with_width<'a, T: PartialEq, O: IntoIterator<Item = (T, &'a str)>>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    selected_text: &str,
+    value: &mut T,
+    options: impl FnOnce() -> O,
+    colors: &Colors,
+    header_width: Option<f32>,
+) -> egui::Response {
     ui.scope(|ui| {
-        ui.spacing_mut().interact_size.y = style::BUTTON_H_MD;
+        let font_size = if header_width.is_some() {
+            ui.spacing_mut().button_padding = egui::vec2(style::SPACE_SM, 0.0);
+            ui.spacing_mut().interact_size.y = style::PANE_HEADER_HEIGHT;
+            ui.spacing_mut().icon_width = style::PANE_HEADER_GLYPH;
+            ui.spacing_mut().icon_spacing = style::SPACE_XS;
+            style::TEXT_CAPTION
+        } else {
+            ui.spacing_mut().interact_size.y = style::BUTTON_H_MD;
+            style::TEXT_CONTROL
+        };
         let mut changed = false;
         let mut response = egui::ComboBox::from_id_salt(id_salt)
-            .width(style::MENU_MIN_W)
+            .width(header_width.unwrap_or(style::MENU_MIN_W))
             .selected_text(
-                egui::RichText::new(selected_text)
-                    .font(super::theme::font_medium(style::TEXT_CONTROL)),
+                egui::RichText::new(selected_text).font(super::theme::font_medium(font_size)),
             )
             .truncate()
             .show_ui(ui, |ui| {
@@ -40,7 +62,9 @@ pub(crate) fn select_value<'a, T: PartialEq, O: IntoIterator<Item = (T, &'a str)
             .response;
         if changed {
             response.mark_changed();
-            log::info!("ui: kit dropdown selection changed id={:?}", response.id);
+            if header_width.is_none() {
+                log::info!("ui: kit dropdown selection changed id={:?}", response.id);
+            }
         }
         response
     })

@@ -9,7 +9,6 @@
 
 use crate::app::view_trait::ViewRenderContext;
 use crate::host::pane::ViewPane;
-use crate::ui::theme::Colors;
 use crate::ui::{button, style};
 use egui::RichText;
 use plexi_protocol::PlexiEvent;
@@ -30,17 +29,16 @@ pub(crate) fn chrome_height(has_overtake: bool, has_nav: bool) -> f32 {
     }) + (if has_nav { NAV_BAR_HEIGHT } else { 0.0 })
 }
 
-#[expect(clippy::too_many_arguments)]
 pub fn render(
     ui: &mut egui::Ui,
     view_pane: &mut ViewPane,
-    colors: &Colors,
+    ctx: &ViewRenderContext<'_>,
     suppress_overtake: bool,
     pending_click: Option<crate::host::pane::PendingPaneClick>,
     context_root: &std::path::Path,
-    synthetic_input: bool,
     approval_wait: Option<&(String, String)>,
 ) {
+    let colors = ctx.colors;
     // Refresh before the plugin pumps its bridge messages: a persist handled in
     // this frame must resolve against this frame's context root.
     view_pane.runtime.refresh_context_root(context_root);
@@ -148,11 +146,6 @@ pub fn render(
     // chrome bands, so `ui.max_rect()`, `ui.available_size()` and every paint
     // stay out of host chrome. Handing it the pane's own Ui let a full-rect
     // backdrop cover the overtake bar (stint 1267).
-    let ctx = ViewRenderContext {
-        colors,
-        pane_id: view_pane.id,
-        synthetic_input,
-    };
     // -- Waiting on you --
     let wait_id = egui::Id::new(("view_pane_approval_wait", view_pane.id));
     let shown = approval_wait.map(|(id, _)| id.clone());
@@ -205,7 +198,7 @@ pub fn render(
     let content_rect = ui.available_rect_before_wrap();
     let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
     content_ui.set_clip_rect(content_rect.intersect(ui.clip_rect()));
-    view_pane.runtime.ui(&mut content_ui, &ctx, pending_click);
+    view_pane.runtime.ui(&mut content_ui, ctx, pending_click);
     let current_failure = view_pane
         .runtime
         .plugin_failures()

@@ -358,6 +358,9 @@ pub(super) struct PiSession {
     pub(super) context_mode: Option<Option<AssistantToolMode>>,
     /// A mode chosen in this pane that the host has not shown back yet.
     pub(super) requested_mode: Option<AssistantToolMode>,
+    /// A header gesture, consumed by the body in the same paint pass
+    /// before any modal can return early. Never used to authorize a tool.
+    pub(super) header_choice: Option<AssistantToolMode>,
     /// `[permissions] assistant_mode`, for a context with no mode chosen.
     pub(super) default_mode: AssistantToolMode,
     pub(super) trust_offer_guard: crate::broker::consent::ConsentGuard,
@@ -381,6 +384,7 @@ impl PiSession {
             filed_approval: None,
             context_mode: None,
             requested_mode: None,
+            header_choice: None,
             default_mode: crate::config::PlexiConfig::load().assistant_tool_mode(),
             trust_offer_guard: Default::default(),
             trust_offer_shown: false,

@@ -1,0 +1,24 @@
+# A Pi pane with no stored context mode. Leave its first-open consent untouched.
+sizes = [[360.0, 640.0], [440.0, 640.0], [900.0, 640.0]]
+themes = ["plexi-dawn", "plexi-dusk"]
+
+[[steps]]
+sidebar = false
+
+[[steps]]
+open = { kind = "builtin", id = "pi-assistant-header", as = "assistant" }
+
+[[steps]]
+run_steps = 5
+
+[[steps]]
+assert_label = { target = "host", label = "Trust this context?" }
+
+[[steps]]
+assert_label = { target = "host", label = "Tool calls" }
+
+[[steps]]
+assert = { target = "assistant", focused = true, layout_valid = true, layout_surfaces = ["pane_header", "pane_header_control", "modal_action"] }
+
+[[steps]]
+shot = "assistant-tool-header.png"

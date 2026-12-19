@@ -74,7 +74,172 @@ pub(crate) struct PaneHeader {
     items: Vec<Item>,
 }
 
+pub(crate) struct HeaderSelect<'a, T> {
+    pub name: &'static str,
+    pub current: T,
+    pub options: &'a [(T, &'static str)],
+    pub enabled: bool,
+}
+
 impl PaneHeader {
+    /// Reserve the whole band before the view gets its content viewport.
+    /// Give tabs and attention their own row when a full picker would crowd them.
+    /// The returned rectangle is the only region available for tab gestures.
+    pub fn select<T: Copy + PartialEq>(
+        ui: &mut egui::Ui,
+        pane_id: u64,
+        tabs: usize,
+        state: Option<&plexi_protocol::AgentState>,
+        colors: &Colors,
+        select: HeaderSelect<'_, T>,
+    ) -> (Rect, Option<T>) {
+        let HeaderSelect {
+            name,
+            current,
+            options,
+            enabled,
+        } = select;
+        let font = super::theme::font_medium(style::TEXT_CAPTION);
+        let measure = |label: &str| {
+            ui.painter()
+                // layout-raw: src/ui/pane_header.rs: Measure the caption and all modes before budgeting the shared tab strip.
+                .layout_no_wrap(label.into(), font.clone(), Color32::PLACEHOLDER)
+        };
+        let caption = measure(name);
+        let chrome = 2.0 * style::SPACE_SM + style::PANE_HEADER_GLYPH + style::SPACE_XS;
+        let trigger = options
+            .iter()
+            .map(|(_, label)| measure(label).size().x)
+            .fold(0.0, f32::max)
+            .ceil()
+            + chrome;
+        let caption_w = caption.size().x.ceil() + style::SPACE_SM;
+        let mut title = Rect::from_min_size(
+            ui.cursor().min,
+            egui::vec2(ui.available_width(), style::PANE_HEADER_HEIGHT),
+        );
+        let mut band = title;
+        let inset = style::PANE_CONTENT_INSET;
+        // Budget an extra title lane for the active tab's state badge.
+        let lanes = tabs.max(1) + usize::from(tabs > 1);
+        let mut stacked = title.width()
+            < trigger + caption_w + 2.0 * inset + style::PANE_HEADER_TITLE_MIN * lanes as f32;
+        if !stacked && tabs == 1 && matches!(state, Some(plexi_protocol::AgentState::NeedsYou))
+            && super::activity::attention(ui.ctx()).alpha > 0.0
+        {
+            // The inline picker leaves row.text up to its caption gap. Keep
+            // the solo pip, title minimum and full state slot inside that lane.
+            let available = title.width() - inset - trigger - caption_w - style::SPACE_SM;
+            let leading = inset + style::PANE_HEADER_GLYPH;
+            if let Some(label) = super::activity::escalation_label(state, false) {
+                let galley = badge::badge_galley(ui, label, Color32::PLACEHOLDER);
+                let required = leading + style::SPACE_SM + style::PANE_HEADER_TITLE_MIN
+                    + style::SPACE_XS + badge::badge_size(galley.size()).x + inset;
+                stacked = available < required;
+                if stacked {
+                    static REFLOW: std::sync::Once = std::sync::Once::new();
+                    REFLOW.call_once(|| log::info!("ui: stacked header picker to retain attention badge"));
+                }
+            }
+        }
+        let mut controls = title;
+        if stacked {
+            controls = title.translate(egui::vec2(0.0, title.height()));
+            band.set_bottom(controls.bottom());
+        }
+        let bounds = controls.shrink2(egui::vec2(inset, 0.0));
+        let selected = options
+            .iter()
+            .find(|(value, _)| *value == current)
+            .map_or(name, |(_, label)| *label);
+        let room = bounds.width() - style::SPACE_SM;
+        let (label, width) = if room >= trigger {
+            (selected, trigger)
+        } else if room >= caption.size().x.ceil() + chrome {
+            (name, caption.size().x.ceil() + chrome)
+        } else {
+            ("…", measure("…").size().x.ceil() + chrome)
+        };
+        let mut capture = super::layout_report::Capture::begin(ui.painter(), "pane_header_control");
+        let spacing = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
+        ui.advance_cursor_after_rect(band);
+        ui.spacing_mut().item_spacing.y = spacing;
+        let mut header = ui.new_child(egui::UiBuilder::new().max_rect(band));
+        header.set_opacity(1.0);
+        let bg = colors.pane_header_bg();
+        header.painter().rect_filled(band, 0.0, bg);
+        let slots = [
+            bounded::Slot {
+                id: "trigger",
+                width,
+                compact: None,
+                required: true,
+            },
+            bounded::Slot {
+                id: "caption",
+                width: caption.size().x.ceil(),
+                compact: None,
+                required: false,
+            },
+        ];
+        let Ok(row) = bounded::allocate(bounds, 0.0, style::SPACE_SM, &slots) else {
+            return (title, None);
+        };
+        if !stacked {
+            title.set_right(row.text.right());
+        }
+        let mut child = header.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("header_select", pane_id))
+                .max_rect(row.slots[0].rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        if !enabled {
+            child.disable();
+        }
+        let mut value = current;
+        let mut response = super::dropdown::select_with_width(
+            &mut child,
+            name,
+            label,
+            &mut value,
+            || options.iter().copied(),
+            colors,
+            Some(width),
+        );
+        if label == selected && row.slots[1].presentation == bounded::Presentation::Full {
+            let rect = row.slots[1].rect;
+            capture.text_slot("caption", &caption, rect);
+            let caption = header.place(
+                rect,
+                egui::Label::new(
+                    egui::RichText::new(name)
+                        .font(font)
+                        .color(colors.text_secondary(bg)),
+                )
+                .selectable(false)
+                .extend(),
+            );
+            response = response.labelled_by(caption.id);
+        }
+        let active = child.is_enabled();
+        if !active {
+            egui::Popup::close_id(ui.ctx(), response.id.with("popup"));
+        }
+        let choice = (active && response.changed()).then_some(value);
+        let action = super::layout_report::Action {
+            id: "mode".into(),
+            name: name.into(),
+            painted_label: label.into(),
+            hit: response.rect,
+            minimum: egui::vec2(width, style::PANE_HEADER_HEIGHT),
+            inactive: !active,
+        };
+        response.on_hover_text(format!("{name}: {selected}"));
+        capture.finish(ui.painter(), band, bg, vec![action], vec![]);
+        (title, choice)
+    }
+
     pub fn measure(
         ui: &egui::Ui,
         bar: Rect,
