@@ -404,7 +404,7 @@ fn decision_overlay_refusal_names_the_arm_delay_or_synthetic_input() {
 }
 
 /// Review of #3579: each plugin ask names what Allow covers, the folder's
-/// every plugin or the installed id with its reinstalls, as alpha's did.
+/// every plugin or the exact contents of an installed plugin.
 #[test]
 fn plugin_load_asks_name_what_allow_covers() {
     let mut h = PlexiUiHarness::new_sized(1280.0, 800.0);
@@ -467,7 +467,9 @@ fn plugin_load_asks_name_what_allow_covers() {
     .unwrap_err();
     let text = painted(&mut h, &pending(crate::host::plugin_admission::LOAD_INSTALLED_TOOL));
     assert!(
-        text.contains("Load plugin installed-probe from") && text.contains("including later edits or reinstalls of it"),
+        text.contains("Load plugin installed-probe from")
+            && text.contains("with these contents only")
+            && text.contains("Changes require a new approval."),
         "{text}"
     );
     h.save_screenshot(&evidence_png!("_installed")).unwrap();

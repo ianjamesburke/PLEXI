@@ -569,11 +569,11 @@ impl GrantRecord {
             grant_id: grant_id.to_string(),
             args_fingerprint: binding.args_fingerprint.clone(),
             session_id: binding.session_id.clone(),
-            // A plugin capability block is stored id-wide, as before binding,
+            // A plugin capability or load block is stored id-wide, as before binding,
             // so a build that predates binding still reads it (stint 1279 A2b).
             package_id: if decision != Decision::Allow
                 && binding.actor.kind() == ActorType::Plugin
-                && binding.target_type == TargetType::Capability
+                && matches!(binding.target_type, TargetType::Capability | TargetType::Package)
             {
                 String::new()
             } else {
@@ -609,14 +609,14 @@ impl GrantRecord {
     /// Whether this row's package answers a request from `package`. A plugin
     /// capability allow answers only the package it was given to, so another
     /// tree declaring the id, or an edit, asks again; an empty (pre-binding)
-    /// allow answers no package. A plugin capability denial or explicit ask
+    /// allow answers no package. A plugin capability or load denial or explicit ask
     /// is a block on the id in its workspace and answers every package: an
     /// edit cannot shake it off (stint 1279 A2b). Every other row compares
     /// the package exactly.
     pub(crate) fn binds_package(&self, package: &str) -> bool {
         self.package_id == package
             || (self.actor.kind() == ActorType::Plugin
-                && self.target_type == TargetType::Capability
+                && matches!(self.target_type, TargetType::Capability | TargetType::Package)
                 && self.decision != Decision::Allow)
     }
 
@@ -1723,12 +1723,12 @@ fn insert_row(rows: &mut Vec<GrantRecord>, record: GrantRecord) {
     rows.push(record);
 }
 
-/// Whether two otherwise equal plugin capability rows replace each other
+/// Whether two otherwise equal plugin capability or load rows replace each other
 /// whatever their packages: a block covers every package of the id, so a new
 /// block replaces any allow and a new allow replaces the block (stint 1279 A2b).
 fn plugin_block_involved(old: &GrantRecord, new: &GrantRecord) -> bool {
     new.actor.kind() == ActorType::Plugin
-        && new.target_type == TargetType::Capability
+        && matches!(new.target_type, TargetType::Capability | TargetType::Package)
         && (old.decision != Decision::Allow || new.decision != Decision::Allow)
 }
 
