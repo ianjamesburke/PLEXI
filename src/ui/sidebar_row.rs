@@ -6,11 +6,8 @@
 //! gutter aligned to the title, a numeric badge slot distinct from the trailing
 //! action, drag-reorder sensing, and pane pips grouped into per-window capsules.
 //!
-//! The row is two tiers, the same convention [`crate::ui::list::ListRow`] uses
-//! when it has a secondary line: identity on top (index gutter, context name,
-//! and the close action pinned to the row's top-right corner), pane state
-//! below (per-window pip capsules, the overflow count, the notification badge,
-//! and the root path filling whatever is left).
+//! The identity block groups the context name and root path. Below it,
+//! ancestry leads into the window capsules and the notification count.
 //!
 //! Geometry is resolved exactly once, by [`RowGeometry::measure`], into explicit
 //! slot rects in row-local space; [`RowGeometry::translated`] moves the whole set
@@ -18,6 +15,7 @@
 //! position is ever reconstructed from a captured height after the fact, and the
 //! row's width is a fixed budget that cannot exceed what the panel offered.
 
+use crate::ui::foreground::{Role, Surface};
 use crate::ui::list::{paint_selection, paint_text_centered, selection_inset};
 use crate::ui::style;
 use crate::ui::theme::Colors;
@@ -47,11 +45,6 @@ const CLOSE_GLYPH_SIZE: f32 = style::TEXT_TITLE;
 /// Gap between the pip strip and the notification badge. The badge is a
 /// separate kind of thing from the pips and must never look glued to them.
 const PIP_BADGE_GAP: f32 = style::SPACE_SM;
-/// Gap before the root path, which fills whatever the pane state leaves.
-const PATH_GAP: f32 = style::SPACE_SM;
-/// Below this the path is dropped rather than elided down to a stub — pane
-/// state is the tier's job, and "/pro…" is noise, not information.
-const PATH_MIN_W: f32 = 48.0;
 /// Gap between the last capsule and the "+N" overflow count.
 const PIP_TEXT_GAP: f32 = style::SPACE_SM;
 
@@ -67,7 +60,7 @@ const WINDOW_GROUP_RADIUS: CornerRadius = crate::ui::style::RADIUS_SMALL;
 /// Width reserved for the "+N" label when the pane count exceeds the cap.
 const PIP_OVERFLOW_W: f32 = 20.0;
 const GROUP_STROKE_W: f32 = 1.0;
-const GROUP_STROKE_W_RETURN: f32 = 1.5;
+const GROUP_STROKE_W_ACTIVE: f32 = 1.5;
 /// Return-target marker: a small triangle whose base sits flush on the
 /// capsule's inner top edge and whose tip points down at the dots. It is a
 /// fixed size rather than a fraction of the capsule's padding — the marker
@@ -164,7 +157,7 @@ pub struct SidebarRow {
     pub ctx_name: String,
     pub ctx_index: Option<usize>,
     pub badge_count: usize,
-    /// Root path, trailing the pane-state tier.
+    /// Root path, beneath the context name.
     pub subtitle: Option<String>,
     /// Pane pips, leading the pane-state tier.
     pub pane_dots: Option<PaneDots>,
@@ -321,7 +314,7 @@ struct RowGeometry {
     pips: Option<(Pos2, PipLayout)>,
     /// Badge pill and its centered count text.
     badge: Option<(Rect, std::sync::Arc<egui::Galley>)>,
-    /// Root path, right-aligned in whatever the pane-state tier has left.
+    /// Root path, aligned with the context name.
     path: Option<(Rect, std::sync::Arc<egui::Galley>)>,
 }
 
@@ -349,10 +342,28 @@ impl RowGeometry {
         let identity_top = ROW_PAD_V;
         let identity_center_y = identity_top + identity_h / 2.0;
 
-        // ── Pane-state tier: pips, badge, path ────────────────────────────
-        // Laid out left to right with fixed reservations, so the path is the
-        // only elastic element and no two of them can ever collide.
         let lane = (content_right - content_left).max(0.0);
+        let path_top = if close_left.is_some() {
+            (identity_top + identity_h).max(identity_center_y + CLOSE_SLOT_W / 2.0)
+        } else {
+            identity_top + identity_h
+        };
+        let path = row.subtitle.as_ref().map(|path| {
+            let galley = crate::ui::text::elided_galley(
+                ui,
+                &abbreviate_home(path),
+                egui::FontId::proportional(style::TEXT_META),
+                lane,
+                crate::ui::text::Side::Leading,
+            );
+            let rect = Rect::from_min_size(Pos2::new(content_left, path_top), galley.size());
+            (rect, galley)
+        });
+        let identity_bottom = path
+            .as_ref()
+            .map_or(identity_top + identity_h, |(rect, _)| rect.bottom());
+
+        // Window controls and notifications share their own width budget.
         let badge_galley = (row.badge_count > 0).then(|| {
             let label = crate::ui::text::compact_count(row.badge_count);
             crate::ui::badge::badge_galley(ui, &label, Color32::PLACEHOLDER)
@@ -366,39 +377,14 @@ impl RowGeometry {
             .pane_dots
             .as_ref()
             .and_then(|dots| PipLayout::measure(dots, lane - badge_reserved));
-        let mut state_x = content_left + pips.as_ref().map_or(0.0, |layout| layout.width);
-        let badge_left = badge_size.map(|size| {
-            let left = if pips.is_some() {
-                state_x + PIP_BADGE_GAP
-            } else {
-                state_x
-            };
-            state_x = left + size.x;
-            left
+        let badge_left = badge_size.map(|_| {
+            content_left + pips.as_ref().map_or(0.0, |layout| layout.width + PIP_BADGE_GAP)
         });
 
-        let path_avail = (content_right - state_x - PATH_GAP).max(0.0);
-        let path_galley = row
-            .subtitle
-            .as_ref()
-            .filter(|_| path_avail >= PATH_MIN_W)
-            .map(|path| {
-                crate::ui::text::elided_galley(
-                    ui,
-                    &abbreviate_home(path),
-                    egui::FontId::proportional(style::TEXT_META),
-                    path_avail,
-                    crate::ui::text::Side::Leading,
-                )
-            });
-
-        // The pane-state tier always reserves PIP_STRIP_H, whether or not
-        // this row has pips to paint in it, so a row without panes measures
-        // identically to one with them.
+        // Reserve the state tier even when the context has no panes.
         let state_h = PIP_STRIP_H
             .max(pips.as_ref().map_or(0.0, |layout| layout.height))
-            .max(badge_size.map_or(0.0, |size| size.y))
-            .max(path_galley.as_ref().map_or(0.0, |g| g.size().y));
+            .max(badge_size.map_or(0.0, |size| size.y));
         let mut breadcrumbs = Vec::new();
         let mut breadcrumb_h = 0.0_f32;
         if !row.ancestry.is_empty() {
@@ -407,7 +393,7 @@ impl RowGeometry {
             // when necessary rather than disappearing behind ancestor overflow.
             let font = egui::FontId::proportional(style::TEXT_META);
             let mut x = content_left;
-            let mut y = identity_top + identity_h + TIER_GAP;
+            let mut y = identity_bottom + TIER_GAP;
             let mut line_h = 0.0_f32;
             for (index, level) in row.ancestry.iter().enumerate() {
                 let label = if index == 0 {
@@ -436,9 +422,9 @@ impl RowGeometry {
                     galley,
                 });
             }
-            breadcrumb_h = y + line_h + TIER_GAP - (identity_top + identity_h + TIER_GAP);
+            breadcrumb_h = y + line_h + TIER_GAP - (identity_bottom + TIER_GAP);
         }
-        let state_top = identity_top + identity_h + TIER_GAP + breadcrumb_h;
+        let state_top = identity_bottom + TIER_GAP + breadcrumb_h;
         let state_center_y = state_top + state_h / 2.0;
         let levels: Vec<_> = row
             .ancestry
@@ -506,10 +492,7 @@ impl RowGeometry {
                 .zip(badge_left)
                 .zip(badge_size)
                 .map(|((galley, left), size)| (centered(left, size), galley)),
-            path: path_galley.map(|galley| {
-                let size = galley.size();
-                (centered(content_right - size.x, size), galley)
-            }),
+            path,
         }
     }
 
@@ -567,25 +550,14 @@ fn paint_pips(
             Vec2::new(group.width, layout.height),
         )
         .round_to_pixels(ppp);
-        let fill = if group.is_active {
-            with_alpha(colors.accent, 0.16 * row_alpha)
-        } else {
-            // Keep group fill darker than a hovered row, so hover remains a
-            // row-level wash instead of erasing window boundaries.
-            with_alpha(colors.bg_darkest, 0.3 * row_alpha)
-        };
+        let fill = with_alpha(colors.bg_darkest, 0.3 * row_alpha);
         let stroke = if group.is_active {
-            Stroke::new(GROUP_STROKE_W, with_alpha(colors.accent, row_alpha))
-        } else if group.is_return_target {
-            // `border` is the theme's quiet structural outline; a
-            // high-contrast text color made this capsule compete with the
-            // context name and the activity dots.
-            Stroke::new(GROUP_STROKE_W_RETURN, with_alpha(colors.border, row_alpha))
-        } else {
             Stroke::new(
-                GROUP_STROKE_W,
-                with_alpha(colors.text_dim, 0.72 * row_alpha),
+                GROUP_STROKE_W_ACTIVE,
+                with_alpha(colors.text_secondary(colors.bg_sidebar), row_alpha),
             )
+        } else {
+            Stroke::new(GROUP_STROKE_W, with_alpha(colors.border, row_alpha))
         };
         painter.rect_filled(group_rect, WINDOW_GROUP_RADIUS, fill);
         painter.rect_stroke(group_rect, WINDOW_GROUP_RADIUS, stroke, StrokeKind::Inside);
@@ -712,7 +684,20 @@ fn sense_pips(
                     format!("Go to pane {}", pane.name),
                 )
             });
-            let hit = hit.on_hover_text(&pane.name);
+            let hit = hit.on_hover_ui(|ui| {
+                let status = if dots.static_health_pips.contains(&dot_i) {
+                    Some("warning".to_owned())
+                } else {
+                    dots.activities
+                        .get(dot_i)
+                        .and_then(Option::as_ref)
+                        .map(|state| state.as_str().replace('_', " "))
+                };
+                ui.label(match status {
+                    Some(status) => format!("{} · {status}", pane.name),
+                    None => pane.name.clone(),
+                });
+            });
             input.hovered |= hit.hovered();
             if hit.clicked() {
                 input.clicked = Some(pane.id);
@@ -767,6 +752,18 @@ impl SidebarRow {
             pip_input.clicked = pip_input.clicked.or(input.clicked);
         }
         let hovered = response.hovered() || pip_input.hovered;
+        let row_fill = if self.is_active {
+            if row_alpha < 1.0 {
+                with_alpha(colors.bg_active, row_alpha)
+            } else {
+                colors.accent.gamma_multiply(0.14)
+            }
+        } else if hovered && !self.is_dragging {
+            with_alpha(colors.bg_hover, row_alpha)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let mut row_background = colors.bg_sidebar.blend(row_fill);
 
         // --- Background ---------------------------------------------------
         // A 4pt horizontal inset gives the pill breathing room from the
@@ -775,23 +772,10 @@ impl SidebarRow {
             Pos2::new(rect.min.x + style::SPACE_XS, rect.min.y),
             Pos2::new(rect.max.x - style::SPACE_XS, rect.max.y),
         );
-        if self.is_active {
-            if row_alpha < 1.0 {
-                // Dragging: a dim solid fill inside the rounded card, no outline.
-                ui.painter().rect_filled(
-                    selection_inset(card),
-                    style::RADIUS_SM,
-                    with_alpha(colors.bg_active, row_alpha),
-                );
-            } else {
-                paint_selection(ui.painter(), card, colors);
-            }
-        } else if hovered && !self.is_dragging {
-            ui.painter().rect_filled(
-                selection_inset(card),
-                style::RADIUS_SM,
-                with_alpha(colors.bg_hover, row_alpha),
-            );
+        if self.is_active && row_alpha == 1.0 {
+            paint_selection(ui.painter(), card, colors);
+        } else if row_fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(selection_inset(card), style::RADIUS_SM, row_fill);
         }
 
         if self.pane_dots.as_ref().is_some_and(|dots| {
@@ -801,11 +785,9 @@ impl SidebarRow {
         }) {
             let visual = crate::ui::activity::attention(ui.ctx());
             if visual.alpha > 0.0 {
-                ui.painter().rect_filled(
-                    selection_inset(card),
-                    style::RADIUS_SM,
-                    colors.state_needs_you.gamma_multiply(0.16 * visual.alpha),
-                );
+                let attention_fill = colors.state_needs_you.gamma_multiply(0.16 * visual.alpha);
+                ui.painter().rect_filled(selection_inset(card), style::RADIUS_SM, attention_fill);
+                row_background = row_background.blend(attention_fill);
             }
         }
 
@@ -815,7 +797,7 @@ impl SidebarRow {
                 ui,
                 format!("{}", idx + 1),
                 egui::FontId::proportional(style::TEXT_HINT),
-                with_alpha(colors.text_dim, row_alpha),
+                with_alpha(colors.text_secondary(row_background), row_alpha),
                 geom.gutter.center(),
             );
         }
@@ -828,7 +810,7 @@ impl SidebarRow {
             if self.is_active {
                 colors.text_primary
             } else {
-                colors.text_secondary(colors.bg_sidebar)
+                colors.text_secondary(row_background)
             },
             row_alpha,
         );
@@ -922,9 +904,7 @@ impl SidebarRow {
                 galley.clone(),
                 with_alpha(colors.accent, row_alpha),
                 with_alpha(colors.text_on(colors.accent), row_alpha),
-                if self.is_active {
-                    colors.bg_sidebar.blend(if row_alpha < 1.0 { with_alpha(colors.bg_active, row_alpha) } else { colors.accent.gamma_multiply(0.14) })
-                } else if hovered && !self.is_dragging { colors.bg_hover } else { colors.bg_sidebar },
+                row_background,
             );
         }
 
@@ -934,10 +914,12 @@ impl SidebarRow {
                 ui.painter(),
                 path_rect.min,
                 galley.clone(),
-                with_alpha(colors.text_dim, row_alpha),
+                with_alpha(
+                    Surface { fill: row_background }.foreground(colors.text_dim, Role::SmallText),
+                    row_alpha,
+                ),
             );
         }
-
         // --- Close ------------------------------------------------------------
         // The glyph is centered in the same rect the pointer is tested against,
         // so the target is exactly where the X appears.
@@ -969,6 +951,12 @@ impl SidebarRow {
         } else if breadcrumb_hovered || pip_input.hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         } else {
+            if let Some(path) = self.subtitle.as_ref().filter(|_| !self.is_dragging) {
+                response.clone().on_hover_ui(|ui| {
+                    ui.label(&self.ctx_name);
+                    ui.label(path);
+                });
+            }
             let content = Rect::from_min_max(
                 rect.min,
                 Pos2::new(geom.close.map_or(rect.max.x, |c| c.left()), rect.max.y),
@@ -1150,8 +1138,8 @@ mod tests {
 
     /// The two tiers each hold their own things and nothing crosses between
     /// them: the close action owns the identity tier's right edge, and the
-    /// pane-state tier lays pips, badge, and path out left to right without
-    /// any pair ever overlapping, at every panel width.
+    /// path has a dedicated line and the pane-state tier lays out pips and
+    /// badge left to right at every panel width.
     #[test]
     fn tiers_never_overlap_at_any_width() {
         for &panel_w in &[140.0_f32, 180.0, 220.0, 320.0, 480.0] {
@@ -1182,6 +1170,17 @@ mod tests {
                                 );
                             }
 
+                            let (path, _) = geom.path.as_ref().expect("root path");
+                            assert_eq!(path.left(), geom.title.left());
+                            assert!(path.top() >= geom.title.bottom());
+                            if let Some(close) = geom.close {
+                                assert!(path.top() >= close.bottom());
+                            }
+                            assert!(path.right() <= geom.rect.right());
+                            if let Some((origin, layout)) = &geom.pips {
+                                assert!(path.bottom() <= origin.y - layout.height / 2.0);
+                            }
+
                             // Pane-state tier, left to right.
                             let mut cursor = geom.gutter.right();
                             for (name, rect) in [
@@ -1195,7 +1194,6 @@ mod tests {
                                     }),
                                 ),
                                 ("badge", geom.badge.as_ref().map(|(rect, _)| *rect)),
-                                ("path", geom.path.as_ref().map(|(rect, _)| *rect)),
                             ] {
                                 let Some(rect) = rect else { continue };
                                 assert!(

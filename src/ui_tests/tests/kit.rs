@@ -1308,3 +1308,67 @@ fn screenshot_descriptor_kit_dropdown() {
         h.harness().get_by_label("Selected environment: Staging");
     }
 }
+
+#[test]
+fn screenshot_shared_host_controls() {
+    use crate::ui::button::{ButtonKind, KitButton};
+    use crate::ui::dialog::{ActionModal, DialogAction};
+    use crate::ui::{style, theme, typography};
+
+    for preset in ["plexi-dusk", "plexi-dawn"] {
+        for width in [720.0, 320.0] {
+            let colors = theme::Colors::from_config(&theme::preset_colors(preset).unwrap());
+            let accent = colors.accent;
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(width, 400.0))
+                .build_ui(move |ui| {
+                    if ui.ctx().cumulative_pass_nr() == 0 {
+                        theme::setup_fonts(ui.ctx());
+                        theme::setup_style(ui.ctx(), &colors);
+                        return;
+                    }
+                    let actions = [
+                        DialogAction::new("save", "Save", ButtonKind::Primary),
+                        DialogAction::new("cancel", "Cancel", ButtonKind::Secondary),
+                    ];
+                    ActionModal::new("shared_host_controls", "Workspace preferences", &actions)
+                        .width(style::MODAL_WIDTH_SM)
+                        .show(ui.ctx(), &colors, |ui| {
+                            typography::body(ui, "Choose how Plexi opens new panes.", &colors);
+                            typography::caption(ui, "Changes apply to this workspace.", &colors);
+                            ui.add_space(style::SPACE_MD);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(
+                                    KitButton::new("Split", &colors)
+                                        .kind(ButtonKind::Ghost)
+                                        .selected(true)
+                                        .focusable(false),
+                                );
+                                let tab =
+                                    ui.add(KitButton::new("Tab", &colors).kind(ButtonKind::Ghost));
+                                tab.request_focus();
+                                ui.add_enabled(
+                                    false,
+                                    KitButton::new("Window", &colors).kind(ButtonKind::Ghost),
+                                );
+                            });
+                        });
+                });
+            harness.run_steps(4);
+            assert!(
+                harness.output().shapes.iter().any(|clipped| matches!(
+                    &clipped.shape,
+                    egui::Shape::Rect(rect)
+                        if rect.stroke.color == accent
+                            && rect.stroke_kind == egui::StrokeKind::Outside
+                )),
+                "{preset} {width}: keyboard focus ring missing"
+            );
+            harness
+                .render()
+                .expect("render shared host controls")
+                .save(evidence_png!(format!("_{preset}_{width}")))
+                .expect("write evidence");
+        }
+    }
+}

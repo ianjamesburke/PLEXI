@@ -308,9 +308,6 @@ impl PlexiApp {
             .frame(egui::Frame::new().fill(self.colors.border))
             .show_inside(ui, |_ui| {});
 
-        // Zoom path bar (context breadcrumb, column pips)
-        self.draw_zoom_path_bar(ui);
-
         // Sidebar
         if self.sidebar_visible {
             self.show_sidebar_panel(ui);

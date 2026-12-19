@@ -1,6 +1,6 @@
 # Cmd+Escape follows context ancestry and leaves root panes visible.
 macos_only = true
-sizes = [[1280.0, 800.0], [720.0, 600.0]]
+sizes = [[1280.0, 800.0], [400.0, 600.0]]
 
 [[steps]]
 open = { kind = "builtin", id = "text-editor", as = "plan", args = ["{tmp}/plan.md"] }
@@ -29,9 +29,11 @@ key = { target = "work", value = "cmd+s" }
 [[steps]]
 focus = "plan"
 [[steps]]
-push_to_subcontext = "Detail"
+push_to_subcontext = "Detailed investigation of context navigation and the window toolbar"
 [[steps]]
 assert = { pane_count = 1, context_count = 3 }
+[[steps]]
+shot = "context-nested.png"
 [[steps]]
 key = { target = "host", value = "cmd+escape" }
 [[steps]]

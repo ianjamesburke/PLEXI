@@ -79,12 +79,18 @@ fn titlebar_title_never_overlaps_toolbar_at_any_scale_or_width() {
             });
             h.run_steps(3);
             h.with_app(|app| {
-                let get = |name| app.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(name)));
+                let get = |name| {
+                    app.ctx
+                        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(name)))
+                };
                 let title = get("titlebar_title_rect").expect("title geometry must be published");
-                let visible = app.ctx.data(|d| d.get_temp::<String>(egui::Id::new("titlebar_visible_title"))).unwrap();
+                let visible = app
+                    .ctx
+                    .data(|d| d.get_temp::<String>(egui::Id::new("titlebar_visible_title")))
+                    .unwrap();
                 if visible.is_empty() {
                     saw_hidden = true;
-                } else if visible.ends_with('…') {
+                } else if visible.starts_with('…') {
                     saw_elided = true;
                 } else if (title.center().x - app.ctx.content_rect().center().x).abs() < 0.1 {
                     saw_centered = true;
@@ -92,14 +98,32 @@ fn titlebar_title_never_overlaps_toolbar_at_any_scale_or_width() {
                     saw_shifted = true;
                 }
                 for name in ["help", "version", "attention_mailbox", "gallery"] {
-                    let item = app.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("toolbar_ctl_rect", name))))
-                        .or_else(|| app.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("toolbar_ctl_rect", "overflow"))))).expect("toolbar item or named overflow");
-                    assert!(!title.intersects(item), "scale {scale}, width {width}: title {title:?} overlaps {name} {item:?}");
+                    let item = app
+                        .ctx
+                        .data(|d| {
+                            d.get_temp::<egui::Rect>(egui::Id::new(("toolbar_ctl_rect", name)))
+                        })
+                        .or_else(|| {
+                            app.ctx.data(|d| {
+                                d.get_temp::<egui::Rect>(egui::Id::new((
+                                    "toolbar_ctl_rect",
+                                    "overflow",
+                                )))
+                            })
+                        })
+                        .expect("toolbar item or named overflow");
+                    assert!(
+                        !title.intersects(item),
+                        "scale {scale}, width {width}: title {title:?} overlaps {name} {item:?}"
+                    );
                 }
             });
         }
     }
-    assert!(saw_centered && saw_shifted && saw_elided && saw_hidden, "must exercise center, shift, truncate, and hide: centered={saw_centered} shifted={saw_shifted} elided={saw_elided} hidden={saw_hidden}");
+    assert!(
+        saw_centered && saw_shifted && saw_elided && saw_hidden,
+        "must exercise center, shift, truncate, and hide: centered={saw_centered} shifted={saw_shifted} elided={saw_elided} hidden={saw_hidden}"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -131,9 +155,7 @@ fn titlebar_compact_controls_preserve_native_exclusion() {
             .into_iter()
             .filter_map(|name| {
                 app.ctx
-                    .data(|d| {
-                        d.get_temp::<egui::Rect>(egui::Id::new(("toolbar_ctl_rect", name)))
-                    })
+                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("toolbar_ctl_rect", name))))
                     .map(|rect| (name, rect))
             })
             .collect();
@@ -170,7 +192,7 @@ fn titlebar_compact_controls_preserve_native_exclusion() {
 // layout-minimum: 400 physical pixels; native safe area kept; toolbar actions overflow
 #[cfg(target_os = "macos")]
 #[test]
-fn screenshot_titlebar_scales() {
+fn screenshot_titlebar_navigation_scales() {
     for theme in ["plexi-dusk", "plexi-dawn"] {
         for scale in [1.0_f32, 2.0] {
             for width in [400.0_f32, 700.0, 1600.0] {
@@ -195,7 +217,43 @@ fn screenshot_titlebar_scales() {
                         crate::config::DEFAULT_TERMINAL_MINIMUM_CONTRAST,
                     );
                     crate::ui::theme::setup_style(&app.ctx, &app.colors);
-                    app.router.get_mut(0).name = "attention demo".to_string().into();
+                    if width == 700.0 {
+                        app.router.get_mut(0).name = "attention demo".to_string().into();
+                    } else {
+                        let root_id = crate::testing::reserve_test_context_id();
+                        let active = app.router.active().context_id;
+                        let root = app.router.active().root.clone();
+                        app.router.push(crate::host::context::Context {
+                            name: "A long root workspace for reviewing pending requests"
+                                .to_string()
+                                .into(),
+                            context_id: root_id,
+                            root: root.clone(),
+                            parent_id: None,
+                            description: None,
+                            depth: 0,
+                            parked: false,
+                        });
+                        app.router.get_mut(0).parent_id = Some(root_id);
+                        app.router.get_mut(0).depth = 1;
+                        app.router.get_mut(0).name = "Review attention".to_string().into();
+
+                        let window_id = app.next_window_id;
+                        app.next_window_id += 1;
+                        app.windows.push(Window {
+                            window_id,
+                            context_id: active,
+                            name: String::new(),
+                            path: root,
+                            tree: egui_tiles::Tree::empty("titlebar-second-window"),
+                            panes: Default::default(),
+                            focused_pane: None,
+                            zoomed_pane: None,
+                            grid_x: 1,
+                            grid_y: 0,
+                            tree_history: Default::default(),
+                        });
+                    }
                     app.windows[app.active_window]
                         .panes
                         .get_mut(&id)
@@ -212,6 +270,26 @@ fn screenshot_titlebar_scales() {
                     );
                 });
                 h.run_steps(4);
+                h.with_app(|app| {
+                    let visible = app
+                        .ctx
+                        .data(|d| d.get_temp::<String>(egui::Id::new("titlebar_visible_title")))
+                        .unwrap();
+                    assert!(!visible.contains("needs_you"));
+                    if width == 700.0 {
+                        assert_eq!(visible, "attention demo");
+                    } else {
+                        assert!(visible.ends_with("1 / 2"), "{visible:?}");
+                        if width == 400.0 && scale == 1.0 {
+                            assert!(visible.contains("Review attention"), "{visible:?}");
+                        } else if width == 1600.0 {
+                            assert!(visible.contains("› Review attention"), "{visible:?}");
+                        }
+                    }
+                });
+                if width == 700.0 {
+                    assert!(h.host_has_label("Context: attention demo"));
+                }
                 // Registered toolbar fixture: the title, attention chip and
                 // actions fit, contrast and clear the native safe area at
                 // every width, zoom and theme.
@@ -243,7 +321,7 @@ fn render_hovering(h: &mut PlexiUiHarness, rect: egui::Rect) -> image::RgbaImage
 /// sidebar context menu and the toolbar overflow menu in both themes.
 #[cfg(target_os = "macos")]
 #[test]
-fn screenshot_context_and_overflow_menu_hover_states() {
+fn screenshot_titlebar_context_and_overflow_menu_hover_states() {
     for theme in ["plexi-dusk", "plexi-dawn"] {
         let apply_theme = |h: &mut PlexiUiHarness| {
             h.with_app_mut(|app| {
@@ -263,7 +341,7 @@ fn screenshot_context_and_overflow_menu_hover_states() {
         h.with_app_mut(|app| app.sidebar_visible = true);
         h.run_steps(4);
         let name = h.with_app(|app| app.router.get(0).name.to_string());
-        // The context name also labels the title bar; the sidebar row is the leftmost match.
+        // The sidebar row uses the context name as its accessible label.
         let row = h
             .harness()
             .get_all_by_label(&name)

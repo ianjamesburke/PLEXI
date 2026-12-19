@@ -1613,8 +1613,8 @@ fn screenshot_file_browser_narrow_toolbar_keeps_its_actions() {
     }
 }
 
-/// Visual review (stint 1965 item 6): after the Explorer goes up a folder,
-/// the title names the folder it shows, not the one it opened in.
+/// Explorer navigation updates the native window title while the toolbar
+/// continues to identify the active context.
 #[test]
 fn screenshot_file_browser_title_follows_navigation() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1625,16 +1625,26 @@ fn screenshot_file_browser_title_follows_navigation() {
     h.with_app_mut(|app| app.sidebar_visible = false);
     h.open_file_browser(launch);
     h.run_steps(3);
-    let painted = |h: &mut PlexiUiHarness, label: &str| {
-        h.harness().output().shapes.iter().any(|shape| {
-            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().ends_with(label))
+    let native_title_ends_with = |h: &PlexiUiHarness, label: &str| {
+        h.with_app(|app| {
+            app.last_sent_window_title
+                .as_deref()
+                .is_some_and(|title| title.ends_with(label))
         })
     };
-    assert!(painted(&mut h, "\u{2014} launch-folder"));
+    let toolbar_title = |h: &PlexiUiHarness| {
+        h.with_app(|app| {
+            app.ctx
+                .data(|d| d.get_temp::<String>(egui::Id::new("titlebar_visible_title")))
+                .expect("toolbar navigation")
+        })
+    };
+    let context_before = toolbar_title(&h);
+    assert!(native_title_ends_with(&h, " — launch-folder"));
     h.harness().key_press(egui::Key::ArrowLeft);
     for _ in 0..40 {
         h.step();
-        if painted(&mut h, "\u{2014} parent-folder") {
+        if native_title_ends_with(&h, " — parent-folder") {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1643,9 +1653,10 @@ fn screenshot_file_browser_title_follows_navigation() {
     h.save_screenshot(&evidence_png!())
         .expect("render the title after navigating");
     assert!(
-        painted(&mut h, "\u{2014} parent-folder"),
-        "the title names the folder shown"
+        native_title_ends_with(&h, " — parent-folder"),
+        "the native title names the folder shown"
     );
+    assert_eq!(toolbar_title(&h), context_before);
 }
 
 /// Stint 1905: End in a long folder scrolls the list to the last row while the

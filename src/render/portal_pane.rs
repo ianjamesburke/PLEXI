@@ -23,6 +23,7 @@ static LOG_PORTAL_HEADER: Once = Once::new();
 pub(crate) struct PortalRenderParams<'a> {
     pub(crate) tile_id: TileId,
     pub(crate) pane_id: &'a PaneId,
+    pub(crate) is_focused: bool,
     pub(crate) preview: &'a PortalPreview,
     /// Display name of the pane this portal's context was spawned from.
     pub(crate) lineage_parent: Option<&'a str>,
@@ -88,6 +89,7 @@ pub(crate) fn render(
     let PortalRenderParams {
         tile_id,
         pane_id,
+        is_focused,
         preview,
         lineage_parent,
         tab_info,
@@ -110,6 +112,7 @@ pub(crate) fn render(
         NameBarParams {
             tile_id,
             pane_id,
+            is_focused,
             tab_info,
             tab_labels,
             tab_activities,

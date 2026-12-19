@@ -11,11 +11,11 @@ use plexi_host_model::strip::ColumnWidthPreset;
 use crate::ui::card_block::{layout_card, paint_card, wrap_text, CardForm, CardSpec, CardState};
 use crate::ui::style;
 use egui::{
-    Align2, CornerRadius, FontFamily, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2,
+    Align2, CornerRadius, FontFamily, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2,
 };
 use egui_tiles::{Container, LinearDir, Tile, TileId};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Pane view and the experimental workspace overview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -1721,97 +1721,6 @@ impl PlexiApp {
         self.host
             .strip_mut(context_id)
             .expect("strip inserted for context")
-    }
-
-    /// Render the single 1-line Path Bar at the top of the window (`34px` height):
-    /// - Left: Context breadcrumb (`root › child`) + current zoom level badge when zoomed out
-    /// - Center: Niri-style column strip position pips (`• ● •`) at `Columns`, or atlas count
-    /// - Right: Calm Attention Queue pill (`◆N · total` + top bar preview, clickable to toggle `Cmd+I`)
-    // layout-gap: no layout-report matrix yet
-    pub(crate) fn draw_zoom_path_bar(&mut self, ui: &mut egui::Ui) {
-        let colors = self.colors;
-        let active_ctx_id = match self.zoom.level {
-            ZoomLevel::Columns => self.router.active().context_id,
-            ZoomLevel::TreeAtlas => self
-                .zoom
-                .atlas_focused_context
-                .unwrap_or_else(|| self.router.active().context_id),
-        };
-        let breadcrumb = self.context_breadcrumb_string(active_ctx_id);
-        egui::Panel::top("zoom_path_bar")
-            .exact_size(style::PATH_BAR_H)
-            .frame(
-                egui::Frame::NONE
-                    .fill(colors.bg_darkest)
-                    .inner_margin(egui::Margin::symmetric(14, 0)),
-            )
-            .show_inside(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let bar = ui.max_rect();
-                    ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        |ui| {
-                            ui.set_clip_rect(ui.clip_rect().intersect(bar));
-                            // Breadcrumb
-                            ui.label(
-                                RichText::new(&breadcrumb)
-                                    .font(crate::ui::theme::font_medium(style::TEXT_CAPTION))
-                                    .color(colors.text_primary),
-                            );
-
-                            // Level badge when zoomed out
-                            match self.zoom.level {
-                                ZoomLevel::Columns => {}
-                                ZoomLevel::TreeAtlas => {
-                                    ui.label(
-                                        RichText::new("· TREE ATLAS")
-                                            .size(style::TEXT_META)
-                                            .color(colors.accent),
-                                    );
-                                }
-                            }
-
-                            if self.zoom.level == ZoomLevel::Columns {
-                                let windows: Vec<_> = self
-                                    .windows
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, window)| window.context_id == active_ctx_id)
-                                    .collect();
-                                if windows.len() > 1 {
-                                    let position = windows
-                                        .iter()
-                                        .position(|(index, _)| *index == self.active_window)
-                                        .unwrap_or(0)
-                                        + 1;
-                                    ui.add_space(style::SPACE_SM);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Window {position} / {}",
-                                            windows.len()
-                                        ))
-                                        .size(style::TEXT_META)
-                                        .color(colors.text_dim),
-                                    );
-                                }
-                            }
-
-                            // Transient hint if active
-                            if let Some((ref hint, at)) = self.attention_queue.transient_hint {
-                                if at.elapsed() < Duration::from_millis(1600) {
-                                    ui.add_space(style::SPACE_SM);
-                                    ui.label(
-                                        RichText::new(hint)
-                                            .size(style::TEXT_HINT)
-                                            .color(colors.zoom_needs),
-                                    );
-                                }
-                            }
-                        },
-                    );
-                });
-            });
     }
 
     /// Render the `ZoomLevel::TreeAtlas` view inside the central canvas (Mini Motorways style).

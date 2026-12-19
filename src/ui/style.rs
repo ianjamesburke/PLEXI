@@ -66,10 +66,10 @@ pub const RADIUS_BAR: CornerRadius = RADIUS_MEDIUM;
 /// Shared silhouette for pane content and focus outlines.
 pub const RADIUS_PANE: CornerRadius = RADIUS_SMALL;
 /// Focus is independent of the inter-pane gap, including when the gap is zero.
-pub const PANE_FOCUS_WIDTH: f32 = 2.5;
+pub const PANE_FOCUS_WIDTH: f32 = 1.5;
 pub const PANE_STATE_WIDTH: f32 = 1.5;
 /// Air between the inner ring edge and pane content (terminal grid, header glyphs).
-pub const PANE_CONTENT_GAP: f32 = 2.0;
+pub const PANE_CONTENT_GAP: f32 = 3.0;
 /// Clear both pane rings and leave a small gap for pane content.
 pub const PANE_CONTENT_INSET: f32 = PANE_FOCUS_WIDTH + PANE_STATE_WIDTH + PANE_CONTENT_GAP;
 
@@ -215,7 +215,6 @@ pub const CHIP_ARROW: f32 = 6.0;
 
 // ── Zoom / Niri Column / Atlas geometry tokens ─────────────────────────────
 pub const TOOLBAR_H: f32 = 28.0;
-pub const PATH_BAR_H: f32 = 34.0;
 pub const STRIP_PEEK_W: f32 = 28.0;
 pub const ATLAS_NODE_W: f32 = 216.0;
 pub const ATLAS_NODE_H: f32 = 84.0;
@@ -312,14 +311,9 @@ pub const TABLE_HEADER_H: f32 = 28.0;
 /// workspace is dimmed.
 pub const SCRIM_ALPHA: u8 = 190;
 
-/// Inner padding of a modal frame (horizontal, vertical). Applied via
-/// `egui::Margin::symmetric`. Judged by screenshot at ppp 1.0 and 2.0 across
-/// the command palette, the notes picker, and a confirm modal: the frame's
-/// own border and shadow already separate it from the scrim, so the padding
-/// only has to keep text off the edge. Past ~12/10 the gap reads as dead air
-/// rather than as breathing room.
-pub const MODAL_PADDING_H: i8 = 12;
-pub const MODAL_PADDING_V: i8 = 10;
+/// Modal frame insets. The shell budgets for them before allocating its content.
+pub const MODAL_PADDING_H: i8 = 16;
+pub const MODAL_PADDING_V: i8 = 12;
 
 /// Floor for a modal's scrolling body when the window is shorter than the
 /// modal chrome; below this the body scrolls in a usable strip.

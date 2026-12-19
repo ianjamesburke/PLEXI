@@ -177,17 +177,10 @@ impl Colors {
             .unwrap_or(self.text_primary)
     }
 
-    /// Background for terminal pane name bars: `terminal_bg` darkened ~12%.
-    /// Matches the zoom overlay, where the same bar is painted at 0.88
-    /// opacity over the dark scrim — keeps the header tone identical in
-    /// tiled and zoomed views across every theme.
+    /// Keep pane headers between the work surface and the host toolbar
+    /// so a light theme doesn't acquire a dark strip above each pane.
     pub fn pane_header_bg(&self) -> Color32 {
-        let [r, g, b, _] = self.terminal_bg.to_array();
-        Color32::from_rgb(
-            (r as f32 * 0.88) as u8,
-            (g as f32 * 0.88) as u8,
-            (b as f32 * 0.88) as u8,
-        )
+        lerp_color(self.terminal_bg, self.bg_toolbar, 0.65)
     }
 
     /// Surface depth tint for tree depth 0..4 (clamped at 4).
@@ -939,20 +932,20 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
         "plexi-night" => Some(ThemeConfig {
             preset: None,
 
-            bg_darkest: s("#000000"),
-            bg_sidebar: s("#0c0c14"),
-            bg_toolbar: s("#0c0c14"),
-            terminal_bg: s("#0f0f1a"),
-            bg_hover: s("#202030"),
-            bg_sidebar_hover: s("#242436"),
-            bg_active: s("#33334f"),
-            text_primary: s("#e8e8f0"),
-            text_dim: s("#9a9af5"),
-            text_section: s("#7777cc"),
+            bg_darkest: s("#07070b"),
+            bg_sidebar: s("#111117"),
+            bg_toolbar: s("#111117"),
+            terminal_bg: s("#15151c"),
+            bg_hover: s("#24242d"),
+            bg_sidebar_hover: s("#282831"),
+            bg_active: s("#363641"),
+            text_primary: s("#ececf5"),
+            text_dim: s("#aaaab8"),
+            text_section: s("#a1a1af"),
             accent: s("#7c3aed"),
-            border: s("#33334f"),
+            border: s("#373741"),
             foreground: s("#e8e8f0"),
-            background: s("#0f0f1a"),
+            background: s("#15151c"),
             black: s("#1a1a28"),
             red: s("#ef4444"),
             green: s("#4ade80"),
@@ -975,20 +968,20 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
         "plexi-dusk" => Some(ThemeConfig {
             preset: None,
 
-            bg_darkest: s("#1a1b30"),
-            bg_sidebar: s("#22233c"),
-            bg_toolbar: s("#22233c"),
-            terminal_bg: s("#292a44"),
-            bg_hover: s("#30314e"),
-            bg_sidebar_hover: s("#37385a"),
-            bg_active: s("#44446c"),
-            text_primary: s("#e8e8f0"),
-            text_dim: s("#afafff"),
-            text_section: s("#8a8aef"),
+            bg_darkest: s("#14151d"),
+            bg_sidebar: s("#1b1c26"),
+            bg_toolbar: s("#1b1c26"),
+            terminal_bg: s("#22232f"),
+            bg_hover: s("#2b2c37"),
+            bg_sidebar_hover: s("#31323e"),
+            bg_active: s("#433e54"),
+            text_primary: s("#ececf5"),
+            text_dim: s("#b0b1c2"),
+            text_section: s("#a5a7bc"),
             accent: s("#8755f5"),
-            border: s("#44446c"),
+            border: s("#42434e"),
             foreground: s("#e8e8f0"),
-            background: s("#292a44"),
+            background: s("#22232f"),
             black: s("#1a1b30"),
             red: s("#f26b6b"),
             green: s("#4ade80"),
@@ -1011,20 +1004,20 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
         "plexi-dawn" => Some(ThemeConfig {
             preset: None,
 
-            bg_darkest: s("#b9b8cc"),
-            bg_sidebar: s("#cecddd"),
-            bg_toolbar: s("#cecddd"),
-            terminal_bg: s("#d7d6e4"),
-            bg_hover: s("#bab9ce"),
-            bg_sidebar_hover: s("#b5b4ca"),
-            bg_active: s("#a6a5c1"),
-            text_primary: s("#17172b"),
-            text_dim: s("#33335f"),
-            text_section: s("#40406e"),
+            bg_darkest: s("#babac0"),
+            bg_sidebar: s("#d4d4da"),
+            bg_toolbar: s("#d4d4da"),
+            terminal_bg: s("#e0e0e5"),
+            bg_hover: s("#bfbfc8"),
+            bg_sidebar_hover: s("#bdbdc6"),
+            bg_active: s("#b1aac5"),
+            text_primary: s("#202028"),
+            text_dim: s("#3f3f4a"),
+            text_section: s("#494954"),
             accent: s("#5b21b6"),
-            border: s("#9392b4"),
+            border: s("#aaaab3"),
             foreground: s("#17172b"),
-            background: s("#d7d6e4"),
+            background: s("#e0e0e5"),
             black: s("#2a2a48"),
             red: s("#a3181b"),
             green: s("#125a2c"),
@@ -1047,20 +1040,20 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
         "plexi-day" => Some(ThemeConfig {
             preset: None,
 
-            bg_darkest: s("#d8d8e8"),
-            bg_sidebar: s("#ededf5"),
-            bg_toolbar: s("#ededf5"),
-            terminal_bg: s("#f5f5fb"),
-            bg_hover: s("#d8d8ea"),
-            bg_sidebar_hover: s("#d0d0e6"),
-            bg_active: s("#bcbcd8"),
-            text_primary: s("#1a1a2e"),
-            text_dim: s("#46468a"),
-            text_section: s("#585894"),
+            bg_darkest: s("#dadade"),
+            bg_sidebar: s("#eeeef1"),
+            bg_toolbar: s("#eeeef1"),
+            terminal_bg: s("#f7f7fa"),
+            bg_hover: s("#d7d7df"),
+            bg_sidebar_hover: s("#d2d2da"),
+            bg_active: s("#c8c0d9"),
+            text_primary: s("#202028"),
+            text_dim: s("#484852"),
+            text_section: s("#51515d"),
             accent: s("#7c3aed"),
-            border: s("#b8b8d4"),
+            border: s("#c0c0cb"),
             foreground: s("#1a1a2e"),
-            background: s("#f5f5fb"),
+            background: s("#f7f7fa"),
             black: s("#2a2a40"),
             red: s("#c81e1e"),
             green: s("#15803d"),
