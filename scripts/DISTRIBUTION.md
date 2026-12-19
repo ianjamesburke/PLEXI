@@ -79,8 +79,12 @@ commands may have their own system dependencies.
 
 The builder assembles channel-specific Mac bundle names, executable names and
 identifiers before signing.
-`PLEXI_SIGN_IDENTITY` selects an available signing identity; local builds may
-fall back to ad-hoc signing. A public release build may not: release CI imports
+`just install` on Alpha and `just pr-install` both use `scripts/install.sh`.
+An explicit `PLEXI_SIGN_IDENTITY` selects the local signer. Otherwise the script
+selects `Plexi Dev` when available and the packager falls back to ad-hoc signing
+when it is absent. Locally built Beta packages follow the same selection.
+
+Published Beta and stable packages require a pinned signer. Release CI imports
 the protected persistent `Plexi Dev` PKCS#12 identity and compares its leaf
 certificate SHA-1 against the pinned release signing secret. Package assembly
 records the authority, certificate digest, and designated requirement; CI
@@ -115,6 +119,15 @@ recreation, rotation, or recovery.
 It uses a disposable private Keychain and checks that the user's default
 Keychain and search list are unchanged. CI rebuilds B with a different compiled
 build tag; identical executable bytes are rejected as insufficient evidence.
+
+The private Keychain created by `SecKeychainCreate` in this test uses the older
+format without the partition lists involved in login Keychain access (stint
+2145). A pass establishes continuity in that private store only. To qualify a
+signer change, the account owner must also check a same-build restart and then
+two distinct Alpha builds on the same login account. Record the signer, build
+identities, whether the saved decision and pending question survived, any
+password prompt and any seal rotation before and after the change. Keep
+credentials and Keychain contents out of the report.
 
 For CI qualification without publication, dispatch `release.yml` with
 `verify_only=true` and `tag` set to the source ref to test. This runs the real
