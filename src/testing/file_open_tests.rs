@@ -1956,3 +1956,78 @@ mod person_open {
         assert!(f.root.is_dir());
     }
 }
+
+/// The unit-test executable is libtest. Stand in for the CLI child at the
+/// process boundary, forwarding its literal argv to the real socket harness.
+#[test]
+fn saved_cli_step_opens_beside_the_invoker_after_focus_moves() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut h, invoker, _) = caller();
+    let root = h.workspace_root();
+    let other = *h.app.windows[0]
+        .panes
+        .keys()
+        .find(|id| **id != invoker)
+        .unwrap();
+    let child = crate::config::config_dir().join("step-cli");
+    std::fs::write(
+        &child,
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$PLEXI_PANE_ID" "$@" > request.tmp
+mv request.tmp request
+i=0
+while [ ! -f reply ]; do
+    i=$((i+1))
+    [ "$i" -lt 1000 ] || exit 1
+    sleep .01
+done
+cat reply
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let name = "a ; literal.md";
+    std::fs::write(root.join(name), "saved").unwrap();
+    h.write_saved_command_fixture(
+        "edit",
+        toml::Table::from_iter([("steps".into(), vec!["true", "open $1"].into())]),
+    );
+    h.app
+        .queue_user_command_with_args("edit", None, vec![name.into()]);
+    h.app.drain_pending_user_commands();
+    h.focus_pane(other);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut opened = None;
+    while !h.app.user_command_runs.is_empty() {
+        h.hidden_frame();
+        if opened.is_none() && root.join("request").exists() {
+            let request = std::fs::read_to_string(root.join("request")).unwrap();
+            let args: Vec<_> = request.lines().collect();
+            let id = invoker.to_string();
+            assert_eq!(args, [id.as_str(), "open", name, "--from", &id]);
+            let reply = Open {
+                from: Some(args[4].parse().unwrap()),
+                ..Open::new(args[2], &root, invoker)
+            }
+            .send(&mut h, &OUTSIDE);
+            let pane = reply["pane_id"].as_u64().expect("editor pane");
+            std::fs::write(root.join("reply"), pane.to_string()).unwrap();
+            opened = Some(pane);
+        }
+        assert!(std::time::Instant::now() < deadline, "saved open timed out");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        h.app.command_toasts.get("edit").is_none(),
+        "{:?}",
+        h.app.command_toasts.get("edit")
+    );
+    let editor = opened.expect("child ran");
+    assert!(is_right_sibling(&h, invoker, editor));
+    assert_eq!(editor_buffer(&mut h, editor).1, "saved");
+    assert_eq!(
+        h.app.command_toasts.finished("edit").unwrap().output,
+        Some(editor.to_string())
+    );
+}

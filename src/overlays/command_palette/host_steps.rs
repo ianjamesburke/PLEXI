@@ -35,8 +35,8 @@ impl PlexiApp {
                     command.name,
                     rendered.chars().count()
                 );
-                spawn_shell_step(
-                    sh,
+                spawn_process_step(
+                    StepProgram::Shell(sh),
                     ws_root,
                     default_pane_id,
                     std::sync::Arc::clone(&self.ui_wake),
@@ -159,7 +159,7 @@ impl PlexiApp {
         ws_root: Option<&std::path::Path>,
         default_pane_id: Option<u64>,
     ) -> HostStepOutcome {
-        use crate::cli::args::{Cli, Commands, PaneCmd, ViewCmd};
+        use crate::cli::args::{Cli, Commands, FileCmd, PaneCmd, ViewCmd};
         use clap::Parser;
 
         let cli = match Cli::try_parse_from(argv) {
@@ -209,6 +209,50 @@ impl PlexiApp {
         };
 
         let origin = crate::broker::caller::RequestOrigin::from_input(command.input);
+        // Only a human may launch a child. It has no pane grant, even
+        // when its placement and argument defaults refer to a pane.
+        let spawn = |open_without_from: bool| {
+            if command.input != InputOrigin::Human {
+                log::info!(
+                    "user_command: refused Plexi child name={} origin=injected_input",
+                    command.name
+                );
+                return step_failed(1, "injected input cannot run a Plexi child process");
+            }
+            let args = &argv[1..];
+            let mut anchored;
+            // A child of the host is an external socket peer. File open
+            // needs an explicit anchor, which only makes sense on this host.
+            let args = match default_pane_id {
+                Some(pane)
+                    if open_without_from
+                        && cli
+                            .socket
+                            .as_ref()
+                            .is_none_or(|path| *path == crate::platform::ipc::endpoint_path()) =>
+                {
+                    anchored = args.to_vec();
+                    let at = args
+                        .iter()
+                        .position(|arg| arg == "--")
+                        .unwrap_or(args.len());
+                    anchored.splice(at..at, ["--from".into(), pane.to_string()]);
+                    &anchored[..]
+                }
+                _ => args,
+            };
+            log::info!(
+                "user_command: Plexi child name={} argc={}",
+                command.name,
+                args.len()
+            );
+            spawn_process_step(
+                StepProgram::Plexi(args),
+                ws_root,
+                default_pane_id,
+                std::sync::Arc::clone(&self.ui_wake),
+            )
+        };
         match cli.command {
             Some(Commands::Pane { cmd }) => match cmd {
                 PaneCmd::New {
@@ -403,7 +447,7 @@ impl PlexiApp {
                         }
                     })
                 }
-                _ => step_failed(1, "a saved command step cannot run this pane command"),
+                _ => spawn(false),
             },
             Some(Commands::Agent {
                 cmd:
@@ -502,7 +546,9 @@ impl PlexiApp {
                     Ok(payload) => payload,
                     Err(error) => return step_failed(1, error.to_string()),
                 };
-                if let Err(error) = crate::cli::agent::attach_work_ref(&mut payload, work_ref.as_deref()) {
+                if let Err(error) =
+                    crate::cli::agent::attach_work_ref(&mut payload, work_ref.as_deref())
+                {
                     return step_failed(2, error);
                 }
                 let req = match serde_json::from_value::<plexi_protocol::HostRequest>(payload) {
@@ -586,7 +632,14 @@ impl PlexiApp {
                     }
                 })
             }
-            _ => step_failed(1, "a saved command step cannot run this plexi command"),
+            Some(
+                Commands::Open(args)
+                | Commands::File {
+                    cmd: FileCmd::Open(args),
+                },
+            ) => spawn(args.from.is_none()),
+            Some(_) => spawn(false),
+            None => step_failed(2, "a saved step needs a Plexi subcommand"),
         }
     }
 }
