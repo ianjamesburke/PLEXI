@@ -551,7 +551,7 @@ fn component_key(sha256: &str, entry: &Path) -> String {
     format!("component:{sha256}@{}", entry.display())
 }
 
-fn tree_key(image: &crate::app::package::ImageDigest, root: &Path) -> String {
+pub(super) fn tree_key(image: &crate::app::package::ImageDigest, root: &Path) -> String {
     format!(
         "image-v{}:{}@{}",
         image.projection_version,

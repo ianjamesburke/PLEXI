@@ -6166,8 +6166,9 @@ impl LivePythonPane {
     fn cli_identity(&self) -> crate::host::cli_ops::service::PaneIdentity {
         let (pane_id, context_id) = self.pane_owner.unwrap_or((0, 0));
         crate::host::cli_ops::service::PaneIdentity {
-            plugin_id: self.plugin_id.clone(),
-            plugin_dir: self.config.plugin_dir.clone(),
+            plugin_id: self.origin.owner().to_owned(),
+            plugin_dir: self.origin.root().to_owned(),
+            package: self.origin.package().to_owned(),
             workspace_root: self.config.workspace_root.clone(),
             pane_id,
             context_id,

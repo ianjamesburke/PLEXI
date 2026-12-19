@@ -246,6 +246,17 @@ fn wake() -> Wake {
 }
 
 impl Rig {
+    fn package(dir: &std::path::Path) -> String {
+        let (digest, _) = crate::app::package::image_digest(dir).unwrap();
+        crate::host::plugin_admission::tree_key(&digest, &dir.canonicalize().unwrap())
+    }
+
+    fn reload(&mut self) {
+        self.retire();
+        self.who.plugin_dir = self.plugin_dir.clone();
+        self.who.package = Self::package(&self.plugin_dir);
+    }
+
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let profile = tempfile::tempdir().unwrap();
@@ -260,6 +271,7 @@ impl Rig {
         let who = PaneIdentity {
             plugin_id: "ops-app".into(),
             plugin_dir: plugin_dir.clone(),
+            package: Self::package(&plugin_dir),
             workspace_root: workspace.clone(),
             pane_id: 4,
             context_id: 9,
@@ -289,7 +301,7 @@ impl Rig {
         ));
         rig.install_from(&rig.plugin_dir.clone());
         rig.plugin_dir = crate::app::registry::plugins_dir().join("ops-app");
-        rig.who.plugin_dir = rig.plugin_dir.clone();
+        rig.reload();
         rig
     }
 
@@ -1016,6 +1028,73 @@ fn workspace_substitution_asks_again_and_launches_nothing_there() {
 }
 
 #[test]
+fn a_running_guest_cannot_use_a_replacements_cli_definition() {
+    let mut rig = Rig::new();
+    let old_guest = rig.who.clone();
+    let replacement = MANIFEST.replacen("timeout_ms = 10000", "timeout_ms = 20000", 1);
+    std::fs::write(rig.plugin_dir.join("manifest.toml"), replacement).unwrap();
+
+    let replies = rig.submit("stale", "fixture.echo", json!({"word": "x"}));
+    assert_eq!(
+        replies.len(),
+        1,
+        "a stale guest must be refused before asking"
+    );
+    assert_eq!(code_of(&replies[0]), code::PACKAGE_INVALID);
+    assert!(replies[0]["error"].as_str().unwrap().contains("reload"));
+    assert!(rig.pending().is_empty());
+    rig.assert_not_launched();
+
+    // Even after the replacement has a remembered approval, the older
+    // guest cannot exercise it.
+    rig.reload();
+    rig.remember(ApprovalChoice::Always);
+    rig.who = old_guest;
+    let replies = rig.submit("old", "fixture.echo", json!({"word": "x"}));
+    assert_eq!(code_of(&replies[0]), code::PACKAGE_INVALID);
+    assert!(rig.pending().is_empty());
+    assert_eq!(rig.launches().len(), 1);
+}
+
+#[test]
+fn an_identical_copy_in_another_folder_needs_its_own_cli_approval() {
+    let mut rig = Rig::new();
+    rig.remember(ApprovalChoice::Always);
+    let copy = rig.root.path().join("copy");
+    std::fs::create_dir(&copy).unwrap();
+    for file in ["manifest.toml", "main.py"] {
+        std::fs::copy(rig.plugin_dir.join(file), copy.join(file)).unwrap();
+    }
+    rig.plugin_dir = copy;
+    rig.reload();
+    assert!(rig
+        .submit("copy", "fixture.echo", json!({"word": "x"}))
+        .is_empty());
+    assert_eq!(rig.pending().len(), 1);
+    assert_eq!(rig.launches().len(), 1, "only the original guest ran");
+}
+
+#[test]
+fn a_parked_operation_refuses_a_package_edit_before_launch() {
+    let mut rig = Rig::new();
+    assert!(rig
+        .submit("parked", "fixture.echo", json!({"word": "x"}))
+        .is_empty());
+    std::fs::write(rig.plugin_dir.join("main.py"), "# replacement\n").unwrap();
+    rig.decide(ApprovalChoice::Once);
+
+    let replies = rig.poll();
+    assert_eq!(
+        replies.len(),
+        1,
+        "the stale request must end without another ask"
+    );
+    assert_eq!(code_of(&replies[0]), code::PACKAGE_INVALID);
+    assert!(rig.pending().is_empty());
+    rig.assert_not_launched();
+}
+
+#[test]
 fn package_content_change_requires_reapproval() {
     let mut rig = Rig::new();
     rig.remember(ApprovalChoice::Always);
@@ -1025,6 +1104,7 @@ fn package_content_change_requires_reapproval() {
         "# entry\nprint('changed')\n",
     )
     .unwrap();
+    rig.reload();
     assert!(rig
         .submit("p", "fixture.echo", json!({"word": "x"}))
         .is_empty());
@@ -1041,6 +1121,7 @@ fn operation_definition_change_requires_reapproval() {
     // Widen only the declared timeout of the approved operation.
     let widened = MANIFEST.replacen("timeout_ms = 10000", "timeout_ms = 20000", 1);
     std::fs::write(rig.plugin_dir.join("manifest.toml"), widened).unwrap();
+    rig.reload();
     assert!(rig
         .submit("d", "fixture.echo", json!({"word": "x"}))
         .is_empty());
@@ -1253,6 +1334,7 @@ fn an_updated_package_asks_again_and_restored_content_matches_the_old_grant() {
     std::fs::write(v2.join("manifest.toml"), MANIFEST).unwrap();
     std::fs::write(v2.join("main.py"), "# entry\nprint('v2')\n").unwrap();
     assert_eq!(rig.install_from(&v2), 0);
+    rig.reload();
     assert!(rig
         .submit("u", "fixture.echo", json!({"word": "x"}))
         .is_empty());
@@ -1269,7 +1351,7 @@ fn an_updated_package_asks_again_and_restored_content_matches_the_old_grant() {
     std::fs::write(v1.join("manifest.toml"), MANIFEST).unwrap();
     std::fs::write(v1.join("main.py"), "# entry\n").unwrap();
     assert_eq!(rig.install_from(&v1), 0);
-    rig.service = CliOpService::default();
+    rig.reload();
     assert_eq!(rig.run_ok("again", "ok")["ok"], true);
 }
 
@@ -1278,7 +1360,7 @@ fn an_interrupted_update_keeps_the_previous_install_and_its_grant() {
     use std::os::unix::fs::PermissionsExt;
     let mut rig = Rig::installed();
     rig.remember(ApprovalChoice::Always);
-    let before = crate::app::package::content_digest(&rig.plugin_dir).unwrap();
+    let before = Rig::package(&rig.plugin_dir);
 
     let broken = rig.root.path().join("broken");
     std::fs::create_dir_all(&broken).unwrap();
@@ -1292,7 +1374,7 @@ fn an_interrupted_update_keeps_the_previous_install_and_its_grant() {
     assert_eq!(code, 1, "a copy that fails part way must fail the install");
 
     assert_eq!(
-        crate::app::package::content_digest(&rig.plugin_dir).unwrap(),
+        Rig::package(&rig.plugin_dir),
         before,
         "the previous install is untouched"
     );

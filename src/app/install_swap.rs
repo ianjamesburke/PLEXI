@@ -4,8 +4,8 @@
 //! complete, then swaps it into place. A crash at any point leaves either the
 //! old complete install or the new complete install at the destination, never
 //! a missing or half-copied plugin, and never a second manifest-bearing directory
-//! inside the plugins directory for the registry to load. Grants bind package
-//! content (`package::content_digest`), so the swap itself needs no reapproval
+//! inside the plugins directory for the registry to load. CLI grants bind the
+//! source root and image (`package::image_digest`), so the swap needs no reapproval
 //! logic: new bytes are a new identity and ask again.
 
 use std::io;

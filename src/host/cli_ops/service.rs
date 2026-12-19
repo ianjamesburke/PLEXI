@@ -59,6 +59,8 @@ pub mod code {
 pub struct PaneIdentity {
     pub plugin_id: String,
     pub plugin_dir: PathBuf,
+    /// Captured image and canonical source root of the running guest.
+    pub package: String,
     pub workspace_root: PathBuf,
     pub pane_id: u64,
     pub context_id: u64,
@@ -82,7 +84,6 @@ struct Admitted {
     argv_check: Vec<std::ffi::OsString>,
     identity: exec::ExecutableIdentity,
     binding: String,
-    package_digest: String,
     workspace: PathBuf,
 }
 
@@ -526,7 +527,7 @@ impl CliOpService {
                 trust_origin: "host",
                 workspace_root: &admitted.workspace,
                 context_id: who.context_id,
-                package_id: &admitted.package_digest,
+                package_id: &who.package,
                 instance_id: who.pane_id,
                 target_type: TargetType::CliOperation,
             },
@@ -621,19 +622,30 @@ impl CliOpService {
                 ),
             ));
         }
-        let manifest_path = who.plugin_dir.join("manifest.toml");
-        let raw = std::fs::read_to_string(&manifest_path).map_err(|e| {
+        // Submit and approval resumption both pass here. Parse the very bytes
+        // we hash, and only use declarations matching the guest's launch image.
+        let root = who.plugin_dir.canonicalize().map_err(|e| {
             (
                 code::PACKAGE_INVALID,
-                format!("cannot read {}: {e}", manifest_path.display()),
+                format!("cannot resolve {}: {e}", who.plugin_dir.display()),
             )
         })?;
-        let manifest: crate::app::registry::PluginManifest = toml::from_str(&raw).map_err(|e| {
-            (
+        let (digest, manifest) = crate::app::package::image_digest(&root)
+            .map_err(|e| (code::PACKAGE_INVALID, e.to_string()))?;
+        let current = crate::host::plugin_admission::tree_key(&digest, &root);
+        if current != who.package {
+            log::info!(
+                "cli_ops: plugin={} package changed since launch expected={} current={}",
+                crate::host::guest_text::shown(&who.plugin_id),
+                crate::host::guest_text::shown(&who.package),
+                crate::host::guest_text::shown(&current)
+            );
+            return Err((
                 code::PACKAGE_INVALID,
-                format!("manifest.toml does not parse: {e}"),
-            )
-        })?;
+                "the plugin changed since it started; reload it before requesting a CLI operation"
+                    .into(),
+            ));
+        }
         crate::app::cli_operation::validate_all(&manifest.cli_operations)
             .map_err(|e| (code::PACKAGE_INVALID, e.to_string()))?;
         if manifest.plugin.id != who.plugin_id {
@@ -669,22 +681,19 @@ impl CliOpService {
             ));
         }
         let argv_check = decl.build_argv(values).map_err(|e| arg_failure(&e))?;
-        let package_digest = crate::app::package::content_digest(&who.plugin_dir)
-            .map_err(|e| (code::PACKAGE_INVALID, e.to_string()))?;
         let workspace = crate::platform::path::canonical_or_self(&who.workspace_root);
         let path =
             exec::resolve(&decl.executable, env.search_dirs).map_err(|e| exec_failure(&e))?;
         let opened = exec::open_and_identify(&path).map_err(|e| exec_failure(&e))?;
         let identity = opened.identity.clone();
         drop(opened);
-        let binding = binding_digest(&package_digest, &workspace, &decl, &identity);
+        let binding = binding_digest(&who.package, &workspace, &decl, &identity);
         Ok(Admitted {
             decl,
             values: values.clone(),
             argv_check,
             identity,
             binding,
-            package_digest,
             workspace,
         })
     }
@@ -767,13 +776,13 @@ fn is_registry_install(plugin_dir: &Path) -> bool {
 
 /// SHA-256 over the canonical JSON of everything an approval binds.
 fn binding_digest(
-    package_digest: &str,
+    package: &str,
     workspace: &Path,
     decl: &CliOperationDecl,
     identity: &exec::ExecutableIdentity,
 ) -> String {
     let canonical = json!({
-        "package": package_digest,
+        "package": package,
         "workspace": workspace.display().to_string(),
         "definition": decl.definition_hash(),
         "mode": decl.authority.mode,
