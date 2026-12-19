@@ -177,17 +177,10 @@ impl Colors {
             .unwrap_or(self.text_primary)
     }
 
-    /// Background for terminal pane name bars: `terminal_bg` darkened ~12%.
-    /// Matches the zoom overlay, where the same bar is painted at 0.88
-    /// opacity over the dark scrim — keeps the header tone identical in
-    /// tiled and zoomed views across every theme.
+    /// Keep pane headers between the work surface and the host toolbar
+    /// so a light theme doesn't acquire a dark strip above each pane.
     pub fn pane_header_bg(&self) -> Color32 {
-        let [r, g, b, _] = self.terminal_bg.to_array();
-        Color32::from_rgb(
-            (r as f32 * 0.88) as u8,
-            (g as f32 * 0.88) as u8,
-            (b as f32 * 0.88) as u8,
-        )
+        lerp_color(self.terminal_bg, self.bg_toolbar, 0.65)
     }
 
     /// Surface depth tint for tree depth 0..4 (clamped at 4).

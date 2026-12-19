@@ -330,7 +330,7 @@ pub(crate) fn paint_tab_bar(
         let text_color = if is_active {
             colors.text_primary
         } else {
-            colors.text_dim
+            colors.text_secondary(colors.pane_header_bg())
         };
         let text_pad = 8.0;
         let content_left = tab_rect.left() + pip_space;
@@ -743,6 +743,7 @@ impl PlexiBehavior<'_> {
                     render::terminal_pane::NameBarParams {
                         tile_id,
                         pane_id,
+                        is_focused,
                         tab_info: &self.tab_info,
                         tab_labels: &self.tab_labels,
                         tab_activities: &tab_activities,
@@ -847,6 +848,7 @@ impl PlexiBehavior<'_> {
                     render::portal_pane::PortalRenderParams {
                         tile_id,
                         pane_id: &portal_pane_id,
+                        is_focused,
                         preview: &preview,
                         lineage_parent: self.pane_lineage.get(&portal_pane_id).map(String::as_str),
                         tab_info: &self.tab_info,

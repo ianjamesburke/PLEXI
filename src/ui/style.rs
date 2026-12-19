@@ -66,10 +66,10 @@ pub const RADIUS_BAR: CornerRadius = RADIUS_MEDIUM;
 /// Shared silhouette for pane content and focus outlines.
 pub const RADIUS_PANE: CornerRadius = RADIUS_SMALL;
 /// Focus is independent of the inter-pane gap, including when the gap is zero.
-pub const PANE_FOCUS_WIDTH: f32 = 2.5;
+pub const PANE_FOCUS_WIDTH: f32 = 1.5;
 pub const PANE_STATE_WIDTH: f32 = 1.5;
 /// Air between the inner ring edge and pane content (terminal grid, header glyphs).
-pub const PANE_CONTENT_GAP: f32 = 2.0;
+pub const PANE_CONTENT_GAP: f32 = 3.0;
 /// Clear both pane rings and leave a small gap for pane content.
 pub const PANE_CONTENT_INSET: f32 = PANE_FOCUS_WIDTH + PANE_STATE_WIDTH + PANE_CONTENT_GAP;
 

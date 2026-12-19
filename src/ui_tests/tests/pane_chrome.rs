@@ -1,6 +1,86 @@
 use super::*;
 
 #[test]
+fn pane_chrome_title_and_ring_follow_keyboard_ownership() {
+    for theme in ["plexi-dusk", "plexi-dawn"] {
+        let (mut h, term, files) = pane_chrome_fixture_sized(1.0, 840.0);
+        std::fs::write(
+            crate::config::config_path(),
+            format!("[theme]\npreset = \"{theme}\"\n"),
+        )
+        .unwrap();
+        h.with_app_mut(|app| {
+            app.reload_config();
+            app.sidebar_visible = false;
+            let pane = app.windows[app.active_window].panes.get_mut(&term).unwrap();
+            pane.as_terminal_mut().unwrap().name = Some("Build output".into());
+        });
+        for (phase, owner) in [
+            ("terminal", Some(term)),
+            ("files", Some(files)),
+            ("palette", None),
+        ] {
+            if let Some(id) = owner {
+                h.focus_pane(id).unwrap();
+            } else {
+                h.with_app_mut(|app| app.open_command_palette(""));
+            }
+            h.run_steps(4);
+            let (rect, colors) = h.with_app(|app| {
+                assert_eq!(app.visual_owner_pane(), owner);
+                (app.visible_pane_rect(term).unwrap(), app.colors)
+            });
+            h.save_screenshot(&evidence_png!(&format!("_{theme}_{phase}")))
+                .unwrap();
+            let shapes = &h.harness().output().shapes;
+            let ring = shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect == rect && r.stroke.color == colors.accent => {
+                    Some(r.stroke.width)
+                }
+                _ => None,
+            });
+            assert_eq!(ring, (owner == Some(term)).then_some(1.5), "{phase}");
+            let title = shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Build output" => Some(t),
+                    _ => None,
+                })
+                .expect("named terminal header");
+            let expected = if owner == Some(term) {
+                colors.text_primary
+            } else {
+                colors.text_secondary(colors.pane_header_bg())
+            };
+            assert_eq!(title.fallback_color, expected, "{theme} {phase}");
+        }
+        h.with_app_mut(|app| app.close_command_palette());
+        h.focus_pane(term).unwrap();
+        h.run_steps(3);
+        h.with_app_mut(|app| app.toggle_pane_zoom());
+        h.run_steps(3);
+        assert_eq!(h.with_app(|app| app.visual_owner_pane()), Some(term));
+        h.save_screenshot(&evidence_png!(&format!("_{theme}_zoom")))
+            .unwrap();
+        h.with_app_mut(|app| app.toggle_pane_zoom());
+        h.run_steps(3);
+        h.with_app_mut(|app| app.extend_pane_selection(crate::host::keys::Direction::Right));
+        h.run_steps(3);
+        assert!(h.with_app(|app| app
+            .host
+            .pane_selection(app.windows[app.active_window].window_id)
+            .is_some()));
+        h.save_screenshot(&evidence_png!(&format!("_{theme}_selection")))
+            .unwrap();
+        h.close_pane(files).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.with_app(|app| app.visual_owner_pane()), Some(term));
+        h.save_screenshot(&evidence_png!(&format!("_{theme}_single")))
+            .unwrap();
+    }
+}
+
+#[test]
 fn screenshot_pane_corners_themes_scale_and_override() {
     for theme in ["catppuccin-mocha", "catppuccin-latte"] {
         for (width, scale) in [(1440.0, 1.0), (720.0, 1.5)] {

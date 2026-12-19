@@ -182,6 +182,7 @@ pub fn render(
                 NameBarParams {
                     tile_id,
                     pane_id,
+                    is_focused,
                     tab_info,
                     tab_labels,
                     tab_activities,
@@ -230,6 +231,7 @@ pub fn render(
         NameBarParams {
             tile_id,
             pane_id,
+            is_focused,
             tab_info,
             tab_labels,
             tab_activities,
@@ -337,8 +339,9 @@ pub fn render(
     let font_size = terminal.font_size;
     LOG_TERMINAL_GLYPH_PADDING.call_once(|| {
         log::info!(
-            "terminal_renderer: content padding enabled {} points on both axes",
-            crate::ui::style::PANE_CONTENT_INSET
+            "terminal_renderer: content padding enabled {} points on both axes, focus stroke {} points",
+            crate::ui::style::PANE_CONTENT_INSET,
+            crate::ui::style::PANE_FOCUS_WIDTH
         );
     });
     // The terminal's deterministic widget id is this pane's default text
@@ -388,6 +391,7 @@ static LOG_WORKING_NO_ESCALATION: Once = Once::new();
 pub(crate) struct NameBarParams<'a> {
     pub(crate) tile_id: TileId,
     pub(crate) pane_id: &'a PaneId,
+    pub(crate) is_focused: bool,
     pub(crate) tab_info: &'a HashMap<TileId, TabGroupInfo>,
     pub(crate) tab_labels: &'a HashMap<PaneId, String>,
     pub(crate) tab_activities: &'a HashMap<PaneId, (AgentState, bool)>,
@@ -438,6 +442,7 @@ pub(crate) fn render_name_bar_and_tabs(
     let NameBarParams {
         tile_id,
         pane_id,
+        is_focused,
         tab_info,
         tab_labels,
         tab_activities,
@@ -655,14 +660,10 @@ pub(crate) fn render_name_bar_and_tabs(
             );
             capture.text_slot("title", &galley, layout.text);
             if !galley.is_empty() {
-                let title_col = if matches!(
-                    agent_state,
-                    Some(AgentState::Blocked | AgentState::NeedsYou | AgentState::Interrupted | AgentState::Failed | AgentState::ExitedUnreported)
-                ) || is_error
-                {
+                let title_col = if is_focused || has_escalation {
                     colors.text_primary
                 } else {
-                    colors.text_secondary(colors.bg_toolbar)
+                    colors.text_secondary(colors.pane_header_bg())
                 };
                 let text_pos = egui::pos2(
                     left_edge + (avail_width - galley.size().x).max(0.0) / 2.0,
@@ -769,7 +770,7 @@ mod tests {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, TAB_BAR_HEIGHT))), |ui| {
                     render_name_bar_and_tabs(ui, NameBarParams {
-                        tile_id: TileId::from_u64(1), pane_id: &7, tab_info: &HashMap::new(), tab_labels: &HashMap::new(), tab_activities: &HashMap::new(), pane_names: &names,
+                        tile_id: TileId::from_u64(1), pane_id: &7, is_focused: false, tab_info: &HashMap::new(), tab_labels: &HashMap::new(), tab_activities: &HashMap::new(), pane_names: &names,
                         pane_agent_state: Some(&state), is_error: false, colors: &colors, outside_workspace: false, name_font_size: 12.0, spawned_by_badge: Some("human"), waiting_results_badge: None, overtake_hint: false, child_pips: &[],
                     });
                 });
@@ -803,7 +804,7 @@ mod tests {
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, TAB_BAR_HEIGHT))), |ui| {
                     render_name_bar_and_tabs(ui, NameBarParams {
-                        tile_id: TileId::from_u64(1), pane_id: &7, tab_info: &HashMap::new(), tab_labels: &HashMap::new(), tab_activities: &HashMap::new(), pane_names: &HashMap::new(),
+                        tile_id: TileId::from_u64(1), pane_id: &7, is_focused: false, tab_info: &HashMap::new(), tab_labels: &HashMap::new(), tab_activities: &HashMap::new(), pane_names: &HashMap::new(),
                         pane_agent_state: None, is_error: false, colors: &colors, outside_workspace: false, name_font_size: 12.0, spawned_by_badge: Some("human"), waiting_results_badge: None, overtake_hint: false, child_pips: &[],
                     });
                 });
@@ -837,7 +838,7 @@ mod tests {
                     let output = ctx.run_ui(egui::RawInput::default(), |ui| {
                         ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, TAB_BAR_HEIGHT))), |ui| {
                             render_name_bar_and_tabs(ui, NameBarParams {
-                                tile_id: TileId::from_u64(1), pane_id: &7, tab_info: &HashMap::new(), tab_labels: &HashMap::new(), tab_activities: &HashMap::new(), pane_names: &names,
+                                tile_id: TileId::from_u64(1), pane_id: &7, is_focused: false, tab_info: &HashMap::new(), tab_labels: &HashMap::new(), tab_activities: &HashMap::new(), pane_names: &names,
                                 pane_agent_state: Some(&AgentState::Idle), is_error: false, colors: &colors, outside_workspace: false, name_font_size: 12.0, spawned_by_badge: Some(badge), waiting_results_badge: None, overtake_hint: false, child_pips: &[],
                             });
                         });
@@ -878,7 +879,7 @@ mod tests {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, TAB_BAR_HEIGHT))), |ui| {
                     render_name_bar_and_tabs(ui, NameBarParams {
-                        tile_id: TileId::from_u64(1), pane_id: &7, tab_info: &HashMap::new(), tab_labels: &HashMap::new(), tab_activities: &HashMap::new(), pane_names: &names,
+                        tile_id: TileId::from_u64(1), pane_id: &7, is_focused: false, tab_info: &HashMap::new(), tab_labels: &HashMap::new(), tab_activities: &HashMap::new(), pane_names: &names,
                         pane_agent_state: None, is_error: false, colors: &colors, outside_workspace: true, name_font_size: 12.0, spawned_by_badge: None, waiting_results_badge: None, overtake_hint: false, child_pips: &[],
                     });
                 });
@@ -905,7 +906,7 @@ mod tests {
         assert_eq!(pad.x, pad.y, "x and y share one inset token");
         assert_eq!(pad.x, PANE_CONTENT_INSET);
         assert_eq!(pad.x, PANE_FOCUS_WIDTH + PANE_STATE_WIDTH + crate::ui::style::PANE_CONTENT_GAP);
-        assert_eq!(crate::ui::style::PANE_CONTENT_GAP, 2.0, "split the difference: 2pt of air beyond the rings");
+        assert_eq!(pad.x, 6.0, "the lighter focus stroke must preserve the terminal grid inset");
         assert!(pad.x > PANE_FOCUS_WIDTH + PANE_STATE_WIDTH, "inset leaves a gap beyond both rings");
         let frame = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(300.0, 200.0));
         let grid = egui::Rect::from_min_max(frame.min + pad, frame.max - pad);
@@ -920,7 +921,7 @@ mod tests {
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(55.0, TAB_BAR_HEIGHT))), |ui| {
                 render_name_bar_and_tabs(ui, NameBarParams {
-                    tile_id: TileId::from_u64(1), pane_id: &7, tab_info: &HashMap::new(), tab_labels: &HashMap::new(), tab_activities: &HashMap::new(), pane_names: &HashMap::new(),
+                    tile_id: TileId::from_u64(1), pane_id: &7, is_focused: false, tab_info: &HashMap::new(), tab_labels: &HashMap::new(), tab_activities: &HashMap::new(), pane_names: &HashMap::new(),
                     pane_agent_state: None, is_error: true, colors: &colors, outside_workspace: false, name_font_size: 12.0, spawned_by_badge: None, waiting_results_badge: None, overtake_hint: false, child_pips: &[],
                 });
             });
