@@ -429,11 +429,12 @@ impl PlexiApp {
             let (context_id, pane_id, pane_name, context_path) =
                 self.resolve_queue_item_origin(explicit_pane, explicit_ctx);
             let created_ms = 500_000 + p_idx as u64;
-            // No pane asked: the folder did.
-            let pane_name = if pending.tool == crate::broker::secret_folder::USE_FOLDER_TOOL {
-                "Saved secrets".to_string()
-            } else {
-                pane_name
+            // These host requests precede the pane they would open.
+            let pane_name = match pending.tool.as_str() {
+                crate::broker::secret_folder::USE_FOLDER_TOOL => "Saved secrets".to_string(),
+                crate::host::plugin_admission::LOAD_INSTALLED_TOOL => "Installed plugin".to_string(),
+                crate::host::plugin_admission::TRUST_FOLDER_TOOL => "Plugin folder".to_string(),
+                _ => pane_name,
             };
             let is_cli_operation = pending
                 .tool
@@ -460,6 +461,10 @@ impl PlexiApp {
             };
             let plugin = actor_type == Some(crate::broker::ActorType::Plugin);
             let header = (actor_type != Some(crate::broker::ActorType::User)).then(|| {
+                // The load scope already gives the name and full package path.
+                if pending.tool == crate::host::plugin_admission::LOAD_INSTALLED_TOOL {
+                    return "The plugin name is self-declared.".to_string();
+                }
                 format!(
                     "{}{} in {}",
                     self.approval_actor_label(&pending.owner),

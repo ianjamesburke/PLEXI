@@ -449,6 +449,8 @@ fn plugin_load_asks_name_what_allow_covers() {
     assert!(error.contains("are not trusted"), "{error}");
     let folder = crate::platform::path::canonical_or_self(outside.path());
     let text = painted(&mut h, &pending(crate::host::plugin_admission::TRUST_FOLDER_TOOL));
+    assert!(text.contains("Trust this folder to load plugins?"), "{text}");
+    assert!(!text.contains("Unknown source"), "{text}");
     for shown in [
         format!("Load every plugin in {}, including later changes", folder.display()),
         "probe (name is self-declared) asked to load from there.".to_string(),
@@ -466,6 +468,10 @@ fn plugin_load_asks_name_what_allow_covers() {
     })
     .unwrap_err();
     let text = painted(&mut h, &pending(crate::host::plugin_admission::LOAD_INSTALLED_TOOL));
+    assert!(text.contains("Allow this installed plugin to load?"), "{text}");
+    assert!(text.contains("plugin name is self-declared"), "{text}");
+    assert!(!text.contains("Unknown source"), "{text}");
+    assert_eq!(text.matches("/plugins").count(), 1, "{text}");
     assert!(
         text.contains("Load plugin installed-probe from")
             && text.contains("with these contents only")

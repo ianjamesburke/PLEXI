@@ -115,11 +115,21 @@ impl PlexiApp {
             overlay.question = bar.summary.clone();
         }
         if let QueueSource::BrokerPending { request_id } = &bar.source {
-            if PermissionMonitor::loaded(&crate::config::config_dir())
+            if let Some(ask) = PermissionMonitor::loaded(&crate::config::config_dir())
                 .and_then(|monitor| monitor.host_records().pending_id(request_id))
-                .is_some_and(|ask| ask.tool == crate::broker::secret_folder::USE_FOLDER_TOOL)
             {
-                overlay.question = SECRET_FOLDER_QUESTION.to_string();
+                match ask.tool.as_str() {
+                    crate::broker::secret_folder::USE_FOLDER_TOOL => {
+                        overlay.question = SECRET_FOLDER_QUESTION.to_string();
+                    }
+                    crate::host::plugin_admission::LOAD_INSTALLED_TOOL => {
+                        overlay.question = "Allow this installed plugin to load?".to_string();
+                    }
+                    crate::host::plugin_admission::TRUST_FOLDER_TOOL => {
+                        overlay.question = "Trust this folder to load plugins?".to_string();
+                    }
+                    _ => {}
+                }
             }
         }
         if let QueueSource::NeedsYou {
