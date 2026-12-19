@@ -6625,35 +6625,33 @@ mod tests {
         open_test_capability_review(&mut h, pane_id);
         h.run_frames(1);
         h.run_frames(1);
-        let grant = crate::ui::layout_report::snapshot(&h.app.ctx)
+        let actions: Vec<_> = crate::ui::layout_report::snapshot(&h.app.ctx)
             .into_iter()
             .filter(|report| report.surface == "modal_action")
             .flat_map(|report| report.actions)
-            .find(|action| action.id == "allow")
-            .expect("Allow button")
-            .hit.center();
-
-        let frames = h
-            .app
-            .pending_pane_pointer_frames
-            .entry(pane_id)
-            .or_default();
-        frames.push_back(pointer(grant, true));
-        frames.push_back(pointer(grant, false));
-        h.run_frames(3);
-        assert!(pending(&mut h, pane_id), "an injected click granted");
+            .collect();
+        let center = |id: &str| {
+            actions.iter().find(|a| a.id == id).expect("modal action").hit.center()
+        };
+        let grant = center("allow");
+        for target in [center("segment_1"), grant] {
+            let frames = h.app.pending_pane_pointer_frames.entry(pane_id).or_default();
+            frames.push_back(pointer(target, true));
+            frames.push_back(pointer(target, false));
+            h.run_frames(3);
+            assert!(pending(&mut h, pane_id), "an injected click granted");
+            assert_eq!(h.app.capability_lifetime, 0, "an injected click widened the grant");
+        }
 
         h.frame(pointer(grant, true));
         h.frame(pointer(grant, false));
         assert!(
             !pending(&mut h, pane_id),
-            "a real click on Grant once must still grant"
+            "a real click on Allow must still grant"
         );
     }
 
-    /// Stint 1498: a capability re-requested after a deny never inherits the
-    /// denied prompt's arm state, because it is not prompted again: a deny
-    /// (once or always) blocks the capability for the session.
+    /// A denial blocks the capability for the rest of the pane's session.
     #[test]
     fn capability_re_request_after_a_deny_is_refused_without_a_prompt() {
         let mut p = pane(0.0);

@@ -462,7 +462,7 @@ pub(crate) struct Waiting {
     /// The broker ask. `None` while an earlier request of the same kind
     /// waits: it is decided when it becomes the first (`behind`).
     pub pending_id: Option<String>,
-    /// Fresh per ask shown; the consent guard arms on it.
+    /// Identifies this ask even when a later ask has identical contents.
     pub prompt_seq: u64,
     pub capability: String,
     /// The request. A refused run keeps only what orders it.

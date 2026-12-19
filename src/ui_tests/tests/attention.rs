@@ -1598,8 +1598,6 @@ fn grant_follow_once(h: &mut PlexiUiHarness, pane: PaneId) {
         assert!(app.open_decision_overlay_for_ask(&prompt.pending_request_id));
     });
     h.run_steps(4);
-    h.harness().get_by_label("Allow");
-    h.run_steps(5);
     h.harness().get_by_label("Allow").click();
 }
 

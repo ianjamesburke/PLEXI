@@ -335,9 +335,7 @@ impl<'a> ActionModal<'a> {
         let guarded_destructive =
             |action: &DialogAction<'_>| action.destructive && self.destructive_synthetic.is_some();
         let action_shortcut = |action: &DialogAction<'a>, shortcut: DialogShortcut<'a>| {
-            // A consent dialog matches modifiers exactly: Shift+Enter
-            // ("Always allow") must never be taken by Enter ("Grant once"),
-            // which `matches_logically` would allow (stint 1489).
+            // A modified shortcut can have a different lifetime (X vs Shift+X).
             if guarded_destructive(action) || self.consent_input.is_some() {
                 shortcut.exact()
             } else {

@@ -353,15 +353,14 @@ impl<'a> PermissionModal<'a> {
     }
 
     fn body(&self, ui: &mut egui::Ui, colors: &Colors) {
-        typography::caption(
-            ui,
-            format!(
-                "{} · {}",
-                self.requester.kind.label(),
-                escape_untrusted(&self.requester.place, false)
-            ),
-            colors,
-        );
+        let kind = self.requester.kind.label();
+        let place = escape_untrusted(&self.requester.place, false);
+        let byline = if place.is_empty() {
+            kind.to_string()
+        } else {
+            format!("{kind} · {place}")
+        };
+        typography::caption(ui, byline, colors);
         if let Some(reason) = self.reason {
             ui.add_space(style::SPACE_SM);
             typography::body(

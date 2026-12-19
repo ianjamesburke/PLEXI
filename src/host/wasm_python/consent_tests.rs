@@ -627,7 +627,7 @@ fn fs_write_asks_in_the_pane_and_writes_once_allowed() {
     );
     let mut h = HostHarness::new();
     let pane = launch(&mut h, dir.path());
-    wait_for_prompt(&mut h, pane, "fs.write");
+    let id = wait_for_prompt(&mut h, pane, "fs.write");
     h.run_frames(5);
     assert_eq!(title(&mut h, pane), "sent");
     let target = python(&mut h, pane)
@@ -636,9 +636,11 @@ fn fs_write_asks_in_the_pane_and_writes_once_allowed() {
         .join("consent-out.txt");
     assert!(!target.exists(), "nothing is written before the answer");
 
-    let id = wait_for_prompt(&mut h, pane, "fs.write");
-    assert!(h.app.open_decision_overlay_for_ask(&id));
+    h.app.open_attention_queue_list();
+    assert_eq!(h.app.attention_queue.selected_bar_id.as_deref(), Some(id.as_str()));
+    tap(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
     h.run_frames(2);
+    assert_eq!(prompt(&mut h, pane).unwrap().0, id, "opening Enter decided the request");
     h.render_png(crate::ui_tests::evidence_png!("_write")).unwrap();
     tap(&mut h, egui::Key::ArrowRight, egui::Modifiers::NONE);
     assert_eq!(h.app.capability_lifetime, 1);
