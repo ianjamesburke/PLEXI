@@ -573,13 +573,29 @@ pub fn new_heartbeat_ctx_slot() -> HeartbeatCtxSlot {
     Arc::new(Mutex::new(None))
 }
 
-/// Pure freeze decision. A stalled frame counter alone is the *normal* idle
-/// state (a fully idle Plexi produces zero frames); a freeze additionally
-/// requires egui to have a pending repaint request that the UI thread is
-/// failing to service. `repaint_pending` is `None` when the egui context is
-/// not yet available — never report a freeze in that window.
-pub(crate) fn freeze_verdict(counter_stalled: bool, repaint_pending: Option<bool>) -> bool {
-    counter_stalled && repaint_pending == Some(true)
+/// A delayed repaint also sets egui's pending bit. While AppKit is waiting
+/// for the next event the last recorded phase can still be RendererPresent.
+/// Observe the run loop without posting work or waking an idle window.
+fn main_loop_waiting() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        objc2_core_foundation::CFRunLoop::main().is_some_and(|run_loop| run_loop.is_waiting())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Logic can advance without a paint when the window is occluded. Either
+/// kind of progress, or returning to the event wait, ends a suspected stall.
+fn freeze_verdict(
+    counter_stalled: bool,
+    phase_age: Duration,
+    waiting: bool,
+    repaint_pending: Option<bool>,
+) -> bool {
+    counter_stalled && phase_age >= SAMPLE_INTERVAL && !waiting && repaint_pending == Some(true)
 }
 
 fn heartbeat_stall_line(now: &str, frozen_secs: u64, phase: UiPhaseSnapshot) -> String {
@@ -600,9 +616,8 @@ fn heartbeat_stall_line(now: &str, frozen_secs: u64, phase: UiPhaseSnapshot) -> 
 /// and logs `[FREEZE]` / `[THAW]` lines. Accepted, hidden shutdown instead
 /// reports an info-level `[SHUTDOWN_WAIT]` with its cleanup phase and age.
 ///
-/// `egui_ctx` gates the verdict: with zero-frame idle, a stalled counter only
-/// counts as frozen while egui has a repaint request pending (see
-/// `freeze_verdict`). Healthy idle produces neither FREEZE nor THAW lines.
+/// Sample the host phase and native event wait as well as egui's repaint
+/// signal. Scheduled timers can leave that signal set throughout idle.
 ///
 /// Writes go directly to the file, bypassing the logger, so they survive
 /// even if the logger thread is itself blocked by a freeze.
@@ -616,8 +631,8 @@ pub fn spawn_heartbeat(
         .name("plexi-heartbeat".into())
         .spawn(move || {
             let mut last_tick = frame_tick.load(Ordering::Relaxed);
-            // Track when we last saw the frame counter advance so freeze duration is accurate.
-            let mut last_tick_seen_at = Instant::now();
+            // Exclude idle time from the duration of a later stall.
+            let mut last_progress_at = Instant::now();
             let mut freeze_reported = false;
             let mut shutdown_wait_reported = false;
 
@@ -629,40 +644,29 @@ pub fn spawn_heartbeat(
 
                 let mut lines = String::new();
 
-                if now_tick == last_tick {
-                    // Frame counter stalled — frozen only if egui has a
-                    // repaint pending that the UI thread isn't servicing.
-                    // Zero frames with nothing pending is healthy idle.
-                    let phase = ui_phase_snapshot(&ui_phase);
-                    let repaint_pending = if phase.expected_shutdown_wait {
-                        // Accepted, hidden cleanup intentionally runs on this
-                        // thread. Its observability must not depend on egui.
-                        None
-                    } else {
-                        egui_ctx.lock().ok()
-                            .and_then(|slot| slot.as_ref().map(|c| c.has_requested_repaint()))
-                    };
-                    if phase.expected_shutdown_wait || freeze_verdict(true, repaint_pending) {
-                        let (stalled_secs, reported) = if phase.expected_shutdown_wait {
-                            (phase.age.as_secs(), &mut shutdown_wait_reported)
-                        } else {
-                            (last_tick_seen_at.elapsed().as_secs(), &mut freeze_reported)
-                        };
-                        if stalled_secs >= FREEZE_THRESHOLD_SECS && !*reported {
-                            *reported = true;
-                            lines.push_str(&heartbeat_stall_line(&now.to_string(), stalled_secs, phase));
-                        }
-                    } else if !freeze_reported {
-                        // Healthy idle: keep the freeze clock pinned to now so
-                        // a later pending repaint measures only its own stall,
-                        // not the whole idle period before it.
-                        last_tick_seen_at = Instant::now();
+                let phase = ui_phase_snapshot(&ui_phase);
+                let counter_stalled = now_tick == last_tick;
+                let waiting = counter_stalled && !phase.expected_shutdown_wait && main_loop_waiting();
+                let repaint_pending = if !counter_stalled || waiting || phase.expected_shutdown_wait {
+                    None
+                } else {
+                    egui_ctx.lock().ok()
+                        .and_then(|slot| slot.as_ref().map(|c| c.has_requested_repaint()))
+                };
+                if phase.expected_shutdown_wait {
+                    if phase.age.as_secs() >= FREEZE_THRESHOLD_SECS && !shutdown_wait_reported {
+                        shutdown_wait_reported = true;
+                        lines.push_str(&heartbeat_stall_line(&now.to_string(), phase.age.as_secs(), phase));
+                    }
+                } else if freeze_verdict(counter_stalled, phase.age, waiting, repaint_pending) {
+                    let stalled_secs = last_progress_at.elapsed().min(phase.age).as_secs();
+                    if stalled_secs >= FREEZE_THRESHOLD_SECS && !freeze_reported {
+                        freeze_reported = true;
+                        lines.push_str(&heartbeat_stall_line(&now.to_string(), stalled_secs, phase));
                     }
                 } else {
-                    // Frame counter advanced — UI thread is alive.
                     if freeze_reported {
-                        let frozen_secs = last_tick_seen_at.elapsed().as_secs();
-                        let phase = ui_phase_snapshot(&ui_phase);
+                        let frozen_secs = last_progress_at.elapsed().as_secs();
                         let phase_age_ms = phase.age.as_millis();
                         lines.push_str(&format!(
                             "[{now}] [INFO] [plexi::heartbeat] [THAW] UI thread resumed after ~{frozen_secs}s phase={} phase_age_ms={phase_age_ms}\n",
@@ -672,7 +676,7 @@ pub fn spawn_heartbeat(
                     }
                     shutdown_wait_reported = false;
                     last_tick = now_tick;
-                    last_tick_seen_at = Instant::now();
+                    last_progress_at = Instant::now();
                 }
 
                 if !lines.is_empty() {
@@ -812,32 +816,83 @@ mod tests {
         assert!(should_log_slow_drain(Duration::from_secs(1)));
     }
 
+    #[test]
+    fn freeze_verdict_idle_with_future_repaint_is_not_frozen() {
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let _ = ctx.run_ui(Default::default(), |_| {});
+        }
+        let output = ctx.run_ui(Default::default(), |ui| {
+            ui.ctx().request_repaint_after(Duration::from_secs(30));
+        });
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay > Duration::from_secs(20)
+        );
+        assert!(ctx.has_requested_repaint());
+        assert!(!freeze_verdict(
+            true,
+            Duration::from_secs(10),
+            true,
+            Some(ctx.has_requested_repaint())
+        ));
+    }
+
+    #[test]
+    fn freeze_verdict_hidden_logic_progress_is_not_frozen() {
+        assert!(!freeze_verdict(
+            true,
+            Duration::from_millis(260),
+            false,
+            Some(true)
+        ));
+    }
+
     /// Zero frames with no pending repaint is healthy idle — never a freeze.
     #[test]
     fn freeze_verdict_idle_without_pending_repaint_is_not_frozen() {
-        assert!(!freeze_verdict(true, Some(false)));
+        assert!(!freeze_verdict(
+            true,
+            Duration::from_secs(10),
+            false,
+            Some(false)
+        ));
     }
 
     /// Stalled counter with a pending repaint the UI thread isn't servicing
     /// is the genuine freeze condition.
     #[test]
     fn freeze_verdict_stalled_with_pending_repaint_is_frozen() {
-        assert!(freeze_verdict(true, Some(true)));
+        assert!(freeze_verdict(
+            true,
+            Duration::from_secs(10),
+            false,
+            Some(true)
+        ));
     }
 
     /// Before `PlexiApp::new` fills the context slot there is no signal —
     /// never report a freeze in that window.
     #[test]
     fn freeze_verdict_without_ctx_is_not_frozen() {
-        assert!(!freeze_verdict(true, None));
+        assert!(!freeze_verdict(true, Duration::from_secs(10), false, None));
     }
 
     /// An advancing frame counter is never frozen, whatever egui says.
     #[test]
     fn freeze_verdict_advancing_counter_is_not_frozen() {
-        assert!(!freeze_verdict(false, Some(true)));
-        assert!(!freeze_verdict(false, Some(false)));
-        assert!(!freeze_verdict(false, None));
+        assert!(!freeze_verdict(
+            false,
+            Duration::from_secs(10),
+            false,
+            Some(true)
+        ));
+        assert!(!freeze_verdict(
+            false,
+            Duration::from_secs(10),
+            false,
+            Some(false)
+        ));
+        assert!(!freeze_verdict(false, Duration::from_secs(10), false, None));
     }
 
     /// plexi-namespace targets follow the dynamic level.
