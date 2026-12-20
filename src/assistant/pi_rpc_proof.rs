@@ -565,7 +565,15 @@ fn assistant_pi_launches_in_its_context_root() {
     });
 }
 
-/// Stint 2185: with the Assistant focused, Enter allows a Pi approval and X
+fn review_pi_approval(harness: &mut crate::testing::HostHarness, pane: u64) {
+    let pi = harness.assistant_mut(pane).pi.as_mut().unwrap();
+    let dialog = pi.dialogs.front_mut().unwrap();
+    assert!(dialog.is_approval() && !dialog.review_open);
+    dialog.review_open = true;
+    harness.run_frames(2);
+}
+
+/// Stint 2185: after opening review, Enter allows a Pi approval and X
 /// denies it; Esc and synthetic key frames answer nothing.
 #[test]
 fn assistant_pi_approval_answers_by_key_and_never_by_synthetic_input() {
@@ -597,8 +605,6 @@ fn assistant_pi_approval_answers_by_key_and_never_by_synthetic_input() {
                 });
             assert!(harness.app.pane_navigate(pane));
             harness.run_frames(2);
-            std::thread::sleep(crate::broker::consent::ARM_DELAY);
-            harness.run_frames(1);
         };
         let pending = |harness: &mut crate::testing::HostHarness| {
             harness
@@ -611,6 +617,7 @@ fn assistant_pi_approval_answers_by_key_and_never_by_synthetic_input() {
         };
 
         ask(harness, "ask-allow");
+        review_pi_approval(harness, pane);
         for key in [egui::Key::Enter, egui::Key::X] {
             // A pane key batch, as `plexi pane key` queues it: one tap.
             let edge = |pressed| egui::Event::Key {
@@ -643,6 +650,7 @@ fn assistant_pi_approval_answers_by_key_and_never_by_synthetic_input() {
             "synthetic keys or Esc answered the ask"
         );
         assert!(answers().is_empty(), "sent {:?}", answers());
+        review_pi_approval(harness, pane);
 
         let logs = crate::testing::test_log::capture();
         harness.press_key(egui::Key::Enter, egui::Modifiers::NONE);
@@ -654,6 +662,7 @@ fn assistant_pi_approval_answers_by_key_and_never_by_synthetic_input() {
         );
 
         ask(harness, "ask-deny");
+        review_pi_approval(harness, pane);
         harness.press_key(egui::Key::X, egui::Modifiers::NONE);
         assert_eq!(pending(harness), 0);
         assert_eq!(
@@ -2132,8 +2141,7 @@ fn approval_enter_with_focus(
             });
         assert!(harness.app.pane_navigate(pane));
         harness.run_frames(2);
-        std::thread::sleep(crate::broker::consent::ARM_DELAY);
-        harness.run_frames(1);
+        review_pi_approval(harness, pane);
         let focused = focus(harness, pane);
         assert!(harness.app.pane_navigate(focused));
         harness.run_frames(2);

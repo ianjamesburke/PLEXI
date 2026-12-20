@@ -266,7 +266,7 @@ impl crate::app::view_trait::View for PermissionModalFixture {
         ctx: &crate::app::view_trait::ViewRenderContext<'_>,
     ) {
         let input = crate::broker::consent::ConsentInput {
-            armed: true,
+            opening: false,
             synthetic: false,
         };
         if self.choice.is_some() {

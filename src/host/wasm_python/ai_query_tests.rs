@@ -271,7 +271,7 @@ fn python_ai_query_without_a_grant_asks_and_deny_refuses_before_the_broker() {
         "no broker call while asking"
     );
 
-    press_on_prompt(&mut probe.h, probe.pane, egui::Key::Escape, false);
+    press_on_prompt(&mut probe.h, probe.pane, egui::Key::X, false);
     let (content, error) = probe.reply();
     assert_eq!(content, "None");
     assert!(

@@ -5155,66 +5155,59 @@ impl LivePythonPane {
         }
     }
 
-    /// The first waiting ask, after the person opens its capability review.
+    /// Return true when the person defers this review under the bell.
     pub fn draw_capability_modal(
         &mut self,
         ctx: &egui::Context,
         colors: &crate::ui::theme::Colors,
         synthetic_frame: bool,
-    ) {
-        let Some((prompt_seq, view)) = self.pending_capability_prompt() else {
-            return;
-        };
-        let now = std::time::Instant::now();
-        self.capability_guard
-            .present(prompt_seq, ctx.cumulative_pass_nr(), now);
-        let input = self.capability_guard.input(now, synthetic_frame);
-        if !input.armed {
-            ctx.request_repaint_after(self.capability_guard.remaining(now));
-        }
-        let mut lines = consent::prompt_lines(&view);
-        if let Some((_, error)) = self
-            .consent
-            .last_error
-            .as_ref()
-            .filter(|(id, _)| *id == view.pending_request_id)
-        {
-            lines.push(format!(
-                "Your choice was not saved: {}",
-                guest_text::shown(error)
-            ));
-        }
-        let actions = super::wasm_pane::capability_prompt_actions();
-        let response = super::wasm_pane::capability_prompt_modal(&actions)
-            .consent_input(input)
-            .show(ctx, colors, |ui| {
-                for line in &lines {
-                    crate::ui::typography::caption(ui, line.clone(), colors);
-                }
-            });
-        if let Some(choice) = super::wasm_pane::capability_prompt_choice(&response) {
-            use crate::broker::gate::ApprovalChoice;
-            match self.capability_guard.witness(crate::broker::consent::ConsentDecision {
-                displayed: prompt_seq,
-                target: &view.pending_request_id,
-                choice: &format!("{choice:?}"),
-                refuses: matches!(choice, ApprovalChoice::Deny | ApprovalChoice::DenyAlways),
-                now,
-                synthetic: synthetic_frame,
-            }) {
-                Ok(evidence) => self.decide_capability_prompt(&view, choice, evidence),
-                Err(error) => log::info!(
-                    "plugin::{}: consent decision refused: {error}",
-                    self.plugin_id
-                ),
-            }
-            ctx.request_repaint();
-        }
-    }
+        picked: &mut usize,
+    ) -> bool {
+        use crate::broker::ask::Lifetime;
+        use crate::broker::gate::ApprovalChoice;
+        use crate::ui::permission::{PermissionChoice, PermissionModal, Requester, RequesterKind};
 
-    #[cfg(test)]
-    pub(crate) fn backdate_capability_guard(&mut self, ago: std::time::Duration) {
-        self.capability_guard.backdate(ago);
+        let Some((prompt_seq, view)) = self.pending_capability_prompt() else {
+            return false;
+        };
+        let input = self.capability_guard
+            .present(prompt_seq, ctx.cumulative_pass_nr(), synthetic_frame);
+        let requester = Requester {
+            kind: RequesterKind::Plugin,
+            name: view.actor_id.clone(),
+            place: view.workspace_root.display().to_string(),
+        };
+        let error = self.consent.last_error.as_ref()
+            .filter(|(id, _)| *id == view.pending_request_id)
+            .map(|(_, error)| error.as_str());
+        let response = PermissionModal::new(
+            &view.pending_request_id, &requester, None, &view.ask, input,
+        )
+        .capability(error)
+        .show(ctx, colors, picked);
+        let choice = match response {
+            Some(PermissionChoice::Allow(Lifetime::Once)) => ApprovalChoice::Once,
+            Some(PermissionChoice::Allow(Lifetime::Pane | Lifetime::Session)) => ApprovalChoice::Session,
+            Some(PermissionChoice::Allow(Lifetime::Days30 | Lifetime::Standing)) => ApprovalChoice::Always,
+            Some(PermissionChoice::Deny) => ApprovalChoice::Deny,
+            Some(PermissionChoice::DenyAlways) => ApprovalChoice::DenyAlways,
+            Some(PermissionChoice::Later) => return true,
+            None => return false,
+        };
+        match self.capability_guard.witness(crate::broker::consent::ConsentDecision {
+            displayed: prompt_seq,
+            target: &view.pending_request_id,
+            choice: &format!("{choice:?}"),
+            synthetic: synthetic_frame,
+        }) {
+            Ok(evidence) => self.decide_capability_prompt(&view, choice, evidence),
+            Err(error) => log::info!(
+                "plugin::{}: consent decision refused: {error}",
+                self.plugin_id
+            ),
+        }
+        ctx.request_repaint();
+        false
     }
 
     fn workspace_path(&self, raw: &str, for_write: bool) -> Result<PathBuf, String> {

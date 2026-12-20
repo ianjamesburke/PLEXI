@@ -449,7 +449,7 @@ pub(crate) fn resolve_plugin_fs_path(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WasmCapabilityPrompt {
-    /// Fresh per prompt (stint 1498); the consent guard arms on it.
+    /// Fresh per prompt (stint 1498); the consent guard identifies it.
     request_id: u64,
     capability_id: String,
 }
@@ -2447,12 +2447,6 @@ impl LiveWasmPane {
             .map(|prompt| prompt.request_id())
     }
 
-    /// Test hook: the current capability prompt appeared `ago` before now.
-    #[cfg(test)]
-    pub(crate) fn backdate_capability_guard(&mut self, ago: std::time::Duration) {
-        self.capability_guard.backdate(ago);
-    }
-
     /// Test hook: run one guest effect as the guest's effect loop would.
     #[cfg(test)]
     pub(crate) fn exec_effect_for_test(&mut self, effect: Effect) {
@@ -2877,67 +2871,67 @@ impl LiveWasmPane {
         self.inner.complete_host_effect(event);
     }
 
+    /// Return true when the person defers this review under the bell.
     pub fn draw_capability_modal(
         &mut self,
         ctx: &egui::Context,
         colors: &Colors,
         synthetic_frame: bool,
-    ) {
+        picked: &mut usize,
+    ) -> bool {
+        use crate::broker::ask::{Ask, Lifetime, Scope};
+        use crate::ui::permission::{PermissionChoice, PermissionModal, Requester, RequesterKind};
+
         let Some(prompt) = self.inner.pending_capability_prompt() else {
-            return;
+            return false;
         };
         let capability_id = prompt.capability_id().to_string();
-        let now = Instant::now();
-        self.capability_guard
-            .present(prompt.request_id(), ctx.cumulative_pass_nr(), now);
-        let input = self.capability_guard.input(now, synthetic_frame);
-        if !input.armed {
-            ctx.request_repaint_after(self.capability_guard.remaining(now));
-        }
-        let actions = capability_prompt_actions();
-        let response =
-            capability_prompt_modal(&actions)
-                .consent_input(input)
-                .show(ctx, colors, |ui| {
-                    crate::ui::typography::caption(
-                        ui,
-                        format!("{} requests:", self.display_name()),
-                        colors,
-                    );
-                    crate::ui::typography::caption(ui, capability_id.clone(), colors);
-                    crate::ui::typography::caption(
-                        ui,
-                        "Always decisions are saved for this plugin and workspace.",
-                        colors,
-                    );
-                });
-
-        if let Some((granted, remember)) = capability_prompt_decision(&response) {
-            if remember {
-                match self.capability_guard.witness(crate::broker::consent::ConsentDecision {
-                    displayed: prompt.request_id(),
-                    target: &capability_id,
-                    choice: if granted { "grant_always" } else { "deny_always" },
-                    refuses: !granted,
-                    now,
-                    synthetic: synthetic_frame,
-                }) {
-                    Ok(evidence) => self
-                        .inner
-                        .decide_next_capability_prompt_remembered(granted, evidence),
-                    Err(error) => {
-                        log::info!("wasm capability: remembered decision refused: {error}");
-                        return;
-                    }
+        let input = self.capability_guard
+            .present(prompt.request_id(), ctx.cumulative_pass_nr(), synthetic_frame);
+        let requester = Requester {
+            kind: RequesterKind::Plugin,
+            name: self.inner.app.plugin_id().to_string(),
+            place: self.inner.permission_workspace_root.display().to_string(),
+        };
+        // These are raw import identifiers. A temporary grant lives in this pane.
+        let ask = Ask {
+            scopes: vec![Scope::Use { tool: capability_id.clone(), args: Vec::new() }],
+            lifetimes: vec![Lifetime::Pane, Lifetime::Standing],
+            facts: Vec::new(),
+        };
+        let id = format!("wasm-capability-{}", prompt.request_id());
+        let response = PermissionModal::new(&id, &requester, None, &ask, input)
+            .capability(None)
+            .show(ctx, colors, picked);
+        let (granted, remember) = match response {
+            Some(PermissionChoice::Allow(Lifetime::Pane)) => (true, false),
+            Some(PermissionChoice::Allow(Lifetime::Standing)) => (true, true),
+            Some(PermissionChoice::Deny) => (false, false),
+            Some(PermissionChoice::DenyAlways) => (false, true),
+            Some(PermissionChoice::Later) => return true,
+            _ => return false,
+        };
+        if remember {
+            match self.capability_guard.witness(crate::broker::consent::ConsentDecision {
+                displayed: prompt.request_id(),
+                target: &capability_id,
+                choice: if granted { "grant_always" } else { "deny_always" },
+                synthetic: synthetic_frame,
+            }) {
+                Ok(evidence) => self.inner.decide_next_capability_prompt_remembered(granted, evidence),
+                Err(error) => {
+                    log::info!("wasm capability: remembered decision refused: {error}");
+                    return false;
                 }
-            } else {
-                self.inner.decide_next_capability_prompt(granted);
             }
-            if let Err(e) = self.inner.drain(self.guest_now_ms()) {
-                self.fail("capability decision", e);
-            }
-            ctx.request_repaint();
+        } else {
+            self.inner.decide_next_capability_prompt(granted);
         }
+        if let Err(e) = self.inner.drain(self.guest_now_ms()) {
+            self.fail("capability decision", e);
+        }
+        ctx.request_repaint();
+        false
     }
 
     fn step_for_ui(&mut self, ui: &egui::Ui, now: &mut u64) {
@@ -3406,98 +3400,6 @@ pub(crate) fn translate_key_event(event: &egui::Event) -> Option<KeyEvent> {
         },
         pressed: *pressed,
     })
-}
-
-/// The capability prompt's actions, shared with its keyboard test.
-pub(crate) fn capability_prompt_actions() -> [crate::ui::dialog::DialogAction<'static>; 4] {
-    [
-        crate::ui::dialog::DialogAction::new(
-            "grant_once",
-            "Grant once",
-            crate::ui::button::ButtonKind::Primary,
-        )
-        .shortcut(crate::ui::dialog::DialogShortcut::new(
-            &["Enter"],
-            egui::Modifiers::NONE,
-            egui::Key::Enter,
-        )),
-        crate::ui::dialog::DialogAction::new(
-            "grant_always",
-            "Always allow",
-            crate::ui::button::ButtonKind::Primary,
-        )
-        .shortcut(crate::ui::dialog::DialogShortcut::new(
-            &["Shift", "Enter"],
-            egui::Modifiers::SHIFT,
-            egui::Key::Enter,
-        )),
-        crate::ui::dialog::DialogAction::new(
-            "deny_once",
-            "Deny once",
-            crate::ui::button::ButtonKind::Secondary,
-        )
-        .refuses()
-        .shortcut(crate::ui::dialog::DialogShortcut::new(
-            &["Esc"],
-            egui::Modifiers::NONE,
-            egui::Key::Escape,
-        )),
-        crate::ui::dialog::DialogAction::new(
-            "deny_always",
-            "Always deny",
-            crate::ui::button::ButtonKind::Danger,
-        )
-        .refuses()
-        .shortcut(crate::ui::dialog::DialogShortcut::new(
-            &["Shift", "Esc"],
-            egui::Modifiers::SHIFT,
-            egui::Key::Escape,
-        )),
-    ]
-}
-
-/// `(granted, remember)` for the capability prompt's answer, if one was given.
-/// The WASM prompt uses it directly; the Python prompt through
-/// [`capability_prompt_choice`].
-pub(crate) fn capability_prompt_decision(
-    response: &crate::ui::dialog::DialogResponse<'_>,
-) -> Option<(bool, bool)> {
-    match response.selected {
-        Some("grant_once") => Some((true, false)),
-        Some("grant_always") => Some((true, true)),
-        Some("deny_once") => Some((false, false)),
-        Some("deny_always") => Some((false, true)),
-        _ if response.dismissed => Some((false, false)),
-        _ => None,
-    }
-}
-
-/// The broker choice for the Python capability prompt's answer (stint
-/// 1489). Dismissing it denies this one request.
-pub(crate) fn capability_prompt_choice(
-    response: &crate::ui::dialog::DialogResponse<'_>,
-) -> Option<crate::broker::gate::ApprovalChoice> {
-    use crate::broker::gate::ApprovalChoice;
-    capability_prompt_decision(response).map(|decision| match decision {
-        (true, false) => ApprovalChoice::Once,
-        (true, true) => ApprovalChoice::Always,
-        (false, false) => ApprovalChoice::Deny,
-        (false, true) => ApprovalChoice::DenyAlways,
-    })
-}
-
-pub(crate) fn capability_prompt_modal<'a>(
-    actions: &'a [crate::ui::dialog::DialogAction<'a>],
-) -> crate::ui::dialog::ActionModal<'a> {
-    crate::ui::dialog::ActionModal::new(
-        "wasm_capability_prompt_overlay",
-        "Capability request",
-        actions,
-    )
-    .focus_surface(crate::ui::focus::SurfaceKey::Overlay(
-        crate::app::input_owner::OverlaySurface::Layer(crate::app::FocusKind::CapabilityModal),
-    ))
-    .width(crate::overlays::MODAL_WIDTH)
 }
 
 #[cfg(test)]
@@ -6460,11 +6362,10 @@ mod tests {
     }
 
     /// Stint 1498: the capability prompt takes a decision only from a fresh,
-    /// real Enter made after the arm delay; an Enter inside the delay, a held
+    /// real Enter after opening. The opening Enter, a held
     /// key's repeat and an injected (synthetic-frame) Enter grant nothing.
     #[test]
-    fn capability_prompt_takes_only_a_fresh_real_enter_after_the_arm_delay() {
-        use crate::broker::consent::ARM_DELAY;
+    fn capability_prompt_takes_only_a_fresh_real_enter_after_opening() {
         use crate::host::pane::ViewRuntime;
         let mut h = crate::testing::HostHarness::new();
         let pane_id = h.add_test_pane();
@@ -6522,9 +6423,8 @@ mod tests {
         h.frame(key(egui::Key::Enter, true, false));
         assert!(
             wasm_of(&mut h, pane_id).has_pending_capability_prompt(),
-            "Enter inside the arm delay granted"
+            "the opening Enter granted"
         );
-        wasm_of(&mut h, pane_id).backdate_capability_guard(ARM_DELAY);
         h.frame(key(egui::Key::Enter, true, true));
         h.frame(key(egui::Key::Enter, false, false));
         assert!(
@@ -6566,7 +6466,6 @@ mod tests {
 
     #[test]
     fn capability_prompt_requires_reopening_after_pane_focus_changes() {
-        use crate::broker::consent::ARM_DELAY;
         use crate::host::pane::ViewRuntime;
         let mut h = crate::testing::HostHarness::new();
         let pane_id = h.add_test_pane();
@@ -6618,7 +6517,6 @@ mod tests {
         h.focus_pane(pane_id);
         open_test_capability_review(&mut h, pane_id);
         h.run_frames(1);
-        wasm_of(&mut h, pane_id).backdate_capability_guard(ARM_DELAY);
         assert_eq!(h.app.focused_pane_id(), Some(pane_id));
         h.focus_pane(other);
         h.run_frames(2);
@@ -6628,20 +6526,27 @@ mod tests {
         h.frame(key(egui::Key::Enter, false));
         assert!(
             wasm_of(&mut h, pane_id).has_pending_capability_prompt(),
-            "the prompt was armed the instant its pane regained focus"
+            "returning to the pane activated its review"
         );
 
         open_test_capability_review(&mut h, pane_id);
+        h.run_frames(1);
         h.frame(key(egui::Key::Escape, true));
         h.frame(key(egui::Key::Escape, false));
+        assert!(wasm_of(&mut h, pane_id).has_pending_capability_prompt());
+        assert_ne!(h.app.focus_stack.top(), Some(crate::app::FocusKind::CapabilityModal));
+        open_test_capability_review(&mut h, pane_id);
+        h.run_frames(1);
+        h.frame(key(egui::Key::X, true));
+        h.frame(key(egui::Key::X, false));
         assert!(
             !wasm_of(&mut h, pane_id).has_pending_capability_prompt(),
-            "a real Esc denies inside the arm delay"
+            "a real X denies"
         );
     }
 
     /// Stint 1558: the capability prompt is ActionModal's one button layout,
-    /// its grant buttons disabled until armed. Evidence for the PR.
+    /// with every choice available immediately.
     #[test]
     fn screenshot_capability_prompt_button_row() {
         use crate::host::pane::ViewRuntime;
@@ -6672,11 +6577,11 @@ mod tests {
             .flat_map(|r| r.actions)
             .map(|a| (a.id, a.hit, a.inactive))
             .collect();
-        assert_eq!(rows.len(), capability_prompt_actions().len(), "{rows:?}");
-        // Four buttons do not fit the modal's width: the row stacks, first on top.
-        assert!(rows.windows(2).all(|w| w[0].1.bottom() <= w[1].1.top()));
+        for id in ["allow", "deny", "deny_always", "segment_0", "segment_1"] {
+            assert!(rows.iter().any(|row| row.0 == id), "{rows:?}");
+        }
         for (id, _, inactive) in &rows {
-            assert_eq!(*inactive, !id.starts_with("deny"), "{id} before arming");
+            assert!(!inactive, "{id} disabled");
         }
     }
 
@@ -6684,8 +6589,7 @@ mod tests {
     /// frame grants nothing; the same click made for real still grants.
     #[test]
     fn capability_prompt_ignores_a_click_on_a_synthetic_frame() {
-        use crate::broker::consent::ARM_DELAY;
-        use crate::app::tests::consent_input_guard_tests::{first_modal_action, pointer};
+        use crate::app::tests::consent_input_guard_tests::pointer;
         use crate::host::pane::ViewRuntime;
         let mut h = crate::testing::HostHarness::new();
         let pane_id = h.add_test_pane();
@@ -6720,39 +6624,34 @@ mod tests {
         }
         open_test_capability_review(&mut h, pane_id);
         h.run_frames(1);
-        let window = h.app.active_window;
-        if let Some(ViewRuntime::Wasm(live)) = h.app.windows[window]
-            .panes
-            .get_mut(&pane_id)
-            .and_then(|p| p.as_view_mut())
-            .map(|v| &mut v.runtime)
-        {
-            live.backdate_capability_guard(ARM_DELAY);
-        }
         h.run_frames(1);
-        let grant = first_modal_action(&h);
-
-        let frames = h
-            .app
-            .pending_pane_pointer_frames
-            .entry(pane_id)
-            .or_default();
-        frames.push_back(pointer(grant, true));
-        frames.push_back(pointer(grant, false));
-        h.run_frames(3);
-        assert!(pending(&mut h, pane_id), "an injected click granted");
+        let actions: Vec<_> = crate::ui::layout_report::snapshot(&h.app.ctx)
+            .into_iter()
+            .filter(|report| report.surface == "modal_action")
+            .flat_map(|report| report.actions)
+            .collect();
+        let center = |id: &str| {
+            actions.iter().find(|a| a.id == id).expect("modal action").hit.center()
+        };
+        let grant = center("allow");
+        for target in [center("segment_1"), grant] {
+            let frames = h.app.pending_pane_pointer_frames.entry(pane_id).or_default();
+            frames.push_back(pointer(target, true));
+            frames.push_back(pointer(target, false));
+            h.run_frames(3);
+            assert!(pending(&mut h, pane_id), "an injected click granted");
+            assert_eq!(h.app.capability_lifetime, 0, "an injected click widened the grant");
+        }
 
         h.frame(pointer(grant, true));
         h.frame(pointer(grant, false));
         assert!(
             !pending(&mut h, pane_id),
-            "a real click on Grant once must still grant"
+            "a real click on Allow must still grant"
         );
     }
 
-    /// Stint 1498: a capability re-requested after a deny never inherits the
-    /// denied prompt's arm state, because it is not prompted again: a deny
-    /// (once or always) blocks the capability for the session.
+    /// A denial blocks the capability for the rest of the pane's session.
     #[test]
     fn capability_re_request_after_a_deny_is_refused_without_a_prompt() {
         let mut p = pane(0.0);

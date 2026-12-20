@@ -30,10 +30,6 @@ assert_label = { target = "assistant", label = "move e2e4" }
 [[steps]]
 shot = "agents-chess-approval-pending.png"
 
-# The sheet takes a decision only once it has been on screen past the arm delay.
-[[steps]]
-chess_approval = { phase = "arm", chess = "chess", assistant = "assistant" }
-
 # Right wraps from the default Deny choice to Allow once.
 [[steps]]
 key = { target = "assistant", value = "right" }
@@ -55,10 +51,6 @@ chess_approval = { phase = "pending", chess = "chess", assistant = "assistant", 
 
 [[steps]]
 chess_approval = { phase = "human", chess = "chess", assistant = "assistant", move = "e7e5" }
-
-# The sheet takes a decision only once it has been on screen past the arm delay.
-[[steps]]
-chess_approval = { phase = "arm", chess = "chess", assistant = "assistant" }
 
 # Right wraps from the default Deny choice to Allow once.
 [[steps]]

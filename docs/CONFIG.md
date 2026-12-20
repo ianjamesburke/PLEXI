@@ -225,6 +225,8 @@ assistant_mode = "ask"
 
 How the Assistant answers Pi's own tool prompts in a context where nobody has chosen a mode in the Assistant pane: `ask` (default), `trust_context` or `full_auto`. The pane's Tool calls control picks a mode per context and wins over this key; the first open in a context offers Trust this context when the default is `ask`. Global config only: a workspace config's value is reported by `config check` and ignored. Secrets, cross-context access and sensitive plugin permissions ask in every mode. The authority rules are in [`assistant-authority-model.md`](assistant-authority-model.md).
 
+The [core walkthrough](walkthrough-core.md) covers the desktop permission controls. Every mode requires fresh desktop input to answer a plugin request.
+
 ## CLI
 
 ```toml

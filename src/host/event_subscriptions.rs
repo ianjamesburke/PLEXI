@@ -613,8 +613,7 @@ pub struct PendingEventConsent {
     pub subscriber_context_id: u64,
     /// Workspace the exact grant is bound to. Captured at classify time.
     pub workspace_root: PathBuf,
-    /// Fresh per request (stint 1498): the consent guard arms on this, never
-    /// on the request's content, so a repeated request re-arms.
+    /// Distinguishes repeated requests with identical contents.
     pub request_id: u64,
     /// The effect to apply once allowed — owns the transport's reply channel.
     action: ConsentAction,

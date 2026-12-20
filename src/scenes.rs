@@ -572,7 +572,6 @@ pub enum Step {
 /// One phase of the chess approval scene. `pending` queues a scripted
 /// `chess.play` and waits for the sheet. `human` plays `move` from the
 /// board's keyboard path. `host_pending` seeds the host's permission panel.
-/// `arm` puts the sheet past its arm delay so a real key decides it.
 /// `wait` pumps until the attributed or stale result
 /// is on screen.
 #[derive(Deserialize, Debug)]
@@ -4024,30 +4023,6 @@ impl HeadlessBackend {
                 log::info!("scene: chess approval pending move={mv} revision={revision}");
                 Ok(Some(StepDetail::Message {
                     message: format!("pending {mv}"),
-                }))
-            }
-            "arm" => {
-                // A real key counts only after the sheet was on screen past
-                // the arm delay; the scene does not wait a wall-clock second.
-                self.h.with_app_mut(|app| {
-                    let pane = app
-                        .windows
-                        .iter_mut()
-                        .find_map(|window| window.panes.get_mut(&assistant))
-                        .expect("assistant pane");
-                    let view_pane = pane.as_view_mut().expect("assistant is a plugin");
-                    let ViewRuntime::Builtin(builtin) = &mut view_pane.runtime else {
-                        panic!("assistant is not a builtin");
-                    };
-                    builtin
-                        .as_any_mut()
-                        .downcast_mut::<crate::assistant::AssistantView>()
-                        .expect("assistant plugin")
-                        .arm_permission_sheet_for_test();
-                });
-                log::info!("scene: permission sheet armed");
-                Ok(Some(StepDetail::Message {
-                    message: "armed".to_string(),
                 }))
             }
             "human" => {

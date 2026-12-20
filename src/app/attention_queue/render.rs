@@ -321,13 +321,9 @@ impl PlexiApp {
                                 if let Some((err_id, err_msg)) = &self.attention_queue.decision_error
                                 {
                                     if err_id == &overlay.ask_id {
-                                        let (line, color) = if err_msg.is_wait() {
-                                            (err_msg.to_string(), colors.text_primary)
-                                        } else {
-                                            (format!("Decision failed: {err_msg}"), colors.danger)
-                                        };
+                                        let line = format!("Decision failed: {err_msg}");
                                         ui.label(
-                                            RichText::new(line).color(color).size(style::TEXT_HINT),
+                                            RichText::new(line).color(colors.danger).size(style::TEXT_HINT),
                                         );
                                     }
                                 }
@@ -404,16 +400,6 @@ impl PlexiApp {
                                 }
                                 ui.add_space(style::SPACE_MD);
 
-                                // Options and grouped-question controls. Until the
-                                // arm delay passes, rows are dimmed and take no click.
-                                let now = self.attention_queue.decision_time();
-                                let armed = self.attention_queue.decision_guard.input(now, false).armed;
-                                if !armed {
-                                    ctx.request_repaint_after(
-                                        self.attention_queue.decision_guard.remaining(now)
-                                            + Duration::from_millis(50),
-                                    );
-                                }
                                 for (idx, opt) in overlay.options.iter().enumerate() {
                                     let is_sel = idx == overlay.selected_idx;
                                     let fill = if is_sel {
@@ -434,9 +420,6 @@ impl PlexiApp {
                                         .inner_margin(egui::Margin::symmetric(12, 9))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
-                                            if !armed {
-                                                ui.set_opacity(0.45);
-                                            }
                                             if let Some(group) = &overlay.grouped {
                                                 let (question, draft) = group.current();
                                                 if let Some(choice) = question.options.get(idx) {
@@ -495,7 +478,7 @@ impl PlexiApp {
                                         bounds: [rect.min.x, rect.min.y, rect.max.x, rect.max.y],
                                         pending_request_id: overlay.ask_id.clone(),
                                     });
-                                    if armed && resp.clicked_by(egui::PointerButton::Primary) {
+                                    if resp.clicked_by(egui::PointerButton::Primary) {
                                         picked_option = Some(idx);
                                     }
                                     if opt.key == "other" {

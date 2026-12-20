@@ -300,7 +300,7 @@ pub(crate) struct ContextCloseState {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingRawWasmLaunch {
-    /// Fresh per review (stint 1498); the consent guard arms on it.
+    /// Unique even for repeated reviews of the same file.
     pub request_id: u64,
     /// The owner the component resolved to when the review was queued. The
     /// start re-resolves and must find the same owner (stint 1398).
@@ -1561,6 +1561,7 @@ impl PlexiApp {
         {
             return false;
         }
+        self.capability_lifetime = 0;
         self.focus_stack.open(
             FocusKind::CapabilityModal,
             Some(format!("{pane}:{request_id}")),

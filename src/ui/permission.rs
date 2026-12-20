@@ -48,6 +48,7 @@ pub(crate) struct Requester {
 pub(crate) enum PermissionChoice {
     Allow(Lifetime),
     Deny,
+    DenyAlways,
     /// Closed without deciding; the request stays under the bell.
     Later,
 }
@@ -172,6 +173,8 @@ pub(crate) struct PermissionModal<'a> {
     reason: Option<&'a str>,
     ask: &'a Ask,
     consent: ConsentInput,
+    capability: bool,
+    error: Option<&'a str>,
 }
 
 impl<'a> PermissionModal<'a> {
@@ -188,7 +191,16 @@ impl<'a> PermissionModal<'a> {
             reason,
             ask,
             consent,
+            capability: false,
+            error: None,
         }
+    }
+
+    /// A plugin capability can also be blocked until explicitly revoked.
+    pub(crate) fn capability(mut self, error: Option<&'a str>) -> Self {
+        self.capability = true;
+        self.error = error;
+        self
     }
 
     /// Draw the modal. `picked` indexes `ask.lifetimes` and starts at 0, the
@@ -207,9 +219,12 @@ impl<'a> PermissionModal<'a> {
         let segmented = Segmented::new((self.id, "lifetime"), &labels);
         *picked = (*picked).min(lifetimes.len().saturating_sub(1));
         let mut later = false;
-        // Picker keys decide nothing, so they work before the dialog arms;
-        // never on an injected frame, and never from a key repeat.
-        if !self.consent.synthetic {
+        // An injected picker click must not widen a subsequent desktop grant.
+        let original = *picked;
+        // The first decision ends this request's input batch. Leave that
+        // shortcut for ActionModal to check against ownership and focus.
+        let mut decided_at = None;
+        if self.consent.admits() {
             ctx.input_mut(|input| {
                 input.events.retain(|event| {
                     let egui::Event::Key {
@@ -222,17 +237,39 @@ impl<'a> PermissionModal<'a> {
                     else {
                         return true;
                     };
-                    if !modifiers.is_none() {
+                    let deny_always = self.capability
+                        && *key == egui::Key::X
+                        && *modifiers == egui::Modifiers::SHIFT;
+                    if !modifiers.is_none() && !deny_always {
                         return true;
                     }
+                    if decided_at.is_some() {
+                        return !matches!(
+                            key,
+                            egui::Key::H
+                                | egui::Key::L
+                                | egui::Key::ArrowLeft
+                                | egui::Key::ArrowRight
+                                | egui::Key::Escape
+                                | egui::Key::Enter
+                                | egui::Key::X
+                        );
+                    }
                     match key {
+                        egui::Key::Enter | egui::Key::X => {
+                            decided_at = Some(*picked);
+                            return true;
+                        }
                         egui::Key::H | egui::Key::ArrowLeft => {
                             *picked = segmented.step(*picked, -1)
                         }
                         egui::Key::L | egui::Key::ArrowRight => {
                             *picked = segmented.step(*picked, 1)
                         }
-                        egui::Key::Escape => later = true,
+                        egui::Key::Escape => {
+                            decided_at = Some(*picked);
+                            later = true;
+                        }
                         _ => return true,
                     }
                     false
@@ -262,6 +299,18 @@ impl<'a> PermissionModal<'a> {
                 ))
                 .refuses(),
         );
+
+        if self.capability {
+            actions.push(
+                DialogAction::new("deny_always", "Always deny", ButtonKind::Ghost)
+                    .shortcut(DialogShortcut::new(
+                        &["Shift", "X"],
+                        egui::Modifiers::SHIFT,
+                        egui::Key::X,
+                    ))
+                    .refuses(),
+            );
+        }
 
         let programs: Vec<String> = self
             .ask
@@ -296,20 +345,36 @@ impl<'a> PermissionModal<'a> {
             Segmented::new((self.id, "lifetime"), &labels).show(ui, picked, colors)
         };
         let title = escape_untrusted(&self.requester.name, false);
-        let response = ActionModal::new(self.id, &title, &actions)
+        let mut modal = ActionModal::new(self.id, &title, &actions)
             .width(style::MODAL_WIDTH_MD)
             .consent_input(self.consent)
             .footer(&mut footer)
             .leading(Leading {
                 measure: &measure,
                 draw: &mut draw_picker,
-            })
-            .show(ctx, colors, |ui| self.body(ui, colors));
+            });
+        if self.capability {
+            modal = modal.focus_surface(super::focus::SurfaceKey::Overlay(
+                crate::app::input_owner::OverlaySurface::Layer(
+                    crate::app::FocusKind::CapabilityModal,
+                ),
+            ));
+        }
+        let response = modal.show(ctx, colors, |ui| self.body(ui, colors));
+        if !self.consent.admits() {
+            *picked = original;
+            return None;
+        }
 
         let choice = match response.selected {
-            Some("allow") => lifetimes.get(*picked).copied().map(PermissionChoice::Allow),
+            _ if later => Some(PermissionChoice::Later),
+            Some("allow") => lifetimes
+                .get(decided_at.unwrap_or(*picked))
+                .copied()
+                .map(PermissionChoice::Allow),
             Some("deny") => Some(PermissionChoice::Deny),
-            _ if later || response.dismissed => Some(PermissionChoice::Later),
+            Some("deny_always") => Some(PermissionChoice::DenyAlways),
+            _ if response.dismissed => Some(PermissionChoice::Later),
             _ => None,
         };
         if let Some(choice) = choice {
@@ -319,15 +384,14 @@ impl<'a> PermissionModal<'a> {
     }
 
     fn body(&self, ui: &mut egui::Ui, colors: &Colors) {
-        typography::caption(
-            ui,
-            format!(
-                "{} · {}",
-                self.requester.kind.label(),
-                escape_untrusted(&self.requester.place, false)
-            ),
-            colors,
-        );
+        let kind = self.requester.kind.label();
+        let place = escape_untrusted(&self.requester.place, false);
+        let byline = if place.is_empty() {
+            kind.to_string()
+        } else {
+            format!("{kind} · {place}")
+        };
+        typography::caption(ui, byline, colors);
         if let Some(reason) = self.reason {
             ui.add_space(style::SPACE_SM);
             typography::body(
@@ -375,6 +439,21 @@ impl<'a> PermissionModal<'a> {
                     ui.end_row();
                 }
             });
+        if self.capability && self.ask.scopes.iter().any(|scope| {
+            matches!(scope, Scope::Connect { hosts } if !hosts.iter().any(|host| host == "*"))
+        }) {
+            typography::caption(ui, "Includes subdomains of the listed hosts.", colors);
+        }
+        if let Some(error) = self.error {
+            typography::body(
+                ui,
+                format!(
+                    "Your choice was not saved: {}",
+                    escape_untrusted(error, false)
+                ),
+                colors,
+            );
+        }
         for advice in self.ask.scopes.iter().filter_map(advice) {
             ui.add_space(style::SPACE_SM);
             typography::caption(ui, advice, colors);
@@ -636,58 +715,72 @@ pub(crate) fn gallery_asks() -> Vec<GalleryAsk> {
 mod tests {
     use super::*;
 
+    fn decision(keys: &[egui::Key], synthetic: bool) -> (Option<PermissionChoice>, usize) {
+        let colors = Colors::from_config(&crate::ui::theme::preset_colors("plexi-dusk").unwrap());
+        let fixture = gallery_asks().remove(0);
+        let ctx = egui::Context::default();
+        crate::ui::theme::setup_fonts(&ctx);
+        let mut picked = 0;
+        let mut frame = |keys: &[egui::Key]| {
+            let mut choice = None;
+            let events = keys
+                .iter()
+                .copied()
+                .map(|key| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .collect();
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    choice = PermissionModal::new(
+                        "permission_test",
+                        &fixture.requester,
+                        fixture.reason,
+                        &fixture.ask,
+                        ConsentInput {
+                            opening: false,
+                            synthetic,
+                        },
+                    )
+                    .show(ui.ctx(), &colors, &mut picked);
+                },
+            );
+            choice
+        };
+        frame(&[]);
+        frame(&[]);
+        (frame(keys), picked)
+    }
+
+    #[test]
+    fn a_later_key_cannot_change_an_earlier_permission_decision() {
+        use egui::Key::{Enter, Escape, L, X};
+        for (keys, expected) in [
+            ([Enter, L], PermissionChoice::Allow(Lifetime::Once)),
+            ([Escape, Enter], PermissionChoice::Later),
+            ([X, Enter], PermissionChoice::Deny),
+            ([L, Enter], PermissionChoice::Allow(Lifetime::Days30)),
+        ] {
+            assert_eq!(decision(&keys, false).0, Some(expected), "{keys:?}");
+        }
+    }
+
     /// Esc closes for later from real input and decides nothing on an
     /// injected frame; H/L never move the pick on one either.
     #[test]
     fn escape_is_later_and_injected_keys_do_nothing() {
-        let colors = Colors::from_config(&crate::ui::theme::preset_colors("plexi-dusk").unwrap());
-        let fixture = gallery_asks().remove(0);
         for synthetic in [false, true] {
-            let ctx = egui::Context::default();
-            crate::ui::theme::setup_fonts(&ctx);
-            let mut picked = 0;
-            let mut frame = |key: Option<egui::Key>| {
-                let mut choice = None;
-                let events = key
-                    .map(|key| egui::Event::Key {
-                        key,
-                        physical_key: Some(key),
-                        pressed: true,
-                        repeat: false,
-                        modifiers: egui::Modifiers::NONE,
-                    })
-                    .into_iter()
-                    .collect();
-                let _ = ctx.run_ui(
-                    egui::RawInput {
-                        events,
-                        ..Default::default()
-                    },
-                    |ui| {
-                        choice = PermissionModal::new(
-                            "permission_test",
-                            &fixture.requester,
-                            fixture.reason,
-                            &fixture.ask,
-                            ConsentInput {
-                                armed: true,
-                                synthetic,
-                            },
-                        )
-                        .show(ui.ctx(), &colors, &mut picked);
-                    },
-                );
-                choice
-            };
-            frame(None);
-            frame(None);
-            assert_eq!(frame(Some(egui::Key::L)), None);
-            assert_eq!(
-                frame(Some(egui::Key::Escape)),
-                (!synthetic).then_some(PermissionChoice::Later),
-                "synthetic={synthetic}"
-            );
-            assert_eq!(picked, usize::from(!synthetic), "synthetic={synthetic}");
+            let (choice, picked) = decision(&[egui::Key::L, egui::Key::Escape], synthetic);
+            assert_eq!(choice, (!synthetic).then_some(PermissionChoice::Later));
+            assert_eq!(picked, usize::from(!synthetic));
         }
     }
 }

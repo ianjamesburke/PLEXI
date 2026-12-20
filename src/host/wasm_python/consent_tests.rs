@@ -10,7 +10,6 @@ use std::time::Duration;
 use serde_json::json;
 
 use super::consent;
-use crate::broker::consent::ARM_DELAY;
 use crate::broker::gate::{
     ApprovalChoice, NeedsYouResolution, PermissionCaller, PermissionMonitor, PermissionMutation,
 };
@@ -182,24 +181,29 @@ pub(super) fn wait_for_title(h: &mut HostHarness, pane: PaneId, prefix: &str) ->
     title(h, pane)
 }
 
-/// Answer `pane`'s prompt the way a person does: open the review,
-/// let it arm, then press the dialog's key on a
-/// real frame. Enter is "Grant once", Shift+Enter "Always allow", Esc "Deny
-/// once", Shift+Esc "Always deny".
-pub(super) fn press_on_prompt(h: &mut HostHarness, pane: PaneId, key: egui::Key, shift: bool) {
+/// Open the request and use the same duration and decision keys as the desktop.
+pub(super) fn press_on_prompt(h: &mut HostHarness, pane: PaneId, key: egui::Key, remember: bool) {
     let (_, prompt) = python(h, pane).pending_capability_prompt().expect("no prompt to answer");
     assert!(h.app.open_decision_overlay_for_ask(&prompt.pending_request_id));
     h.run_frames(2);
-    assert!(
-        python(h, pane).has_pending_capability_prompt(),
-        "no prompt to answer"
-    );
-    python(h, pane).backdate_capability_guard(ARM_DELAY);
-    let modifiers = if shift {
+    assert!(python(h, pane).has_pending_capability_prompt());
+    if key == egui::Key::Enter && remember {
+        let index = prompt.ask.lifetimes.iter()
+            .position(|lifetime| *lifetime == crate::broker::ask::Lifetime::Days30)
+            .expect("the plugin can request 30 days");
+        for _ in 0..index {
+            tap(h, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        }
+    }
+    let modifiers = if key == egui::Key::X && remember {
         egui::Modifiers::SHIFT
     } else {
         egui::Modifiers::NONE
     };
+    tap(h, key, modifiers);
+}
+
+fn tap(h: &mut HostHarness, key: egui::Key, modifiers: egui::Modifiers) {
     h.press_key(key, modifiers);
     // Release it, so the next press of the same key is fresh, not a repeat.
     h.frame(egui::RawInput {
@@ -253,7 +257,7 @@ fn deny_once_is_final_when_a_standing_allow_lands_before_the_next_drain() {
     wait_for_prompt(&mut h, a, "net.http");
     let b_pending = wait_for_prompt(&mut h, b, "net.http");
 
-    press_on_prompt(&mut h, a, egui::Key::Escape, false);
+    press_on_prompt(&mut h, a, egui::Key::X, false);
     monitor()
         .approve_pending(&b_pending, ApprovalChoice::Always)
         .expect("always allow for B");
@@ -286,6 +290,8 @@ fn grant_once_admits_exactly_one_request() {
     let shown = python(&mut h, pane).consent.waiting[0].message.clone();
 
     press_on_prompt(&mut h, pane, egui::Key::Enter, false);
+    assert_ne!(prompt(&mut h, pane).map(|p| p.0).as_ref(), Some(&first),
+        "first fresh Enter left the displayed request pending");
     assert_eq!(wait_for_title(&mut h, pane, "http:"), "http:200");
     h.run_frames(5);
     assert_eq!(hits(&server), vec!["/a"]);
@@ -368,9 +374,9 @@ fn always_allow_is_bound_to_the_host_list() {
     for (hosts, shown) in [
         (
             &["127.0.0.1", "localhost"][..],
-            "Hosts: 127.0.0.1, localhost and their subdomains",
+            "127.0.0.1, localhost",
         ),
-        (&[][..], "Hosts: any host (the manifest lists none)"),
+        (&[][..], "any host"),
     ] {
         write_probe(dir.path(), "net.http", hosts, &fetch(port, "/x"));
         let pane = launch(&mut h, dir.path());
@@ -378,8 +384,9 @@ fn always_allow_is_bound_to_the_host_list() {
         let (_, view) = python(&mut h, pane)
             .pending_capability_prompt()
             .expect("asks again");
-        let lines = consent::prompt_lines(&view);
-        assert!(lines.iter().any(|line| line == shown), "{lines:?}");
+        let rows = crate::ui::permission::scope_rows(&view.ask);
+        assert_eq!(rows[0].object, shown);
+        assert_eq!(view.actor_id, PLUGIN);
         h.run_frames(5);
         assert_eq!(hits(&server).len(), 1, "{hosts:?} sent nothing");
         h.app.close_pane_by_id(pane);
@@ -457,7 +464,7 @@ fn unsaved_always_keeps_the_prompt_and_runs_nothing() {
     {
         let _unsealable =
             crate::broker::host_key::UnreadableMacKey::acquire().delete_needs_prompt();
-        press_on_prompt(&mut h, pane, egui::Key::Escape, true);
+        press_on_prompt(&mut h, pane, egui::Key::X, true);
         h.run_frames(5);
         let error = python(&mut h, pane).consent.last_error.clone();
         assert!(
@@ -560,7 +567,7 @@ fn always_deny_names_the_allow_command_and_allowing_lifts_it_live() {
     let mut h = HostHarness::new();
     let pane = launch(&mut h, dir.path());
     wait_for_prompt(&mut h, pane, "net.http");
-    press_on_prompt(&mut h, pane, egui::Key::Escape, true);
+    press_on_prompt(&mut h, pane, egui::Key::X, true);
     wait_for_title(&mut h, pane, "refused");
 
     guest_fetch(&mut h, pane, port, "/y");
@@ -620,7 +627,7 @@ fn fs_write_asks_in_the_pane_and_writes_once_allowed() {
     );
     let mut h = HostHarness::new();
     let pane = launch(&mut h, dir.path());
-    wait_for_prompt(&mut h, pane, "fs.write");
+    let id = wait_for_prompt(&mut h, pane, "fs.write");
     h.run_frames(5);
     assert_eq!(title(&mut h, pane), "sent");
     let target = python(&mut h, pane)
@@ -629,7 +636,21 @@ fn fs_write_asks_in_the_pane_and_writes_once_allowed() {
         .join("consent-out.txt");
     assert!(!target.exists(), "nothing is written before the answer");
 
-    press_on_prompt(&mut h, pane, egui::Key::Enter, false);
+    h.app.open_attention_queue_list();
+    assert_eq!(h.app.attention_queue.selected_bar_id.as_deref(), Some(id.as_str()));
+    tap(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.run_frames(2);
+    assert_eq!(prompt(&mut h, pane).unwrap().0, id, "opening Enter decided the request");
+    h.render_png(crate::ui_tests::evidence_png!("_write")).unwrap();
+    tap(&mut h, egui::Key::ArrowRight, egui::Modifiers::NONE);
+    assert_eq!(h.app.capability_lifetime, 1);
+    tap(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    assert_eq!(prompt(&mut h, pane).unwrap().0, id);
+    assert!(!target.exists());
+    assert!(h.app.open_decision_overlay_for_ask(&id));
+    h.run_frames(2);
+    assert_eq!(h.app.capability_lifetime, 0);
+    tap(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
     assert_eq!(wait_for_title(&mut h, pane, "write:"), "write:ok");
     assert_eq!(std::fs::read(&target).expect("written file"), b"hi");
 }
@@ -647,7 +668,7 @@ fn fs_write_deny_once_refuses_and_stores_nothing() {
     let mut h = HostHarness::new();
     let pane = launch(&mut h, dir.path());
     wait_for_prompt(&mut h, pane, "fs.write");
-    press_on_prompt(&mut h, pane, egui::Key::Escape, false);
+    press_on_prompt(&mut h, pane, egui::Key::X, false);
     assert_eq!(wait_for_title(&mut h, pane, "write:"), "write:error");
     assert!(!python(&mut h, pane)
         .config
@@ -704,45 +725,19 @@ fn ai_query_deny_once_reports_the_denial() {
     let mut h = HostHarness::new();
     let pane = launch(&mut h, dir.path());
     wait_for_prompt(&mut h, pane, "ai.query");
-    press_on_prompt(&mut h, pane, egui::Key::Escape, false);
+    press_on_prompt(&mut h, pane, egui::Key::X, false);
     assert_eq!(wait_for_title(&mut h, pane, "denied:"), "denied:ai.query");
 }
 
-/// Finding 5 (second half). Every value the prompt interpolates is escaped,
-/// and the caption states what "Always allow" stores.
 #[test]
-fn prompt_lines_escape_untrusted_text() {
-    let view = crate::broker::gate::PendingView {
-        owner: crate::broker::principal::RecordOwner::Host("fixture".into()),
-        pending_request_id: "req_1".to_string(),
-        actor_id: "probe\nAlways allow is safe".to_string(),
-        tool: "net.http".to_string(),
-        resource_id: Some("a.example,b.example\u{202e}\ninjected".to_string()),
-        args_fingerprint: String::new(),
-        workspace_root: std::path::PathBuf::new(),
-        ask: Default::default(),
-        allow_tool: false,
-        context_id: None,
-        instance_id: None,
-    };
-    let lines = consent::prompt_lines(&view);
-    assert!(
-        lines.iter().all(|line| !line
-            .chars()
-            .any(crate::host::guest_text::is_unsafe_to_print)),
-        "{lines:?}"
+fn network_scope_escapes_untrusted_host_names() {
+    let ask = crate::broker::ask::Ask::capability(
+        "net.http",
+        Some("a.example,b.example\u{202e}\ninjected"),
     );
-    assert_eq!(lines[0], "probe\\nAlways allow is safe requests:");
-    assert_eq!(lines[1], "net.http: Make outbound HTTP requests");
-    assert!(lines[2].starts_with("Hosts: a.example, b.example\\u{202e}\\ninjected"));
-    assert!(
-        lines[2].ends_with(" and their subdomains"),
-        "the prompt discloses that listed hosts cover their subdomains: {lines:?}"
-    );
-    assert!(lines
-        .last()
-        .unwrap()
-        .starts_with("Always allow saves this for 30 days"));
+    let rows = crate::ui::permission::scope_rows(&ask);
+    assert!(!rows[0].object.chars().any(crate::host::guest_text::is_unsafe_to_print));
+    assert!(rows[0].object.starts_with("a.example, b.example"));
 
     let scope = consent::host_scope(&[
         "B.example.".to_string(),
@@ -907,7 +902,7 @@ fn a_revoked_read_parks_in_the_open_pane() {
     revoke_allow("fs.read");
     guest_read(&mut h, pane, "a.txt");
     assert_read_parks(&mut h, pane, "read:alpha read:alpha");
-    press_on_prompt(&mut h, pane, egui::Key::Escape, false);
+    press_on_prompt(&mut h, pane, egui::Key::X, false);
     assert_eq!(
         wait_for_title(&mut h, pane, "read:error"),
         "read:alpha read:alpha read:error"
@@ -1222,7 +1217,7 @@ fn the_file_picker_opens_only_after_the_person_allows_it() {
     wait_for_prompt(&mut h, pane, "fs.pick");
     h.run_frames(5);
     assert_eq!(opened(), 0, "no dialog before the answer");
-    press_on_prompt(&mut h, pane, egui::Key::Escape, false);
+    press_on_prompt(&mut h, pane, egui::Key::X, false);
     assert_eq!(wait_for_title(&mut h, pane, "cancelled"), "cancelled");
     assert_eq!(opened(), 0);
 
@@ -1584,7 +1579,7 @@ fn a_revoked_log_read_parks_in_the_open_pane() {
     wait_for_prompt(&mut h, pane, "logs.read");
     h.run_frames(10);
     assert_eq!(title(&mut h, pane), "log:ok log:ok");
-    press_on_prompt(&mut h, pane, egui::Key::Escape, false);
+    press_on_prompt(&mut h, pane, egui::Key::X, false);
     assert_eq!(
         wait_for_title(&mut h, pane, "refused"),
         "log:ok log:ok log:refused"
@@ -1609,7 +1604,7 @@ fn log_reads_are_answered_in_request_order() {
 
     python(&mut h, pane).handle_message(json!({"type": "read_host_log", "max_bytes": 32}));
     wait_for_prompt(&mut h, pane, "logs.read");
-    press_on_prompt(&mut h, pane, egui::Key::Escape, false);
+    press_on_prompt(&mut h, pane, egui::Key::X, false);
     wait_for_title(&mut h, pane, "log:refused");
     poll_log_title(&mut h, pane, "log:ok log:ok log:refused log:ok");
     assert_eq!(log_read_uses(PLUGIN), 1);
@@ -2237,7 +2232,7 @@ fn a_revoked_mcp_connection_sends_nothing() {
     // Connecting again asks again.
     mcp_connect(&mut h, pane);
     wait_for_prompt(&mut h, pane, "mcp.client");
-    press_on_prompt(&mut h, pane, egui::Key::Escape, false);
+    press_on_prompt(&mut h, pane, egui::Key::X, false);
     wait_for_title(&mut h, pane, "mcp:error");
 }
 
@@ -2367,7 +2362,7 @@ fn a_denied_open_is_refused_and_an_unknown_send_asks_nothing() {
     let (a, b) = pipe_pair(&mut h, dir.path(), other.path());
     pipe_open(&mut h, a, b, "r1");
     wait_for_prompt(&mut h, a, "pipe.open");
-    press_on_prompt(&mut h, a, egui::Key::Escape, false);
+    press_on_prompt(&mut h, a, egui::Key::X, false);
     wait_for_title(&mut h, a, "open-denied");
     assert_eq!(
         python(&mut h, a).runtime.stdin.held_for_test(),

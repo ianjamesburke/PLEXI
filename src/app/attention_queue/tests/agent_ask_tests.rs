@@ -317,7 +317,6 @@ fn pi_pane_reads_the_choice_picked_in_the_decision_overlay() {
         .iter()
         .position(|row| row.label == "coffee")
         .unwrap();
-    h.app.arm_decision_overlay_for_test();
     assert!(h.app.pick_decision_overlay_option(option));
 
     let show = needs_you_call(&mut h, pane, "show", &serde_json::json!({"id": id}));

@@ -510,7 +510,6 @@ fn decision_overlay_verdict_and_esc_handling_r39() {
 
     // Re-open via Cmd+Alt+B and press `Enter` to pick the pre-selected recommended option (idx 1).
     h.app.summon_decision_overlay();
-    h.app.arm_decision_overlay_for_test();
     send_key(&mut h, Modifiers::NONE, Key::Enter);
     assert!(h.app.attention_queue.decision_overlay.is_none());
     assert_eq!(h.app.attention_queue.ask_count(), 0);

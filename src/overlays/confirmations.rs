@@ -151,14 +151,18 @@ impl PlexiApp {
                 .get_mut(&pane_id)
                 .and_then(|pane| pane.as_view_mut())
             {
-                match &mut app.runtime {
-                    crate::host::pane::ViewRuntime::Wasm(runtime) => {
-                        runtime.draw_capability_modal(ctx, &self.colors, self.synthetic_input_frame)
-                    }
-                    crate::host::pane::ViewRuntime::Python(runtime) => {
-                        runtime.draw_capability_modal(ctx, &self.colors, self.synthetic_input_frame)
-                    }
-                    crate::host::pane::ViewRuntime::Builtin(_) => {}
+                let later = match &mut app.runtime {
+                    crate::host::pane::ViewRuntime::Wasm(runtime) => runtime.draw_capability_modal(
+                        ctx, &self.colors, self.synthetic_input_frame, &mut self.capability_lifetime,
+                    ),
+                    crate::host::pane::ViewRuntime::Python(runtime) => runtime.draw_capability_modal(
+                        ctx, &self.colors, self.synthetic_input_frame, &mut self.capability_lifetime,
+                    ),
+                    crate::host::pane::ViewRuntime::Builtin(_) => false,
+                };
+                if later {
+                    self.focus_stack.dismiss(crate::app::FocusKind::CapabilityModal);
+                    ctx.request_repaint();
                 }
             }
         }
@@ -338,15 +342,8 @@ impl PlexiApp {
         else {
             return;
         };
-        let now = std::time::Instant::now();
-        self.raw_wasm_review_guard
-            .present(review.request_id, ctx.cumulative_pass_nr(), now);
-        let input = self
-            .raw_wasm_review_guard
-            .input(now, self.synthetic_input_frame);
-        if !input.armed {
-            ctx.request_repaint_after(self.raw_wasm_review_guard.remaining(now));
-        }
+        let input = self.raw_wasm_review_guard
+            .present(review.request_id, ctx.cumulative_pass_nr(), self.synthetic_input_frame);
         let colors = self.colors;
         let actions = raw_wasm_review_actions();
         let response =
@@ -373,8 +370,6 @@ impl PlexiApp {
                 displayed: review.request_id,
                 target: &review.plugin_id,
                 choice: "allow",
-                refuses: false,
-                now,
                 synthetic: self.synthetic_input_frame,
             }) {
                 Ok(evidence) => evidence,
@@ -525,7 +520,5 @@ mod keyboard_reach_tests {
         assert!(!super::quit_save_failure_modal(&quit).traps_focus());
         let review = super::raw_wasm_review_actions();
         assert!(super::raw_wasm_review_modal(&review).traps_focus());
-        let capability = crate::host::wasm_pane::capability_prompt_actions();
-        assert!(crate::host::wasm_pane::capability_prompt_modal(&capability).traps_focus());
     }
 }

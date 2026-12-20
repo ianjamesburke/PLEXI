@@ -2800,25 +2800,15 @@ impl AssistantView {
             .unwrap_or_default()
     }
 
-    /// Test hook: the sheet has been on screen past the arm delay.
-    #[cfg(test)]
-    pub(crate) fn arm_permission_sheet_for_test(&mut self) {
-        self.permission_guard
-            .backdate(crate::broker::consent::ARM_DELAY * 2);
-    }
-
     /// A click on the sheet this frame: its guard's evidence for this ask
     /// and this choice, or nothing happens (stint 1285). A refusal needs none.
     fn permission_click(&mut self, choice: PermissionChoice, synthetic: bool) {
         let target = self.permission_sheet_target();
-        let refuses = choice == PermissionChoice::Deny;
         let approval = format!("{:?}", approval_of(choice));
         let witnessed = self.permission_guard.witness(crate::broker::consent::ConsentDecision {
             displayed: crate::broker::consent::consent_request_key(&target),
             target: &target,
             choice: &approval,
-            refuses,
-            now: std::time::Instant::now(),
             synthetic,
         });
         match witnessed {
@@ -5312,6 +5302,14 @@ impl View for AssistantView {
     }
 
     fn handle_key(&mut self, input: &crate::app::input_router::PlexiInput) -> KeyDisposition {
+        // A held Esc that closed review must not also stop the turn underneath.
+        if input.key_pressed(egui::Key::Escape)
+            && !input.events().iter().any(|event| matches!(event,
+                egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }
+            ))
+        {
+            return KeyDisposition::Consumed;
+        }
         if self.pi.as_ref().is_some_and(pi_runtime::PiSession::trust_offer_due) {
             if input.key_pressed(egui::Key::Escape) {
                 self.choose_tool_mode(crate::config::AssistantToolMode::Ask);
@@ -5319,11 +5317,13 @@ impl View for AssistantView {
             }
             return KeyDisposition::Passthrough;
         }
-        if let Some(pi) = &self.pi {
-            if !pi.dialogs.is_empty() {
+        if let Some(pi) = &mut self.pi {
+            if let Some(dialog) = pi.dialogs.front_mut().filter(|d| d.review_open) {
                 if input.key_pressed(egui::Key::Escape) {
                     // Esc leaves an approval pending (stint 2038's keys); it cancels a question.
-                    if !pi.dialogs.front().is_some_and(pi_ui::Dialog::is_approval) {
+                    if dialog.is_approval() {
+                        dialog.review_open = false;
+                    } else {
                         self.answer_pi_dialog(pi_events::DialogAnswer::Cancel);
                     }
                     return KeyDisposition::Consumed;
@@ -5435,7 +5435,6 @@ impl View for AssistantView {
         ctx: &ViewRenderContext<'_>,
     ) {
         self.pump_turn_io();
-        let now = std::time::Instant::now();
         if self
             .model
             .pending_permission
@@ -5443,16 +5442,13 @@ impl View for AssistantView {
             .is_some_and(|pending| pending.review_open)
         {
             let key = crate::broker::consent::consent_request_key(&self.permission_sheet_target());
-            self.permission_guard.present(key, ui.ctx().cumulative_pass_nr(), now);
-            if !self.permission_guard.input(now, false).armed {
-                ui.ctx().request_repaint_after(self.permission_guard.remaining(now));
-            }
+            self.permission_guard.present(key, ui.ctx().cumulative_pass_nr(), ctx.synthetic_input);
         }
         if matches!(self.model.overlay, AssistantOverlay::PermissionsManager { .. }) {
             self.permissions_manager_guard.present(
                 crate::broker::consent::consent_request_key("permissions-manager"),
                 ui.ctx().cumulative_pass_nr(),
-                now,
+                ctx.synthetic_input,
             );
         }
         // Active panes do not receive `background_tick`; defer until after
@@ -5464,6 +5460,9 @@ impl View for AssistantView {
             &mut self.model,
             &mut self.commonmark_cache,
             &mut self.markdown_text_cache,
+            self.pi.as_mut().and_then(|pi| pi.dialogs.front_mut())
+                .filter(|dialog| dialog.is_approval())
+                .map(|dialog| &mut dialog.review_open),
             ctx,
         )
         .or_else(|| header.map(ComposerEvent::ToolMode));
@@ -5473,7 +5472,7 @@ impl View for AssistantView {
         if self.pi.is_some() && self.draw_trust_offer(ui, ctx) {
             return;
         }
-        if self.pi.as_ref().is_some_and(|pi| !pi.dialogs.is_empty()) {
+        if self.pi.as_ref().and_then(|pi| pi.dialogs.front()).is_some_and(|d| d.review_open) {
             self.draw_pi_prompt(ui, ctx);
             return;
         }
@@ -5518,8 +5517,6 @@ impl View for AssistantView {
                         ),
                         target: "permissions-manager",
                         choice: "apply",
-                        refuses: false,
-                        now,
                         synthetic: ctx.synthetic_input,
                     })
                 })
