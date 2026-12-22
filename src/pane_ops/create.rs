@@ -8,7 +8,7 @@
 
 use super::construct::{LaunchCommand, McpBearer, TerminalLaunch};
 use crate::app::view_trait::View;
-use crate::app::PlexiApp;
+use crate::app::{PlexiApp, QuickNoteDestination, QuickNoteTier};
 use crate::host::command::ShareRatio;
 use crate::host::pane::{Pane, TerminalPane};
 use plexi_host_model::model::PaneId;
@@ -4689,6 +4689,47 @@ impl PlexiApp {
         }
     }
 
+    /// Where a quick note opened now can land: the active context, Global, then
+    /// the other contexts the sidebar lists. Each notes folder appears once:
+    /// contexts can share a root, and one rooted at home has the global tier as
+    /// its own (`src/host/AGENTS.md`), which reads as Global.
+    fn list_quick_note_destinations(&self) -> Vec<QuickNoteDestination> {
+        let context = |tier, context: &crate::host::context::Context| QuickNoteDestination {
+            tier,
+            name: context.name.to_string(),
+            dir: crate::notes::context_notes_dir(&context.root),
+        };
+        let active = self.router.active_idx();
+        let mut found = vec![
+            context(QuickNoteTier::CurrentContext, self.router.active()),
+            QuickNoteDestination {
+                tier: QuickNoteTier::Global,
+                name: "Global".to_string(),
+                dir: crate::notes::global_notes_dir(),
+            },
+        ];
+        found.extend(
+            self.router
+                .top_level_order()
+                .into_iter()
+                .filter(|&index| index != active)
+                .map(|index| self.router.get(index))
+                // A missing root would be created by the save, or fail it.
+                .filter(|other| !other.parked && other.root.is_dir())
+                .map(|other| context(QuickNoteTier::OtherContext, other)),
+        );
+        let resolved = |dir: &Path| {
+            crate::host::state_scope::resolve_existing_prefix(dir)
+                .unwrap_or_else(|_| dir.to_path_buf())
+        };
+        if resolved(&found[0].dir) == resolved(&found[1].dir) {
+            found.remove(0);
+        }
+        let mut seen = HashSet::new();
+        found.retain(|destination| seen.insert(resolved(&destination.dir)));
+        found
+    }
+
     /// Open the quick note modal: capture context and push FocusKind::QuickNote.
     pub(crate) fn open_quick_note_modal(&mut self) {
         if self.plugin_blocked("notes") {
@@ -4706,6 +4747,8 @@ impl PlexiApp {
             cwd,
             workspace_root,
         };
+        self.quick_note_destinations = self.list_quick_note_destinations();
+        self.quick_note_destination = 0;
         self.push_focus_layer(crate::app::FocusKind::QuickNote);
         log::info!(
             "QuickNote: modal opened — cwd={}, workspace={:?}",
@@ -4714,18 +4757,31 @@ impl PlexiApp {
         );
     }
 
-    /// Commit a quick note into the active context's notes tier. Returns
+    /// Commit a quick note into the notes tier the modal names. Returns
     /// `false` if the write fails.
     pub(crate) fn commit_quick_note(&mut self, text: &str) -> bool {
-        let ctx = self.quick_note_ctx.clone();
-        let dir = crate::notes::context_notes_dir(&self.router.active().root);
+        let Some(destination) = self
+            .quick_note_destinations
+            .get(self.quick_note_destination)
+        else {
+            log::error!("QuickNote: save refused, the modal was not opened");
+            return false;
+        };
+        let dir = &destination.dir;
         log::info!(
-            "QuickNote: committing to {} attachments={}",
+            "QuickNote: committing to {} destination={} attachments={}",
             dir.display(),
+            destination.tier.log_name(),
             self.quick_note_attachments.len()
         );
-        let wrote = Self::write_note(text, "quick-note", &dir, &ctx, &self.quick_note_attachments)
-            .is_some();
+        let wrote = Self::write_note(
+            text,
+            "quick-note",
+            dir,
+            &self.quick_note_ctx,
+            &self.quick_note_attachments,
+        )
+        .is_some();
         if wrote {
             self.invalidate_notes_index();
         }

@@ -1244,7 +1244,7 @@ impl PlexiApp {
                     .end_inset(switcher.end_inset(ui))
                     .log_name("notes_picker_search")
                     .show(ui, &mut query, &colors);
-                scope = switcher.show(ui, field.rect, &colors);
+                scope = switcher.show(ui, field.rect, colors.bg_active, &colors);
                 ui.add_space(style::SPACE_SM);
 
                 if total == 0 {

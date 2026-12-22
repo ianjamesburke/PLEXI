@@ -169,12 +169,37 @@ fn is_auto_window_name(name: &str) -> bool {
 }
 
 /// Provenance captured when the quick note modal opens, recorded into the note's
-/// frontmatter as plain text. Where the note is *stored* comes from the active
-/// context's tier, not from here.
+/// frontmatter as plain text. Where the note is *stored* comes from its
+/// [`QuickNoteDestination`], not from here.
 #[derive(Default, Clone)]
 pub(crate) struct QuickNoteCtx {
     pub cwd: std::path::PathBuf,
     pub workspace_root: Option<std::path::PathBuf>,
+}
+
+/// Which notes tier a [`QuickNoteDestination`] is, from where the modal opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuickNoteTier {
+    CurrentContext,
+    Global,
+    OtherContext,
+}
+
+impl QuickNoteTier {
+    pub(crate) fn log_name(self) -> &'static str {
+        match self {
+            Self::CurrentContext => "current",
+            Self::Global => "global",
+            Self::OtherContext => "other context",
+        }
+    }
+}
+
+/// One notes folder the quick note modal can save to.
+pub(crate) struct QuickNoteDestination {
+    pub tier: QuickNoteTier,
+    pub name: String,
+    pub dir: PathBuf,
 }
 
 /// What a `TextInputOverlay` commit should do.
@@ -459,6 +484,11 @@ pub struct PlexiApp {
     pub(crate) quick_note_image_cache: crate::editor::widget::ImageCache,
     /// Context captured at the time the quick note modal was opened.
     pub(crate) quick_note_ctx: QuickNoteCtx,
+    /// Where the quick note can land, in Tab order, fixed when the modal opens
+    /// so a note goes where its line said even if the contexts change.
+    pub(crate) quick_note_destinations: Vec<QuickNoteDestination>,
+    /// Index into `quick_note_destinations` of the one in use.
+    pub(crate) quick_note_destination: usize,
     /// Notes picker: every visible tier's notes, grouped by tier, newest first.
     pub(crate) notes_picker_entries: Vec<crate::notes::NotePickerEntry>,
     /// Notes picker: currently highlighted index into the filtered view.
@@ -2076,6 +2106,8 @@ impl PlexiApp {
                     quick_note_attachments: Vec::new(),
                     quick_note_image_cache: crate::editor::widget::ImageCache::default(),
                     quick_note_ctx: QuickNoteCtx::default(),
+                    quick_note_destinations: Vec::new(),
+                    quick_note_destination: 0,
                     notes_picker_entries: Vec::new(),
                     notes_picker_selected: 0,
                     notes_picker_current_project_only: false,
@@ -2368,6 +2400,8 @@ impl PlexiApp {
             quick_note_attachments: Vec::new(),
             quick_note_image_cache: crate::editor::widget::ImageCache::default(),
             quick_note_ctx: QuickNoteCtx::default(),
+            quick_note_destinations: Vec::new(),
+            quick_note_destination: 0,
             notes_picker_entries: Vec::new(),
             notes_picker_selected: 0,
             notes_picker_current_project_only: false,
@@ -3355,6 +3389,8 @@ impl PlexiApp {
             quick_note_attachments: Vec::new(),
             quick_note_image_cache: crate::editor::widget::ImageCache::default(),
             quick_note_ctx: QuickNoteCtx::default(),
+            quick_note_destinations: Vec::new(),
+            quick_note_destination: 0,
             notes_picker_entries: Vec::new(),
             notes_picker_selected: 0,
             notes_picker_current_project_only: false,

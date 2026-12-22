@@ -220,7 +220,7 @@ pub(crate) fn field<C: Clone + Eq + std::fmt::Debug>(
                 }
                 let response = field.show(ui, draft, colors);
                 switcher
-                    .and_then(|switcher| switcher.show(ui, response.rect, colors))
+                    .and_then(|switcher| switcher.show(ui, response.rect, colors.bg_active, colors))
                     .map(|index| state.stops()[index].id)
             },
         )
