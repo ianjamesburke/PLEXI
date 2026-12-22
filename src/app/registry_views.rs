@@ -23,10 +23,10 @@
 //! never reimplements discovery, shadowing, or conflict handling; it only
 //! decides which root to scan and when to rescan it.
 
-use crate::app::registry::PluginRegistry;
+use crate::app::registry::{FileTypeConflict, PluginRegistry};
 use crate::host::scope::ScopeInvalidation;
 use crate::workspace::router::WorkspaceRouter;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Canonical root → (loaded registry, generation). `generation` increments on
@@ -40,6 +40,10 @@ pub(crate) struct RegistryViews {
     /// (mirrors `PluginRegistry::load_with_global`'s existing test seam).
     global_dir: PathBuf,
     core_only: bool,
+    /// The loaded `[file_handlers]` config: an entry settles a conflict.
+    file_handlers: Option<HashMap<String, String>>,
+    /// The file type conflicts already logged in this host run.
+    reported_conflicts: HashSet<FileTypeConflict>,
 }
 
 impl RegistryViews {
@@ -52,6 +56,8 @@ impl RegistryViews {
             views: HashMap::new(),
             global_dir: global_dir.to_path_buf(),
             core_only: false,
+            file_handlers: None,
+            reported_conflicts: HashSet::new(),
         }
     }
 
@@ -67,11 +73,36 @@ impl RegistryViews {
         self.views.clear();
     }
 
-    fn load_for(&self, root: &Path) -> PluginRegistry {
+    /// Adopt the loaded `[file_handlers]` config and report the conflicts in
+    /// the cached views that it does not settle.
+    pub(crate) fn set_file_handlers(&mut self, file_handlers: Option<HashMap<String, String>>) {
+        self.file_handlers = file_handlers;
+        let conflicts: Vec<_> = self
+            .views
+            .values()
+            .flat_map(|(registry, _)| registry.file_type_conflicts(self.file_handlers.as_ref()))
+            .collect();
+        self.report_conflicts(conflicts);
+    }
+
+    /// Log each conflict once per host run, however many roots and rescans
+    /// show it.
+    fn report_conflicts(&mut self, conflicts: Vec<FileTypeConflict>) {
+        for conflict in conflicts {
+            if !self.reported_conflicts.contains(&conflict) {
+                log::warn!("registry_views: {conflict}");
+                self.reported_conflicts.insert(conflict);
+            }
+        }
+    }
+
+    fn load_for(&mut self, root: &Path) -> PluginRegistry {
         if self.core_only {
             return PluginRegistry::empty();
         }
-        PluginRegistry::load_with_global(root, &self.global_dir)
+        let registry = PluginRegistry::load_with_global(root, &self.global_dir);
+        self.report_conflicts(registry.file_type_conflicts(self.file_handlers.as_ref()));
+        registry
     }
 
     /// The view for `root`, loading it on first access. Cheap on every

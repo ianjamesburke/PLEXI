@@ -1,3 +1,4 @@
+use crate::app::registry::FileTypeConflict;
 use serde::Serialize;
 use std::time::Instant;
 
@@ -11,6 +12,9 @@ struct DoctorReport {
     pi_loader: &'static str,
     /// `[agents.<name>]` entries the loader refuses, each naming the field to fix.
     agent_entries: Vec<String>,
+    /// File types that need a `[file_handlers]` entry to pick the plugin. A
+    /// notice: they do not affect `healthy`.
+    file_type_conflicts: Vec<FileTypeConflict>,
 }
 
 #[derive(Serialize)]
@@ -196,6 +200,7 @@ pub fn doctor_cli(json: bool) -> i32 {
                 openrouter,
                 pi_loader,
                 agent_entries,
+                file_type_conflicts: Vec::new(),
             };
             match serde_json::to_string_pretty(&report) {
                 Ok(s) => println!("{s}"),
@@ -229,6 +234,12 @@ pub fn doctor_cli(json: bool) -> i32 {
             .collect()
     });
 
+    let file_type_conflicts = registry.file_type_conflicts(config.file_handlers.as_ref());
+    log::info!(
+        "cli:doctor: file type conflicts={}",
+        file_type_conflicts.len()
+    );
+
     let healthy = sick_apps.is_empty() && installation_healthy;
     let sick_count = sick_apps.len();
 
@@ -241,6 +252,7 @@ pub fn doctor_cli(json: bool) -> i32 {
             openrouter,
             pi_loader,
             agent_entries,
+            file_type_conflicts,
         };
         match serde_json::to_string_pretty(&report) {
             Ok(s) => println!("{s}"),
@@ -285,6 +297,7 @@ pub fn doctor_cli(json: bool) -> i32 {
         print_openrouter_section(&openrouter);
         print_pi_section(pi_loader);
         print_agent_entries_section(&agent_entries);
+        print_file_types_section(&file_type_conflicts);
     }
 
     log::info!(
@@ -316,6 +329,16 @@ fn print_agent_entries_section(errors: &[String]) {
         println!("  {error}");
     }
     println!("  --> run: plexi config edit");
+}
+
+fn print_file_types_section(conflicts: &[FileTypeConflict]) {
+    if conflicts.is_empty() {
+        return;
+    }
+    println!("\nFile types:");
+    for conflict in conflicts {
+        println!("  {conflict}");
+    }
 }
 
 fn print_pi_section(loader: &str) {

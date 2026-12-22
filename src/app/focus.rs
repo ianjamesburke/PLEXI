@@ -1108,6 +1108,8 @@ impl PlexiApp {
 
         // Replace the cached config
         self.config = fresh;
+        self.registries
+            .set_file_handlers(self.config.file_handlers.clone());
         self.key_bindings = crate::host::keys::build_key_bindings_with_user_keys(
             self.config.keybindings.as_ref(),
             self.config.keys.as_ref(),

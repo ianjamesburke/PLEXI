@@ -17,6 +17,21 @@
 //! `os` is the lone bare keyword (it is a singleton with no value), kept bare
 //! for ergonomics rather than forcing `os:default`.
 
+use std::collections::HashMap;
+
+/// The `[file_handlers]` spec for `ext`, which is lowercase. Keys match in any
+/// case, as manifest `file_types` do; a lowercase key wins over other spellings.
+pub fn spec_for_ext<'a>(
+    file_handlers: Option<&'a HashMap<String, String>>,
+    ext: &str,
+) -> Option<&'a str> {
+    file_handlers?
+        .iter()
+        .filter(|(key, _)| key.to_lowercase() == ext)
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, spec)| spec.as_str())
+}
+
 /// A parsed file-open handler. See the module docs for the grammar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileHandler {
@@ -57,6 +72,19 @@ impl FileHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spec_lookup_ignores_key_case_and_prefers_the_lowercase_key() {
+        let one = HashMap::from([("PDF".to_string(), "os".to_string())]);
+        assert_eq!(spec_for_ext(Some(&one), "pdf"), Some("os"));
+        assert_eq!(spec_for_ext(Some(&one), "md"), None);
+        let both = HashMap::from([
+            ("Pdf".to_string(), "os".to_string()),
+            ("pdf".to_string(), "app:viewer".to_string()),
+        ]);
+        assert_eq!(spec_for_ext(Some(&both), "pdf"), Some("app:viewer"));
+        assert_eq!(spec_for_ext(None, "pdf"), None);
+    }
 
     #[test]
     fn parses_plugin_handler() {
