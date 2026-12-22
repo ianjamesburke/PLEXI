@@ -111,6 +111,70 @@ impl PlexiApp {
             PaneStatus { pane_id, .. } => {
                 (Some(*pane_id), scope.context_id, "Read pane status", false)
             }
+            // Stint 2240: a bare terminal only. Running something in it goes
+            // through `SendToPane`, which carries its own approval.
+            SpawnPane {
+                type_id,
+                args,
+                from_pane_id,
+                path,
+                workspace_root,
+                target_context,
+                context_name,
+                agent,
+                worktree,
+                result_schema,
+                ..
+            } => {
+                let extra = [
+                    (type_id != "terminal", "an app or view"),
+                    (!args.is_empty(), "a command"),
+                    (agent.is_some(), "an agent"),
+                    (worktree.is_some(), "a worktree"),
+                    (path.is_some(), "an app path"),
+                    (workspace_root.is_some(), "a workspace root"),
+                    (target_context.is_some(), "a target context"),
+                    (context_name.is_some(), "a context name"),
+                    (result_schema.is_some(), "a result schema"),
+                ]
+                .into_iter()
+                .find_map(|(set, what)| set.then_some(what));
+                let from = *from_pane_id;
+                let refuse = |why: String| {
+                    log::info!(
+                        "assistant_socket: spawn_pane pane={} from={from:?} refused: {why}",
+                        pane.visible_pane
+                    );
+                    denied(why)
+                };
+                if let Some(what) = extra {
+                    return Err(refuse(format!(
+                        "The Assistant opens only a bare terminal pane; {what} is unavailable. \
+                         To run something in the new pane, send it with `pane send`."
+                    )));
+                }
+                // The split lands beside its anchor pane, else in the active
+                // window (`admit_terminal_launch`); either may be another context.
+                let destination = match from {
+                    Some(anchor) => self
+                        .windows
+                        .iter()
+                        .find(|window| window.panes.contains_key(&anchor))
+                        .map(|window| window.context_id)
+                        .ok_or_else(|| refuse(format!("Pane #{anchor} is unavailable.")))?,
+                    None => self
+                        .windows
+                        .get(self.active_window)
+                        .map(|window| window.context_id)
+                        .ok_or_else(|| refuse("No window is open to place the pane in.".into()))?,
+                };
+                log::info!(
+                    "assistant_socket: spawn_pane pane={} from={from:?} destination_context={destination} own_context={}",
+                    pane.visible_pane,
+                    scope.context_id
+                );
+                (from, destination, "Open terminal pane", false)
+            }
             RunSecrets { cwd, workspace_root, .. } => {
                 let target =
                     self.assistant_run_context(scope.context_id, cwd, workspace_root.as_deref())?;
