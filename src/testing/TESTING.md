@@ -328,4 +328,5 @@ Every `HostHarness::new()` call creates a fresh `tempfile::TempDir` and installs
 - Tests that go through `HostHarness` never touch `$HOME` — no stray `~/.plexi-<hash>/` dirs.
 - The override is thread-local, so worker threads spawned by the host (e.g. IPC handlers) won't see it. This is acceptable for dispatch tests; note it when writing tests that assert on paths written by background threads.
 - For unit tests that call `config_dir()` directly (without HostHarness), use `set_test_profile_dir(tempdir.path().to_path_buf())` and hold the returned `TestProfileDirGuard` for the test duration.
+- Shells a test starts through `host::env::vars` get an empty `HOME`, never the developer's, so no personal startup file runs. A test that needs startup files supplies its own home with `set_test_env`.
 - `set_test_channel()` remains for tests that specifically exercise channel-name derivation logic. Prefer `set_test_profile_dir` for everything else.
