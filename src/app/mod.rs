@@ -312,7 +312,7 @@ pub struct PlexiApp {
     pub(crate) drag_window_last_seen: Option<std::time::Instant>,
     /// Always-on window-resize gesture summary (stint 1224).
     pub(crate) resize_gesture: crate::platform::ui_profile::ResizeGesture,
-    /// The clock terminal resizes settle on.
+    /// The clock terminal resizes and the drag hold run on.
     pub(crate) resize_clock: crate::platform::ui_profile::ResizeClock,
     /// Screenshot requests (`plexi host screenshot`) awaiting the viewport
     /// capture that `HostRequest::Screenshot` triggered (stint 0461).
@@ -5446,7 +5446,7 @@ impl PlexiApp {
             .is_some_and(|previous| previous != screen_rect);
         let pointer_dragging = ctx.input(|i| i.pointer.any_down() && i.pointer.is_moving());
 
-        let now = std::time::Instant::now();
+        let now = self.resize_clock.now();
         let hold = crate::platform::ui_profile::RESIZE_GESTURE_HOLD;
         if window_resized || pointer_dragging {
             self.drag_window_last_seen = Some(now);
