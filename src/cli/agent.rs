@@ -250,12 +250,18 @@ fn pi_sessions_dir() -> Option<PathBuf> {
     {
         return Some(override_dir);
     }
-    dirs::home_dir().map(|h| h.join(".pi").join("agent").join("sessions"))
+    match AgentConfig::pi_sessions_dir() {
+        Ok(dir) => Some(dir),
+        Err(error) => {
+            log::warn!("agent_restore: cannot locate Pi sessions: {error}");
+            None
+        }
+    }
 }
 
 /// Return true when `session_id` resolves to a persisted Pi session transcript on disk,
 /// either as a direct file path or matching `<sid>.jsonl` / `*_<sid>.jsonl` under
-/// `sessions_dir` (`~/.pi/agent/sessions/` and its project subdirectories).
+/// `sessions_dir` and its project subdirectories.
 pub fn pi_session_exists_in(session_id: &str, sessions_dir: Option<&Path>) -> bool {
     let Some(sid) = non_empty_string(session_id) else {
         return false;
@@ -5945,6 +5951,39 @@ exit 0
             "sid-1",
             Some(&default.join("projects"))
         ));
+    }
+
+    #[test]
+    fn pi_session_lookup_follows_pis_relocation_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path().join("agent");
+        let project = agent_dir.join("sessions/--Users-me-repo--");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("2026-12-22T00-00-00-000Z_grouped.jsonl"), "").unwrap();
+        // Pi writes straight into a custom session dir, with no per-cwd folder.
+        let session_dir = dir.path().join("custom");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(session_dir.join("2026-12-22T00-00-00-000Z_flat.jsonl"), "").unwrap();
+
+        // (PI_CODING_AGENT_SESSION_DIR, `grouped` is found, `flat` is found)
+        for (sessions, grouped, flat) in [
+            ("", true, false),
+            (session_dir.to_str().unwrap(), false, true),
+            // A bad value is an error, never a fallback to another folder.
+            ("custom", false, false),
+        ] {
+            let _env = crate::host::env::set_test_env(crate::host::env::HostEnv::resolve(
+                [
+                    ("PI_CODING_AGENT_DIR".into(), agent_dir.clone().into()),
+                    ("PI_CODING_AGENT_SESSION_DIR".into(), sessions.into()),
+                ],
+                None,
+                None,
+            ));
+            let pi = super::AgentHarness::Pi;
+            assert_eq!(pi.session_exists("grouped"), grouped, "{sessions:?}");
+            assert_eq!(pi.session_exists("flat"), flat, "{sessions:?}");
+        }
     }
 
     #[test]

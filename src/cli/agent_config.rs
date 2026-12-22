@@ -5,6 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
+/// Moves Pi's sessions folder alone, ahead of `sessions` under its config root.
+const PI_SESSION_DIR: &str = "PI_CODING_AGENT_SESSION_DIR";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentConfig {
     Claude,
@@ -34,23 +37,38 @@ impl AgentConfig {
     /// under `home`. A relative value is an error: the agent CLI would resolve
     /// it against its own working directory, which Plexi cannot know.
     pub fn resolve(self, value: Option<&str>, home: &Path) -> Result<PathBuf, String> {
-        match value.filter(|value| !value.is_empty()) {
-            Some(value) if Path::new(value).is_absolute() => Ok(PathBuf::from(value)),
-            Some(value) => Err(format!(
-                "{} is set to the relative path `{value}`; set it to an absolute path or unset it",
-                self.variable()
-            )),
-            None => Ok(home.join(self.default_dir())),
+        Ok(self
+            .relocated(self.variable(), value, home)?
+            .unwrap_or_else(|| home.join(self.default_dir())))
+    }
+
+    /// The absolute path `variable` is set to, or None when it is unset or empty.
+    fn relocated(
+        self,
+        variable: &str,
+        value: Option<&str>,
+        home: &Path,
+    ) -> Result<Option<PathBuf>, String> {
+        let Some(value) = value.filter(|value| !value.is_empty()) else {
+            return Ok(None);
+        };
+        let path = match Path::new(value).strip_prefix("~") {
+            // Only Pi expands `~` itself (`expandTildePath` in its config.ts).
+            Ok(rest) if self == Self::Pi => home.join(rest),
+            _ => PathBuf::from(value),
+        };
+        if path.is_absolute() {
+            return Ok(Some(path));
         }
+        Err(format!(
+            "{variable} is set to the relative path `{value}`; set it to an absolute path or unset it"
+        ))
     }
 
     /// The root for this process's environment.
     pub fn root(self) -> Result<PathBuf, String> {
         let value = crate::host::env::var(self.variable());
-        let home = dirs::home_dir().ok_or_else(|| {
-            log::error!("agent_config: home directory is unknown");
-            "the home directory is unknown; set HOME".to_string()
-        })?;
+        let home = home_dir()?;
         let root = self.resolve(value.as_deref(), &home).inspect_err(|error| {
             log::error!("agent_config: {error}");
         })?;
@@ -65,6 +83,31 @@ impl AgentConfig {
         );
         Ok(root)
     }
+
+    /// Where Pi keeps session transcripts for this process's environment: one
+    /// folder per working directory by default, all in one folder when
+    /// `PI_CODING_AGENT_SESSION_DIR` is set.
+    pub fn pi_sessions_dir() -> Result<PathBuf, String> {
+        let value = crate::host::env::var(PI_SESSION_DIR);
+        let relocated = Self::Pi
+            .relocated(PI_SESSION_DIR, value.as_deref(), &home_dir()?)
+            .inspect_err(|error| log::error!("agent_config: {error}"))?;
+        let Some(dir) = relocated else {
+            return Ok(Self::Pi.root()?.join("sessions"));
+        };
+        log::info!(
+            "agent_config: Pi sessions={} source={PI_SESSION_DIR}",
+            dir.display()
+        );
+        Ok(dir)
+    }
+}
+
+fn home_dir() -> Result<PathBuf, String> {
+    dirs::home_dir().ok_or_else(|| {
+        log::error!("agent_config: home directory is unknown");
+        "the home directory is unknown; set HOME".to_string()
+    })
 }
 
 #[cfg(test)]
@@ -104,5 +147,26 @@ mod tests {
         assert!(error.contains("CLAUDE_CONFIG_DIR"), "{error}");
         let error = AgentConfig::Codex.resolve(Some("codex"), home).unwrap_err();
         assert!(error.contains("CODEX_HOME"), "{error}");
+    }
+
+    #[test]
+    fn only_pi_expands_a_leading_tilde() {
+        let home = Path::new("/home/me");
+        for (value, dir) in [
+            ("~", "/home/me"),
+            ("~/x", "/home/me/x"),
+            ("~//x", "/home/me/x"),
+        ] {
+            assert_eq!(
+                AgentConfig::Pi.resolve(Some(value), home).unwrap(),
+                Path::new(dir)
+            );
+            assert!(AgentConfig::Claude.resolve(Some(value), home).is_err());
+            assert!(AgentConfig::Codex.resolve(Some(value), home).is_err());
+        }
+        for relative in ["x", "~other/x", "./~/x"] {
+            let error = AgentConfig::Pi.resolve(Some(relative), home).unwrap_err();
+            assert!(error.contains("PI_CODING_AGENT_DIR"), "{error}");
+        }
     }
 }
