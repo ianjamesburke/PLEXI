@@ -127,6 +127,13 @@ def test_grid_gap_propagates() -> None:
     assert node["children"][0]["gap"] == 16.0
 
 
+def test_grid_with_a_child_that_renders_nothing_renders_nothing_like_column() -> None:
+    from plexi_sdk.ui import Component
+
+    assert Column([Component()]).to_node() is None
+    assert Grid(2, [Component()]).to_node() is None
+
+
 def test_grid_single_column() -> None:
     items = [_TextNode("a"), _TextNode("b"), _TextNode("c")]
     node = Grid(1, items).to_node()

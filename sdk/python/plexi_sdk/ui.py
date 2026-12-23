@@ -561,17 +561,16 @@ class Grid(Component):
         self.children = list(children) if children is not None else []
         self.gap = float(_require_finite("Grid.gap", gap))
 
-    def to_node(self) -> dict:
-        child_nodes = [
-            c.to_node() if hasattr(c, "to_node") else c
-            for c in self.children
-        ]
-        cells = [
-            {**node, "grow": True}
-            if node["type"] == "box"
-            else {"type": "box", "child": node, "grow": True}
-            for node in child_nodes
-        ]
+    def to_node(self) -> dict | None:
+        cells: list[dict] = []
+        for child in self.children:
+            node = child.to_node()
+            if node is None:
+                return None
+            if node["type"] == "box":
+                cells.append({**node, "grow": True})
+            else:
+                cells.append({"type": "box", "child": node, "grow": True})
         # Empty cells keep a short last row on the same columns.
         cells += [{"type": "box", "child": {"type": "Empty"}, "grow": True}] * (
             -len(cells) % self.columns
