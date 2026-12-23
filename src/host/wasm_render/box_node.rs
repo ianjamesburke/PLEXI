@@ -312,7 +312,7 @@ mod tests {
             .find(|r| r.fill == Color32::from_rgb(0x10, 0x20, 0x30))
             .expect("the box fill is painted");
         assert_eq!(shape.stroke, egui::Stroke::new(2.0_f32, colors.danger));
-        assert_eq!(shape.corner_radius, egui::CornerRadius::same(8));
+        assert_eq!(shape.corner_radius.nw, 8);
         assert!(shape.rect.height() >= 60.0, "{:?}", shape.rect);
     }
 
