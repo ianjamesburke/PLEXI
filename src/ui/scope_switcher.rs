@@ -1,8 +1,9 @@
-//! Scope icons at the right end of a picker's search box: one per scope, the
-//! active one lit, each a clickable Tab with its scope name as tooltip and
-//! accessible name. Tab and Shift+Tab are picker keys handled by the owner;
-//! the search field stays the only keyboard focus stop, so the icons never
-//! take focus. Input and scope state belong to the caller.
+//! Scope icons at the right end of a picker's search box, or of Quick Note's
+//! destination line: one per scope, the active one lit, each a clickable Tab
+//! with its scope name as tooltip and accessible name. Tab and Shift+Tab are
+//! picker keys handled by the owner; the text field stays the only keyboard
+//! focus stop, so the icons never take focus. Input and scope state belong to
+//! the caller.
 
 use super::foreground::{Role, Surface};
 use super::hints::HintGroup;
@@ -26,6 +27,8 @@ pub(crate) enum ScopeIcon {
     AllNotes,
     /// A folder.
     CurrentProject,
+    /// A folder with book spines, the icon font's folder library.
+    OtherContexts,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -85,10 +88,16 @@ impl<'a> ScopeSwitcher<'a> {
         INSET_X + self.strip_width(ui) + style::SPACE_SM
     }
 
-    /// Paint the icons inside `field`, the rect the search box drew. Returns
-    /// the index chosen by pointer or accessibility activation.
-    pub(crate) fn show(self, ui: &mut Ui, field: Rect, colors: &Colors) -> Option<usize> {
-        let backdrop = colors.bg_active;
+    /// Paint the icons inside `field`, the rect the owner drew, over its
+    /// `backdrop` fill. Returns the index chosen by pointer or accessibility
+    /// activation.
+    pub(crate) fn show(
+        self,
+        ui: &mut Ui,
+        field: Rect,
+        backdrop: Color32,
+        colors: &Colors,
+    ) -> Option<usize> {
         let side = Self::side(ui);
         let strip = Rect::from_min_size(
             pos2(
@@ -185,6 +194,7 @@ fn glyph(icon: ScopeIcon) -> Option<char> {
         ScopeIcon::Files => Some('\u{ea7b}'),
         ScopeIcon::AllNotes => Some('\u{eb01}'),
         ScopeIcon::CurrentProject => Some('\u{ea83}'),
+        ScopeIcon::OtherContexts => Some('\u{ebdf}'),
         ScopeIcon::Agents => None,
     }
 }

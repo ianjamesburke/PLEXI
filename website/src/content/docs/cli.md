@@ -2388,7 +2388,7 @@ List recorded host sessions with start/last time, contexts, panes, and attached 
 
 Show one session as a single chronological timeline.
 
-With `--join-agents`, recorded agent session ids are resolved to their transcripts under `~/.pi/agent/sessions` and `~/.claude/projects`, and agent prompts and tool calls are interleaved with host permission and plugin events.
+With `--join-agents`, recorded agent session ids are resolved to their transcripts under `~/.pi/agent/sessions` and `~/.claude/projects`, or where PI_CODING_AGENT_SESSION_DIR, PI_CODING_AGENT_DIR and CLAUDE_CONFIG_DIR move them, and agent prompts and tool calls are interleaved with host permission and plugin events.
 
 | Flag / Arg | Type | Required | Description |
 |---|---|---|---|

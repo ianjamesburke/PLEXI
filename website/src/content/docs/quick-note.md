@@ -15,15 +15,20 @@ Press `⌘0` from anywhere inside Plexi. Type the note.
 |--------|-----|
 | Save the note and close | `Enter` |
 | New line | `Shift+Enter` |
+| Change where the note goes | `Tab` or `Shift+Tab` |
 | Close without saving | `Escape` |
 
 An empty note is never saved. Text you dismiss with `Escape` is discarded.
 
 ## Where notes go
 
-Plexi saves each note as a timestamped Markdown file in the notes folder of
-the context you are in. A note records the working directory of the pane you
-captured it from, so you can tell later what you were looking at.
+The line above the editor names where the note will land. It starts on the
+context you are in. `Tab` moves on to Global, then to the other contexts in the
+sidebar, and `Shift+Tab` moves back.
+
+Plexi saves each note as a timestamped Markdown file in that destination's
+notes folder. A note records the working directory of the pane you captured it
+from, so you can tell later what you were looking at.
 
 The same notes are available from the CLI:
 

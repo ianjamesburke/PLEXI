@@ -954,12 +954,11 @@ impl PlexiApp {
     pub(super) fn open_associations(&mut self, context_id: u64, target: &Path) -> OpenAssociations {
         let ext = lowercase_extension(target);
         OpenAssociations {
-            user_override: self
-                .config
-                .file_handlers
-                .as_ref()
-                .and_then(|handlers| handlers.get(&ext))
-                .cloned(),
+            user_override: super::file_handlers::spec_for_ext(
+                self.config.file_handlers.as_ref(),
+                &ext,
+            )
+            .map(str::to_string),
             manifest_handler: self
                 .registries
                 .view_for_context(context_id, &self.router)

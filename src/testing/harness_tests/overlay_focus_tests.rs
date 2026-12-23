@@ -349,6 +349,7 @@ fn quick_note_raw_image_drop_stages_and_persists_collection_asset_on_save() {
 #[test]
 fn quick_note_attachment_rolls_back_new_asset_when_inbox_write_fails() {
     let mut h = HostHarness::new();
+    h.app.open_quick_note_modal();
     let source =
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/notes-drop.png");
     h.app
@@ -377,6 +378,243 @@ fn quick_note_attachment_rolls_back_new_asset_when_inbox_write_fails() {
                 .is_none(),
         "failed QuickNote save must roll back newly persisted assets"
     );
+}
+
+// -- QuickNote destination (stint 2265) ------------------------------------
+
+/// Every note body saved in `tier`; empty when the tier does not exist.
+fn saved_notes(tier: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(tier)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.expect("tier entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .map(|path| std::fs::read_to_string(path).expect("saved note is readable"))
+        .collect()
+}
+
+/// The global notes tier, proven to be inside this harness's own profile
+/// before any test writes a note there.
+fn isolated_global_tier(h: &HostHarness) -> std::path::PathBuf {
+    let tier = crate::notes::global_notes_dir();
+    assert!(
+        tier.starts_with(h.profile_dir()),
+        "the global notes tier must be the harness's, got {}",
+        tier.display()
+    );
+    tier
+}
+
+/// Add a context rooted at `root` and leave the active context active.
+/// Returns its router index.
+fn add_background_context(h: &mut HostHarness, name: &str, root: &std::path::Path) -> usize {
+    let active = h.app.router.active().context_id;
+    let id = h.app.create_context_without_pty(name, None);
+    h.app.switch_to_context_restoring_last_pane(active);
+    let index = h
+        .app
+        .router
+        .position(|context| context.context_id == id)
+        .expect("the new context is in the router");
+    h.app.router.get_mut(index).root = root.to_path_buf();
+    assert_eq!(h.app.router.active().context_id, active);
+    index
+}
+
+fn type_text(h: &mut HostHarness, text: &str) {
+    h.frame(egui::RawInput {
+        events: vec![egui::Event::Text(text.into())],
+        ..Default::default()
+    });
+}
+
+/// Press and release `key`. A press egui saw no release for reads as held,
+/// and a held Tab does not cycle.
+fn tap(h: &mut HostHarness, key: egui::Key) {
+    h.frame(egui::RawInput {
+        events: crate::testing::physical_key_taps(&[key]).collect(),
+        ..Default::default()
+    });
+}
+
+/// Stint 2265: Tab retargets the note to Global after typing. The text and a
+/// staged image both land in the global tier and nothing in the context's.
+#[test]
+fn quick_note_tab_to_global_files_the_note_in_the_global_tier() {
+    let mut h = HostHarness::new();
+    let global = isolated_global_tier(&h);
+    let current = crate::notes::context_notes_dir(&h.app.router.active().root);
+    let trace = crate::testing::test_log::capture();
+    h.app.open_quick_note_modal();
+    h.run_frames(2);
+    type_text(&mut h, "buy ");
+    h.app
+        .stage_quick_note_image(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/notes-drop.png"),
+        )
+        .expect("fixture is a valid image");
+
+    tap(&mut h, egui::Key::Tab);
+    type_text(&mut h, "oat milk");
+    assert_eq!(
+        h.app.quick_note_text, "buy oat milk",
+        "typing goes on after Tab"
+    );
+    tap(&mut h, egui::Key::Enter);
+
+    let notes = saved_notes(&global);
+    assert_eq!(notes.len(), 1, "one note in the global tier: {notes:?}");
+    assert!(notes[0].contains("\nbuy oat milk\n"), "{}", notes[0]);
+    assert!(notes[0].contains("![](assets/notes-drop-"), "{}", notes[0]);
+    assert_eq!(std::fs::read_dir(global.join("assets")).unwrap().count(), 1);
+    assert!(!current.exists(), "nothing lands in the current context");
+    assert!(!h
+        .app
+        .focus_stack
+        .contains(&crate::app::FocusKind::QuickNote));
+
+    let lines: Vec<_> = trace
+        .records()
+        .into_iter()
+        .filter(|(_, line)| line.starts_with("QuickNote: "))
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|(level, line)| *level == log::Level::Info && line.contains("destination=global")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|(_, line)| line.contains("oat milk")),
+        "the log never holds the note text: {lines:?}"
+    );
+}
+
+/// Stint 2265: Tab goes on past Global to the other contexts and wraps, and
+/// Shift+Tab goes back. The note lands in the chosen context's own tier.
+#[test]
+fn quick_note_tab_to_another_context_files_the_note_in_its_tier() {
+    let other_root = tempfile::tempdir().expect("other context root");
+    let mut h = HostHarness::new();
+    let global = isolated_global_tier(&h);
+    let current = crate::notes::context_notes_dir(&h.app.router.active().root);
+    add_background_context(&mut h, "other", other_root.path());
+    h.app.open_quick_note_modal();
+    h.run_frames(2);
+    type_text(&mut h, "for the other project");
+
+    // Current, Global, other, current again; then one step back to other.
+    for _ in 0..3 {
+        tap(&mut h, egui::Key::Tab);
+    }
+    h.press_key(egui::Key::Tab, egui::Modifiers::SHIFT);
+    tap(&mut h, egui::Key::Enter);
+
+    let notes = saved_notes(&crate::notes::context_notes_dir(other_root.path()));
+    assert_eq!(notes.len(), 1, "one note in the other context: {notes:?}");
+    assert!(
+        notes[0].contains("\nfor the other project\n"),
+        "{}",
+        notes[0]
+    );
+    assert!(!global.exists() && !current.exists());
+}
+
+/// Stint 2265: with no Tab the note goes where it always did, and a
+/// destination picked for one note is not kept for the next.
+#[test]
+fn quick_note_without_tab_files_the_note_in_the_current_context() {
+    let mut h = HostHarness::new();
+    let global = isolated_global_tier(&h);
+    let current = crate::notes::context_notes_dir(&h.app.router.active().root);
+    h.app.open_quick_note_modal();
+    h.run_frames(2);
+    tap(&mut h, egui::Key::Tab);
+    tap(&mut h, egui::Key::Escape);
+
+    h.app.open_quick_note_modal();
+    h.run_frames(2);
+    type_text(&mut h, "stays here");
+    tap(&mut h, egui::Key::Enter);
+
+    let notes = saved_notes(&current);
+    assert_eq!(notes.len(), 1, "one note in the current context: {notes:?}");
+    assert!(notes[0].contains("\nstays here\n"), "{}", notes[0]);
+    assert!(!global.exists());
+}
+
+/// Stint 2265: only places a note can be written are offered, each folder
+/// once: no parked context, no missing root, no second name for one folder.
+#[test]
+fn quick_note_offers_each_writable_folder_once() {
+    let listed_root = tempfile::tempdir().expect("listed context root");
+    let parked_root = tempfile::tempdir().expect("parked context root");
+    let mut h = HostHarness::new();
+    let global = isolated_global_tier(&h);
+    let current_root = h.app.router.active().root.clone();
+    add_background_context(&mut h, "listed", listed_root.path());
+    add_background_context(&mut h, "twin", listed_root.path());
+    add_background_context(&mut h, "shares current root", &current_root);
+    add_background_context(&mut h, "gone", &listed_root.path().join("missing"));
+    let parked = add_background_context(&mut h, "parked", parked_root.path());
+    h.app.router.get_mut(parked).parked = true;
+    let offered = |h: &mut HostHarness| {
+        h.app.open_quick_note_modal();
+        h.app
+            .quick_note_destinations
+            .iter()
+            .map(|destination| (destination.tier.log_name(), destination.name.clone()))
+            .collect::<Vec<_>>()
+    };
+    let current_name = h.app.router.active().name.to_string();
+    let named = |tier, name: &str| (tier, name.to_string());
+    assert_eq!(
+        offered(&mut h),
+        [
+            named("current", &current_name),
+            named("global", "Global"),
+            named("other context", "listed"),
+        ]
+    );
+
+    // A context rooted at home keeps its notes in the global tier.
+    let home = tempfile::tempdir().expect("stand-in home");
+    let _shared = crate::config::set_test_shared_dir(home.path().join(".plexi"));
+    let active = h.app.router.active_idx();
+    h.app.router.get_mut(active).root = home.path().to_path_buf();
+    assert_ne!(global, crate::notes::global_notes_dir());
+    assert_eq!(offered(&mut h)[0], named("global", "Global"));
+    assert!(!offered(&mut h).iter().any(|(tier, _)| *tier == "current"));
+}
+
+/// Stint 2265: a save that fails at the chosen destination keeps the modal,
+/// the typed text and the destination, and writes nowhere else.
+#[test]
+fn quick_note_failed_save_keeps_the_text_and_the_destination() {
+    let mut h = HostHarness::new();
+    let global = isolated_global_tier(&h);
+    let current = crate::notes::context_notes_dir(&h.app.router.active().root);
+    std::fs::write(&global, "a file where the tier belongs").expect("block the global tier");
+    h.app.open_quick_note_modal();
+    h.run_frames(2);
+    type_text(&mut h, "keep me");
+    tap(&mut h, egui::Key::Tab);
+    tap(&mut h, egui::Key::Enter);
+
+    assert_eq!(h.app.quick_note_text, "keep me");
+    assert!(h
+        .app
+        .focus_stack
+        .contains(&crate::app::FocusKind::QuickNote));
+    assert!(
+        !current.exists(),
+        "a failed save never falls back elsewhere"
+    );
+
+    std::fs::remove_file(&global).expect("unblock the global tier");
+    tap(&mut h, egui::Key::Enter);
+    assert_eq!(saved_notes(&global).len(), 1, "Enter again saves to Global");
 }
 
 // -- Layer 2 post-CentralPanel focus guard (#1601) -------------------------

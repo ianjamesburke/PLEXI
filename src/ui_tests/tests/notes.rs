@@ -88,6 +88,118 @@ fn quick_note_staged_attachment_renders_preview_or_placeholder() {
     );
 }
 
+/// Stint 2265: the destination line names the current context, Global, another
+/// context and a long-named one, in a wide and a narrow window. The name stops
+/// before the first icon, everything stays inside the modal, and an icon click
+/// switches like Tab does without touching the text or the editor's focus.
+// layout-surface: src/ui/scope_switcher.rs
+#[test]
+fn screenshot_quick_note_destination_line() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::by;
+    const LONG: &str = "Quarterly planning and customer research for the spring launch";
+    for (theme, size, width) in [
+        ("plexi-dusk", "wide", 1168.0),
+        ("plexi-dawn", "wide", 1168.0),
+        ("plexi-dusk", "narrow", 420.0),
+        ("plexi-dawn", "narrow", 420.0),
+    ] {
+        let mut h = PlexiUiHarness::new_sized(width, 480.0);
+        let root = super::palette::root_context_in_workspace(&mut h);
+        h.with_app_mut(|app| {
+            let active = app.router.active().context_id;
+            app.router.get_mut(0).name = "Plexi".into();
+            for name in ["Website", LONG] {
+                let dir = root.join(name);
+                std::fs::create_dir(&dir).expect("create context root");
+                app.create_context_without_pty(name, None);
+                let index = app.router.active_idx();
+                app.router.get_mut(index).root = dir;
+            }
+            app.switch_to_context_restoring_last_pane(active);
+        });
+        apply_fixture_theme(&mut h, theme);
+        h.with_app_mut(|app| {
+            app.open_quick_note_modal();
+            app.quick_note_text = "Ask Sam about the staging cert".to_string();
+        });
+        h.run_steps(3);
+
+        for (state, name, icons, next) in [
+            ("default", "Plexi", ["Plexi", "Global", "Website"], "global"),
+            (
+                "global",
+                "Global",
+                ["Plexi", "Global", "Website"],
+                "website",
+            ),
+            (
+                "other",
+                "Website",
+                ["Plexi", "Global", "Website"],
+                "quarterly",
+            ),
+            ("long", LONG, ["Plexi", "Global", LONG], "plexi"),
+        ] {
+            let modal = ui_scale_area_rect(&h, "quick_note_modal");
+            h.harness().get(
+                by().role(Role::Tab)
+                    .label(name)
+                    .predicate(|node| node.is_selected() == Some(true)),
+            );
+            let icons =
+                icons.map(|label| h.harness().get_by_role_and_label(Role::Tab, label).rect());
+            for icon in icons {
+                assert!(
+                    modal.contains_rect(icon),
+                    "{size} {state}: {icon:?} in {modal:?}"
+                );
+                assert!(icon.width() >= 20.0 && icon.height() >= 20.0, "{icon:?}");
+            }
+            let texts = painted_texts(&mut h);
+            let shown = painted_rect(&texts, "Save to ");
+            let typed = painted_rect(&texts, "Ask Sam");
+            assert!(
+                (shown.left() - typed.left()).abs() <= 1.0,
+                "{shown:?} {typed:?}"
+            );
+            assert!(
+                shown.left() >= modal.left() && shown.right() <= icons[0].left(),
+                "{size} {state}: name at {shown:?}, icons from {:?}",
+                icons[0]
+            );
+            for hint in ["save", "new line", next, "discard"] {
+                let (rect, _) = texts
+                    .iter()
+                    .find(|(_, text)| text.starts_with(hint))
+                    .unwrap_or_else(|| panic!("{size} {state}: no {hint} hint in {texts:?}"));
+                assert!(
+                    modal.contains_rect(*rect),
+                    "{size} {state}: {hint} at {rect:?}"
+                );
+            }
+            assert_layout_surface(&h, "scope_switcher");
+            h.save_screenshot(&evidence_png!(format!("_{theme}_{size}_{state}")))
+                .expect("render failed");
+            h.harness().key_press(egui::Key::Tab);
+            h.run_steps(2);
+        }
+
+        h.harness()
+            .get_by_role_and_label(Role::Tab, "Global")
+            .click();
+        h.run_steps(2);
+        h.harness().get_by_label("Save to Global");
+        h.with_app(|app| {
+            assert_eq!(app.quick_note_text, "Ask Sam about the staging cert");
+            assert_eq!(
+                app.ctx.memory(|memory| memory.focused()),
+                Some(egui::Id::new("quick_note_text")),
+            );
+        });
+    }
+}
+
 /// The notes picker keeps its preview half only while the modal is at
 /// least `MODAL_WIDTH_MD` wide; narrower, the list takes the whole modal.
 /// At every size the modal stays on screen and its rows stay inside

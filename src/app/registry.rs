@@ -45,7 +45,7 @@ mod manifest_contract;
 pub use manifest_contract::{ManifestError, ManifestErrorKind};
 
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 /// The current manifest schema version. Bumped whenever a required field is
@@ -687,13 +687,35 @@ impl SkippedPlugin {
     }
 }
 
+/// Two or more plugins in the winning scope declare one file type, and no
+/// `[file_handlers]` entry picks between them (stint 2071).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
+pub struct FileTypeConflict {
+    pub file_type: String,
+    /// The plugin that opens the type: the first of `claimants`.
+    pub winner: String,
+    /// Plugin ids, sorted.
+    pub claimants: Vec<String>,
+}
+
+impl std::fmt::Display for FileTypeConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "file type '{ext}' is declared by plugins {}; {} opens it. To choose, set \
+             [file_handlers].{ext} = \"app:<plugin id>\" in config.toml",
+            self.claimants.join(", "),
+            self.winner,
+            ext = crate::host::guest_text::shown(&self.file_type),
+        )
+    }
+}
+
 pub struct PluginRegistry {
     /// All discovered plugins keyed by their id.
     plugins: HashMap<String, InstalledPlugin>,
     /// Plugin directories the scan could not load, in scan order.
     skipped: Vec<SkippedPlugin>,
-    /// Extension → plugin id mapping (first match wins).
-    extension_map: HashMap<String, String>,
     /// The workspace root the local scan was done for. `None` when no local
     /// plugins were scanned (either no workspace or workspace has no plugins dir).
     /// Used by the palette to detect when a rescan is needed.
@@ -705,7 +727,6 @@ impl PluginRegistry {
         Self {
             plugins: HashMap::new(),
             skipped: Vec::new(),
-            extension_map: HashMap::new(),
             loaded_workspace: None,
         }
     }
@@ -748,7 +769,6 @@ impl PluginRegistry {
         let mut registry = Self {
             plugins: HashMap::new(),
             skipped: Vec::new(),
-            extension_map: HashMap::new(),
             loaded_workspace: None,
         };
 
@@ -937,10 +957,6 @@ impl PluginRegistry {
                         });
                         continue;
                     }
-                    for ext in &installed.manifest.capabilities.file_types {
-                        // Plain insert — local entries override global for extension map too.
-                        self.extension_map.insert(ext.to_lowercase(), id.clone());
-                    }
                     self.plugins.insert(
                         id.clone(),
                         InstalledPlugin {
@@ -1101,9 +1117,59 @@ impl PluginRegistry {
     /// leading dot. Backs resolution tier (b) of the File Explorer open path
     /// (#2283).
     pub fn handler_for_ext(&self, ext: &str) -> Option<&str> {
-        self.extension_map
-            .get(&ext.to_lowercase())
-            .map(|s| s.as_str())
+        self.file_type_claimants(ext).first().copied()
+    }
+
+    /// The plugins that declare `ext` in the winning scope, sorted by id: the
+    /// workspace's plugins and agents if any declares it, else the global
+    /// ones. Read from the loaded plugins, so a shadowed, skipped or removed
+    /// plugin has no claim.
+    fn file_type_claimants(&self, ext: &str) -> Vec<&str> {
+        let ext = ext.to_lowercase();
+        let (mut global, mut local) = (Vec::new(), Vec::new());
+        for (id, plugin) in &self.plugins {
+            let types = &plugin.manifest.capabilities.file_types;
+            if types.iter().any(|declared| declared.to_lowercase() == ext) {
+                match plugin.source {
+                    RegistrySource::Global => global.push(id.as_str()),
+                    RegistrySource::LocalPlugin | RegistrySource::LocalAgent => {
+                        local.push(id.as_str())
+                    }
+                }
+            }
+        }
+        let mut claimants = if local.is_empty() { global } else { local };
+        claimants.sort_unstable();
+        claimants
+    }
+
+    /// Every contested file type that `file_handlers` does not settle, sorted
+    /// by type.
+    pub fn file_type_conflicts(
+        &self,
+        file_handlers: Option<&HashMap<String, String>>,
+    ) -> Vec<FileTypeConflict> {
+        let declared: BTreeSet<String> = self
+            .plugins
+            .values()
+            .flat_map(|plugin| &plugin.manifest.capabilities.file_types)
+            .map(|ext| ext.to_lowercase())
+            .collect();
+        declared
+            .into_iter()
+            .filter(|ext| super::file_handlers::spec_for_ext(file_handlers, ext).is_none())
+            .filter_map(|file_type| {
+                let claimants = self.file_type_claimants(&file_type);
+                let [winner, _, ..] = claimants[..] else {
+                    return None;
+                };
+                Some(FileTypeConflict {
+                    winner: winner.to_string(),
+                    claimants: claimants.iter().map(ToString::to_string).collect(),
+                    file_type,
+                })
+            })
+            .collect()
     }
 
     /// Return the manifest-declared notification scope for a plugin.
@@ -1964,6 +2030,90 @@ mod tests {
         let foo = registry.get("foo").expect("foo should be discovered");
         assert_eq!(foo.manifest.name, "Local Foo");
         assert_eq!(foo.source, RegistrySource::LocalPlugin);
+    }
+
+    fn write_viewer(dir: &Path, id: &str, file_types: &str) {
+        write_plugin(dir, id, id);
+        let manifest = dir.join(id).join("manifest.toml");
+        let text = fs::read_to_string(&manifest).unwrap();
+        fs::write(
+            &manifest,
+            format!("{text}\n[plugin.capabilities]\nfile_types = {file_types}\n"),
+        )
+        .unwrap();
+    }
+
+    /// Stint 2071: the plugin that opens a contested type is the lowest id,
+    /// whichever plugin the scan reaches first.
+    #[test]
+    fn a_contested_file_type_opens_in_the_lowest_plugin_id_in_any_scan_order() {
+        let alpha = tempfile::tempdir().unwrap();
+        let beta = tempfile::tempdir().unwrap();
+        write_viewer(alpha.path(), "alpha-pdf", r#"["pdf"]"#);
+        write_viewer(beta.path(), "beta-pdf", r#"["PDF"]"#);
+
+        for order in [[&alpha, &beta], [&beta, &alpha]] {
+            let mut registry = PluginRegistry::empty();
+            for dir in order {
+                registry.scan_dir(dir.path(), RegistrySource::Global, None);
+            }
+            assert_eq!(registry.handler_for_ext("pdf"), Some("alpha-pdf"));
+            assert_eq!(registry.handler_for_ext("Pdf"), Some("alpha-pdf"));
+        }
+    }
+
+    /// Stint 2071: a workspace plugin beats every global claimant and leaves
+    /// nothing to report, two workspace claimants are a conflict of their own,
+    /// and a `[file_handlers]` entry settles a type.
+    #[test]
+    fn a_contested_file_type_is_a_conflict_only_within_the_winning_scope() {
+        let global = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let channel = workspace
+            .path()
+            .join(crate::config::workspace_channel_dir());
+        write_viewer(global.path(), "alpha-pdf", r#"["pdf", "PDF", "epub"]"#);
+        write_viewer(global.path(), "beta-pdf", r#"["pdf"]"#);
+        let load = || PluginRegistry::load_with_global(workspace.path(), global.path());
+        let conflict = |claimants: [&str; 2]| FileTypeConflict {
+            file_type: "pdf".into(),
+            winner: claimants[0].into(),
+            claimants: claimants.map(String::from).to_vec(),
+        };
+
+        assert_eq!(
+            load().file_type_conflicts(None),
+            [conflict(["alpha-pdf", "beta-pdf"])]
+        );
+        let handlers = HashMap::from([("pdf".to_string(), "app:beta-pdf".to_string())]);
+        assert_eq!(load().file_type_conflicts(Some(&handlers)), []);
+
+        write_viewer(&channel.join("plugins"), "zeta-pdf", r#"["pdf"]"#);
+        assert_eq!(load().handler_for_ext("pdf"), Some("zeta-pdf"));
+        assert_eq!(load().file_type_conflicts(None), []);
+
+        write_viewer(&channel.join("agents"), "gamma-pdf", r#"["pdf"]"#);
+        assert_eq!(
+            load().file_type_conflicts(None),
+            [conflict(["gamma-pdf", "zeta-pdf"])]
+        );
+    }
+
+    /// Stint 2071: a plugin's claims are the loaded copy's. A local copy that
+    /// shadows a global one and declares no type leaves no claim behind.
+    #[test]
+    fn a_shadowed_plugin_leaves_no_file_type_claim() {
+        let global = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let local = workspace
+            .path()
+            .join(crate::config::workspace_channel_dir())
+            .join("plugins");
+        write_viewer(global.path(), "viewer", r#"["pdf"]"#);
+        write_plugin(&local, "viewer", "viewer");
+
+        let registry = PluginRegistry::load_with_global(workspace.path(), global.path());
+        assert_eq!(registry.handler_for_ext("pdf"), None);
     }
 
     #[test]

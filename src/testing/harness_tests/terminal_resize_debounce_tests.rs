@@ -190,6 +190,72 @@ fn same_size_passes_between_drag_steps_do_not_commit_early() {
     }
 }
 
+/// Run the passes the host scheduled sooner than the next size step can
+/// arrive, and count those no shell output woke.
+fn scheduled_same_size_passes(h: &mut HostHarness, width: f32) -> u32 {
+    let woken_by_shell_output = |h: &HostHarness| {
+        h.ctx
+            .repaint_causes()
+            .iter()
+            .any(|cause| cause.file.ends_with("egui_term/src/backend/mod.rs"))
+    };
+    // egui answers every immediate request with two passes, the second
+    // carrying no cause, so the pass after a shell-output wake is shell
+    // output's too.
+    let mut scheduled = 0;
+    let mut after_shell_output = woken_by_shell_output(h);
+    for _ in 0..8 {
+        if h.last_repaint_delay >= STEP {
+            break;
+        }
+        frame_at_width(h, width);
+        let shell = woken_by_shell_output(h);
+        if !shell && !after_shell_output {
+            scheduled += 1;
+        }
+        after_shell_output = shell;
+    }
+    scheduled
+}
+
+/// The control for the count: a repaint nothing needed is counted. Shell
+/// output can hide it on one step, never on all of them.
+#[test]
+fn an_unneeded_repaint_during_a_drag_is_counted() {
+    let mut h = HostHarness::new();
+    three_side_by_side_terminals(&mut h);
+    settle_baseline(&mut h, START_WIDTH);
+    let counted = (1..=8).any(|step| {
+        let width = START_WIDTH - step as f32 * 20.0;
+        h.ctx.request_repaint();
+        drag_step(&mut h, width);
+        scheduled_same_size_passes(&mut h, width) > 0
+    });
+    assert!(counted, "an immediate same-size repaint went unnoticed");
+}
+
+/// Stint 2253: the wake that ends a drag runs on the resize clock, as the
+/// terminal settle does. On the system clock, a slow step let it fall due
+/// inside a drag whose clock had not moved.
+#[test]
+fn the_drag_end_wake_follows_the_resize_clock() {
+    let hold = crate::platform::ui_profile::RESIZE_GESTURE_HOLD;
+    let mut h = HostHarness::new();
+    h.app.resize_clock.set(Instant::now());
+    frame_at_width(&mut h, START_WIDTH);
+    frame_at_width(&mut h, START_WIDTH - DRAG_STEP);
+    std::thread::sleep(hold);
+    frame_at_width(&mut h, START_WIDTH - DRAG_STEP);
+    let delay = h.last_repaint_delay;
+    assert!(
+        delay.abs_diff(hold) < Duration::from_millis(1),
+        "the drag has {hold:?} left, the host waits {delay:?}"
+    );
+    h.app.resize_clock.advance(hold);
+    frame_at_width(&mut h, START_WIDTH - DRAG_STEP);
+    assert!(h.last_repaint_delay > hold, "{:?}", h.last_repaint_delay);
+}
+
 /// Stint 1224: a held terminal resize schedules no immediate same-size
 /// repaint. After a pass at a new size the host must not ask for another
 /// pass sooner than the next size step can arrive. Shell output is content
@@ -211,34 +277,12 @@ fn held_resize_schedules_no_immediate_same_size_repaint() {
     }
     settle_baseline(&mut h, START_WIDTH);
     let start_grids = grids(&mut h, &terminals);
-    let woken_by_shell_output = |h: &HostHarness| {
-        h.ctx
-            .repaint_causes()
-            .iter()
-            .any(|cause| cause.file.ends_with("egui_term/src/backend/mod.rs"))
-    };
     let mut scheduled_repaints_per_step = Vec::new();
     let mut width = START_WIDTH;
     for step in 1..=24 {
         width = START_WIDTH - step as f32 * 20.0;
         drag_step(&mut h, width);
-        // egui answers every immediate request with two passes, the
-        // second carrying no cause, so the pass after a shell-output wake
-        // is shell output's too.
-        let mut scheduled = 0;
-        let mut after_shell_output = woken_by_shell_output(&h);
-        for _ in 0..8 {
-            if h.last_repaint_delay >= STEP {
-                break;
-            }
-            frame_at_width(&mut h, width);
-            let shell = woken_by_shell_output(&h);
-            if !shell && !after_shell_output {
-                scheduled += 1;
-            }
-            after_shell_output = shell;
-        }
-        scheduled_repaints_per_step.push(scheduled);
+        scheduled_repaints_per_step.push(scheduled_same_size_passes(&mut h, width));
     }
     assert!(
         scheduled_repaints_per_step.iter().all(|&extra| extra == 0),

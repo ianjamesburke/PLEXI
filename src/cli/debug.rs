@@ -4,7 +4,7 @@
 //! Neither verb talks to the host: the trace is a file, so a session can be
 //! inspected after the host has exited. `show --join-agents` additionally reads
 //! the external agent transcripts named by recorded `Provenance.session_id`
-//! values (`~/.pi/agent/sessions`, `~/.claude/projects`) and interleaves their
+//! values (located by `agent_config`) and interleaves their
 //! prompts and tool calls with the host's permission and plugin events by time.
 
 use crate::cli::agent_config::AgentConfig;
@@ -177,10 +177,11 @@ pub(crate) fn filter_pane(rows: Vec<Value>, pane: Option<u64>) -> Vec<Value> {
 }
 
 fn agent_roots() -> Vec<PathBuf> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
-    let mut roots = vec![home.join(".pi/agent/sessions")];
+    let mut roots = Vec::new();
+    match AgentConfig::pi_sessions_dir() {
+        Ok(dir) => roots.push(dir),
+        Err(error) => log::warn!("debug_session: skipping Pi transcripts: {error}"),
+    }
     match AgentConfig::Claude.root() {
         Ok(root) => roots.push(root.join("projects")),
         Err(error) => log::warn!("debug_session: skipping Claude transcripts: {error}"),
@@ -574,6 +575,34 @@ mod tests {
         let kept = filter_pane(rows, Some(5));
         let seqs: Vec<u64> = kept.iter().map(|r| r["seq"].as_u64().unwrap()).collect();
         assert_eq!(seqs, [1, 2]);
+    }
+
+    #[test]
+    fn agent_roots_follow_each_agents_relocation_variable() {
+        let env = |pi: (&str, &str)| {
+            crate::host::env::set_test_env(crate::host::env::HostEnv::resolve(
+                [
+                    ("CLAUDE_CONFIG_DIR".into(), "/x/claude".into()),
+                    (pi.0.into(), pi.1.into()),
+                ],
+                None,
+                None,
+            ))
+        };
+        let claude = PathBuf::from("/x/claude/projects");
+        {
+            let _env = env(("PI_CODING_AGENT_DIR", "/x/pi"));
+            assert_eq!(
+                agent_roots(),
+                [PathBuf::from("/x/pi/sessions"), claude.clone()]
+            );
+        }
+        {
+            let _env = env(("PI_CODING_AGENT_SESSION_DIR", "/x/flat"));
+            assert_eq!(agent_roots(), [PathBuf::from("/x/flat"), claude.clone()]);
+        }
+        let _env = env(("PI_CODING_AGENT_DIR", "rel"));
+        assert_eq!(agent_roots(), [claude]);
     }
 
     #[test]

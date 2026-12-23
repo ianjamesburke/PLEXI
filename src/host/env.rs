@@ -424,6 +424,12 @@ thread_local! {
     static TEST_ENV: RefCell<Option<Arc<HostEnv>>> = const { RefCell::new(None) };
 }
 
+/// The empty home a test's shells start in, so none runs the developer's own
+/// startup files (stint 2283).
+#[cfg(test)]
+static TEST_SHELL_HOME: std::sync::LazyLock<tempfile::TempDir> =
+    std::sync::LazyLock::new(|| tempfile::tempdir().expect("create the test shell home"));
+
 /// Make this test thread behave as a host whose probe answered `env`, until
 /// the guard drops.
 #[cfg(test)]
@@ -475,9 +481,18 @@ pub(crate) fn vars() -> Vec<(String, String)> {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
-        None => std::env::vars_os()
-            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-            .collect(),
+        None => {
+            let live = std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+            #[cfg(test)]
+            let live = live
+                .filter(|(k, _)| !["HOME", "ZDOTDIR", "PLEXI_ORIG_ZDOTDIR"].contains(&k.as_str()))
+                .chain([(
+                    "HOME".to_string(),
+                    TEST_SHELL_HOME.path().to_string_lossy().into_owned(),
+                )]);
+            live.collect()
+        }
     }
 }
 

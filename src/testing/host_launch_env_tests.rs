@@ -329,6 +329,66 @@ fn a_failed_probe_gives_a_pane_the_fallback_path_and_no_adopted_vars() {
     assert_eq!(env.get("SHARED_2066").map(String::as_str), Some("launcher"));
 }
 
+/// Stint 2283: a pane a test opens never runs startup files from the home the
+/// test process inherited, which is the developer's own.
+#[test]
+fn a_test_pane_never_runs_the_inherited_homes_startup_files() {
+    use crate::broker::pane_authority::GrantSource;
+    const TEST: &str =
+        "testing::host_launch_env_tests::a_test_pane_never_runs_the_inherited_homes_startup_files";
+    const ROLE: &str = "PLEXI_TEST_2283_ROLE";
+    if std::env::var_os(ROLE).is_some() {
+        let mut h = HostHarness::new();
+        let root = h.workspace_root();
+        for source in [GrantSource::DesktopInput, GrantSource::OutsideProcess] {
+            let launch = h.app.terminal_launch(
+                source,
+                crate::pane_ops::create::PaneContextEnv {
+                    context_id: 1,
+                    name: "ctx".to_string(),
+                    description: String::new(),
+                    root: Some(root.clone()),
+                    depth: 0,
+                },
+                Some(root.clone()),
+                None,
+            );
+            let status = std::process::Command::new("/bin/zsh")
+                .args(["-i", "-l", "-c", "true"])
+                .env_clear()
+                .envs(crate::pane_ops::construct::probes::env_at_backend_entry(
+                    launch,
+                ))
+                .stdin(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+        }
+        return;
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let ran = home.path().join("ran");
+    for file in [".zshenv", ".zprofile", ".zshrc"] {
+        let mark = format!("echo {file} >> '{}'\n", ran.display());
+        std::fs::write(home.path().join(file), mark).unwrap();
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture", "--test-threads", "1"])
+        .env(ROLE, "1")
+        .envs(["HOME", "ZDOTDIR", "PLEXI_ORIG_ZDOTDIR"].map(|name| (name, home.path())))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let ran = std::fs::read_to_string(&ran).unwrap_or_default();
+    assert!(ran.is_empty(), "ran from the inherited home:\n{ran}");
+}
+
 /// The pane `open` shim directory leads a desktop pane's PATH, and only when
 /// `[terminal] open_in_plexi` is on. A restricted pane keeps its PATH, without
 /// the profile-scoped shim (its env drops profile paths).

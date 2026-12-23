@@ -169,12 +169,37 @@ fn is_auto_window_name(name: &str) -> bool {
 }
 
 /// Provenance captured when the quick note modal opens, recorded into the note's
-/// frontmatter as plain text. Where the note is *stored* comes from the active
-/// context's tier, not from here.
+/// frontmatter as plain text. Where the note is *stored* comes from its
+/// [`QuickNoteDestination`], not from here.
 #[derive(Default, Clone)]
 pub(crate) struct QuickNoteCtx {
     pub cwd: std::path::PathBuf,
     pub workspace_root: Option<std::path::PathBuf>,
+}
+
+/// Which notes tier a [`QuickNoteDestination`] is, from where the modal opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuickNoteTier {
+    CurrentContext,
+    Global,
+    OtherContext,
+}
+
+impl QuickNoteTier {
+    pub(crate) fn log_name(self) -> &'static str {
+        match self {
+            Self::CurrentContext => "current",
+            Self::Global => "global",
+            Self::OtherContext => "other context",
+        }
+    }
+}
+
+/// One notes folder the quick note modal can save to.
+pub(crate) struct QuickNoteDestination {
+    pub tier: QuickNoteTier,
+    pub name: String,
+    pub dir: PathBuf,
 }
 
 /// What a `TextInputOverlay` commit should do.
@@ -312,7 +337,7 @@ pub struct PlexiApp {
     pub(crate) drag_window_last_seen: Option<std::time::Instant>,
     /// Always-on window-resize gesture summary (stint 1224).
     pub(crate) resize_gesture: crate::platform::ui_profile::ResizeGesture,
-    /// The clock terminal resizes settle on.
+    /// The clock terminal resizes and the drag hold run on.
     pub(crate) resize_clock: crate::platform::ui_profile::ResizeClock,
     /// Screenshot requests (`plexi host screenshot`) awaiting the viewport
     /// capture that `HostRequest::Screenshot` triggered (stint 0461).
@@ -459,6 +484,11 @@ pub struct PlexiApp {
     pub(crate) quick_note_image_cache: crate::editor::widget::ImageCache,
     /// Context captured at the time the quick note modal was opened.
     pub(crate) quick_note_ctx: QuickNoteCtx,
+    /// Where the quick note can land, in Tab order, fixed when the modal opens
+    /// so a note goes where its line said even if the contexts change.
+    pub(crate) quick_note_destinations: Vec<QuickNoteDestination>,
+    /// Index into `quick_note_destinations` of the one in use.
+    pub(crate) quick_note_destination: usize,
     /// Notes picker: every visible tier's notes, grouped by tier, newest first.
     pub(crate) notes_picker_entries: Vec<crate::notes::NotePickerEntry>,
     /// Notes picker: currently highlighted index into the filtered view.
@@ -1855,6 +1885,7 @@ impl PlexiApp {
         let cwd = std::env::current_dir().unwrap_or_default();
         let mut registries = crate::app::registry_views::RegistryViews::new();
         registries.set_core_only(config.core_only.unwrap_or(false));
+        registries.set_file_handlers(config.file_handlers.clone());
         log::info!(
             "plugins: core-only mode={}; restart required to change",
             config.core_only.unwrap_or(false)
@@ -2075,6 +2106,8 @@ impl PlexiApp {
                     quick_note_attachments: Vec::new(),
                     quick_note_image_cache: crate::editor::widget::ImageCache::default(),
                     quick_note_ctx: QuickNoteCtx::default(),
+                    quick_note_destinations: Vec::new(),
+                    quick_note_destination: 0,
                     notes_picker_entries: Vec::new(),
                     notes_picker_selected: 0,
                     notes_picker_current_project_only: false,
@@ -2219,12 +2252,6 @@ impl PlexiApp {
             ),
         };
 
-        let default_cwd = std::env::current_dir().unwrap_or_default();
-        let mut default_registries = crate::app::registry_views::RegistryViews::new();
-        default_registries.set_core_only(config.core_only.unwrap_or(false));
-        default_registries.view_for_root(&default_cwd);
-        let default_registry_watchers = start_registry_watchers_for(&default_registries, &ui_wake);
-
         let agent_host =
             crate::agent::AgentHost::production(config.ai.clone(), config.agent_entries());
         // Standing ruling: a context root must gitignore its plugin_states dir
@@ -2365,7 +2392,7 @@ impl PlexiApp {
             renaming_pane: None,
             text_overlay: None,
             text_overlay_browse_rx: None,
-            registries: default_registries,
+            registries,
             pending_notifications: load_pending_notifications_from(
                 &crate::config::config_dir().join("notifications.json"),
             ),
@@ -2373,6 +2400,8 @@ impl PlexiApp {
             quick_note_attachments: Vec::new(),
             quick_note_image_cache: crate::editor::widget::ImageCache::default(),
             quick_note_ctx: QuickNoteCtx::default(),
+            quick_note_destinations: Vec::new(),
+            quick_note_destination: 0,
             notes_picker_entries: Vec::new(),
             notes_picker_selected: 0,
             notes_picker_current_project_only: false,
@@ -2418,7 +2447,7 @@ impl PlexiApp {
             state_watch_rx: sw_rx,
             _config_watcher: cfg_watcher.take(),
             config_reload_rx: cfg_reload_rx.take(),
-            registry_watchers: default_registry_watchers,
+            registry_watchers,
             workspace_dirty: false,
             last_workspace_save: std::time::Instant::now(),
             workspace_save_retry_at: None,
@@ -3360,6 +3389,8 @@ impl PlexiApp {
             quick_note_attachments: Vec::new(),
             quick_note_image_cache: crate::editor::widget::ImageCache::default(),
             quick_note_ctx: QuickNoteCtx::default(),
+            quick_note_destinations: Vec::new(),
+            quick_note_destination: 0,
             notes_picker_entries: Vec::new(),
             notes_picker_selected: 0,
             notes_picker_current_project_only: false,
@@ -5451,7 +5482,7 @@ impl PlexiApp {
             .is_some_and(|previous| previous != screen_rect);
         let pointer_dragging = ctx.input(|i| i.pointer.any_down() && i.pointer.is_moving());
 
-        let now = std::time::Instant::now();
+        let now = self.resize_clock.now();
         let hold = crate::platform::ui_profile::RESIZE_GESTURE_HOLD;
         if window_resized || pointer_dragging {
             self.drag_window_last_seen = Some(now);

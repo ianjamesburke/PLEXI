@@ -650,7 +650,17 @@ fn install_plugin(h: &mut HostHarness, id: &str, extra: &str) -> tempfile::TempD
 fn install_plugin_at(h: &mut HostHarness, root: &Path, id: &str, extra: &str) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let global = tmp.path().join("global-apps");
-    let dir = global.join(id);
+    write_plugin(&global, id, extra);
+    let registry = crate::app::registry::PluginRegistry::load_with_global(tmp.path(), &global);
+    assert!(registry.get(id).is_some(), "{id} loads");
+    h.trust_plugin_folder(&global);
+    h.app.registries.set_view_for_test(root, registry);
+    tmp
+}
+
+/// Write a loadable plugin into the plugins folder `plugins`.
+fn write_plugin(plugins: &Path, id: &str, extra: &str) {
+    let dir = plugins.join(id);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("manifest.toml"),
@@ -660,11 +670,6 @@ fn install_plugin_at(h: &mut HostHarness, root: &Path, id: &str, extra: &str) ->
     )
     .unwrap();
     std::fs::write(dir.join("main.py"), "#!/usr/bin/env python3\n").unwrap();
-    let registry = crate::app::registry::PluginRegistry::load_with_global(tmp.path(), &global);
-    assert!(registry.get(id).is_some(), "{id} loads");
-    h.trust_plugin_folder(&global);
-    h.app.registries.set_view_for_test(root, registry);
-    tmp
 }
 
 /// Panes of `type_id` per window.
@@ -977,6 +982,71 @@ fn a_failed_preflight_is_reported_and_leaves_nothing_behind() {
         assert_eq!(pane_count(&h), panes, "{placement:?}");
         assert_eq!(h.app.windows.len(), windows, "{placement:?}");
     }
+}
+
+/// Stint 2071: two plugins declare one file type. The lowest id opens it and
+/// the receipt says so, the conflict is logged once however often the plugins
+/// are rescanned, and a `[file_handlers]` entry decides instead.
+#[test]
+fn a_contested_file_type_is_reported_once_until_file_handlers_settles_it() {
+    let (mut h, caller, pid) = caller();
+    let root = h.workspace_root();
+    for name in ["a.zz", "b.zz"] {
+        std::fs::write(root.join(name), "zz").unwrap();
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let plugins = tmp.path().join("global-apps");
+    let claims_zz = "[plugin.capabilities]\nfile_types = [\"zz\"]\n";
+    write_plugin(&plugins, "beta-view", claims_zz);
+    write_plugin(&plugins, "alpha-view", claims_zz);
+    h.trust_plugin_folder(&plugins);
+
+    let logs = crate::testing::test_log::capture();
+    let conflicts = || -> Vec<String> {
+        logs.records()
+            .into_iter()
+            .filter(|(level, line)| *level == log::Level::Warn && line.contains("file type"))
+            .map(|(_, line)| line)
+            .collect()
+    };
+    h.app.registries = crate::app::registry_views::RegistryViews::new_with_global(&plugins);
+    let reply = Open::new("a.zz", &root, caller).send(&mut h, &[pid]);
+    assert_eq!(reply["status"], "opened", "{reply}");
+    assert_eq!(reply["handler"], "alpha-view", "{reply}");
+    assert_eq!(reply["matched_by"], "manifest", "{reply}");
+
+    let other_root = tempfile::tempdir().unwrap();
+    h.app.registries.rescan_root(&root);
+    h.app.registries.rescan_root(other_root.path());
+    h.app.reload_config();
+    let reported = conflicts();
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    for part in ["zz", "alpha-view", "beta-view", "[file_handlers].zz"] {
+        assert!(reported[0].contains(part), "{part}: {reported:?}");
+    }
+
+    // Keys match in any case, as manifest types do.
+    std::fs::write(
+        crate::config::config_path(),
+        "[file_handlers]\nZZ = \"app:beta-view\"\n",
+    )
+    .unwrap();
+    h.app.reload_config();
+    let reply = Open::new("b.zz", &root, caller).send(&mut h, &[pid]);
+    assert_eq!(reply["handler"], "beta-view", "{reply}");
+    assert_eq!(reply["matched_by"], "user_override", "{reply}");
+
+    // A third claimant is a new conflict, but the entry has settled the type.
+    write_plugin(&plugins, "gamma-view", claims_zz);
+    h.app.registries.rescan_root(&root);
+    assert_eq!(conflicts().len(), 1, "{:?}", conflicts());
+
+    // Without the entry the changed conflict is reported.
+    std::fs::write(crate::config::config_path(), "").unwrap();
+    h.app.reload_config();
+    let reported = conflicts();
+    assert_eq!(reported.len(), 2, "{reported:?}");
+    assert!(reported[1].contains("gamma-view"), "{reported:?}");
 }
 
 /// Finding 5: an OS opener that fails to start is a refusal.

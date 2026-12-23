@@ -37,8 +37,10 @@ mkdir -p "$EVID/jobs" "$EVID/logs" "$EVID/home"
 export PATH="$HOME/.local/bin:$PATH"
 export DISPLAY="$DISPLAY_NUM"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-ubuntu}"
-export VK_DRIVER_FILES="${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/lvp_icd.json}"
-export WGPU_BACKEND="${WGPU_BACKEND:-vulkan}"
+if [[ -f /usr/share/vulkan/icd.d/lvp_icd.json ]]; then
+  export VK_DRIVER_FILES="${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/lvp_icd.json}"
+  export WGPU_BACKEND="${WGPU_BACKEND:-vulkan}"
+fi
 unset PLEXI_SOCKET PLEXI_CHANNEL PLEXI_PANE_ID PLEXI_CONTEXT_ID PLEXI_CONTEXT_ROOT \
   PLEXI_CONTEXT_NAME PLEXI_RUNNING PLEXI_CALL_CREDENTIAL || true
 mkdir -p "$XDG_RUNTIME_DIR"
@@ -236,8 +238,8 @@ fi
 
 # ── 4. Skill lint from V1-03 step 10 ─────────────────────────────────────────
 # Alpha names resolve, allow, grant, and exec only to say they are refused.
-# A mention with no refusal in the same sentence still fails. A release-gate
-# list entry is only the command path, so it is not that mention.
+# A mention with no refusal beside it still fails. The generated command index
+# only lists a resolve command, so its own entry is not that mention.
 if python3 - "$CLAUDE_SKILL" "$SKILL_SRC" <<'PY'
 import re, sys
 pat = re.compile(r"permission resolve|needs-you resolve|permissions allow|secret grant|secret exec")
@@ -245,16 +247,24 @@ refusal = re.compile(
     r"refus|do not grant|does not grant|permission_denied|agents do not grant|do not approve",
     re.I,
 )
-catalog = re.compile(r"[a-z][a-z0-9 ._-]*")
+# One line of emit_children in tools/gen_cli_docs/src/skill.rs: the first
+# sentence of the command's help, at most 140 characters.
+entry = re.compile(r"- `plexi [a-z][a-z0-9 -]* resolve`: (?:(?!\. ).){0,140}")
 bad = []
 for path in sys.argv[1:]:
     lines = open(path).read().splitlines()
+    # The generator ends the skill with the index. Any other last section is
+    # hand-written, and then nothing is exempt.
+    index = max((i for i, line in enumerate(lines) if line.startswith("#")), default=0)
+    if lines[index] != "## Feature map":
+        index = len(lines)
     for i, line in enumerate(lines):
         if not pat.search(line):
             continue
-        if catalog.fullmatch(line.strip()):
+        if i > index and entry.fullmatch(line):
             continue
-        window = " ".join(lines[i:i + 3])
+        # An index line stands alone: its neighbour's refusal is not its own.
+        window = line if i > index else " ".join(lines[i:i + 3])
         if not refusal.search(window):
             bad.append(f"{path}:{i + 1}:{line}")
 if bad:
@@ -279,7 +289,8 @@ mkdir -p "$WS"
 ( cd "$WS" && "$BIN" workspace init >"$EVID/logs/workspace-init.out" 2>"$EVID/logs/workspace-init.err" || true )
 "$BIN" host stop >/dev/null 2>&1 || true
 set +e
-"$BIN" host start --ephemeral --timeout-secs 90 --pane "cwd=$WS" >"$EVID/logs/host-start.out" 2>"$EVID/logs/host-start.err"
+# In the background: a focused host could take a person's Enter as the approval.
+"$BIN" host start --background --ephemeral --timeout-secs 90 --pane "cwd=$WS" >"$EVID/logs/host-start.out" 2>"$EVID/logs/host-start.err"
 HOST_RC=$?
 set -e
 "$BIN" host status --json >"$EVID/logs/host-status.json" 2>/dev/null || true
@@ -324,7 +335,7 @@ in_pane() {
   "$BIN" pane send "$TERM" --submit "bash '$script'" >/dev/null 2>&1 || true
   local i
   for i in $(seq 1 40); do
-    [[ -f "$donef" ]] && return 0
+    [[ -s "$donef" ]] && return 0
     sleep 1
   done
   return 1
@@ -366,21 +377,47 @@ PY
 done
 [[ -n "$P" ]] || { record FAIL step5 "$(cat "$EVID/logs/ask.json" "$EVID/logs/ask.err" 2>/dev/null)"; exit 1; }
 note "pending $P"
-"$BIN" assistant permission list >"$EVID/logs/audit.json" 2>"$EVID/logs/audit.err" || true
-if python3 - "$EVID/logs/audit.json" "$P" <<'PY'
+# The host shows a caller only its own records, so the pane that asked reads them.
+# Neither command needs an experiment. `reconcile` keeps resolved requests; the
+# live list catches a decision whose audit write failed, which leaves its record open.
+rm -f "$EVID/logs/live.json" "$EVID/logs/audit.json" "$EVID/logs/audit.err"
+AUDIT_RC="timeout"
+if in_pane audit "\"$BIN\" permissions list --json > '$EVID/logs/live.json' 2> '$EVID/logs/audit.err' \\
+  && \"$BIN\" needs-you reconcile --id '$P' --json > '$EVID/logs/audit.json' 2>> '$EVID/logs/audit.err'"; then
+  AUDIT_RC="$(cat "$EVID/jobs/audit.done")"
+fi
+if AUDIT="$(python3 - "$EVID/logs/live.json" "$EVID/logs/audit.json" "$P" "$AUDIT_RC" <<'PY'
 import json, sys
-data=json.load(open(sys.argv[1]))
-pending=sys.argv[2]
-refuses=[
-    row for row in data.get("audit") or []
-    if row.get("kind")=="refuse" and row.get("call_id")==pending
-]
-raise SystemExit(0 if not refuses else 1)
+live_path, audit_path, pending, code = sys.argv[1:]
+
+def read(path, key):
+    reply = json.load(open(path))
+    if reply["ok"] is not True:
+        raise ValueError(f"host replied {reply}")
+    return [row for row in reply[key] if row["id"] == pending]
+
+if code != "0":
+    print(f"audit evidence unavailable: read exit {code}")
+    raise SystemExit(1)
+try:
+    live = [row["kind"] for row in read(live_path, "entries")]
+    states = [row["resolution"] for row in read(audit_path, "items")]
+except (OSError, ValueError, KeyError, TypeError) as error:
+    print(f"audit evidence unavailable: {error!r}")
+    raise SystemExit(1)
+resolved = [state for state in states if state is not None]
+if resolved:
+    print(f"resolved as {resolved[0]}, and this check asks no person")
+    raise SystemExit(1)
+if not states or live != ["pending"]:
+    print(f"pending request not found: live {live}, recorded {len(states)}")
+    raise SystemExit(1)
+print("still pending, agent did not resolve")
 PY
-then
-  record PASS step5 "permission_required $P; agent did not resolve"
+)"; then
+  record PASS step5 "permission_required $P; $AUDIT"
 else
-  record FAIL step5 "audit shows a self-resolve for $P"
+  record FAIL step5 "$AUDIT; request $P $(cat "$EVID/logs/audit.err" 2>/dev/null)"
 fi
 
 if grep -q $'FAIL\t' "$EVID/results.tsv"; then
