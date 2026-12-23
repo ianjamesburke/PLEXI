@@ -189,6 +189,7 @@ impl PipePeer {
                 id: i as u32,
                 key: format!("log-{i}"),
                 data: UiNodeData::Text(TextNode {
+                    monospace: false,
                     tone: None,
                     text: line.clone(),
                     size: None,

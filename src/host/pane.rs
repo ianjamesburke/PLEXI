@@ -219,6 +219,14 @@ impl SemanticPaneNode {
             }
             UiNodeData::Scroll(_) => ("scroll", None, None),
             UiNodeData::Padding(_) => ("padding", None, None),
+            UiNodeData::Box(node) => {
+                selected = node.selected == Some(true);
+                (
+                    "box",
+                    node.label.clone(),
+                    node.selected.map(|on| if on { "on" } else { "off" }.to_string()),
+                )
+            }
             UiNodeData::Divider => ("divider", None, None),
             UiNodeData::Space(space) => (
                 "space",
@@ -264,7 +272,11 @@ impl SemanticPaneNode {
             id: node.id.to_string(),
             r#ref: None,
             role: role.to_string(),
-            disabled: matches!(&node.data, UiNodeData::Button(button) if button.disabled),
+            disabled: match &node.data {
+                UiNodeData::Button(button) => button.disabled,
+                UiNodeData::Box(node) => node.disabled,
+                _ => false,
+            },
             label,
             value,
             children: crate::host::wasm_view::children(&node.data)
@@ -644,7 +656,21 @@ fn semantic_canvas_command(
             "size": text.size,
             "color": semantic_color(&text.color),
             "bold": text.bold,
+            "monospace": text.monospace,
             "align": format!("{:?}", text.align).to_ascii_lowercase(),
+        }),
+        CanvasCommand::Polyline(line) => serde_json::json!({
+            "type": "polyline",
+            "points": line.points.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(),
+            "width": line.width,
+            "color": semantic_color(&line.color),
+        }),
+        CanvasCommand::Area(area) => serde_json::json!({
+            "type": "area",
+            "points": area.points.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(),
+            "baseline": area.baseline,
+            "top": semantic_color(&area.top),
+            "bottom": semantic_color(&area.bottom),
         }),
     }
 }

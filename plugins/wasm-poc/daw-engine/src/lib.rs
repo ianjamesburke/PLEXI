@@ -1813,6 +1813,7 @@ impl View {
         self.nid(
             key,
             UiNodeData::Text(TextNode {
+                monospace: false,
                 tone: None,
                 text,
                 size: Some(size),
@@ -2653,6 +2654,7 @@ fn push_text(
     bold: bool,
 ) {
     cmds.push(CanvasCommand::Text(CanvasText {
+        monospace: false,
         x,
         y,
         text,

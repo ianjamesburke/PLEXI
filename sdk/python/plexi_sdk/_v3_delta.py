@@ -22,7 +22,7 @@ CONTAINER_FIELDS: dict[str | None, tuple[tuple[str, bool], ...]] = {
     "row": (("children", True),),
     "table": (("rows", True),),
     "list_view": (("items", True),),
-    **dict.fromkeys(("scroll", "padding", "card", "pinned", "list_item"), (("child", False),)),
+    **dict.fromkeys(("scroll", "padding", "card", "pinned", "list_item", "box"), (("child", False),)),
 }
 
 

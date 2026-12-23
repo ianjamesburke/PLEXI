@@ -17,11 +17,13 @@ Usage::
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import asdict, dataclass, field, replace as _replace
 from collections.abc import Sequence
 from typing import Any, Literal, TypeAlias
 
 from ._keys import normalize_key
+from ._theme import dim as _dim, theme as _theme
 from ._v3_errors import NonFiniteNumberError as _NonFiniteNumberError
 from ._v3_errors import InvalidSelectListError as _InvalidSelectListError
 
@@ -66,6 +68,27 @@ TextColor: TypeAlias = Literal[
 ``BadgeColor`` roles plus ``"muted"``), in addition to ``#rrggbb`` /
 ``#rrggbbaa`` hex strings from ``plexi_sdk.theme``."""
 TEXT_COLORS: tuple[str, ...] = BADGE_COLORS + ("muted",)
+
+
+# Host decoder: `decode_paint` in `src/host/wasm_python.rs`.
+PAINT_ROLES: tuple[str, ...] = (
+    "bg", "bg_darkest", "surface", "highlight", "border", "fg", "muted",
+    "accent", "success", "warning", "danger",
+    "neutral", "red", "green", "yellow",
+)
+"""Theme roles accepted by ``Box`` paints, alone or as ``role/percent``."""
+_PAINT_PATTERN = re.compile(
+    rf"(?:{'|'.join(PAINT_ROLES)})(?:/(?:100|[0-9]{{1,2}}))?|#(?:[0-9a-fA-F]{{6}}|[0-9a-fA-F]{{8}})"
+)
+
+
+def _validate_paint(paint: str, name: str) -> str:
+    if paint and not (isinstance(paint, str) and _PAINT_PATTERN.fullmatch(paint)):
+        raise ValueError(
+            f"{name} must be a theme role ({', '.join(PAINT_ROLES[:11])}), a role with "
+            f"an opacity percent such as 'accent/12', or #rrggbb / #rrggbbaa, got {paint!r}"
+        )
+    return paint
 
 
 def _require_finite(name: str, value: float) -> float:
@@ -417,6 +440,86 @@ class Card(Component):
 
 
 
+class Box(Component):
+    """Styled container: the building block for a custom look.
+
+    ``fill``, ``hover`` and ``stroke`` take a theme role (``"surface"``), a role
+    with an opacity percent (``"accent/12"``), or a hex color. Roles follow the
+    user's theme. A list of children stacks in a column. ``padding`` is one
+    number, or ``(vertical, horizontal)``. A box is as big as its content;
+    ``width`` and ``height`` make it at least that big and ``grow`` fills the
+    line, sharing a ``Row`` with its other growing children.
+
+    ``on_press`` makes the whole box a button that dispatches
+    ``UiAction(on_press)``. Give it a ``label`` naming it for agents and screen
+    readers, and ``selected`` when it is one of several choices.
+    """
+
+    def __init__(
+        self,
+        children: Component | Sequence[Component] | None = None,
+        *,
+        fill: str = "",
+        hover: str = "",
+        stroke: str = "",
+        stroke_width: float = 1.0,
+        radius: float = 0.0,
+        padding: float | tuple[float, float] = 0.0,
+        width: float | None = None,
+        height: float | None = None,
+        grow: bool = False,
+        gap: float = SPACE_SM,
+        on_press: str = "",
+        label: str = "",
+        selected: bool | None = None,
+        disabled: bool = False,
+    ) -> None:
+        if children is None or isinstance(children, Component):
+            self.child = children
+        else:
+            self.child = Column(list(children), gap=_require_finite("Box.gap", gap))
+        if on_press and not label:
+            raise ValueError("Box with on_press needs a label naming what it does")
+        self.fill = _validate_paint(fill, "Box.fill")
+        self.hover = _validate_paint(hover, "Box.hover")
+        self.stroke = _validate_paint(stroke, "Box.stroke")
+        self.stroke_width = float(_require_finite("Box.stroke_width", stroke_width))
+        self.radius = float(_require_finite("Box.radius", radius))
+        pad_y, pad_x = padding if isinstance(padding, tuple) else (padding, padding)
+        self.padding_y = float(_require_finite("Box.padding", pad_y))
+        self.padding_x = float(_require_finite("Box.padding", pad_x))
+        self.width = None if width is None else float(_require_finite("Box.width", width))
+        self.height = None if height is None else float(_require_finite("Box.height", height))
+        self.grow = bool(grow)
+        self.on_press = on_press
+        self.label = label
+        self.selected = None if selected is None else bool(selected)
+        self.disabled = bool(disabled)
+
+    def to_node(self) -> dict | None:
+        child = {"type": "Empty"} if self.child is None else self.child.to_node()
+        if child is None:
+            return None
+        node: dict[str, Any] = {
+            "type": "box",
+            "child": child,
+            "radius": self.radius,
+            "padding_x": self.padding_x,
+            "padding_y": self.padding_y,
+            "grow": self.grow,
+            "disabled": self.disabled,
+        }
+        if self.stroke:
+            node["stroke_width"] = self.stroke_width
+        for name in ("fill", "hover", "stroke", "on_press", "label"):
+            if value := getattr(self, name):
+                node[name] = value
+        for name in ("width", "height", "selected"):
+            if (value := getattr(self, name)) is not None:
+                node[name] = value
+        return node
+
+
 class Scrollable(Component):
     """Scrollable viewport wrapping a single child component."""
 
@@ -446,7 +549,7 @@ class Scrollable(Component):
 
 
 class Grid(Component):
-    """Multi-column grid layout composed onto rows and columns."""
+    """Grid of equal-width columns. Boxes in one row share the tallest height."""
 
     def __init__(
         self,
@@ -458,19 +561,29 @@ class Grid(Component):
         self.children = list(children) if children is not None else []
         self.gap = float(_require_finite("Grid.gap", gap))
 
-    def to_node(self) -> dict:
-        child_nodes = [
-            c.to_node() if hasattr(c, "to_node") else c
-            for c in self.children
-        ]
-        rows = []
-        for i in range(0, len(child_nodes), self.columns):
-            chunk = child_nodes[i : i + self.columns]
-            rows.append({
+    def to_node(self) -> dict | None:
+        cells: list[dict] = []
+        for child in self.children:
+            node = child.to_node()
+            if node is None:
+                return None
+            if node["type"] == "box":
+                cells.append({**node, "grow": True})
+            else:
+                cells.append({"type": "box", "child": node, "grow": True})
+        # Empty cells keep a short last row on the same columns.
+        cells += [{"type": "box", "child": {"type": "Empty"}, "grow": True}] * (
+            -len(cells) % self.columns
+        )
+        rows = [
+            {
                 "type": "row",
-                "children": chunk,
+                "children": cells[i : i + self.columns],
                 "gap": self.gap,
-            })
+                "align": "stretch",
+            }
+            for i in range(0, len(cells), self.columns)
+        ]
         return {
             "type": "column",
             "children": rows,
@@ -630,6 +743,7 @@ class Text(Component):
     truncate: bool = field(default=False, kw_only=True)
     align: str = field(default="left", kw_only=True)
     tone: str = field(default="", kw_only=True)
+    monospace: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.size is not None:
@@ -655,6 +769,8 @@ class Text(Component):
             node["color"] = self.color
         if self.tone:
             node["tone"] = self.tone
+        if self.monospace:
+            node["monospace"] = True
         return node
 
 
@@ -938,6 +1054,17 @@ class FormField(Component):
         }
 
 
+def _choice(
+    node_id: str, mark: Component, text: str, kind: str, selected: bool, disabled: bool,
+) -> dict | None:
+    """A pressable mark with its text: one checkbox, switch or radio option."""
+    return Box(
+        Row([mark, Text(text)]) if text else mark,
+        on_press=node_id, label=text or kind, selected=selected, disabled=disabled,
+        padding=SPACE_XS, radius=RADIUS_SM,
+    ).to_node()
+
+
 class Checkbox(Component):
     """Boolean checkbox control dispatching ``UiAction(node_id)`` on click."""
 
@@ -953,16 +1080,17 @@ class Checkbox(Component):
         self.checked = bool(checked)
         self.disabled = bool(disabled)
 
-    def to_node(self) -> dict:
-        mark = "[x]" if self.checked else "[ ]"
-        text = f"{mark} {self.label}" if self.label else mark
-        return {
-            "type": "button",
-            "label": text,
-            "on_click": self.node_id,
-            "style": "primary" if self.checked else "secondary",
-            "disabled": self.disabled,
-        }
+    def to_node(self) -> dict | None:
+        mark = Box(
+            Canvas(
+                [CanvasPolyline([(4.5, 9.5), (7.5, 12.5), (13.5, 5.5)], _theme.bg, width=2.0)],
+                width=18, height=18, grow=False,
+            ) if self.checked else None,
+            width=18, height=18, radius=5,
+            fill="accent" if self.checked else "",
+            stroke="" if self.checked else "muted", stroke_width=1.5,
+        )
+        return _choice(self.node_id, mark, self.label, "Checkbox", self.checked, self.disabled)
 
 
 class Toggle(Component):
@@ -984,24 +1112,14 @@ class Toggle(Component):
         self.label = label
         self.disabled = bool(disabled)
 
-    def to_node(self) -> dict:
-        state_button = {
-            "type": "button",
-            "label": "on" if self.value else "off",
-            "on_click": self.node_id,
-            "style": "primary" if self.value else "secondary",
-            "disabled": self.disabled,
-        }
-        if self.label:
-            return {
-                "type": "row",
-                "children": [
-                    {"type": "text", "text": self.label},
-                    state_button,
-                ],
-                "gap": 8.0,
-            }
-        return state_button
+    def to_node(self) -> dict | None:
+        knob = Box(width=14, height=14, radius=7, fill="bg" if self.value else "fg")
+        track = Box(
+            Row([Spacer(16), knob], gap=0) if self.value else knob,
+            width=36, height=20, radius=10, padding=3,
+            fill="accent" if self.value else "fg/20",
+        )
+        return _choice(self.node_id, track, self.label, "Switch", self.value, self.disabled)
 
 
 Switch = Toggle
@@ -1022,18 +1140,29 @@ class Radio(Component):
         self.selected = int(_require_finite("Radio.selected", selected))
         self.disabled = bool(disabled)
 
-    def to_node(self) -> dict:
-        children = [
-            {
-                "type": "button",
-                "label": f"({'*' if i == self.selected else ' '}) {opt}",
-                "on_click": f"{self.node_id}:{i}",
-                "style": "primary" if i == self.selected else "secondary",
-                "disabled": self.disabled,
-            }
-            for i, opt in enumerate(self.options)
-        ]
-        return {"type": "column", "children": children, "gap": 4.0}
+    def to_node(self) -> dict | None:
+        return Column([
+            Keyed(_RadioOption(self, i), key=str(i)) for i in range(len(self.options))
+        ], gap=0).to_node()
+
+
+class _RadioOption(Component):
+    def __init__(self, group: Radio, index: int) -> None:
+        self.group = group
+        self.index = index
+
+    def to_node(self) -> dict | None:
+        selected = self.index == self.group.selected
+        mark = Box(
+            Box(width=8, height=8, radius=4, fill="bg" if selected else ""),
+            width=18, height=18, radius=9, padding=5,
+            fill="accent" if selected else "",
+            stroke="" if selected else "muted", stroke_width=1.5,
+        )
+        return _choice(
+            f"{self.group.node_id}:{self.index}", mark, self.group.options[self.index],
+            "Option", selected, self.group.disabled,
+        )
 
 
 class Slider(Component):
@@ -1660,7 +1789,7 @@ Table = DataTable
 
 
 class Banner(Component):
-    """Status banner with semantic ``tone`` badge and message."""
+    """Tinted status banner with a semantic ``tone``."""
 
     def __init__(
         self,
@@ -1676,21 +1805,19 @@ class Banner(Component):
         self.dismissible = bool(dismissible)
         self.node_id = node_id
 
-    def to_node(self) -> dict:
-        badge_label = self.title or self.tone
-        children: list[dict] = [
-            {"type": "badge", "text": badge_label, "color": self.tone},
-            {"type": "text", "text": self.text},
-        ]
+    def to_node(self) -> dict | None:
+        # The tone is always named, so it never rests on color alone.
+        title = self.title or ("" if self.tone == "neutral" else self.tone.capitalize())
+        lines: list[Component] = [Text(self.text)]
+        if title:
+            lines.insert(0, Text(title, bold=True, color="" if self.tone == "neutral" else self.tone))
+        body: Component = Column(lines, gap=2, grow=True)
         if self.dismissible and self.node_id:
-            children.append({
-                "type": "button",
-                "label": "×",
-                "on_click": self.node_id,
-                "style": "ghost",
-                "disabled": False,
-            })
-        return {"type": "row", "children": children, "gap": 8.0}
+            body = Row([body, Button("×", self.node_id, style="ghost")])
+        return Box(
+            body, fill=f"{self.tone}/12", stroke=f"{self.tone}/35",
+            radius=RADIUS_MD, padding=(10, 14), grow=True,
+        ).to_node()
 
 
 class ProgressBar(Component):
@@ -1749,16 +1876,12 @@ class Skeleton(Component):
     def __init__(self, rows: int = 1) -> None:
         self.rows = max(1, int(_require_finite("Skeleton.rows", rows)))
 
-    def to_node(self) -> dict:
-        bar = "▬" * 16
-        return {
-            "type": "column",
-            "children": [
-                {"type": "text", "text": bar}
-                for _ in range(self.rows)
-            ],
-            "gap": 6.0,
-        }
+    def to_node(self) -> dict | None:
+        # A short last line reads as the end of a paragraph.
+        return Column([
+            Box(fill="fg/10", height=10, radius=5, grow=last is False, width=120 if last else None)
+            for last in (self.rows > 1 and i == self.rows - 1 for i in range(self.rows))
+        ], gap=SPACE_SM).to_node()
 
 
 class Pending(Component):
@@ -1812,37 +1935,35 @@ class KeyValue(Component):
 
 
 class CodeBlock(Component):
-    """Monospace code block with optional language badge."""
+    """Monospace code block with an optional language caption."""
 
     def __init__(self, code: str = "", language: str = "") -> None:
         self.code = code
         self.language = language
 
-    def to_node(self) -> dict:
-        children: list[dict] = []
+    def to_node(self) -> dict | None:
+        lines: list[Component] = [Text(self.code, monospace=True)]
         if self.language:
-            children.append({
-                "type": "badge",
-                "text": self.language,
-                "color": "neutral",
-            })
-        children.append({
-            "type": "text",
-            "text": self.code,
-        })
-        return {"type": "column", "children": children, "gap": 4.0}
+            lines.insert(0, Text(self.language, size=TEXT_HINT, tone="muted"))
+        return Box(
+            lines, fill="bg_darkest", stroke="border", radius=RADIUS_MD, padding=SPACE_MD, grow=True,
+        ).to_node()
 
 
 class Avatar(Component):
-    """Initials badge derived from a display name."""
+    """Round initials mark derived from a display name."""
 
     def __init__(self, label: str = "") -> None:
         self.label = label
 
-    def to_node(self) -> dict:
+    def to_node(self) -> dict | None:
         parts = [p for p in self.label.strip().split() if p]
         initials = "".join(p[0].upper() for p in parts[:2]) or "?"
-        return {"type": "badge", "text": initials, "color": "accent"}
+        return Box(
+            Column([Text(initials, size=TEXT_HINT, bold=True, color="accent")],
+                   align="center", justify="center", grow=True),
+            fill="accent/18", width=30, height=30, radius=15,
+        ).to_node()
 
 
 class Icon(Component):
@@ -1980,33 +2101,17 @@ class Modal(Component):
         self.child = child
         self.open = bool(open)
 
-    def to_node(self) -> dict:
+    def to_node(self) -> dict | None:
         if not self.open:
             return {"type": "column", "children": [], "gap": 0.0}
-        child_node = self.child.to_node() if hasattr(self.child, "to_node") else self.child
-        return {
-            "type": "column",
-            "children": [
-                {"type": "divider"},
-                {
-                    "type": "row",
-                    "children": [
-                        {"type": "text", "text": self.title, "bold": True},
-                        {
-                            "type": "button",
-                            "label": "×",
-                            "on_click": self.node_id,
-                            "style": "ghost",
-                            "disabled": False,
-                        },
-                    ],
-                    "gap": 8.0,
-                },
-                child_node,
-                {"type": "divider"},
-            ],
-            "gap": 8.0,
-        }
+        return Box([
+            Row([
+                Heading(self.title),
+                Spacer(grow=True),
+                Button("×", self.node_id, style="ghost"),
+            ]),
+            self.child,
+        ], fill="surface", stroke="border", radius=RADIUS_LG, padding=SPACE_LG, grow=True).to_node()
 
 
 # ── 2D Canvas Primitives ──────────────────────────────────────────────────────
@@ -2129,7 +2234,59 @@ class CanvasText:
         }
 
 
-CanvasCommand: TypeAlias = CanvasRect | CanvasCircle | CanvasLine | CanvasText
+CanvasPoint: TypeAlias = tuple[float, float]
+"""One ``(x, y)`` position on a ``Canvas``."""
+
+
+def _wire_points(name: str, points: Sequence[CanvasPoint]) -> list[list[float]]:
+    return [[_wire_float(_require_finite(name, x)), _wire_float(_require_finite(name, y))] for x, y in points]
+
+
+@dataclass
+class CanvasPolyline:
+    """One connected line through ``points``."""
+
+    points: Sequence[CanvasPoint]
+    color: str
+    width: float = 1.0
+
+    def __post_init__(self) -> None:
+        _require_finite("CanvasPolyline.width", self.width)
+
+    def to_command(self) -> dict:
+        return {
+            "type": "polyline",
+            "points": _wire_points("CanvasPolyline.points", self.points),
+            "color": self.color,
+            "width": _wire_float(self.width),
+        }
+
+
+@dataclass
+class CanvasArea:
+    """The region between ``points`` and ``baseline``, shaded ``top`` to ``bottom``."""
+
+    points: Sequence[CanvasPoint]
+    baseline: float
+    top: str
+    bottom: str
+
+    def __post_init__(self) -> None:
+        _require_finite("CanvasArea.baseline", self.baseline)
+
+    def to_command(self) -> dict:
+        return {
+            "type": "area",
+            "points": _wire_points("CanvasArea.points", self.points),
+            "baseline": _wire_float(self.baseline),
+            "top": self.top,
+            "bottom": self.bottom,
+        }
+
+
+CanvasCommand: TypeAlias = (
+    CanvasRect | CanvasCircle | CanvasLine | CanvasText | CanvasPolyline | CanvasArea
+)
 """Any one drawing command accepted by ``Canvas``."""
 
 
@@ -2172,6 +2329,102 @@ class Canvas(Component):
         return node
 
 
+# ── Small Charts ──────────────────────────────────────────────────────────────
+
+
+class Sparkline(Component):
+    """Trend line with a soft fill, as wide as the space it is given."""
+
+    def __init__(
+        self,
+        values: Sequence[float],
+        *,
+        color: BadgeColor = "accent",
+        height: float = 36.0,
+        label: str = "Trend",
+    ) -> None:
+        self.values = [float(_require_finite("Sparkline.values", v)) for v in values]
+        self.color = _validate_badge_color(color, widget="Sparkline")
+        self.height = float(_require_finite("Sparkline.height", height))
+        self.label = label
+
+    def to_node(self) -> dict | None:
+        commands: list[CanvasCommand] = []
+        if len(self.values) > 1:
+            low, high = min(self.values), max(self.values)
+            # Two units of room above and below keep the stroke inside the canvas.
+            span, room = (high - low) or 1.0, max(self.height - 4.0, 0.0)
+            points = [
+                (200.0 * i / (len(self.values) - 1), 2.0 + room * (high - v) / span)
+                for i, v in enumerate(self.values)
+            ]
+            ink = _ink(self.color)
+            commands = [
+                CanvasArea(points, self.height, _dim(ink, 80), _dim(ink, 0)),
+                CanvasPolyline(points, ink, width=1.75),
+            ]
+        return Box(
+            Canvas(commands, width=200, height=self.height),
+            height=self.height, grow=True, label=self.label,
+        ).to_node()
+
+
+class Ring(Component):
+    """Circular meter with an optional ``label`` in its middle."""
+
+    def __init__(
+        self,
+        value: float,
+        max_value: float = 1.0,
+        *,
+        size: float = 72.0,
+        thickness: float = 7.0,
+        color: BadgeColor = "accent",
+        label: str = "",
+    ) -> None:
+        self.value = float(_require_finite("Ring.value", value))
+        self.max_value = float(_require_finite("Ring.max_value", max_value))
+        self.size = float(_require_finite("Ring.size", size))
+        self.thickness = float(_require_finite("Ring.thickness", thickness))
+        self.color = _validate_badge_color(color, widget="Ring")
+        self.label = label
+
+    def to_node(self) -> dict | None:
+        share = min(1.0, max(0.0, self.value / self.max_value)) if self.max_value > 0 else 0.0
+        middle, radius = self.size / 2, (self.size - self.thickness) / 2
+
+        def arc(portion: float) -> list[CanvasPoint]:
+            steps = max(2, math.ceil(72 * portion))
+            turns = (math.tau * portion * i / steps for i in range(steps + 1))
+            return [(middle + radius * math.sin(t), middle - radius * math.cos(t)) for t in turns]
+
+        ink = _ink(self.color)
+        commands: list[CanvasCommand] = [
+            CanvasPolyline(arc(1.0), _dim(_theme.fg, 30), width=self.thickness)
+        ]
+        if share:
+            filled = arc(share)
+            commands.append(CanvasPolyline(filled, ink, width=self.thickness))
+            # Round the two ends.
+            commands += [
+                CanvasCircle(*point, self.thickness / 2, ink) for point in (filled[0], filled[-1])
+            ]
+        if self.label:
+            commands.append(CanvasText(
+                middle, middle, self.label, size=self.size * 0.22, color=_theme.fg,
+                bold=True, align="center",
+            ))
+        return Box(
+            Canvas(commands, width=self.size, height=self.size, grow=False),
+            label=self.label or f"{share:.0%}",
+        ).to_node()
+
+
+def _ink(color: str) -> str:
+    """The live theme's hex color for a badge role, for ``Canvas`` commands."""
+    return getattr(_theme, "muted" if color == "neutral" else color)
+
+
 __all__ = [
     "Action", "ViewRoot",
     # Design tokens
@@ -2187,7 +2440,7 @@ __all__ = [
     "ensure_visible",
     "move_cursor",
     # Layout containers
-    "Column", "HStack", "Row", "Card", "Scrollable", "Grid",
+    "Column", "HStack", "Row", "Card", "Box", "PAINT_ROLES", "Scrollable", "Grid",
     # Chrome & typography
     "SurfaceHeader", "Section", "Heading", "Label", "Text", "Markdown", "Spacer", "Divider",
     "Badge", "FooterKeys",
@@ -2204,4 +2457,7 @@ __all__ = [
     "Accordion", "EmptyState", "Modal",
     # 2D Canvas
     "Canvas", "CanvasCommand", "CanvasRect", "CanvasCircle", "CanvasLine", "CanvasText",
+    "CanvasPoint", "CanvasPolyline", "CanvasArea",
+    # Small charts
+    "Sparkline", "Ring",
 ]

@@ -7,6 +7,7 @@ from plexi_sdk.ui import (
     ActionBar,
     Avatar,
     Banner,
+    Box,
     Breadcrumb,
     Button,
     Card,
@@ -113,10 +114,10 @@ def test_grid_3col_odd_items() -> None:
     items = [_TextNode(str(i)) for i in range(5)]
     node = Grid(3, items).to_node()
     rows = node["children"]
-    # 5 items / 3 columns = 2 rows (3 + 2)
-    assert len(rows) == 2
-    assert len(rows[0]["children"]) == 3
-    assert len(rows[1]["children"]) == 2
+    # 5 items / 3 columns = 2 rows; an empty cell keeps the columns lined up.
+    assert [len(row["children"]) for row in rows] == [3, 3]
+    assert rows[1]["children"][2]["child"] == {"type": "Empty"}
+    assert all(cell["grow"] for row in rows for cell in row["children"])
 
 
 def test_grid_gap_propagates() -> None:
@@ -124,6 +125,13 @@ def test_grid_gap_propagates() -> None:
     node = Grid(2, items, gap=16.0).to_node()
     assert node["gap"] == 16.0
     assert node["children"][0]["gap"] == 16.0
+
+
+def test_grid_with_a_child_that_renders_nothing_renders_nothing_like_column() -> None:
+    from plexi_sdk.ui import Component
+
+    assert Column([Component()]).to_node() is None
+    assert Grid(2, [Component()]).to_node() is None
 
 
 def test_grid_single_column() -> None:
@@ -135,25 +143,53 @@ def test_grid_single_column() -> None:
 # ── Toggle ─────────────────────────────────────────────────────────────────
 
 
-def test_toggle_with_label_wraps_button_in_row() -> None:
-    toggle = Toggle("dark_mode", value=True, label="Dark mode")
-    node = toggle.to_node()
-    assert isinstance(node, dict)
-    assert node["type"] == "row"
-    label_node, state_button = node["children"]
-    assert label_node == {"type": "text", "text": "Dark mode"}
-    assert state_button["on_click"] == "dark_mode"
+@pytest.mark.parametrize("on", [True, False])
+@pytest.mark.parametrize(("widget", "fallback"), [(Toggle, "Switch"), (Checkbox, "Checkbox")])
+def test_toggle_and_checkbox_are_one_pressable_box_that_states_its_value(widget, fallback, on) -> None:
+    node = widget("dark_mode", **{"checked" if widget is Checkbox else "value": on}).to_node()
+    assert (node["type"], node["on_press"], node["selected"]) == ("box", "dark_mode", on)
+    assert node["label"] == fallback
+    labelled = widget("dark_mode", label="Dark mode", disabled=True).to_node()
+    assert (labelled["label"], labelled["disabled"]) == ("Dark mode", True)
+    assert labelled["child"]["children"][1]["text"] == "Dark mode"
 
 
-def test_toggle_without_label_is_bare_button() -> None:
-    node = Toggle("t", value=False).to_node()
-    assert node["type"] == "button"
-    assert node["on_click"] == "t"
+def test_radio_options_press_by_index_and_only_one_is_selected() -> None:
+    options = Radio("size", ["S", "M", "L"], selected=1).to_node()["children"]
+    assert [o["on_press"] for o in options] == ["size:0", "size:1", "size:2"]
+    assert [o["selected"] for o in options] == [False, True, False]
 
 
-def test_toggle_label_reflects_value() -> None:
-    assert Toggle("t", value=True).to_node()["label"] == "on"
-    assert Toggle("t", value=False).to_node()["label"] == "off"
+# ── Box ────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("paint", ["accent", "accent/12", "bg_darkest/100", "#a1b2c3", "#a1b2c380"])
+def test_box_accepts_roles_opacity_and_hex(paint: str) -> None:
+    assert Box(fill=paint).to_node()["fill"] == paint
+
+
+@pytest.mark.parametrize("paint", ["blue", "accent/101", "accent/", "#fff", "accent/-1", "accent\n"])
+def test_box_refuses_paints_the_host_would_refuse(paint: str) -> None:
+    for field in ("fill", "hover", "stroke"):
+        with pytest.raises(ValueError, match=f"Box.{field}"):
+            Box(**{field: paint})
+
+
+def test_pressable_box_needs_a_label() -> None:
+    with pytest.raises(ValueError, match="label"):
+        Box(Text("tile"), on_press="open")
+
+
+def test_ring_clamps_and_sparkline_survives_flat_or_missing_data() -> None:
+    from plexi_sdk.ui import Ring, Sparkline
+
+    full, over = (Ring(v, label="x").to_node() for v in (1.0, 5.0))
+    assert full == over
+    assert len(Ring(0, label="0").to_node()["child"]["commands"]) == 2  # track and label
+    assert Ring(1, 0).to_node()["label"] == "0%"
+    for values in ([], [4]):
+        assert Sparkline(values).to_node()["child"]["commands"] == []
+    assert Sparkline([4, 4]).to_node()["child"]["commands"][1]["type"] == "polyline"
 
 
 # Clickable was removed entirely (stint: SDK widget-class audit) -- it

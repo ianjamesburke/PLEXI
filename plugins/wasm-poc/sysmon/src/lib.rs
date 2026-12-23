@@ -75,6 +75,7 @@ impl Sysmon {
         let header = self.node(
             "header",
             UiNodeData::Text(TextNode {
+                monospace: false,
                 tone: None,
                 text: "System Monitor".to_string(),
                 size: Some(20.0),
@@ -92,6 +93,7 @@ impl Sysmon {
                 let loading = self.node(
                     "loading",
                     UiNodeData::Text(TextNode {
+                        monospace: false,
                         tone: None,
                         text: "Collecting stats…".to_string(),
                         size: Some(13.0),
@@ -148,6 +150,7 @@ impl Sysmon {
                 let cpu_label = self.node(
                     "cpu-label",
                     UiNodeData::Text(TextNode {
+                        monospace: false,
                         tone: None,
                         text: format!("CPU  {:.1}%", stats.cpu_usage_pct),
                         size: Some(13.0),
@@ -191,6 +194,7 @@ impl Sysmon {
                 let mem_label = self.node(
                     "mem-label",
                     UiNodeData::Text(TextNode {
+                        monospace: false,
                         tone: None,
                         text: format!(
                             "Mem  {:.1} / {:.1} GB",
@@ -222,6 +226,7 @@ impl Sysmon {
                 let net = self.node(
                     "net",
                     UiNodeData::Text(TextNode {
+                        monospace: false,
                         tone: None,
                         text: format!(
                             "Net  ↑ {}/s  ↓ {}/s",
@@ -247,6 +252,7 @@ impl Sysmon {
                 let uptime = self.node(
                     "uptime",
                     UiNodeData::Text(TextNode {
+                        monospace: false,
                         tone: None,
                         text: format!("Up   {}", fmt_uptime(stats.uptime_secs)),
                         size: Some(12.0),
@@ -271,6 +277,7 @@ impl Sysmon {
                 let hint = self.node(
                     "hint",
                     UiNodeData::Text(TextNode {
+                        monospace: false,
                         tone: None,
                         text: format!(
                             "Polling every {}s  ·  q to close",

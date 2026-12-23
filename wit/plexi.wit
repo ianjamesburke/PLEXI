@@ -16,7 +16,7 @@
 // u32 ID, breaking recursive type constraints while enabling O(n) structural
 // diffing in the host.
 
-package plexi:platform@0.10.0;
+package plexi:platform@0.11.0;
 
 
 // ─── Shared Types ─────────────────────────────────────────────────────────────
@@ -424,6 +424,42 @@ interface types {
         color: option<color>,
         truncate: bool,
         align: alignment,
+        monospace: bool,
+    }
+
+    // A theme color, named as `theme.<role>` is in the SDKs. The host resolves
+    // it when it paints, so a theme change needs no new tree.
+    enum paint-role { bg, bg-darkest, surface, highlight, border, fg, muted, accent, success, warning, danger }
+
+    // `percent` is opacity, 0 to 100, so one role gives solid and tinted fills.
+    record role-paint { role: paint-role, percent: u8 }
+
+    variant paint { role(role-paint), literal(color) }
+
+    record box-stroke { paint: paint, width: f32 }
+
+    // The one styled container: a rounded, filled, bordered rectangle around a
+    // child. `on-press` makes the whole box a control; widgets inside it keep
+    // their own presses. `label` is its accessible name.
+    record box-node {
+        child: node-id,
+        fill: option<paint>,
+        // Fill while the pointer is over a box that has `on-press`.
+        hover: option<paint>,
+        stroke: option<box-stroke>,
+        radius: f32,
+        padding-x: f32,
+        padding-y: f32,
+        // Outer size. None takes the child's size.
+        width: option<f32>,
+        height: option<f32>,
+        // Takes the width its parent offers; in a row, an equal share of it.
+        grow: bool,
+        on-press: option<string>,
+        label: option<string>,
+        // Some makes the box a two-state control and says which state it is in.
+        selected: option<bool>,
+        disabled: bool,
     }
 
     record button-node {
@@ -576,13 +612,25 @@ interface types {
         color: color,
         bold: bool,
         align: alignment,
+        monospace: bool,
     }
+
+    record canvas-point { x: f32, y: f32 }
+
+    // One stroke through every point, joined, for curves, arcs and chart lines.
+    record canvas-polyline { points: list<canvas-point>, width: f32, color: color }
+
+    // The region between a line through `points` and `baseline`, shaded from
+    // `top` at the highest point to `bottom` at the baseline.
+    record canvas-area { points: list<canvas-point>, baseline: f32, top: color, bottom: color }
 
     variant canvas-command {
         rect(canvas-rect),
         circle(canvas-circle),
         line(canvas-line),
         text(canvas-text),
+        polyline(canvas-polyline),
+        area(canvas-area),
     }
 
     record canvas-node {
@@ -628,6 +676,7 @@ interface types {
         view-root(view-root),
         select-list(select-list),
         markdown(markdown-node),
+        box(box-node),
     }
 
     record indexed-node {

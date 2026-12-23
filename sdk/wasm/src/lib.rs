@@ -348,6 +348,7 @@ pub mod ui {
             self.push(
                 key,
                 UiNodeData::Text(TextNode {
+                    monospace: false,
                     text: text.into(),
                     tone: tone.into(),
                     size: None,

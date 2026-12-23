@@ -23,6 +23,7 @@ use super::wasm_view::{
 
 use crate::ui::view_chrome::{self, ViewChrome};
 
+mod box_node;
 mod text_role;
 mod view_root;
 mod select_list;
@@ -230,6 +231,12 @@ struct TreeRenderEnv<'a> {
     /// True inside a row's own measuring pass, where nested rows are laid
     /// out in one pass so no row is measured once per enclosing row.
     in_row_measure: bool,
+    /// The height an `align: stretch` row gives its direct `Box` children.
+    /// `render_node_inner` clears it for everything below them.
+    stretch_height: Option<f32>,
+    /// Inside a pressable `Box`: a `Canvas` is decoration there, so it must not
+    /// take the press meant for the box.
+    in_press: bool,
 }
 
 /// Rows nested deeper than this, and rows inside another row's measuring
@@ -310,6 +317,8 @@ fn render_ui_tree_into(
         epoch,
         row_depth: 0,
         in_row_measure: false,
+        stretch_height: None,
+        in_press: false,
     };
     let render_root = |ui: &mut egui::Ui, out: &mut RenderResult| {
         render_node(ui, env, tree.root, out, 0);
@@ -585,7 +594,8 @@ pub fn render_ui_tree_to_png(
     pixels_per_point: f32,
 ) -> Result<Vec<u8>, String> {
     let mut harness = headless_tree_harness(tree, width, height, pixels_per_point, None);
-    harness.run();
+    // A tree that animates (a `Spinner`) never settles; its last pass is the picture.
+    harness.run_ok();
     let img = harness
         .render()
         .map_err(|e| format!("offscreen render failed: {e}"))?;
@@ -998,6 +1008,9 @@ fn grows_along_row(node: &IndexedNode) -> bool {
         UiNodeData::Space(s) => s.grow,
         UiNodeData::Column(c) => c.grow,
         UiNodeData::Row(r) => r.grow,
+        UiNodeData::Box(b) => b.grow,
+        // A meter fills what its siblings leave, so it cannot push them out.
+        UiNodeData::ProgressBar(_) => true,
         _ => false,
     }
 }
@@ -1012,6 +1025,10 @@ fn fills_row_width(nodes: &[IndexedNode], node: &IndexedNode) -> bool {
         if cross_align(c.align) != egui::Align::Min
             || c.justify != Justify::Start
             || !grow_spacer_indices(nodes, &c.children).is_empty())
+        || matches!(&node.data, UiNodeData::Box(b) if b.width.is_none()
+            && find_node(nodes, b.child).is_some_and(|child| {
+                !matches!(child.data, UiNodeData::Box(_)) && fills_row_width(nodes, child)
+            }))
 }
 
 /// The widest gap a row or column honors. Gaps are guest input; a gap past
@@ -1463,6 +1480,18 @@ fn text_size(t: &TextNode) -> f32 {
         })
 }
 
+/// The face for guest text. The kit ships one heavier UI weight (Inter Medium)
+/// and one monospace weight, so `bold` has no effect on monospace text.
+fn text_font(size: f32, bold: bool, monospace: bool) -> egui::FontId {
+    if monospace {
+        egui::FontId::monospace(size)
+    } else if bold {
+        crate::ui::theme::font_medium(size)
+    } else {
+        egui::FontId::proportional(size)
+    }
+}
+
 /// The styled text of a `Text` node. `text` is the node's own text, or one
 /// word of it when a caller measures how narrow the node can wrap.
 fn text_rich(
@@ -1476,10 +1505,9 @@ fn text_rich(
         .map(|role| role.preferred(colors))
         .or(ui.visuals().override_text_color)
         .unwrap_or(colors.text_primary);
-    let mut rich = RichText::new(text).size(text_size(t)).color(default_color);
-    if t.bold {
-        rich = rich.strong();
-    }
+    let mut rich = RichText::new(text)
+        .font(text_font(text_size(t), t.bold, t.monospace))
+        .color(default_color);
     if let Some(c) = &t.color {
         rich = rich.color(rgba(c));
     }
@@ -1829,10 +1857,16 @@ fn render_row_node(
     // edge, or to wrap a long text. A row that may not measure centers its
     // children, as rows always have.
     let mut measure: Option<RowMeasure> = None;
-    let placed = may_measure && valign != egui::Align::Center;
+    // A `Box` can be any height, and egui centers a child only against the
+    // siblings before it, so a row holding one needs its full height up front.
+    let has_box = r.children.iter().any(|child| {
+        find_node(nodes, *child).is_some_and(|n| matches!(n.data, UiNodeData::Box(_)))
+    });
+    let placed = may_measure && (valign != egui::Align::Center || has_box);
     let along = may_measure
         && available.is_finite()
         && (r.justify != Justify::Start
+            || r.align == Alignment::Stretch
             || r.children.iter().any(|child| {
                 find_node(nodes, *child)
                     .is_some_and(|n| grows_along_row(n) || fills_row_width(nodes, n))
@@ -1859,6 +1893,10 @@ fn render_row_node(
             let line_align = if placed { valign } else { egui::Align::Center };
             let content_width = pin_right.then(|| placement.content_width());
             let height = placed.then_some(row_h);
+            let env = TreeRenderEnv {
+                stretch_height: (r.align == Alignment::Stretch).then_some(row_h),
+                ..env
+            };
             row_line(ui, line_align, height, content_width, |ui| {
                 ui.spacing_mut().item_spacing.x = placement.gap;
                 ui.add_space(placement.lead);
@@ -2040,6 +2078,11 @@ fn render_node_inner(
     out: &mut RenderResult,
     depth: u32,
 ) {
+    let stretch = env.stretch_height;
+    let env = TreeRenderEnv {
+        stretch_height: None,
+        ..env
+    };
     let TreeRenderEnv {
         nodes,
         root: _,
@@ -2054,6 +2097,8 @@ fn render_node_inner(
         epoch: _,
         row_depth: _,
         in_row_measure,
+        stretch_height: _,
+        in_press,
     } = env;
     if depth > MAX_DEPTH {
         return;
@@ -2280,14 +2325,29 @@ fn render_node_inner(
             } else {
                 0.0
             };
-            let mut bar = egui::ProgressBar::new(frac);
-            if let Some(label) = &p.label {
-                bar = bar.text(label);
+            if let Some(label) = p.label.as_deref().filter(|label| !label.is_empty()) {
+                ui.label(RichText::new(label).size(style::TEXT_CAPTION).color(colors.text_dim));
             }
-            if let Some(c) = &p.color {
-                bar = bar.fill(rgba(c));
+            let available = ui.available_width();
+            let width = if in_row_measure || !available.is_finite() { PROGRESS_MIN_W } else { available.max(PROGRESS_MIN_W) };
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(width, PROGRESS_H), egui::Sense::hover());
+            response.widget_info(|| {
+                let mut info = egui::WidgetInfo::new(egui::WidgetType::ProgressIndicator);
+                info.value = Some(f64::from(frac));
+                info
+            });
+            let radius = PROGRESS_H / 2.0;
+            ui.painter().rect_filled(rect, radius, colors.text_primary.gamma_multiply(0.12));
+            if frac > 0.0 {
+                // A sliver still reads as a rounded cap.
+                let filled = egui::vec2((rect.width() * frac).max(PROGRESS_H), PROGRESS_H);
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(rect.min, filled),
+                    radius,
+                    p.color.as_ref().map_or(colors.accent, rgba),
+                );
             }
-            ui.add(bar);
         }
 
         UiNodeData::Badge(b) => {
@@ -2372,6 +2432,8 @@ fn render_node_inner(
             });
         }
 
+        UiNodeData::Box(b) => box_node::render(ui, env, node, b, stretch, out, depth),
+
         UiNodeData::Canvas(c) => {
             let canvas_started = std::time::Instant::now();
             let width = if c.grow {
@@ -2388,7 +2450,11 @@ fn render_node_inner(
             };
             let (rect, resp) = ui.allocate_exact_size(
                 egui::vec2(width, height.max(1.0)),
-                egui::Sense::click_and_drag(),
+                if in_press {
+                    egui::Sense::hover()
+                } else {
+                    egui::Sense::click_and_drag()
+                },
             );
             let fit = canvas_fits
                 .and_then(|fits| fits.get(&id))
@@ -2412,7 +2478,7 @@ fn render_node_inner(
             // explicitly rather than via egui's internal interact_widgets.
             // Drag samples (stint 0510) arrive the same way, one per frame,
             // and map to press/move/release mouse events in canvas space.
-            if let Some(c) = pending_click.filter(|c| rect.contains(c.pos)) {
+            if let Some(c) = pending_click.filter(|c| !in_press && rect.contains(c.pos)) {
                 use crate::host::pane::PointerPhase;
                 out.canvas_clicks.push(match c.phase {
                     // `Click` keeps the pre-drag contract: one
@@ -2452,6 +2518,9 @@ fn render_node_inner(
                     out.canvas_clicks.push(to_canvas(pos, None, false));
                 }
             }
+            let to_screen = |p: &super::wasm_view::bindings::plexi::platform::types::CanvasPoint| {
+                egui::pos2(origin.x + p.x * sx, origin.y + p.y * sy)
+            };
             for command in &c.commands {
                 match command {
                     CanvasCommand::Rect(r) => {
@@ -2491,9 +2560,33 @@ fn render_node_inner(
                             egui::pos2(origin.x + text.x * sx, origin.y + text.y * sy),
                             canvas_align(text.align),
                             &text.text,
-                            egui::FontId::proportional(snapped),
+                            text_font(snapped, text.bold, text.monospace),
                             rgba(&text.color),
                         );
+                    }
+                    CanvasCommand::Polyline(line) => {
+                        ui.painter().add(egui::Shape::line(
+                            line.points.iter().map(to_screen).collect(),
+                            egui::Stroke::new(line.width * sx.min(sy), rgba(&line.color)),
+                        ));
+                    }
+                    CanvasCommand::Area(area) => {
+                        let baseline = origin.y + area.baseline * sy;
+                        let points: Vec<egui::Pos2> = area.points.iter().map(to_screen).collect();
+                        let peak = points.iter().map(|p| p.y).fold(baseline, f32::min);
+                        let (top, bottom) = (rgba(&area.top), rgba(&area.bottom));
+                        let mut mesh = egui::Mesh::default();
+                        for (i, p) in points.iter().enumerate() {
+                            let share = (baseline - p.y) / (baseline - peak).max(f32::EPSILON);
+                            mesh.colored_vertex(*p, bottom.lerp_to_gamma(top, share.clamp(0.0, 1.0)));
+                            mesh.colored_vertex(egui::pos2(p.x, baseline), bottom);
+                            if i > 0 {
+                                let v = 2 * i as u32;
+                                mesh.add_triangle(v - 2, v - 1, v);
+                                mesh.add_triangle(v - 1, v, v + 1);
+                            }
+                        }
+                        ui.painter().add(egui::Shape::mesh(mesh));
                     }
                 }
             }
@@ -2637,6 +2730,10 @@ fn render_node_inner(
         out.authored_paint.push(start..paint_len(ui));
     }
 }
+
+/// Slim meter: the track height, and the least width that still reads as one.
+const PROGRESS_H: f32 = 6.0;
+const PROGRESS_MIN_W: f32 = 96.0;
 
 pub(crate) const CARD_NODE_KEY_PREFIX: &str = "__plexi_card__:";
 /// A list row: its own chrome, selection and action. The row senses clicks
@@ -2978,6 +3075,7 @@ mod tests {
             nodes: vec![node(
                 0,
                 UiNodeData::Text(TextNode {
+                    monospace: false,
                     tone: None,
                     text: "Calculator".into(),
                     size: None,
@@ -3050,6 +3148,7 @@ mod tests {
                 node(
                     1,
                     UiNodeData::Text(TextNode {
+                        monospace: false,
                         tone: None,
                         text: "I'm thinking of a number between 1 and 100.".to_string(),
                         size: None,
@@ -3095,6 +3194,7 @@ mod tests {
         };
         let canvas_text = |x: f32, y: f32, size: f32, text: &str| {
             CanvasCommand::Text(CanvasText {
+                monospace: false,
                 x,
                 y,
                 text: text.to_string(),
@@ -3127,6 +3227,7 @@ mod tests {
                 node(
                     2,
                     UiNodeData::Text(TextNode {
+                        monospace: false,
                         tone: None,
                         text: "The quick brown fox jumps over the lazy dog 0123456789".to_string(),
                         size: None,
@@ -3517,6 +3618,7 @@ mod tests {
                 node(
                     1,
                     UiNodeData::Text(TextNode {
+                        monospace: false,
                         tone: None,
                         text: "hello".to_string(),
                         size: None,
@@ -3599,6 +3701,7 @@ mod tests {
             node(
                 1,
                 UiNodeData::Text(TextNode {
+                    monospace: false,
                     tone: None,
                     text: "hi".to_string(),
                     size: None,
@@ -3693,6 +3796,7 @@ mod tests {
                 node(
                     2,
                     UiNodeData::Text(TextNode {
+                        monospace: false,
                         tone: None,
                         text: "buy milk".to_string(),
                         size: None,
@@ -3908,6 +4012,7 @@ mod tests {
         node(
             id,
             UiNodeData::Text(TextNode {
+                monospace: false,
                 tone: None,
                 text: text.to_string(),
                 size: None,
@@ -4210,6 +4315,7 @@ mod tests {
                     node(
                         2,
                         UiNodeData::Text(TextNode {
+                            monospace: false,
                             tone: None,
                             text: "TALL".to_string(),
                             size: Some(48.0),
@@ -4253,6 +4359,7 @@ mod tests {
                     node(
                         2,
                         UiNodeData::Text(TextNode {
+                            monospace: false,
                             tone: None,
                             text: "TALL".to_string(),
                             size: Some(48.0),
@@ -5331,6 +5438,7 @@ mod tests {
     fn text_size_is_finite_and_bounded() {
         let sized = |size: Option<f32>| {
             text_size(&TextNode {
+                monospace: false,
                 tone: None,
                 text: String::new(),
                 size,
@@ -5353,6 +5461,7 @@ mod tests {
             nodes: vec![node(
                 0,
                 UiNodeData::Text(TextNode {
+                    monospace: false,
                     tone: None,
                     text: "hostile".to_string(),
                     size: Some(f32::NAN),
@@ -5422,6 +5531,7 @@ mod tests {
             node(
                 id,
                 UiNodeData::Text(TextNode {
+                    monospace: false,
                     tone: None,
                     text: text.to_string(),
                     size: Some(60.0),
@@ -5619,7 +5729,7 @@ mod tests {
         }
     }
 
-    /// Stint 1333: a `Banner` is a row of badge, text and an optional dismiss
+    /// Stint 1333: a notice built as a row of badge, text and an optional dismiss
     /// button; its text ran past the pane edge instead of wrapping.
     #[test]
     fn banner_text_wraps_inside_a_narrow_pane() {
@@ -5742,6 +5852,7 @@ mod tests {
             node(
                 3,
                 UiNodeData::Text(TextNode {
+                    monospace: false,
                     tone: None,
                     text: "04:32".to_string(),
                     size: Some(28.0),

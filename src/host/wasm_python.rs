@@ -38,10 +38,10 @@ use super::wasm_frame::repaint_delay_until;
 use super::wasm_view::admission;
 use super::wasm_view::list_input::{ListKeyInput, TargetedAction, route_keys};
 use super::wasm_view::bindings::plexi::platform::types::{
-    Action, BadgeColor, ButtonNode, ButtonStyle, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode,
-    CanvasRect, CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, IndexedNode,
-    ListBadge, ListGroup, ListItem, ListItemNode, ListNode, MarkdownNode, PaddingNode, PinnedEdge, PinnedNode,
-    ProgressBarNode, RowNode, ScrollNode, SelectList, SpaceNode, SpinnerNode, SurfaceHeaderNode, TableNode, TableRowNode, TextInputNode,
+    Action, BadgeColor, BoxNode, BoxStroke, ButtonNode, ButtonStyle, CanvasArea, CanvasCircle, CanvasCommand,
+    CanvasLine, CanvasNode, CanvasPoint, CanvasPolyline, CanvasRect, CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, IndexedNode,
+    ListBadge, ListGroup, ListItem, ListItemNode, ListNode, MarkdownNode, PaddingNode, Paint, PaintRole, PinnedEdge, PinnedNode,
+    ProgressBarNode, RolePaint, RowNode, ScrollNode, SelectList, SpaceNode, SpinnerNode, SurfaceHeaderNode, TableNode, TableRowNode, TextInputNode,
     TextNode, UiActionEvent, UiNodeData, UiTree, UiValueChangeEvent, ViewRoot,
 };
 #[cfg(test)]
@@ -9740,8 +9740,31 @@ fn decode_node_fields(value: &UiFields<'_>) -> Result<DecodedNodeData, WasmPytho
                 align: value
                     .checked(decode_alignment(value.str_or("align", "start")))
                     .unwrap_or(Alignment::Start),
+                monospace: value.bool_or("monospace", false),
             })
         }
+        "box" => UiNodeData::Box(BoxNode {
+            child: value.u32("child"),
+            fill: value.optional("fill", decode_paint),
+            hover: value.optional("hover", decode_paint),
+            stroke: value
+                .optional("stroke", decode_paint)
+                .map(|paint| BoxStroke { paint, width: value.f32_or("stroke_width", 1.0) }),
+            radius: value.f32_or("radius", 0.0),
+            padding_x: value.f32_or("padding_x", 0.0),
+            padding_y: value.f32_or("padding_y", 0.0),
+            width: value.optional_f32("width"),
+            height: value.optional_f32("height"),
+            grow: value.bool_or("grow", false),
+            on_press: value.optional_text("on_press"),
+            label: value.optional_text("label"),
+            selected: value.optional("selected", |selected| {
+                selected.as_bool().ok_or_else(|| {
+                    WasmPythonError::BridgeJson("box selected must be a boolean".into())
+                })
+            }),
+            disabled: value.bool_or("disabled", false),
+        }),
         "surface_header" => UiNodeData::SurfaceHeader(SurfaceHeaderNode {
             title: value.str_or("title", "").to_owned(),
             subtitle: value.str_or("subtitle", "").to_owned(),
@@ -9955,11 +9978,65 @@ fn decode_canvas_command(value: &Value) -> Result<CanvasCommand, WasmPythonError
                     .and_then(Value::as_str)
                     .unwrap_or("start"),
             )?,
+            monospace: value.get("monospace").and_then(Value::as_bool).unwrap_or(false),
+        })),
+        "polyline" => Ok(CanvasCommand::Polyline(CanvasPolyline {
+            points: decode_canvas_points(value)?,
+            width: optional_f32(value, "width")?.unwrap_or(1.0),
+            color: decode_color_field(value, "color")?,
+        })),
+        "area" => Ok(CanvasCommand::Area(CanvasArea {
+            points: decode_canvas_points(value)?,
+            baseline: optional_f32(value, "baseline")?.unwrap_or(0.0),
+            top: decode_color_field(value, "top")?,
+            bottom: decode_color_field(value, "bottom")?,
         })),
         other => Err(WasmPythonError::BridgeJson(format!(
             "unknown canvas command type: {other}"
         ))),
     }
+}
+
+fn decode_canvas_points(value: &Value) -> Result<Vec<CanvasPoint>, WasmPythonError> {
+    serde_json::from_value::<Vec<(f32, f32)>>(value.get("points").cloned().unwrap_or_default())
+        .map(|points| points.into_iter().map(|(x, y)| CanvasPoint { x, y }).collect())
+        .map_err(|e| {
+            WasmPythonError::BridgeJson(format!("canvas points must be [x, y] pairs: {e}"))
+        })
+}
+
+/// A paint is a hex color, a theme role, or a role at an opacity: `accent/12`.
+fn decode_paint(value: &Value) -> Result<Paint, WasmPythonError> {
+    let Some(name) = value.as_str().filter(|name| !name.starts_with('#')) else {
+        return decode_color(value).map(Paint::Literal);
+    };
+    let unknown = || {
+        WasmPythonError::BridgeJson(format!(
+            "unknown paint {name:?}: expected #rrggbb, a theme role, or role/percent"
+        ))
+    };
+    let (role, percent) = match name.split_once('/') {
+        Some((role, percent)) => (role, percent.parse::<u8>().map_err(|_| unknown())?),
+        None => (name, 100),
+    };
+    if percent > 100 {
+        return Err(unknown());
+    }
+    let role = match role {
+        "bg" => PaintRole::Bg,
+        "bg_darkest" => PaintRole::BgDarkest,
+        "surface" => PaintRole::Surface,
+        "highlight" => PaintRole::Highlight,
+        "border" => PaintRole::Border,
+        "fg" => PaintRole::Fg,
+        "muted" | "neutral" => PaintRole::Muted,
+        "accent" => PaintRole::Accent,
+        "success" | "green" => PaintRole::Success,
+        "warning" | "yellow" => PaintRole::Warning,
+        "danger" | "red" => PaintRole::Danger,
+        _ => return Err(unknown()),
+    };
+    Ok(Paint::Role(RolePaint { role, percent }))
 }
 
 fn decode_color_field(value: &Value, field: &str) -> Result<Color, WasmPythonError> {

@@ -280,6 +280,7 @@ impl Counter {
         let mut nodes = summary
             .into_iter().enumerate().map(|(index, text)| {
                 self.node(&format!("summary/{index}"), UiNodeData::Text(TextNode {
+                    monospace: false,
                     text, tone: Some(TextTone::Body), size: None, bold: false,
                     color: None, truncate: false, align: Alignment::Start,
                 }))
@@ -346,6 +347,7 @@ impl Counter {
         }
         let mut nodes = text.into_iter().enumerate().map(|(i, text)| {
             self.node(&format!("recovery/{i}"), UiNodeData::Text(TextNode {
+                monospace: false,
                 text,
                 tone: Some(TextTone::Body),
                 size: Some(13.0),
@@ -376,6 +378,7 @@ impl Counter {
 
     fn text(&mut self, key: &str, text: String) -> IndexedNode {
         self.node(key, UiNodeData::Text(TextNode {
+            monospace: false,
             tone: None, text, size: None, bold: false, color: None, truncate: false,
             align: Alignment::Start,
         }))
@@ -471,6 +474,7 @@ impl Counter {
         ];
         let mut nodes: Vec<_> = summary.into_iter().enumerate().map(|(index, text)| {
             self.node(&format!("summary/{index}"), UiNodeData::Text(TextNode {
+                monospace: false,
                 text, tone: Some(TextTone::Body), size: None, bold: false,
                 color: None, truncate: false, align: Alignment::Start,
             }))
@@ -605,6 +609,7 @@ impl Counter {
             shortcuts: Vec::new(),
         }));
         let title = self.node("detail-title", UiNodeData::Text(TextNode {
+            monospace: false,
             tone: None, text: "Stint 1996: ViewRoot detail region".into(), size: None, bold: true,
             color: None, truncate: false, align: Alignment::Start,
         }));
@@ -764,6 +769,7 @@ impl Counter {
         let title = self.node(
             "title",
             UiNodeData::Text(TextNode {
+                monospace: false,
                 tone: None,
                 text: "WASM Counter".to_string(),
                 size: Some(18.0),
@@ -779,6 +785,7 @@ impl Counter {
         let count = self.node(
             "count",
             UiNodeData::Text(TextNode {
+                monospace: false,
                 tone: None,
                 text: format!("Count: {}", self.count),
                 size: Some(14.0),

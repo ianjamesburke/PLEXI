@@ -34,14 +34,15 @@ class TestBannerToneValidation:
     def test_default_untoned_banner_renders_neutral(self) -> None:
         banner = Banner("hello")
         node = banner.to_node()
-        badge_node = node["children"][0]
-        assert badge_node["color"] == "neutral"
+        assert node["fill"] == "neutral/12"
 
     @pytest.mark.parametrize("tone", ["accent", "success", "warning", "danger", "red", "green", "yellow"])
     def test_valid_tones_construct(self, tone: str) -> None:
         banner = Banner("hello", tone=tone)
         node = banner.to_node()
-        assert node["children"][0]["color"] == tone
+        assert node["fill"] == f"{tone}/12"
+        # The tone is also named in words, not only by color.
+        assert node["child"]["children"][0]["text"] == tone.capitalize()
 
     def test_unknown_tone_raises(self) -> None:
         with pytest.raises(ValueError, match=r"Banner.*blue"):
