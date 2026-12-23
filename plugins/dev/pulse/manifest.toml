@@ -9,7 +9,7 @@ version = "0.1.0"
 description = "Simulated live dashboard: stat tiles, trend lines, a ring and a heatmap."
 
 [plugin.capabilities]
-capabilities = []
+capabilities = ["timer"]
 
 [runtime]
 kind = "python"

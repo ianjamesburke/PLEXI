@@ -7,13 +7,13 @@ from plexi_sdk.effects import SetState, SetTimer, SetTitle
 from plexi_sdk.events import KeyEvent, Resize, TimerFired, UiAction
 from plexi_sdk.ui import (
     SPACE_LG, SPACE_MD, SPACE_XS, TEXT_CAPTION, TEXT_TITLE_XL,
-    Box, Canvas, CanvasRect, Column, Component, FooterKeys, Grid, Heading, Ring, Row,
+    BadgeColor, Box, Canvas, CanvasRect, Column, Component, FooterKeys, Grid, Heading, Ring, Row,
     Scrollable, Spacer, Sparkline, SurfaceHeader, Text,
 )
 
 HISTORY = 32
 # name, unit, base, swing, color
-METRICS = [
+METRICS: list[tuple[str, str, float, float, BadgeColor]] = [
     ("Requests", "/s", 1240, 260, "accent"),
     ("Latency", "ms", 84, 22, "warning"),
     ("Errors", "%", 1.8, 1.1, "danger"),

@@ -9,7 +9,7 @@ version = "0.1.0"
 description = "Focus countdown with one large ring as its face."
 
 [plugin.capabilities]
-capabilities = []
+capabilities = ["timer"]
 
 [runtime]
 kind = "python"

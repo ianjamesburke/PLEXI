@@ -70,16 +70,18 @@ def _card(card: dict) -> Component:
             Button("Back", "move:-1", style="secondary", disabled=card["lane"] == 0),
             Button("Forward", "move:1", style="primary", disabled=card["lane"] == len(LANES) - 1),
         ]))
-    return Keyed(Box(
+    return Box(
         parts, fill="bg", hover="highlight/60", stroke="accent" if picked else "border",
         stroke_width=2 if picked else 1, radius=10, padding=SPACE_MD, grow=True,
         on_press=f"card:{card['id']}", label=card["title"], selected=picked,
-    ), key=card["id"])
+    )
 
 
 def _lane(index: int, cards: list[dict]) -> Component:
     name, tone = LANES[index]
-    mine = [card for card in cards if card["lane"] == index]
+    mine: list[Component] = [
+        Keyed(_card(card), key=card["id"]) for card in cards if card["lane"] == index
+    ]
     return Box([
         Row([
             Box(width=8, height=8, radius=4, fill=tone),
@@ -87,7 +89,7 @@ def _lane(index: int, cards: list[dict]) -> Component:
             Spacer(grow=True),
             Text(str(len(mine)), tone="muted"),
         ]),
-        *([_card(card) for card in mine] or [
+        *(mine or [
             Box(Text("Nothing here", tone="muted"), stroke="border", radius=10, padding=SPACE_LG, grow=True),
         ]),
     ], fill="surface/50", radius=14, padding=SPACE_MD, gap=SPACE_MD, grow=True)
@@ -108,10 +110,10 @@ def view() -> Component:
     if state.get("width", 800) < NARROW:
         active = state.get("lane", 0)
         board: Component = Column([
-            Row([_tab(i, active) for i in lanes], gap=SPACE_XS), _lane(active, cards),
+            Row([Keyed(_tab(i, active), key=str(i)) for i in lanes], gap=SPACE_XS), _lane(active, cards),
         ], gap=SPACE_MD)
     else:
-        board = Row([_lane(i, cards) for i in lanes], gap=SPACE_MD, align="stretch")
+        board = Row([Keyed(_lane(i, cards), key=str(i)) for i in lanes], gap=SPACE_MD, align="stretch")
     _SCROLL.child = Box(board, padding=SPACE_LG, grow=True)
     return Column([
         SurfaceHeader("Kanban", f"{sum(card['lane'] < 2 for card in cards)} open"),

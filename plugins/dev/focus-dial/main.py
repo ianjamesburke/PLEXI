@@ -7,11 +7,16 @@ from plexi_sdk import log, state
 from plexi_sdk.effects import CancelTimer, SetState, SetTimer, SetTitle
 from plexi_sdk.events import KeyEvent, Resize, TimerFired, UiAction
 from plexi_sdk.ui import (
-    SPACE_LG, SPACE_MD, SPACE_SM, Box, Column, Component, FooterKeys, Ring, Row, SurfaceHeader, Text,
+    SPACE_LG, SPACE_MD, SPACE_SM, Box, Column, Component, FooterKeys, Keyed, Ring, Row,
+    Scrollable, SurfaceHeader, Text,
 )
 
 PRESETS = [5, 25, 50]
 TICK = 1
+# Below this height the dial and its controls scroll.
+SHORT = 420
+
+_SCROLL = Scrollable(Column([]))
 
 
 def init(size, args) -> list:
@@ -89,19 +94,23 @@ def view() -> Component:
     else:
         status = "Ready" if left == _minutes() * 60 else "Paused"
     action = "Pause" if running else "Start"
+    short = state.get("height", 600) < SHORT
+    face = Column([
+        Ring(left, _minutes() * 60, size=size, thickness=size / 16,
+             color="accent" if left > 60 else "warning", label=f"{seconds // 60:02}:{seconds % 60:02}"),
+        Text(status, tone="muted"),
+        Box(Text(action, size=15, bold=True, color="accent" if running else ""),
+            fill="accent/14" if running else "accent", radius=20, padding=(10, 36),
+            on_press="toggle", label=action),
+        Row([Keyed(_pill(m), key=str(m)) for m in PRESETS], gap=SPACE_SM, justify="center"),
+        Row([
+            Keyed(Box(width=8, height=8, radius=4, fill="success" if i < done else "fg/15"), key=str(i))
+            for i in range(8)
+        ], gap=SPACE_SM, justify="center"),
+    ], gap=SPACE_LG, align="center", justify="start" if short else "center", grow=not short)
+    _SCROLL.child = face
     return Column([
         SurfaceHeader("Focus Dial", f"{done} finished"),
-        Column([
-            Ring(left, _minutes() * 60, size=size, thickness=size / 16,
-                 color="accent" if left > 60 else "warning", label=f"{seconds // 60:02}:{seconds % 60:02}"),
-            Text(status, tone="muted"),
-            Box(Text(action, size=15, bold=True, color="accent" if running else ""),
-                fill="accent/14" if running else "accent", radius=20, padding=(10, 36),
-                on_press="toggle", label=action),
-            Row([_pill(m) for m in PRESETS], gap=SPACE_SM, justify="center"),
-            Row([
-                Box(width=8, height=8, radius=4, fill="success" if i < done else "fg/15") for i in range(8)
-            ], gap=SPACE_SM, justify="center"),
-        ], gap=SPACE_LG, align="center", justify="center", grow=True),
+        _SCROLL if short else face,
         FooterKeys([("space", "start or pause"), ("1-3", "length")]),
     ], gap=SPACE_MD, grow=True)
