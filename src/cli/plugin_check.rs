@@ -132,6 +132,10 @@ fn indexed_node_to_json(node: &crate::host::wasm_view::IndexedNode) -> serde_jso
         }),
         UiNodeData::Scroll(s) => serde_json::json!({"type": "Scroll", "child": s.child}),
         UiNodeData::Padding(p) => serde_json::json!({"type": "Padding", "child": p.child}),
+        UiNodeData::Box(b) => serde_json::json!({
+            "type": "Box", "child": b.child, "label": b.label, "on_press": b.on_press,
+            "selected": b.selected, "disabled": b.disabled,
+        }),
         UiNodeData::Canvas(c) => serde_json::json!({
             "type": "Canvas", "width": c.width, "height": c.height, "commands": c.commands.len(),
             "texts": c.commands.iter().filter_map(|command| match command {
@@ -1029,6 +1033,7 @@ fn describe_node(node: &crate::host::wasm_view::IndexedNode) -> String {
         UiNodeData::TableRow(r) => ("TableRow", r.cells.first().map(String::as_str)),
         UiNodeData::Scroll(_) => ("Scroll", None),
         UiNodeData::Padding(_) => ("Padding", None),
+        UiNodeData::Box(b) => ("Box", b.label.as_deref()),
         UiNodeData::Canvas(_) => ("Canvas", None),
         UiNodeData::Divider => ("Divider", None),
         UiNodeData::Space(_) => ("Space", None),

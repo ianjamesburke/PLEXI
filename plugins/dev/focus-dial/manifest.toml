@@ -1,0 +1,20 @@
+schema_version = 2
+
+[launch]
+
+[plugin]
+id = "focus-dial"
+name = "Focus Dial"
+version = "0.1.0"
+description = "Focus countdown with one large ring as its face."
+
+[plugin.capabilities]
+capabilities = []
+
+[runtime]
+kind = "python"
+entry = "main.py"
+
+[[contributes.views]]
+id = "focus-dial.main"
+default = true

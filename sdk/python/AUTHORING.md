@@ -416,7 +416,7 @@ API; the widgets you reach for most:
 `Pagination`, `DataTable`, `Table`, `KeyValue`, `CodeBlock`, `Avatar`, `Icon`,
 `Tooltip`, `Accordion`, `EmptyState`, `Modal`, `Spinner`, `Skeleton`,
 `ProgressBar`, `Progress`, `Canvas`, `CanvasRect`, `CanvasText`, `CanvasCircle`,
-`CanvasLine`
+`CanvasLine`, `CanvasPolyline`, `CanvasArea`, `Box`, `Sparkline`, `Ring`
 <!-- /drift-check:components -->
 
 Use `from plexi_sdk.ui import Action, ViewRoot` for a scrolling body with named
@@ -486,6 +486,34 @@ PGAP is L1-only: build declarative L1 trees — the WIT `ui-node-data` variant
 set (`wit/plexi.wit`) is the single, live UI node language; there is no
 separate legacy renderer for it to diverge from. L0 is deprecated and its
 `_l0` fallbacks are gone; the `Raw` escape hatch stays.
+
+### Build your own look with Box
+
+`Box` is the one styled container. Reach for it when no ready-made component
+has the look you want: a stat tile, a pill, a kanban card, a round button.
+
+```python
+Box(
+    [Text("Requests", tone="muted"), Text("1,337", size=28, bold=True), Sparkline(series)],
+    fill="surface/60", stroke="border", radius=14, padding=14,
+    on_press="open:requests", label="Open requests",
+)
+```
+
+- Paint with theme roles, not hex. `"accent"` is the role, `"accent/12"` the
+  role at 12 percent opacity. The host resolves them, so a theme switch needs
+  no code. Text inside a box keeps its contrast against the fill.
+- `on_press` makes the whole box a button with hover, pressed and keyboard focus
+  states. It needs a `label`: that name is what agents and screen readers see. A
+  `Canvas` inside a pressable box is decoration and receives no clicks.
+- `grow=True` shares a `Row` evenly. `Row(align="stretch")` gives its boxes one
+  height, and `Grid` does both. `width` and `height` are minimums, so content
+  is never cut off.
+- `Sparkline` and `Ring` cover small charts. For your own, `CanvasPolyline` draws
+  a connected line and `CanvasArea` a gradient fill under it.
+
+`plugins/dev/pulse`, `plugins/dev/kanban` and `plugins/dev/focus-dial` are three
+different looks built only from these parts.
 
 ### Spacing is good by default
 

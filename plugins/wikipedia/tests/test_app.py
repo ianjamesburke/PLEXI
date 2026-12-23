@@ -440,10 +440,10 @@ def test_http_403_and_404_render_single_danger_banner_without_duplication():
     _set_state(st)
     tree = _encode_uitree(app.view())
     nodes = [n["data"] for n in tree["nodes"]]
-    danger_badges = [
-        d for d in nodes if d.get("type") == "badge" and d.get("color") == "danger"
+    danger_banners = [
+        d for d in nodes if d.get("type") == "box" and d.get("fill") == "danger/12"
     ]
-    assert len(danger_badges) == 1
+    assert len(danger_banners) == 1
     error_texts = [
         d for d in nodes if d.get("type") == "text" and "HTTP 403" in str(d.get("text", ""))
     ]
@@ -469,7 +469,7 @@ def test_http_403_and_404_render_single_danger_banner_without_duplication():
     article_tree = _encode_uitree(app.view())
     article_nodes = [n["data"] for n in article_tree["nodes"]]
     assert (
-        len([d for d in article_nodes if d.get("type") == "badge" and d.get("color") == "danger"])
+        len([d for d in article_nodes if d.get("type") == "box" and d.get("fill") == "danger/12"])
         == 1
     )
     assert (

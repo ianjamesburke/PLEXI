@@ -278,6 +278,7 @@ pub(crate) fn children(data: &UiNodeData) -> std::borrow::Cow<'_, [u32]> {
         UiNodeData::ListItem(item) => Borrowed(std::slice::from_ref(&item.child)),
         UiNodeData::Scroll(scroll) => Borrowed(std::slice::from_ref(&scroll.child)),
         UiNodeData::Padding(padding) => Borrowed(std::slice::from_ref(&padding.child)),
+        UiNodeData::Box(node) => Borrowed(std::slice::from_ref(&node.child)),
         UiNodeData::Pinned(pinned) => Borrowed(std::slice::from_ref(&pinned.child)),
         UiNodeData::Empty
         | UiNodeData::Text(_)
@@ -1561,7 +1562,7 @@ mod tests {
         ).err().expect("the immediately preceding package must be refused");
         let message = error.to_string();
         assert!(message.contains("plexi:platform@0.8.0"), "{message}");
-        assert!(message.contains("plexi:platform@0.10.0"), "{message}");
+        assert!(message.contains("plexi:platform@0.11.0"), "{message}");
         assert!(message.contains("test.old-sdk"), "{message}");
         assert!(message.contains("rebuild against the current SDK"), "{message}");
     }

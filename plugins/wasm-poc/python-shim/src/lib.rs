@@ -206,6 +206,7 @@ fn decode_indexed_node(value: &Value) -> Result<IndexedNode, String> {
 fn decode_node_data(value: &Value) -> Result<UiNodeData, String> {
     match value["type"].as_str().unwrap_or_default() {
         "Text" => Ok(UiNodeData::Text(TextNode {
+            monospace: false,
             tone: None,
             text: required_string(value, "text")?,
             size: optional_f32(value, "size")?,
@@ -248,6 +249,7 @@ fn error_tree(message: &str) -> UiTree {
             id: 0,
             key: "error".to_string(),
             data: UiNodeData::Text(TextNode {
+                monospace: false,
                 tone: None,
                 text: message.to_string(),
                 size: Some(13.0),

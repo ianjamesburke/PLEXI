@@ -56,7 +56,6 @@ def test_divider_wire_shape() -> None:
     ("widget", "args", "field", "value"),
     [
         (ui.Text, ("Text",), "italic", True),
-        (ui.Text, ("Text",), "monospace", True),
         (ui.Canvas, (), "on_click", "pick"),
         (ui.Divider, (), "color", "#ff0000"),
         (ui.Column, (), "padding", 8),

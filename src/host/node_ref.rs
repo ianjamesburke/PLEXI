@@ -12,9 +12,10 @@
 //! interactive nodes share [`activation`] with the renderer. A keyed list
 //! row's ref carries its own identity and resolves to a selection.
 use super::wasm_view::bindings::plexi::platform::types::{
-    BadgeNode, ButtonNode, CanvasCircle, CanvasCommand, CanvasLine, CanvasNode, CanvasRect,
+    BadgeNode, BoxNode, BoxStroke, ButtonNode, CanvasArea, CanvasCircle, CanvasCommand, CanvasLine,
+    CanvasNode, CanvasPoint, CanvasPolyline, CanvasRect,
     CanvasText, Color, ColumnNode, FooterKeyEntry, FooterKeysNode, ListBadge, ListGroup, ListItem,
-    ListItemNode, ListNode, MarkdownNode, PaddingNode, PinnedNode, ProgressBarNode, RowNode, ScrollNode,
+    ListItemNode, ListNode, MarkdownNode, PaddingNode, Paint, PinnedNode, ProgressBarNode, RolePaint, RowNode, ScrollNode,
     SelectList, SpaceNode, SpinnerNode, SurfaceHeaderNode, SurfaceNode, TableNode, TableRowNode,
     TextInputNode, TextNode,
 };
@@ -588,6 +589,14 @@ fn activation_indexed(index: &TreeIndex<'_>, id: u32) -> Result<Activation, Stri
             button.label
         )),
         UiNodeData::Button(button) => Ok(Activation::Action(button.on_click.clone())),
+        UiNodeData::Box(node) if node.disabled => Err(format!(
+            "node {id} is box {:?}, which is disabled",
+            node.label.as_deref().unwrap_or_default()
+        )),
+        UiNodeData::Box(node) => match node.on_press.as_deref().filter(|a| !a.is_empty()) {
+            Some(action) => Ok(Activation::Action(action.to_string())),
+            None => Err(format!("node {id} is a box with no on_press")),
+        },
         UiNodeData::ListItem(item) => own_action("list item", &item.on_select),
         UiNodeData::TableRow(row) => own_action("table row", &row.on_select),
         UiNodeData::TextInput(_) => Ok(Activation::Focus(id)),
@@ -649,8 +658,10 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
             color,
             truncate,
             align,
+            monospace,
         }) => {
             h.tag(1);
+            h.bool(*monospace);
             h.str(text);
             h.opt(*size, FieldHasher::f32);
             h.bool(*bold);
@@ -844,6 +855,40 @@ fn hash_data(h: &mut FieldHasher, data: &UiNodeData) {
             h.tag(18);
             h.str(label);
         }
+        UiNodeData::Box(BoxNode {
+            child: _,
+            fill,
+            hover,
+            stroke,
+            radius,
+            padding_x,
+            padding_y,
+            width,
+            height,
+            grow,
+            on_press,
+            label,
+            selected,
+            disabled,
+        }) => {
+            h.tag(26);
+            h.opt(fill.as_ref(), hash_paint);
+            h.opt(hover.as_ref(), hash_paint);
+            h.opt(stroke.as_ref(), |h, BoxStroke { paint, width }| {
+                hash_paint(h, paint);
+                h.f32(*width);
+            });
+            for length in [radius, padding_x, padding_y] {
+                h.f32(*length);
+            }
+            h.opt(*width, FieldHasher::f32);
+            h.opt(*height, FieldHasher::f32);
+            h.bool(*grow);
+            h.opt(on_press.as_deref(), FieldHasher::str);
+            h.opt(label.as_deref(), FieldHasher::str);
+            h.opt(*selected, FieldHasher::bool);
+            h.bool(*disabled);
+        }
         UiNodeData::Markdown(MarkdownNode { text }) => {
             h.tag(25);
             h.str(text);
@@ -966,8 +1011,10 @@ fn hash_canvas_command(h: &mut FieldHasher, command: &CanvasCommand) {
             color,
             bold,
             align,
+            monospace,
         }) => {
             h.tag(3);
+            h.bool(*monospace);
             h.f32(*x);
             h.f32(*y);
             h.str(text);
@@ -975,6 +1022,50 @@ fn hash_canvas_command(h: &mut FieldHasher, command: &CanvasCommand) {
             h.color(color);
             h.bool(*bold);
             h.tag(*align as u8);
+        }
+        CanvasCommand::Polyline(CanvasPolyline {
+            points,
+            width,
+            color,
+        }) => {
+            h.tag(4);
+            hash_points(h, points);
+            h.f32(*width);
+            h.color(color);
+        }
+        CanvasCommand::Area(CanvasArea {
+            points,
+            baseline,
+            top,
+            bottom,
+        }) => {
+            h.tag(5);
+            hash_points(h, points);
+            h.f32(*baseline);
+            h.color(top);
+            h.color(bottom);
+        }
+    }
+}
+
+fn hash_points(h: &mut FieldHasher, points: &[CanvasPoint]) {
+    h.u32(points.len() as u32);
+    for CanvasPoint { x, y } in points {
+        h.f32(*x);
+        h.f32(*y);
+    }
+}
+
+fn hash_paint(h: &mut FieldHasher, paint: &Paint) {
+    match paint {
+        Paint::Role(RolePaint { role, percent }) => {
+            h.tag(0);
+            h.tag(*role as u8);
+            h.tag(*percent);
+        }
+        Paint::Literal(color) => {
+            h.tag(1);
+            h.color(color);
         }
     }
 }
@@ -1006,6 +1097,7 @@ mod tests {
 
     fn text(value: &str) -> UiNodeData {
         UiNodeData::Text(TextNode {
+            monospace: false,
             tone: None,
             text: value.to_string(),
             size: None,

@@ -1,0 +1,20 @@
+schema_version = 2
+
+[launch]
+
+[plugin]
+id = "pulse"
+name = "Pulse"
+version = "0.1.0"
+description = "Simulated live dashboard: stat tiles, trend lines, a ring and a heatmap."
+
+[plugin.capabilities]
+capabilities = []
+
+[runtime]
+kind = "python"
+entry = "main.py"
+
+[[contributes.views]]
+id = "pulse.main"
+default = true

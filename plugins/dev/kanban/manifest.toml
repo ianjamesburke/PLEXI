@@ -1,0 +1,20 @@
+schema_version = 2
+
+[launch]
+
+[plugin]
+id = "kanban"
+name = "Kanban"
+version = "0.1.0"
+description = "Three-lane board of pressable cards."
+
+[plugin.capabilities]
+capabilities = []
+
+[runtime]
+kind = "python"
+entry = "main.py"
+
+[[contributes.views]]
+id = "kanban.main"
+default = true

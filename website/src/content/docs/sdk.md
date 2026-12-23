@@ -1217,6 +1217,42 @@ Card(
 
 Elevated surface container with rounded border and inner padding.
 
+### `Box`
+
+```python
+Box(
+    children: Component | Sequence[Component] | None = None,
+    *,
+    fill: str = '',
+    hover: str = '',
+    stroke: str = '',
+    stroke_width: float = 1.0,
+    radius: float = 0.0,
+    padding: float | tuple[float, float] = 0.0,
+    width: float | None = None,
+    height: float | None = None,
+    grow: bool = False,
+    gap: float = SPACE_SM,
+    on_press: str = '',
+    label: str = '',
+    selected: bool | None = None,
+    disabled: bool = False,
+)
+```
+
+Styled container: the building block for a custom look.
+
+``fill``, ``hover`` and ``stroke`` take a theme role (``"surface"``), a role
+with an opacity percent (``"accent/12"``), or a hex color. Roles follow the
+user's theme. A list of children stacks in a column. ``padding`` is one
+number, or ``(vertical, horizontal)``. A box is as big as its content;
+``width`` and ``height`` make it at least that big and ``grow`` fills the
+line, sharing a ``Row`` with its other growing children.
+
+``on_press`` makes the whole box a button that dispatches
+``UiAction(on_press)``. Give it a ``label`` naming it for agents and screen
+readers, and ``selected`` when it is one of several choices.
+
 ### `Scrollable`
 
 ```python
@@ -1231,7 +1267,7 @@ Scrollable viewport wrapping a single child component.
 Grid(columns: int, children: Sequence[Component] | None = None, gap: float = SPACE_SM)
 ```
 
-Multi-column grid layout composed onto rows and columns.
+Grid of equal-width columns. Boxes in one row share the tallest height.
 
 ### `SurfaceHeader`
 
@@ -1299,6 +1335,7 @@ Text(
     truncate: bool = False,
     align: str = 'left',
     tone: str = '',
+    monospace: bool = False,
 )
 ```
 
@@ -1682,7 +1719,7 @@ Banner(
 )
 ```
 
-Status banner with semantic ``tone`` badge and message.
+Tinted status banner with a semantic ``tone``.
 
 ### `ProgressBar`
 
@@ -1736,7 +1773,7 @@ Two-column key/value metadata list.
 CodeBlock(code: str = '', language: str = '')
 ```
 
-Monospace code block with optional language badge.
+Monospace code block with an optional language caption.
 
 ### `Avatar`
 
@@ -1744,7 +1781,7 @@ Monospace code block with optional language badge.
 Avatar(label: str = '')
 ```
 
-Initials badge derived from a display name.
+Round initials mark derived from a display name.
 
 ### `Icon`
 
@@ -1833,10 +1870,34 @@ CanvasText(
 )
 ```
 
+### `CanvasPoint`
+
+```python
+CanvasPoint = tuple[float, float]
+```
+
+One ``(x, y)`` position on a ``Canvas``.
+
+### `CanvasPolyline`
+
+```python
+CanvasPolyline(points: Sequence[CanvasPoint], color: str, width: float = 1.0)
+```
+
+One connected line through ``points``.
+
+### `CanvasArea`
+
+```python
+CanvasArea(points: Sequence[CanvasPoint], baseline: float, top: str, bottom: str)
+```
+
+The region between ``points`` and ``baseline``, shaded ``top`` to ``bottom``.
+
 ### `CanvasCommand`
 
 ```python
-CanvasCommand = CanvasRect | CanvasCircle | CanvasLine | CanvasText
+CanvasCommand = CanvasRect | CanvasCircle | CanvasLine | CanvasText | CanvasPolyline | CanvasArea
 ```
 
 Any one drawing command accepted by ``Canvas``.
@@ -1855,6 +1916,36 @@ Canvas(
 ```
 
 2D vector drawing surface rendered natively by the host.
+
+### `Sparkline`
+
+```python
+Sparkline(
+    values: Sequence[float],
+    *,
+    color: BadgeColor = 'accent',
+    height: float = 36.0,
+    label: str = 'Trend',
+)
+```
+
+Trend line with a soft fill, as wide as the space it is given.
+
+### `Ring`
+
+```python
+Ring(
+    value: float,
+    max_value: float = 1.0,
+    *,
+    size: float = 72.0,
+    thickness: float = 7.0,
+    color: BadgeColor = 'accent',
+    label: str = '',
+)
+```
+
+Circular meter with an optional ``label`` in its middle.
 
 ## Testing
 

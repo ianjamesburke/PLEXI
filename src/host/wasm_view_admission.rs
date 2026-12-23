@@ -219,6 +219,14 @@ fn validate_numbers(data: &UiNodeData) -> Result<(), String> {
         UiNodeData::Column(node) => finite(&[node.gap]),
         UiNodeData::Padding(node) => finite(&[node.top, node.right, node.bottom, node.left]),
         UiNodeData::Space(node) => finite(&[node.size]),
+        UiNodeData::Box(node) => finite(&[
+            node.radius,
+            node.padding_x,
+            node.padding_y,
+            node.width.unwrap_or_default(),
+            node.height.unwrap_or_default(),
+            node.stroke.as_ref().map_or(0.0, |stroke| stroke.width),
+        ]),
         UiNodeData::ProgressBar(node) => finite(&[node.value, node.max]),
         UiNodeData::Canvas(node) => {
             finite(&[node.width, node.height])?;
@@ -229,6 +237,14 @@ fn validate_numbers(data: &UiNodeData) -> Result<(), String> {
                     Circle(c) => finite(&[c.x, c.y, c.radius])?,
                     Line(l) => finite(&[l.x1, l.y1, l.x2, l.y2, l.width])?,
                     Text(t) => finite(&[t.x, t.y, t.size])?,
+                    Polyline(line) => {
+                        finite(&[line.width])?;
+                        line.points.iter().try_for_each(|p| finite(&[p.x, p.y]))?;
+                    }
+                    Area(area) => {
+                        finite(&[area.baseline])?;
+                        area.points.iter().try_for_each(|p| finite(&[p.x, p.y]))?;
+                    }
                 }
             }
             Ok(())

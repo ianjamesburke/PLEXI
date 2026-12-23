@@ -223,6 +223,7 @@ impl View {
         self.nid(
             key,
             UiNodeData::Text(TextNode {
+                monospace: false,
                 tone: None,
                 text,
                 size: Some(size),
