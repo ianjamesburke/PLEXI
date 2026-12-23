@@ -37,8 +37,10 @@ mkdir -p "$EVID/jobs" "$EVID/logs" "$EVID/home"
 export PATH="$HOME/.local/bin:$PATH"
 export DISPLAY="$DISPLAY_NUM"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-ubuntu}"
-export VK_DRIVER_FILES="${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/lvp_icd.json}"
-export WGPU_BACKEND="${WGPU_BACKEND:-vulkan}"
+if [[ -f /usr/share/vulkan/icd.d/lvp_icd.json ]]; then
+  export VK_DRIVER_FILES="${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/lvp_icd.json}"
+  export WGPU_BACKEND="${WGPU_BACKEND:-vulkan}"
+fi
 unset PLEXI_SOCKET PLEXI_CHANNEL PLEXI_PANE_ID PLEXI_CONTEXT_ID PLEXI_CONTEXT_ROOT \
   PLEXI_CONTEXT_NAME PLEXI_RUNNING PLEXI_CALL_CREDENTIAL || true
 mkdir -p "$XDG_RUNTIME_DIR"
