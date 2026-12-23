@@ -23,8 +23,9 @@ An empty note is never saved. Text you dismiss with `Escape` is discarded.
 ## Where notes go
 
 The line above the editor names where the note will land. It starts on the
-context you are in. `Tab` moves on to Global, then to the other contexts in the
-sidebar, and `Shift+Tab` moves back.
+context you are in, or on Global if that context is your home folder. `Tab`
+moves on to Global, then to the other contexts in the sidebar, and `Shift+Tab`
+moves back.
 
 Plexi saves each note as a timestamped Markdown file in that destination's
 notes folder. A note records the working directory of the pane you captured it
