@@ -813,23 +813,40 @@ impl PlexiApp {
                 if workspace_roots.is_empty() {
                     workspace_roots.push(self.router.active().root.clone());
                 }
+                let outcome = crate::workspace::QueuedChildResult {
+                    child_pane_id: *pane_id,
+                    child_agent: agent_label.clone(),
+                    status: "completed".to_string(),
+                    summary: (!summary_str.is_empty()).then(|| summary_str.to_string()),
+                    result_json: committed.to_string(),
+                    finished_at_epoch_secs: crate::platform::clock::now_secs(),
+                };
+                let has_content = outcome.display_content().is_some();
                 let profile_dir = crate::config::config_dir();
-                let persisted = crate::cli::agent::persist_agent_done_result(
-                    *pane_id,
-                    &agent_label,
-                    agent_harness.as_deref(),
-                    session_id.as_deref(),
-                    summary_str,
-                    &committed,
-                    &workspace_roots,
-                    &profile_dir,
-                );
+                let persisted = has_content.then(|| {
+                    crate::cli::agent::persist_agent_done_result(
+                        *pane_id,
+                        &agent_label,
+                        agent_harness.as_deref(),
+                        session_id.as_deref(),
+                        summary_str,
+                        &committed,
+                        &workspace_roots,
+                        &profile_dir,
+                    )
+                });
                 let (result_md_path, result_json_path) = match persisted {
-                    Ok((md_p, js_p, _, _)) => (
+                    None => {
+                        log::info!(
+                            "agent_done: pane_id={pane_id} completed without display content"
+                        );
+                        (None, None)
+                    }
+                    Some(Ok((md_p, js_p, _, _))) => (
                         Some(md_p.to_string_lossy().into_owned()),
                         Some(js_p.to_string_lossy().into_owned()),
                     ),
-                    Err(e) => {
+                    Some(Err(e)) => {
                         log::warn!("agent_done: failed to persist result for pane {pane_id}: {e}");
                         (None, None)
                     }
@@ -838,7 +855,7 @@ impl PlexiApp {
                     *pane_id,
                     crate::broker::gate::AgentQuestionEnd::AgentDone,
                 );
-                if !self.pane_has_parent_agent(*pane_id) {
+                if has_content && !self.pane_has_parent_agent(*pane_id) {
                     let done_title = if summary_str.trim().is_empty() {
                         format!("{agent_label} done")
                     } else {
@@ -879,18 +896,13 @@ impl PlexiApp {
                         );
                     }
                 }
-                self.report_agent_attention(
-                    *pane_id,
-                    &plexi_protocol::AgentState::Completed,
-                    (!summary_str.is_empty()).then_some(summary_str),
-                );
                 if self.fleet_focused_pane() == Some(*pane_id) {
                     self.mark_agent_seen(*pane_id);
                 }
                 self.mark_workspace_dirty();
                 let provenance = Provenance {
                     source: Source::LegacyReport,
-                    agent_label: agent_label.clone(),
+                    agent_label,
                     session_id,
                     raw_event: Some("AgentDone".to_string()),
                 };
@@ -901,17 +913,11 @@ impl PlexiApp {
                     },
                 );
                 self.emit_pane_lifecycle(*pane_id, PaneLifecycleEvent::AgentIdle { provenance });
-                self.record_child_agent_result(
-                    parent_pane_id,
-                    crate::workspace::QueuedChildResult {
-                        child_pane_id: *pane_id,
-                        child_agent: agent_label,
-                        status: "completed".to_string(),
-                        summary: (!summary_str.is_empty()).then(|| summary_str.to_string()),
-                        result_json: serde_json::to_string(&committed)
-                            .unwrap_or_else(|_| "{}".to_string()),
-                        finished_at_epoch_secs: crate::platform::clock::now_secs(),
-                    },
+                self.record_child_agent_result(parent_pane_id, outcome);
+                self.report_agent_attention(
+                    *pane_id,
+                    &plexi_protocol::AgentState::Completed,
+                    (!summary_str.is_empty()).then_some(summary_str),
                 );
                 self.flush_pending_child_results_if_idle(*pane_id);
                 self.refresh_portal_context_states();

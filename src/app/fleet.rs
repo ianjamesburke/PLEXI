@@ -1681,7 +1681,8 @@ impl PlexiApp {
                 | AgentState::Blocked
                 | AgentState::Completed
                 | AgentState::ExitedUnreported
-        ) {
+        ) || (*state == AgentState::Completed && !self.has_completion_content(pane_id, detail))
+        {
             self.clear_agent_attention_notification(&owner);
             return;
         }

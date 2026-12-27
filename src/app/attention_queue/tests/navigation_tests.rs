@@ -146,6 +146,69 @@ fn attention_result_nav_live_parent_with_closed_child() {
 }
 
 #[test]
+fn empty_agent_result_completes_wait_without_files_or_attention() {
+    let mut h = HostHarness::new();
+    let pane = add_unparented_agent(&mut h);
+    let wait = crate::testing::reply::expect("wait");
+    h.app.handle_agent_wait(vec![pane], 60.0, wait.clone());
+    assert!(!crate::testing::reply::answered(&wait));
+
+    let done = h.app.complete_agent_pane(pane, Some("{ }"), Some(" \t\n"));
+    assert_eq!(done["ok"], true);
+    let reply = crate::testing::reply::json(&wait);
+    assert_eq!(reply["results"][0]["status"], "completed");
+    assert_eq!(reply["results"][0]["result"], serde_json::json!({}));
+    report_state(&mut h, pane, plexi_protocol::AgentState::Completed, None);
+    h.app.sync_attention_queue();
+    assert!(
+        done["result_path"].is_null() && done["json_path"].is_null(),
+        "{done}"
+    );
+    assert!(!h.profile_dir().join("results").exists());
+    assert!(!h.workspace_root().join(".plexi/results").exists());
+    assert!(
+        h.app.attention_queue.items.is_empty(),
+        "{:?}",
+        h.app.attention_queue.items
+    );
+}
+
+#[test]
+fn empty_agent_result_never_opens_a_placeholder_for_a_closed_pane() {
+    let mut h = HostHarness::new();
+    let pane = add_test_terminal_pane(&mut h, Some(("claude", "solo")), None, Some("human"));
+    let mut outcome = crate::workspace::QueuedChildResult {
+        child_pane_id: pane,
+        child_agent: "solo".into(),
+        status: "completed".into(),
+        summary: None,
+        result_json: "{}".into(),
+        finished_at_epoch_secs: 1000,
+    };
+    h.app.record_child_agent_result(None, outcome.clone());
+    h.app.close_pane_by_id(pane);
+    h.app.sync_attention_queue();
+    assert!(h.app.attention_queue.items.is_empty());
+
+    // With no summary the payload itself can be the entire report.
+    outcome.result_json = r#"{"answer":0}"#.into();
+    h.app.record_child_agent_result(None, outcome);
+    h.app.sync_attention_queue();
+    let bar = h.app.attention_queue.items[0].clone();
+    // A stale row can outlive its event. Never invent a body on activation.
+    let event = h.app.child_result_events.remove(&pane).unwrap();
+    h.app.activate_attention_bar(&bar);
+    assert!(!h.profile_dir().join("results").exists());
+    h.app.record_child_agent_result(None, event);
+    let AttentionDestination::ResultArtifact(path) = h.app.activate_attention_bar(&bar) else {
+        panic!("expected a fallback result");
+    };
+    assert!(std::fs::read_to_string(path)
+        .unwrap()
+        .contains(r#"{"answer":0}"#));
+}
+
+#[test]
 fn attention_result_nav_human_started_live_and_closed() {
     let mut h = HostHarness::new();
     let p_child = add_test_terminal_pane(&mut h, Some(("claude", "solo")), None, Some("human"));
