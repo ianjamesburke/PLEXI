@@ -1280,11 +1280,10 @@ fn process_keyboard_event(
             },
         ),
         // Off the Mac, Ctrl+X arrives as a cut. A terminal has nothing to cut,
-        // and nano and emacs need the key.
+        // and nano and emacs need the key. A quick tap has let go of Ctrl by
+        // now, so only Shift (Shift+Delete is a cut too) says otherwise.
         egui::Event::Cut
-            if cfg!(not(target_os = "macos"))
-                && modifiers.ctrl
-                && !modifiers.shift =>
+            if cfg!(not(target_os = "macos")) && !modifiers.shift =>
         {
             InputAction::BackendCall(BackendCommand::Write([0x18].to_vec()))
         },

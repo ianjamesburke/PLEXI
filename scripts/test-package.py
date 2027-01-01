@@ -192,7 +192,7 @@ def main(args):
                 # Exercise the same helper used by the restart badge: schedule
                 # before shutdown, wait for that exact process, then launch the receipt.
                 with (args.output / 'restart.log').open('w') as restart_log:
-                    helper = subprocess.Popen([str(installer), 'restart', '--receipt', str(receipt_path.parent), '--wait-pid', str(status['running']['pid'])], cwd=home, env=env, stdout=restart_log, stderr=restart_log)
+                    helper = subprocess.Popen([str(installer), 'restart', '--receipt', str(receipt_path.parent), '--wait-pid', str(status['pid'])], cwd=home, env=env, stdout=restart_log, stderr=restart_log)
                     try:
                         run([executable, 'host', 'stop'])
                         env.pop('PLEXI_SOCKET', None)
@@ -200,7 +200,7 @@ def main(args):
                     finally:
                         if helper.poll() is None: helper.kill(); helper.wait()
                 restarted = json.loads(run([executable, 'host', 'status', '--json']))
-                assert restarted['ready'] and restarted['running']['pid'] != status['running']['pid']
+                assert restarted['ready'] and restarted['pid'] != status['pid']
                 assert restarted['running']['build_id'] == manifest['build_id']
             finally:
                 profile = profile_home / ('.plexi' if manifest['channel'] == 'stable' else '.plexi-' + manifest['channel'])
