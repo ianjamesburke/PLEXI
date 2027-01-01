@@ -14,7 +14,12 @@ fn shape(app: &PlexiApp) -> Vec<(u64, String, serde_json::Value, Option<u64>)> {
             let mut panes: Vec<_> = window
                 .panes
                 .iter()
-                .map(|(id, pane)| (*id, pane.cwd(), pane.name.clone()))
+                .map(|(id, pane)| {
+                    // A shell may spell its folder differently once it starts.
+                    let cwd = pane.cwd();
+                    let cwd = cwd.map(|cwd| crate::platform::path::canonical_or_self(&cwd));
+                    (*id, cwd, pane.name.clone())
+                })
                 .collect();
             panes.sort();
             let focused = window.focused_pane.and_then(|tile| {
