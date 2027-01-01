@@ -241,7 +241,11 @@ pub(crate) use enclosing_fn_name;
 
 #[cfg(test)]
 pub(crate) fn evidence_png_path(test_name: &str, suffix: &str) -> String {
-    format!("/tmp/plexi_{test_name}{suffix}.png")
+    let name = format!("plexi_{test_name}{suffix}.png");
+    if cfg!(windows) {
+        return std::env::temp_dir().join(name).display().to_string();
+    }
+    format!("/tmp/{name}")
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────

@@ -94,7 +94,7 @@ impl std::fmt::Display for Problem {
 }
 
 macro_rules! keybindings_config {
-    ($($id:ident [$($alias:literal),*]: $mode:ident $default:tt => $action:expr, $context:ident, $exact:literal, $no_repeat:literal;
+    ($($id:ident [$($alias:literal),*]: $mode:ident $default:tt $(/ $elsewhere:tt)? => $action:expr, $context:ident, $exact:literal, $no_repeat:literal;
         $visibility:ident($($spec:tt)*);)*) => {
         const KEYBINDING_IDS: &[&str] = &[$(stringify!($id), $($alias,)*)*];
         const KEYBINDING_ALIASES: &[(&str, &str)] = &[$($((stringify!($id), $alias),)*)*];

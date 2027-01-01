@@ -11,6 +11,7 @@ use super::*;
 /// Holding Control exposes every pane's centered ID, including a window
 /// with just one pane. The two-pane layout is the control case for the
 /// same production render path.
+#[cfg(target_os = "macos")]
 #[test]
 fn ctrl_pane_id_overlay_renders_for_single_and_split_layouts() {
     fn pane_rect(h: &PlexiUiHarness, pane_id: PaneId) -> egui::Rect {

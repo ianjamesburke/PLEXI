@@ -40,6 +40,11 @@ impl<R: io::Read> TapReader<R> {
     ) -> Self {
         Self { inner, tap, reply }
     }
+
+    #[cfg(not(unix))]
+    pub fn inner_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
 }
 
 impl<R: io::Read> io::Read for TapReader<R> {

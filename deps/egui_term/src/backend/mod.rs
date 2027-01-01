@@ -433,16 +433,37 @@ impl TerminalBackend {
         let foreground = launch.foreground.clone();
         #[cfg(not(unix))]
         let (pty, child_pid) = {
+            // The command line is one string there. cmd reads the rest of it
+            // as written; every other shell undoes the standard quoting.
+            let is_cmd = std::path::Path::new(&settings.shell)
+                .file_stem()
+                .is_some_and(|name| name.eq_ignore_ascii_case("cmd"));
+            let shell = if settings.shell.contains(' ') {
+                format!("\"{}\"", settings.shell)
+            } else {
+                settings.shell
+            };
             let options = tty::Options {
-                shell: Some(tty::Shell::new(settings.shell, settings.args)),
+                shell: Some(tty::Shell::new(shell, settings.args)),
+                escape_args: !is_cmd,
                 working_directory: settings.working_directory,
                 env: settings.env,
                 ..tty::Options::default()
             };
             let inner = tty::new(&options, terminal_size.into(), id)?;
-            // ConPTY exposes no child handle; downstream pid consumers
-            // (lsof / pgrep / busy detection) are Unix-gated in shell.rs.
-            (ReapingPty { inner, exit_status: reaped_exit_status.clone() }, 0)
+            // The host tells a pane's own commands from outside ones by this
+            // pid. Other pid consumers (lsof / pgrep / busy detection) are
+            // Unix-gated in shell.rs.
+            let child_pid = inner.child_watcher().pid().map_or(0, |pid| pid.get());
+            let proxy = event_proxy.clone();
+            let reply = Box::new(move |bytes: Vec<u8>| {
+                proxy.send_event(Event::PtyWrite(
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ));
+            });
+            let reader =
+                tap::TapReader::new(PtyOutput(inner), settings.byte_tap, reply);
+            (ReapingPty { reader, exit_status: reaped_exit_status.clone() }, child_pid)
         };
         // No shell exists until the reader runs (`pane_pty`): a failure
         // before that drops `pty` here, which closes its masters and waits
@@ -1726,13 +1747,31 @@ impl Drop for TerminalBackend {
 /// Windows: alacritty's ConPTY, recording the exit code it reports.
 #[cfg(not(unix))]
 struct ReapingPty {
-    inner: tty::Pty,
+    reader: tap::TapReader<PtyOutput>,
     exit_status: Arc<Mutex<Option<PtyExitStatus>>>,
+}
+
+/// Reads the ConPTY it owns, so a tap can sit in front.
+#[cfg(not(unix))]
+struct PtyOutput(tty::Pty);
+
+#[cfg(not(unix))]
+impl std::io::Read for PtyOutput {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        tty::EventedReadWrite::reader(&mut self.0).read(buf)
+    }
+}
+
+#[cfg(not(unix))]
+impl ReapingPty {
+    fn pty(&mut self) -> &mut tty::Pty {
+        &mut self.reader.inner_mut().0
+    }
 }
 
 #[cfg(not(unix))]
 impl tty::EventedReadWrite for ReapingPty {
-    type Reader = <tty::Pty as tty::EventedReadWrite>::Reader;
+    type Reader = tap::TapReader<PtyOutput>;
     type Writer = <tty::Pty as tty::EventedReadWrite>::Writer;
 
     unsafe fn register(
@@ -1741,7 +1780,7 @@ impl tty::EventedReadWrite for ReapingPty {
         interest: polling::Event,
         poll_opts: polling::PollMode,
     ) -> Result<()> {
-        unsafe { self.inner.register(poll, interest, poll_opts) }
+        unsafe { self.pty().register(poll, interest, poll_opts) }
     }
 
     fn reregister(
@@ -1750,33 +1789,33 @@ impl tty::EventedReadWrite for ReapingPty {
         interest: polling::Event,
         poll_opts: polling::PollMode,
     ) -> Result<()> {
-        self.inner.reregister(poll, interest, poll_opts)
+        self.pty().reregister(poll, interest, poll_opts)
     }
 
     fn deregister(&mut self, poll: &Arc<polling::Poller>) -> Result<()> {
-        self.inner.deregister(poll)
+        self.pty().deregister(poll)
     }
 
     fn reader(&mut self) -> &mut Self::Reader {
-        self.inner.reader()
+        &mut self.reader
     }
 
     fn writer(&mut self) -> &mut Self::Writer {
-        self.inner.writer()
+        self.pty().writer()
     }
 }
 
 #[cfg(not(unix))]
 impl OnResize for ReapingPty {
     fn on_resize(&mut self, window_size: WindowSize) {
-        self.inner.on_resize(window_size);
+        self.pty().on_resize(window_size);
     }
 }
 
 #[cfg(not(unix))]
 impl tty::EventedPty for ReapingPty {
     fn next_child_event(&mut self) -> Option<tty::ChildEvent> {
-        let event = self.inner.next_child_event();
+        let event = self.pty().next_child_event();
         if let Some(tty::ChildEvent::Exited(code)) = &event {
             *self.exit_status.lock().unwrap() =
                 Some(code.map_or(PtyExitStatus::Unknown, PtyExitStatus::Code));

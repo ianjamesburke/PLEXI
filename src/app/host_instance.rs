@@ -168,8 +168,12 @@ fn claim_or_hand_off_with(
     let Refusal::HostLive { pid, .. } = &refusal else {
         return Err(refusal);
     };
+    let pid = *pid;
+    // A locked file cannot be read on Windows, so ask the pipe who owns it.
+    #[cfg(windows)]
+    let pid = pid.or_else(|| crate::cli::host::detect_pid(endpoint));
     if let Some(pid) = pid {
-        yield_activation(*pid);
+        yield_activation(pid);
     } else {
         log::info!("host_startup: activation yield not available: live host pid missing");
     }
@@ -333,6 +337,8 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         let endpoint = endpoint_in(profile.path());
         let _host = claim_host(profile.path(), &endpoint).unwrap();
+        // Windows refuses to write, or read, a locked file.
+        #[cfg(unix)]
         std::fs::write(profile.path().join(LOCK_FILE), "4242\n").unwrap();
         let events = std::cell::RefCell::new(Vec::new());
         let result = claim_or_hand_off_with(
@@ -349,9 +355,10 @@ mod tests {
             &|pid| events.borrow_mut().push(("yield", pid)),
         );
         assert!(matches!(result, Ok(Launch::HandedOff(_))));
-        assert_eq!(*events.borrow(), [("yield", 4242), ("show", 4242)]);
+        let both = [("yield", 4242), ("show", 4242)];
+        // No pipe is open here to name the host on Windows.
+        assert_eq!(*events.borrow(), both[usize::from(cfg!(windows))..]);
     }
-
 
     /// A lock that cannot be taken at all is a startup error, not a second
     /// host.
@@ -411,7 +418,7 @@ mod tests {
     }
 
     fn endpoint_in(dir: &Path) -> PathBuf {
-        dir.join("notify.sock")
+        plexi_distribution::host_presence::endpoint_in(dir)
     }
 
     /// A stand-in host on `endpoint` that answers the next `count` requests
@@ -847,7 +854,7 @@ mod tests {
             refusal,
             Refusal::LockHeld {
                 lock: profile.path().join(LOCK_FILE),
-                pid: Some(std::process::id()),
+                pid: cfg!(unix).then(std::process::id),
                 socket_timed_out: true,
             }
         );
@@ -907,6 +914,7 @@ mod tests {
     /// The update restart waits for the old host to exit; once it has, the
     /// lock is free and the dead host's leftover socket file does not block
     /// the new build.
+    #[cfg(unix)]
     #[test]
     fn the_next_host_claims_the_profile_after_the_old_one_exits() {
         let profile = tempfile::tempdir().unwrap();

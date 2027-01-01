@@ -128,7 +128,7 @@ pub(crate) fn crate_sources() -> Vec<(String, String, bool)> {
     parsed
         .into_iter()
         .map(|(path, src)| {
-            let rel = path.strip_prefix(&root).unwrap().display().to_string();
+            let rel = path.strip_prefix(&root).unwrap().display().to_string().replace('\\', "/");
             let test = test_files.contains(&path) || rel == "lib.rs";
             (rel, src, test)
         })
@@ -152,7 +152,7 @@ fn test_children_follow_inline_modules_and_test_parents() {
     let names = |file_is_test| -> Vec<String> {
         test_children(file, &ast, file_is_test)
             .iter()
-            .map(|p| p.strip_prefix(d).unwrap().display().to_string())
+            .map(|p| p.strip_prefix(d).unwrap().display().to_string().replace('\\', "/"))
             .collect()
     };
     assert_eq!(

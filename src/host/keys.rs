@@ -86,6 +86,22 @@ const fn cmd_alt() -> egui::Modifiers {
         ..egui::Modifiers::COMMAND
     }
 }
+const fn alt() -> egui::Modifiers {
+    egui::Modifiers::ALT
+}
+const fn alt_shift() -> egui::Modifiers {
+    egui::Modifiers {
+        shift: true,
+        ..egui::Modifiers::ALT
+    }
+}
+const fn cmd_alt_shift() -> egui::Modifiers {
+    egui::Modifiers {
+        alt: true,
+        shift: true,
+        ..egui::Modifiers::COMMAND
+    }
+}
 const fn cmd_ctrl_alt() -> egui::Modifiers {
     egui::Modifiers {
         ctrl: true,
@@ -133,7 +149,7 @@ enum CommandVisibility {
 type Chord = (egui::Modifiers, egui::Key);
 
 macro_rules! declare_bindings {
-    ($($id:ident [$($alias:literal),*]: $mode:ident $default:tt => $action:expr, $context:ident, $exact:literal, $no_repeat:literal;
+    ($($id:ident [$($alias:literal),*]: $mode:ident $default:tt $(/ $elsewhere:tt)? => $action:expr, $context:ident, $exact:literal, $no_repeat:literal;
         $visibility:ident($($spec:tt)*);)*) => {
         /// Effective host bindings rebuilt on configuration reload.
         #[derive(Clone)]
@@ -141,11 +157,18 @@ macro_rules! declare_bindings {
             $(pub $id: declare_bindings!(@type $mode),)*
         }
 
+        impl KeyBindings {
+            fn defaults(mac: bool) -> Self {
+                Self {
+                    $($id: declare_bindings!(@pick mac $default $($elsewhere)?),)*
+                }
+            }
+        }
+
         impl Default for KeyBindings {
             fn default() -> Self {
-                Self {
-                    $($id: $default,)*
-                }
+                // Tests press the Mac chords on every platform.
+                Self::defaults(cfg!(any(target_os = "macos", test)))
             }
         }
 
@@ -172,6 +195,8 @@ macro_rules! declare_bindings {
             }
         }
     };
+    (@pick $mac:ident $default:tt) => { $default };
+    (@pick $mac:ident $default:tt $elsewhere:tt) => { if $mac { $default } else { $elsewhere } };
     (@type default) => { Chord };
     (@type optional) => { Option<Chord> };
     (@chord default $value:expr) => { Some($value) };
@@ -441,7 +466,7 @@ pub fn build_binding_table(b: &KeyBindings) -> Vec<BindingEntry> {
     for entry in &entries {
         if matches!(
             entry.action,
-            Action::IncreasePaneFontSize | Action::UiScaleUp
+            Action::IncreasePaneFontSize | Action::UiScaleUp | Action::SplitRight
         ) {
             let alt_key = match entry.key {
                 egui::Key::Equals => Some(egui::Key::Plus),
@@ -627,9 +652,38 @@ mod tests {
         );
     }
 
+    /// Off the Mac a default must leave the shell its own keys: Ctrl+letter,
+    /// Alt+letter, and Ctrl+Shift+C and V, which copy and paste.
+    #[test]
+    fn defaults_off_the_mac_leave_the_shell_its_keys() {
+        let bindings = KeyBindings::defaults(false);
+        assert!(bindings.conflicts().is_empty(), "{:?}", bindings.conflicts());
+        for entry in build_binding_table(&bindings) {
+            let letter = entry.key.name().len() == 1
+                && entry.key.name().chars().all(|c| c.is_ascii_alphabetic());
+            assert!(
+                !letter || entry.modifiers.shift,
+                "{:?} takes a shell key",
+                entry.action
+            );
+            // Ctrl+Alt is AltGr, which types characters on many layouts.
+            assert!(
+                !(letter && entry.modifiers.command && entry.modifiers.alt),
+                "{:?} takes an AltGr key",
+                entry.action
+            );
+            assert!(
+                !(entry.modifiers == cmd_shift()
+                    && matches!(entry.key, egui::Key::C | egui::Key::V)),
+                "{:?} takes copy or paste",
+                entry.action
+            );
+        }
+    }
+
     #[test]
     fn ui_scale_defaults_are_unique() {
-        let b = KeyBindings::default();
+        let b = KeyBindings::defaults(true);
         assert_eq!(b.increase_font_size, (cmd(), egui::Key::Equals));
         assert_eq!(b.decrease_font_size, (cmd(), egui::Key::Minus));
         assert_eq!(b.reset_font_size, (cmd_alt(), egui::Key::Num0));
@@ -740,13 +794,14 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn linux_ctrl_chord_fires_command_palette_without_leaking() {
-        let table = build_binding_table(&KeyBindings::default());
+        let table = build_binding_table(&KeyBindings::defaults(false));
         let ctx = egui::Context::default();
 
         for (mods, key, expected) in [(
             egui::Modifiers {
                 ctrl: true,
                 command: true,
+                shift: true,
                 ..egui::Modifiers::NONE
             },
             egui::Key::P,
@@ -790,7 +845,7 @@ mod tests {
 
     #[test]
     fn font_and_ui_scale_chords_claim_press_repeat_release_and_modal_edges() {
-        let table = build_binding_table(&KeyBindings::default());
+        let table = build_binding_table(&KeyBindings::defaults(true));
         let ctx = egui::Context::default();
         let mut claimed_key_releases = std::collections::HashSet::new();
         let poll =

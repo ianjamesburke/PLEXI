@@ -74,7 +74,7 @@ impl ProfileSelection {
 /// caller named a disposable profile. Packaged source builds run elsewhere.
 pub(crate) fn require_source_profile(selection: &ProfileSelection) -> Result<(), String> {
     let executable = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
+        .map(|path| crate::platform::path::canonical_or_self(&path))
         .map_err(|error| format!("could not resolve the running executable: {error}"))?;
     // OUT_DIR is <cargo profile>/build/plexi-<hash>/out.
     let cargo_profile = std::path::Path::new(env!("OUT_DIR"))

@@ -1,0 +1,152 @@
+# What the terminal core does on Windows, proven on a free hosted runner.
+#
+# scripts/windows-smoke.ps1 drives the real plexi.exe through its CLI; each
+# claim is its own step. A later step still runs after an earlier one fails, so
+# one run reports everything it can. The job fails if any step does.
+name: Windows smoke
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'feature/windows-**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TARGET_DIR: target
+      RUST_BACKTRACE: 1
+      # Hosted runners have no GPU. DX12 falls through to WARP, the software
+      # adapter that ships with Windows.
+      WGPU_BACKEND: dx12
+      SMOKE_EVIDENCE: ${{ github.workspace }}\smoke-evidence
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore cargo cache
+        id: cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-smoke-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
+          restore-keys: windows-smoke-
+
+      - name: 1. plexi.exe builds
+        id: build
+        run: |
+          cargo build --bin plexi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Item target\debug\plexi.exe | Format-List Name, Length, LastWriteTime
+
+      # One entry per set of dependencies: the repository shares 10 GB.
+      - name: Save cargo cache
+        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-smoke-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
+
+      - name: 2. Host starts and reports ready
+        id: host
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: scripts\windows-smoke.ps1 -Step host -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
+
+      - name: 3. A pane opens PowerShell
+        if: ${{ !cancelled() && steps.host.outcome == 'success' }}
+        run: scripts\windows-smoke.ps1 -Step shell -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
+
+      - name: 4. Typing runs a command and its output reads back
+        if: ${{ !cancelled() && steps.host.outcome == 'success' }}
+        run: scripts\windows-smoke.ps1 -Step typing -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
+
+      - name: 5. Split panes are independent and close cleanly
+        if: ${{ !cancelled() && steps.host.outcome == 'success' }}
+        run: scripts\windows-smoke.ps1 -Step split -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
+
+      - name: 6. Quit leaves no process behind
+        if: ${{ !cancelled() && steps.host.outcome == 'success' }}
+        run: scripts\windows-smoke.ps1 -Step quit -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
+
+      - name: 7. Restart restores layout and working directories
+        id: restart
+        if: ${{ !cancelled() && steps.host.outcome == 'success' }}
+        run: scripts\windows-smoke.ps1 -Step restart -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
+
+      - name: 7b. A shell that changed directory comes back there
+        if: ${{ !cancelled() && steps.restart.outcome == 'success' }}
+        run: scripts\windows-smoke.ps1 -Step moved -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
+
+      - name: 8. Keys from Windows reach the shell and the shortcuts
+        if: ${{ !cancelled() && steps.restart.outcome == 'success' }}
+        run: scripts\windows-smoke.ps1 -Step keys -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
+
+      - name: 9. Windows PowerShell and cmd work too
+        if: ${{ !cancelled() && steps.restart.outcome == 'success' }}
+        run: scripts\windows-smoke.ps1 -Step shells -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
+
+      - name: 10. Screenshot of the running window
+        if: ${{ !cancelled() && steps.host.outcome == 'success' }}
+        run: scripts\windows-smoke.ps1 -Step screenshot -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
+
+      - name: Collect the host log and stop the host
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: scripts\windows-smoke.ps1 -Step cleanup -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
+
+      - name: Upload evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-smoke
+          path: smoke-evidence
+          if-no-files-found: warn
+
+  # Beside the smoke job, not in it: neither needs the other.
+  unit:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: target
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore cargo cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-smoke-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
+          restore-keys: windows-smoke-
+
+      - name: The whole test suite
+        run: cargo test --no-fail-fast

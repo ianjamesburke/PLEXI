@@ -4,6 +4,24 @@ use super::PlexiApp;
 use crate::host::pane::{Activity, ExitStatus};
 use egui_term::PtyEvent;
 
+/// Windows titles a console with its program's path until the shell says
+/// better. The folder says more.
+fn is_program_path(title: &str) -> bool {
+    let path = title.strip_prefix("Administrator: ").unwrap_or(title);
+    path.get(1..3) == Some(":\\") && path.to_ascii_lowercase().ends_with(".exe")
+}
+
+#[test]
+fn only_a_bare_program_path_is_no_title() {
+    assert!(is_program_path(r"C:\Windows\system32\cmd.exe"));
+    assert!(is_program_path(
+        r"Administrator: C:\Program Files\PowerShell\7\pwsh.exe"
+    ));
+    assert!(!is_program_path(r"C:\Windows\system32\cmd.exe - ping"));
+    assert!(!is_program_path(r"C:\work"));
+    assert!(!is_program_path("vim"));
+}
+
 impl PlexiApp {
     /// Once a second, note which terminals run a command.
     pub(super) fn tick_terminal_activity(&mut self) {
@@ -27,6 +45,11 @@ impl PlexiApp {
                     Err(_) => pane.activity,
                 }
             };
+            if !pane.exited {
+                if let Some(cwd) = pane.cwd() {
+                    pane.placeholder_title = Some(crate::pane_ops::create::folder_title(Some(&cwd)));
+                }
+            }
             if now != pane.activity {
                 log::debug!("terminal activity: pane {} {now:?}", pane.id);
                 pane.activity = now;
@@ -66,7 +89,8 @@ impl PlexiApp {
                         }
                         continue;
                     }
-                    let title = Some(title.trim().to_string()).filter(|title| !title.is_empty());
+                    let title = Some(title.trim().to_string())
+                        .filter(|title| !title.is_empty() && !is_program_path(title));
                     pane.pty_title.clone_from(&title);
                     if osc_titles && !pane.name_locked {
                         pane.name = title;

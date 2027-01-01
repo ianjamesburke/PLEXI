@@ -198,10 +198,13 @@ pub enum PaneCmd {
         /// Split to the right (the default).
         #[arg(long)]
         right: bool,
+        /// Split to the left
         #[arg(long)]
         left: bool,
+        /// Split above
         #[arg(long)]
         up: bool,
+        /// Split below
         #[arg(long)]
         down: bool,
         /// Open as a tab.
@@ -216,8 +219,10 @@ pub enum PaneCmd {
         /// Open in this context.
         #[arg(long)]
         context: Option<String>,
+        /// Name the pane
         #[arg(long)]
         name: Option<String>,
+        /// Start in this folder
         #[arg(long, value_hint = ValueHint::DirPath)]
         cwd: Option<String>,
         /// Close the pane when its command ends.

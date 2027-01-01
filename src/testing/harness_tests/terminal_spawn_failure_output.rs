@@ -25,7 +25,7 @@ fn failed_split_logs_its_cause_at_error_on_the_test_thread() {
     assert!(
         errors.iter().any(|line| line.contains(MISSING_SHELL)
             && line.contains("could not start")
-            && line.contains("No such file")),
+            && (line.contains("No such file") || line.contains("cannot find"))),
         "the spawn failure must be logged at error, naming the program and the OS cause, \
              on the test's own thread (where libtest captures the logger's println!): {errors:?}"
     );

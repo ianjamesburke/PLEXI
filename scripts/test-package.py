@@ -163,18 +163,18 @@ def main(args):
             try:
                 started = True
                 if not auto_started:
-                    run([executable, 'host', 'start', '--ephemeral', '--pane', f'cwd={home}', '--timeout-secs', '90'])
+                    run([executable, 'host', 'start', '--ephemeral', '--timeout-secs', '90'])
                 status = json.loads(run([executable, 'host', 'status', '--json']))
                 assert status['ready'] and status['running']['build_id'] == manifest['build_id'], status
                 env['PLEXI_SOCKET'] = status['socket']
                 if manifest['channel'] != 'stable': env['PLEXI_CHANNEL'] = manifest['channel']
-                panes = json.loads(run([executable, 'pane', 'list']))
+                panes = json.loads(run([executable, 'pane', 'list', '--json']))
                 terminal = only_terminal(panes)
-                run([executable, 'pane', 'name', str(terminal), 'Distribution terminal'])
+                run([executable, 'pane', 'name', 'Distribution terminal', '--pane', str(terminal)])
                 run([executable, 'pane', 'send', str(terminal), 'echo PLEXI_DISTRIBUTION_OK', '--submit'])
                 deadline = time.monotonic() + 15
                 while True:
-                    capture = run([executable, 'pane', 'capture', str(terminal), '--plain'])
+                    capture = run([executable, 'pane', 'capture', str(terminal)])
                     if re.search(r'^\s*PLEXI_DISTRIBUTION_OK\s*$', capture, re.M): break
                     if time.monotonic() > deadline: raise AssertionError('terminal never produced the expected output; pane shows:\n' + capture[-2000:])
                     time.sleep(.2)
@@ -183,7 +183,7 @@ def main(args):
                     run([executable, 'pane', 'key', str(terminal), 'tab'])
                     deadline = time.monotonic() + 15
                     while True:
-                        capture = run([executable, 'pane', 'capture', str(terminal), '--plain'])
+                        capture = run([executable, 'pane', 'capture', str(terminal)])
                         if name + ' host' in capture: break
                         if time.monotonic() > deadline: raise AssertionError('Tab did not complete the host subcommand; pane shows:\n' + capture[-2000:])
                         time.sleep(.2)
@@ -192,7 +192,7 @@ def main(args):
                 # Exercise the same helper used by the restart badge: schedule
                 # before shutdown, wait for that exact process, then launch the receipt.
                 with (args.output / 'restart.log').open('w') as restart_log:
-                    helper = subprocess.Popen([str(installer), 'restart', '--receipt', str(receipt_path.parent), '--wait-pid', str(status['running']['pid'])], cwd=home, env=env, stdout=restart_log, stderr=restart_log)
+                    helper = subprocess.Popen([str(installer), 'restart', '--receipt', str(receipt_path.parent), '--wait-pid', str(status['pid'])], cwd=home, env=env, stdout=restart_log, stderr=restart_log)
                     try:
                         run([executable, 'host', 'stop'])
                         env.pop('PLEXI_SOCKET', None)
@@ -200,7 +200,7 @@ def main(args):
                     finally:
                         if helper.poll() is None: helper.kill(); helper.wait()
                 restarted = json.loads(run([executable, 'host', 'status', '--json']))
-                assert restarted['ready'] and restarted['running']['pid'] != status['running']['pid']
+                assert restarted['ready'] and restarted['pid'] != status['pid']
                 assert restarted['running']['build_id'] == manifest['build_id']
             finally:
                 profile = profile_home / ('.plexi' if manifest['channel'] == 'stable' else '.plexi-' + manifest['channel'])
@@ -213,7 +213,7 @@ def main(args):
         # Windows application executable and stable launcher without a file lock.
         env.pop('PLEXI_SOCKET', None)
         if os.name != 'nt' and not channel.startswith('pr-'):
-            run([executable, 'cli', 'setup', '--modify-path'])
+            run([executable, 'setup'])
             if shutil.which('zsh'):
                 # After explicit opt-in setup, a fresh interactive shell must define
                 # the actual generated function, not merely cache its missing autoload name.

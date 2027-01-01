@@ -51,23 +51,19 @@ pub(crate) struct SplitPlacement {
     pub(crate) keep_focus: bool,
 }
 
-/// Placeholder header title for a new terminal, from its context and cwd.
-pub(crate) fn derive_context_placeholder_title(
-    context_name: &str,
-    cwd: Option<&Path>,
-    context_root: Option<&Path>,
-) -> String {
-    let name = context_name.trim();
-    if !name.is_empty() {
-        return name.to_string();
+/// A pane's title until the user or its shell names it: the folder it is in.
+pub(crate) fn folder_title(cwd: Option<&Path>) -> String {
+    let Some(cwd) = cwd else {
+        return "Terminal".into();
+    };
+    if dirs::home_dir().is_some_and(|home| home == cwd) {
+        return "~".into();
     }
-    cwd.or(context_root)
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or("Terminal")
-        .to_string()
+    // A drive or `/` has no last part.
+    cwd.file_name().map_or_else(
+        || cwd.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 impl PlexiApp {
@@ -137,8 +133,7 @@ impl PlexiApp {
             "construct_terminal: pane_id={pane_id} context_id={} cwd={cwd:?}",
             context.context_id,
         );
-        let placeholder =
-            derive_context_placeholder_title(&context.name, cwd.as_deref(), context.root.as_deref());
+        let placeholder = folder_title(cwd.as_deref());
         let mut env = shell::build_env();
         env.insert("PLEXI_PANE_ID".into(), pane_id.to_string());
         env.insert("PLEXI_SOCKET".into(), crate::platform::ipc::endpoint());

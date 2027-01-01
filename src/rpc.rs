@@ -599,7 +599,7 @@ mod tests {
             !dir.path().join("rpc").exists(),
             "minting a correlation token must not create <profile>/rpc/ on disk"
         );
-        assert!(path.contains("/rpc/pane-list-response-"));
+        assert!(path.replace('\\', "/").contains("/rpc/pane-list-response-"));
         assert!(path.ends_with(".json"));
     }
 

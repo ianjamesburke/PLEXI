@@ -45,6 +45,18 @@ pub fn resources() -> Result<Option<PathBuf>, String> {
     })
 }
 
+/// Windows opens a folder only when asked for backup semantics.
+fn open_dir(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS,
+    );
+    options.open(path)
+}
+
 /// The first successful resolution wins and its directory stays open; a
 /// failure is logged and retried on the next call.
 fn held_resources(
@@ -58,7 +70,7 @@ fn held_resources(
         .and_then(|resources| {
             resources
                 .map(|path| {
-                    std::fs::File::open(&path)
+                    open_dir(&path)
                         .map(|dir| (path.clone(), dir))
                         .map_err(|e| format!("hold package resources {}: {e}", path.display()))
                 })
@@ -115,6 +127,8 @@ mod tests {
             super::held_resources(&held, gone).unwrap(),
             Some(resources.clone())
         );
+        // Elsewhere the prune cannot see this, and so removes nothing.
+        #[cfg(target_os = "macos")]
         assert!(
             plexi_distribution::transaction::paths_in_use()
                 .unwrap()

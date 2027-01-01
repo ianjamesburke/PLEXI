@@ -157,6 +157,9 @@ fn launcher_vars(
             (Ok(name), Ok(value)) => {
                 if LAUNCHER_COLOR_OVERRIDES.contains(&name.as_str()) {
                     scrubbed.push(format!("{name}={value}"));
+                } else if cfg!(windows) && name.eq_ignore_ascii_case("PATH") {
+                    // Windows spells it `Path`; every reader here asks for `PATH`.
+                    vars.insert("PATH".into(), value);
                 } else {
                     vars.insert(name, value);
                 }
@@ -272,6 +275,18 @@ pub(crate) fn start_login_probe(cwd: Option<PathBuf>) {
         log::warn!("host_env: login-shell probe already started; ignoring a second start");
         return;
     }
+    // Windows has no login shell to ask; it keeps the account's variables.
+    if cfg!(windows) {
+        let account = account_vars().map(|mut account| {
+            // Names there ignore case, so `Path` must not join `PATH`.
+            account.retain(|name, _| !base.keys().any(|kept| kept.eq_ignore_ascii_case(name)));
+            account
+        });
+        if let Some(probe) = PROBE.get() {
+            probe.finish(Arc::new(HostEnv::merge(base, None, account)));
+        }
+        return;
+    }
     log::info!("host_env: login-shell probe started");
     let shell = crate::host::shell::detect_shell();
     let spawned = std::thread::Builder::new()
@@ -283,6 +298,63 @@ pub(crate) fn start_login_probe(cwd: Option<PathBuf>) {
             probe.finish(Arc::clone(&probe.fallback));
         }
     }
+}
+
+/// What a new Windows session of this account starts with: the variables set
+/// for the machine and for the user.
+#[cfg(windows)]
+fn account_vars() -> Option<HashMap<String, String>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
+    use windows_sys::Win32::System::Environment::{
+        CreateEnvironmentBlock, DestroyEnvironmentBlock,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    let mut block: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: both calls write to live locals, and the token is closed once.
+    let made = unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token) == 0 {
+            false
+        } else {
+            let made = CreateEnvironmentBlock(&mut block, token, 0) != 0;
+            CloseHandle(token);
+            made
+        }
+    };
+    if !made {
+        let error = std::io::Error::last_os_error();
+        log::warn!("host_env: could not read the account's variables: {error}");
+        return None;
+    }
+    let mut vars = HashMap::new();
+    let mut next = block.cast::<u16>().cast_const();
+    loop {
+        // SAFETY: the block is NUL-ended UTF-16 strings, and an empty one ends it.
+        let text = unsafe {
+            let len = (0..).take_while(|&at| *next.add(at) != 0).count();
+            let text = std::slice::from_raw_parts(next, len);
+            next = next.add(len + 1);
+            text
+        };
+        if text.is_empty() {
+            break;
+        }
+        let text = String::from_utf16_lossy(text);
+        // Names such as `=C:` hold a drive's folder, not a variable.
+        if let Some((name, value)) = text.split_once('=').filter(|(name, _)| !name.is_empty()) {
+            vars.insert(name.to_string(), value.to_string());
+        }
+    }
+    // SAFETY: the block came from CreateEnvironmentBlock and is not used again.
+    unsafe { DestroyEnvironmentBlock(block) };
+    Some(vars)
+}
+
+#[cfg(not(windows))]
+fn account_vars() -> Option<HashMap<String, String>> {
+    None
 }
 
 fn run_probes(shell: String, base: HashMap<String, String>, cwd: Option<PathBuf>) {
@@ -641,6 +713,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_probe_shell_gets_exactly_the_given_env_and_cwd() {
         let dir = tempfile::tempdir().unwrap();
@@ -662,6 +735,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn login_shell_probe_captures_stderr_not_inherited() {
         // Regression (stint 0443): stderr is captured into `Output`, never
@@ -678,6 +752,7 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "err");
     }
 
+    #[cfg(unix)]
     #[test]
     fn login_shell_probe_stdin_is_null_no_hang() {
         // Regression (stint 0443): stdin is /dev/null, so a probe shell that
@@ -742,6 +817,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_injected_env_is_what_helpers_and_reads_see() {
         let dir = tempfile::tempdir().unwrap();
@@ -760,6 +836,7 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "a|l|unset");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_program_without_a_slash_is_found_on_the_host_env_path() {
         use std::os::unix::fs::PermissionsExt;

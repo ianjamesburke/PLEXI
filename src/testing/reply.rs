@@ -4,15 +4,13 @@
 //! a token, exactly as the socket listener does, and keeps the other end to
 //! read. The host answers through the production `rpc::write_response`.
 //! Registrations live until the test's thread ends.
-#![cfg(unix)]
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::Read;
-use std::os::unix::net::UnixStream;
+use crate::platform::ipc::IpcStream;
 
 struct Expected {
-    stream: UnixStream,
+    stream: IpcStream,
     /// Everything received so far.
     seen: Vec<u8>,
 }
@@ -24,7 +22,8 @@ thread_local! {
 /// Register a waiting caller and return the token to send as `response_file`.
 pub(crate) fn expect(name: &str) -> String {
     let token = format!("test/{name}-{}", uuid::Uuid::new_v4());
-    let (ours, hosts) = UnixStream::pair().expect("a stream pair");
+    let (ours, hosts) = IpcStream::pair().expect("a stream pair");
+    #[cfg(unix)]
     ours.set_nonblocking(true).expect("a nonblocking stream");
     assert!(crate::rpc::ReplyRegistry::register(token.as_str(), hosts));
     let expected = Expected {
@@ -43,7 +42,10 @@ pub(crate) fn peek(token: &str) -> Option<Vec<u8>> {
             .get_mut(token)
             .unwrap_or_else(|| panic!("no reply registered for {token}"));
         // Nothing to read yet is `WouldBlock`; what arrived is kept either way.
-        let _ = expected.stream.read_to_end(&mut expected.seen);
+        #[cfg(unix)]
+        let _ = std::io::Read::read_to_end(&mut expected.stream, &mut expected.seen);
+        #[cfg(windows)]
+        expected.stream.read_arrived(&mut expected.seen);
         (!expected.seen.is_empty()).then(|| expected.seen.clone())
     })
 }

@@ -78,6 +78,11 @@ pub fn detect_shell() -> String {
 /// updates, and it is what a developer who installed it expects to get.
 #[cfg(windows)]
 pub fn detect_shell() -> String {
+    #[cfg(test)]
+    if let Some(shell) = TEST_SHELL_OVERRIDE.with(|override_slot| override_slot.borrow().clone()) {
+        return shell;
+    }
+
     if let Ok(shell) = std::env::var("SHELL") {
         if !shell.is_empty() && Path::new(&shell).exists() {
             log::info!("detect_shell: using $SHELL override -> {shell}");
@@ -172,8 +177,13 @@ pub(crate) fn build_env() -> HashMap<String, String> {
         env.insert("PATH".into(), pane_path);
     }
 
-    // ZDOTDIR injection for zsh shell integration
     let shell = detect_shell();
+    if shell_name(&shell) == "cmd" {
+        let prompt = super::reported_cwd::cmd_prompt(env.get("PROMPT").map(String::as_str));
+        env.insert("PROMPT".into(), prompt);
+    }
+
+    // ZDOTDIR injection for zsh shell integration
     if shell.ends_with("/zsh") || shell.ends_with("/zsh-5") {
         match ensure_shell_integration() {
             Ok(zdotdir) => {
@@ -319,24 +329,6 @@ fn invoked_exec_basename(pid: u32) -> Option<String> {
 }
 
 
-#[cfg(target_os = "linux")]
-pub(crate) fn get_pid_argv(pid: u32) -> Option<Vec<String>> {
-    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    Some(
-        bytes
-            .split(|byte| *byte == 0)
-            .filter(|arg| !arg.is_empty())
-            .map(|arg| String::from_utf8_lossy(arg).into_owned())
-            .collect(),
-    )
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn get_pid_argv(pid: u32) -> Option<Vec<String>> {
-    let _ = pid;
-    None
-}
-
 /// Number of live children of `pid`, or why they could not be counted. An
 /// error never means "no children": callers that act on absence must treat it
 /// as unknown. One of the two terminal-activity signals (alongside the PTY
@@ -359,10 +351,57 @@ pub fn pid_child_count(pid: u32) -> std::io::Result<usize> {
         std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
             .map(|s| s.split_whitespace().count())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        windows_child_count(pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = pid;
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
+/// Children from one snapshot of every process. A console's own helper,
+/// `conhost.exe`, is not something the user started.
+#[cfg(windows)]
+fn windows_child_count(pid: u32) -> std::io::Result<usize> {
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    if pid == 0 {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    }
+    // SAFETY: plain flags; the handle is checked and owned below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the handle is live and owned nowhere else.
+    let _owned = unsafe { OwnedHandle::from_raw_handle(snapshot.cast()) };
+    // SAFETY: an all-zero entry is valid; the size field is what Windows reads.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: the snapshot is live and `entry` is writable, here and below.
+    if unsafe { Process32FirstW(snapshot, &mut entry) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut count = 0;
+    loop {
+        if entry.th32ParentProcessID == pid {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if !name.eq_ignore_ascii_case("conhost.exe") {
+                count += 1;
+            }
+        }
+        if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+            return Ok(count);
+        }
     }
 }
 
@@ -627,15 +666,33 @@ fi
     Ok(bashrc_path)
 }
 
+/// The shell's name without its folder or `.exe`, in lower case.
+pub(crate) fn shell_name(shell: &str) -> String {
+    Path::new(shell)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
 pub(crate) fn default_shell_args(shell: &str) -> Vec<String> {
-    if shell.ends_with("/bash") || shell == "bash" {
-        if let Ok(bashrc) = ensure_bash_shell_integration() {
-            return vec![
-                "--rcfile".to_string(),
-                bashrc.to_string_lossy().into_owned(),
-                "-i".to_string(),
-            ];
+    match shell_name(shell).as_str() {
+        "powershell" | "pwsh" => {
+            return ["-NoLogo", "-NoExit", "-Command", super::reported_cwd::POWERSHELL_PROMPT]
+                .map(String::from)
+                .to_vec();
         }
+        "cmd" => return Vec::new(),
+        "bash" if cfg!(unix) => {
+            if let Ok(bashrc) = ensure_bash_shell_integration() {
+                return vec![
+                    "--rcfile".to_string(),
+                    bashrc.to_string_lossy().into_owned(),
+                    "-i".to_string(),
+                ];
+            }
+        }
+        _ => {}
     }
     vec!["-l".to_string()]
 }
@@ -647,10 +704,39 @@ pub(crate) fn default_shell_args(shell: &str) -> Vec<String> {
 /// any arg containing whitespace or shell metacharacters in single quotes,
 /// with inner `'` escaped as `'\''`.
 pub fn shell_join(args: &[String]) -> String {
+    if cfg!(windows) {
+        return windows_shell_join(args, shell_name(&detect_shell()) == "cmd");
+    }
     args.iter()
         .map(|a| shell_quote(a))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// [`shell_join`] for cmd, or else PowerShell.
+fn windows_shell_join(args: &[String], cmd: bool) -> String {
+    let plain = |arg: &str| {
+        !arg.is_empty()
+            && arg
+                .chars()
+                .all(|c| c.is_alphanumeric() || r"\:/._-+=~".contains(c))
+    };
+    let quoted = args.iter().map(|arg| {
+        if plain(arg) {
+            arg.clone()
+        } else if cmd {
+            format!("\"{arg}\"")
+        } else {
+            format!("'{}'", arg.replace('\'', "''"))
+        }
+    });
+    let line = quoted.collect::<Vec<_>>().join(" ");
+    // PowerShell prints a quoted first word; `&` runs it.
+    if line.starts_with('\'') {
+        format!("& {line}")
+    } else {
+        line
+    }
 }
 
 pub(crate) fn shell_quote(s: &str) -> String {
@@ -695,6 +781,7 @@ pub(crate) fn shell_quote(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn pid_cwd_fresh_bypasses_recent_cached_directory() {
         let root = tempfile::tempdir().unwrap();
@@ -731,11 +818,25 @@ mod tests {
     }
 
     #[test]
+    fn windows_shell_join_runs_a_quoted_program() {
+        let args = [r"C:\Program Files\x.exe", "it's", "$HOME", r"C:\a"].map(String::from);
+        assert_eq!(
+            windows_shell_join(&args, false),
+            r"& 'C:\Program Files\x.exe' 'it''s' '$HOME' C:\a"
+        );
+        assert_eq!(
+            windows_shell_join(&args[..2], true),
+            r#""C:\Program Files\x.exe" "it's""#
+        );
+    }
+
+    #[test]
     fn shell_join_plain_args_no_quoting() {
         let args = vec!["claude".to_string(), "--version".to_string()];
         assert_eq!(shell_join(&args), "claude --version");
     }
 
+    #[cfg(unix)]
     #[test]
     fn shell_join_multi_word_arg_single_quoted() {
         // Regression: args.join(" ") on ["c", "ship something useful"] → "c ship something useful"
@@ -744,18 +845,21 @@ mod tests {
         assert_eq!(shell_join(&args), "c 'ship something useful'");
     }
 
+    #[cfg(unix)]
     #[test]
     fn shell_join_single_quote_in_arg_escaped() {
         let args = vec!["echo".to_string(), "it's alive".to_string()];
         assert_eq!(shell_join(&args), r"echo 'it'\''s alive'");
     }
 
+    #[cfg(unix)]
     #[test]
     fn shell_join_empty_arg_quoted() {
         let args = vec!["echo".to_string(), String::new()];
         assert_eq!(shell_join(&args), "echo ''");
     }
 
+    #[cfg(unix)]
     #[test]
     fn shell_join_special_chars_quoted() {
         let args = vec!["echo".to_string(), "$HOME".to_string()];
@@ -778,6 +882,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn get_pid_name_reports_the_exec_basename() {
         let mut child = std::process::Command::new("/bin/sleep")
@@ -814,6 +919,7 @@ mod tests {
         assert_eq!(name.as_deref(), Some("codex"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn get_pid_name_none_for_dead_pid() {
         let mut child = std::process::Command::new("/bin/sleep")
@@ -897,6 +1003,19 @@ mod tests {
         let _ = leaf.kill();
         let _ = parent.wait();
         let _ = leaf.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pid_child_count_sees_real_children() {
+        let mut leaf = std::process::Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .spawn()
+            .expect("spawn cmd");
+        assert!(pid_child_count(std::process::id()).expect("count children") > 0);
+        let _ = leaf.kill();
+        let _ = leaf.wait();
+        assert!(pid_child_count(0).is_err(), "an unknown shell is not idle");
     }
 
     /// Stint 1396: Apple's wrapper reports a failed listing as `0`, the same

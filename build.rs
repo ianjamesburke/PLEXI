@@ -7,6 +7,11 @@ fn git(args: &[&str]) -> String {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
 }
 fn main() {
+    // Windows gives the main thread 1 MiB of stack, which parsing the command
+    // line of a debug build overflows. Reserve the 8 MiB that macOS gives it.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
     println!("cargo:rustc-check-cfg=cfg(plexi_test_channel)");
     println!("cargo:rerun-if-env-changed=PLEXI_BUILD_TEST_CHANNEL");
     if std::env::var("PLEXI_BUILD_TEST_CHANNEL")

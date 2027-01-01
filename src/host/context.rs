@@ -1,7 +1,6 @@
 use crate::host::keys::Direction;
 use plexi_host_model::model::PaneId;
 use crate::host::pane::Pane;
-use crate::host::shell;
 use crate::spatial::tiling::TabGroupInfo;
 use egui_tiles::{Container, Tile, TileId, Tree};
 use serde::{Deserialize, Serialize};
@@ -525,8 +524,7 @@ impl Window {
 
     /// The directory the focused pane's shell is in right now.
     pub(crate) fn focused_root_source(&self) -> Option<PathBuf> {
-        let pane = self.visible_pane_in(self.focused_pane?)?;
-        shell::get_pid_cwd_fresh(pane.backend.child_pid())
+        self.visible_pane_in(self.focused_pane?)?.current_cwd()
     }
 
     pub(crate) fn get_focused_pane_cwd(&self, tile_id: TileId) -> Option<PathBuf> {

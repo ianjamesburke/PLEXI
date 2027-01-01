@@ -1948,6 +1948,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn release_removes_the_socket_this_process_bound() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1960,6 +1961,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn release_leaves_a_socket_another_host_has_rebound() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1990,6 +1992,7 @@ mod tests {
 
     /// The only test that touches the process-wide binding, because the
     /// `OnceLock` it sets is visible to every other test in this binary.
+    #[cfg(unix)]
     #[test]
     fn a_recorded_socket_is_the_one_teardown_releases() {
         let dir = tempfile::tempdir().expect("tempdir");

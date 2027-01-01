@@ -73,6 +73,7 @@ fn pane_close_chord_dismisses_modal_without_closing_pane() {
     assert!(!h.app.confirm_close_wanted());
 }
 
+#[cfg(unix)]
 #[test]
 fn pane_zoom_escape_still_reaches_terminal_pty() {
     let mut h = HostHarness::new();

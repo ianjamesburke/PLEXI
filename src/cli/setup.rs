@@ -170,6 +170,7 @@ pub fn setup_external_shell(modify_path: bool) -> Result<CliSetupReport, String>
 fn setup_external_shell_in(env: &SetupEnv, modify_path: bool) -> Result<CliSetupReport, String> {
     let cli = cli_name();
     let shim_path = ensure_local_shim_in(env)?;
+    #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix fills it"))]
     let mut dropin_completions = Vec::new();
     #[cfg(unix)]
     {
@@ -192,6 +193,7 @@ fn setup_external_shell_in(env: &SetupEnv, modify_path: bool) -> Result<CliSetup
             }
         }
     }
+    #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix fills it"))]
     let mut modified_rc_files = Vec::new();
     #[cfg(unix)]
     if modify_path {

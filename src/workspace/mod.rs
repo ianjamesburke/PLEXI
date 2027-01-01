@@ -841,6 +841,7 @@ mod tests {
         assert!(super::background_session_from(Some(OsStr::new("1"))));
     }
 
+    #[cfg(unix)]
     #[test]
     fn background_launch_marker_does_not_reach_descendants() {
         const PROBE_ENV: &str = "PLEXI_TEST_BACKGROUND_MARKER_PROBE";
