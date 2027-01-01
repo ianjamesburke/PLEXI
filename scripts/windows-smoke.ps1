@@ -1,8 +1,8 @@
 # Prove the terminal core on a real Windows machine, one named step at a time.
 #
 # Usage (PowerShell 7): pwsh scripts/windows-smoke.ps1 -Step host -Binary <plexi.exe>
-# Steps, in order: host, shell, typing, split, caller, quit, restart, screenshot,
-# cleanup.
+# Steps, in order: host, shell, typing, split, caller, quit, restart, moved,
+# screenshot, cleanup.
 # Each step leaves what the next one needs in <Evidence>/state.json. Every step
 # prints the real CLI output and exits 1 on the first claim it cannot prove.
 #
@@ -11,7 +11,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('host', 'shell', 'typing', 'split', 'caller', 'quit', 'restart', 'screenshot', 'cleanup')]
+    [ValidateSet('host', 'shell', 'typing', 'split', 'caller', 'quit', 'restart', 'moved', 'screenshot', 'cleanup')]
     [string]$Step,
     [Parameter(Mandatory)][string]$Binary,
     [string]$Evidence = (Join-Path ([IO.Path]::GetTempPath()) 'plexi-windows-smoke')
@@ -330,10 +330,11 @@ function Step-Quit {
     $state['cwdOne'] = Get-Cwd $one
     $state['cwdTwo'] = Get-Cwd $two
     Assert ($state['cwdOne'] -eq 'dir-one' -and $state['cwdTwo'] -eq 'dir-two') 'each shell is in the directory its pane asked for'
-    # One shell then moves, as people's shells do.
-    $null = Ask-Pane $two "Set-Location '$(Join-Path $workRoot 'dir-moved')'; `"moved:`" + `$?" 'moved:True'
-    $state['cwdTwo'] = Get-Cwd $two
-    Assert ($state['cwdTwo'] -eq 'dir-moved') 'the second shell moved to another directory'
+    # A third shell then moves, as people's shells do.
+    $moved = New-Pane @('--from', $two, '--down', '--name', 'smoke-moved', '--cwd', (Join-Path $workRoot 'dir-two'))
+    Wait-Prompt $moved
+    $null = Ask-Pane $moved "Set-Location '$(Join-Path $workRoot 'dir-moved')'; `"moved:`" + `$?" 'moved:True'
+    Assert ((Get-Cwd $moved) -eq 'dir-moved') 'the third shell moved to another directory'
     $state['panes'] = @(Get-Panes)
     Log "panes before quit: $(Format-Panes $state['panes'])"
     $state['layout'] = Get-Layout
@@ -365,7 +366,7 @@ function Step-Restart {
     Assert ($panes.Count -eq $state['panes'].Count) "the same number of panes came back ($($panes.Count))"
     Assert ((& $names $panes) -eq (& $names $state['panes'])) "the same pane names came back ($(& $names $panes))"
     $found = @{}
-    foreach ($key in 'one', 'two') {
+    foreach ($key in 'one', 'two', 'moved') {
         $pane = @($panes | Where-Object { "$($_.name)" -eq "smoke-$key" })
         Assert ($pane.Count -eq 1) "pane smoke-$key came back"
         $state[$key] = "$($pane[0].id)"
@@ -376,9 +377,13 @@ function Step-Restart {
     Log "layout before: $($state['layout'])"
     Log "layout after:  $layout"
     Assert ($layout -eq $state['layout']) 'the columns, their order and their sizes came back'
-    Log "working directories: one=$($found['one']) two=$($found['two'])"
+    Log "working directories: one=$($found['one']) two=$($found['two']) moved=$($found['moved'])"
     Assert ($found['one'] -eq $state['cwdOne']) "smoke-one is back in $($state['cwdOne'])"
     Assert ($found['two'] -eq $state['cwdTwo']) "smoke-two is back in $($state['cwdTwo'])"
+}
+# Apart from Step-Restart, which covers the directories panes were opened in.
+function Step-Moved {
+    Assert ((Get-Cwd $state['moved']) -eq 'dir-moved') 'a shell that changed directory is back where it was'
 }
 function Step-Screenshot {
     Save-Screenshots 'window'

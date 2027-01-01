@@ -2382,6 +2382,8 @@ impl PlexiApp {
                         .standby_cwd
                         .clone()
                         .or_else(|| shell::get_pid_cwd(t.backend.child_pid()))
+                        // Windows cannot read a live shell's directory by pid.
+                        .or_else(|| t.initial_cwd.clone())
                         .unwrap_or_else(|| win.path.clone());
                     saved_panes.push(crate::workspace::SavedPane {
                         id,

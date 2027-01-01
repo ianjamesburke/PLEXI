@@ -101,8 +101,13 @@ jobs:
         run: scripts\windows-smoke.ps1 -Step quit -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
 
       - name: 7. Restart restores layout and working directories
+        id: restart
         if: ${{ !cancelled() && steps.host.outcome == 'success' }}
         run: scripts\windows-smoke.ps1 -Step restart -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
+
+      - name: 7b. A shell that changed directory comes back there
+        if: ${{ !cancelled() && steps.restart.outcome == 'success' }}
+        run: scripts\windows-smoke.ps1 -Step moved -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
 
       - name: 8. Screenshot of the running window
         if: ${{ !cancelled() && steps.host.outcome == 'success' }}
