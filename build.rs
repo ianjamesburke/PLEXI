@@ -64,6 +64,11 @@ fn generate_plugin_guide() {
 fn main() {
     generate_suite_scene_tests();
     generate_plugin_guide();
+    // Windows gives the main thread 1 MiB of stack, which parsing the command
+    // line of a debug build overflows. Reserve the 8 MiB that macOS gives it.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
     for tree in ["extensions", "src", "skills", "prompts"] {
         println!("cargo:rerun-if-changed=packages/pi-plexi/{tree}");
     }
