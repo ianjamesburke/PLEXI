@@ -142,8 +142,9 @@ function Wait-Prompt([string]$Pane, [int]$TimeoutSecs = 30, [string]$Prompt = '^
     $deadline = (Get-Date).AddSeconds($TimeoutSecs)
     do {
         $lines = Read-Pane $Pane
-        $last = $lines | Where-Object { $_.Trim() } | Select-Object -Last 1
-        if ($last -match $Prompt) {
+        # A narrow pane wraps its prompt over two or three rows.
+        $rows = @($lines | Where-Object { $_.Trim() } | Select-Object -Last 3)
+        if (@(1..3 | Where-Object { (($rows | Select-Object -Last $_) -join '') -match $Prompt }).Count) {
             Log "pane $Pane shows:`n$(($lines | Where-Object { $_.Trim() } | ForEach-Object { "    | $_" }) -join "`n")"
             return
         }

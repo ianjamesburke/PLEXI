@@ -13,7 +13,8 @@ permissions:
 
 concurrency:
   group: package-check-${{ github.ref }}
-  cancel-in-progress: true
+  # A Mac runner can take a while to come; let a started check finish.
+  cancel-in-progress: false
 
 jobs:
   package:
