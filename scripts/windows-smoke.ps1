@@ -92,6 +92,9 @@ function Get-Panes {
     $reply = Invoke-Plexi @('pane', 'list') -Quiet
     return @($reply.Out | ConvertFrom-Json)
 }
+function Format-Panes($Panes) {
+    return @($Panes | ForEach-Object { "{id=$($_.id) name=$($_.name) cwd=$($_.cwd) spawned_by=$($_.spawned_by)}" }) -join ' '
+}
 # The one place that reads a pane's text.
 function Read-Pane([string]$Pane, [int]$Lines = 60) {
     $reply = Invoke-Plexi @('pane', 'capture', $Pane, '--plain', '--lines', "$Lines") -Quiet
@@ -99,8 +102,13 @@ function Read-Pane([string]$Pane, [int]$Lines = 60) {
 }
 # Where each pane sits. Pane ids and titles are not part of the layout.
 function Get-Layout {
-    $reply = Invoke-Plexi @('pane', 'layout')
-    return $reply.Out.Trim()
+    $layout = (Invoke-Plexi @('pane', 'layout') -Quiet).Out | ConvertFrom-Json
+    $names = @{}
+    foreach ($pane in Get-Panes) { $names["$($pane.id)"] = if ($pane.name -like 'smoke-*') { $pane.name } else { 'first' } }
+    return @(foreach ($column in $layout.columns) {
+        $panes = @($column.panes | ForEach-Object { $names["$_"] }) -join '+'
+        "[$panes heights=$($column.height_shares -join ',') width=$($column.width | ConvertTo-Json -Compress)]"
+    }) -join ' '
 }
 function New-Pane([string[]]$Arguments) {
     $reply = Invoke-Plexi (@('pane', 'new') + $Arguments)
@@ -164,8 +172,9 @@ function Get-AllProcesses {
 function Format-Process($Process) { return "$($Process.Name) pid=$($Process.ProcessId) parent=$($Process.ParentProcessId)" }
 function Get-Descendants([int]$Root, $All) {
     $found = @(); $next = @($Root)
+    $seen = [Collections.Generic.HashSet[int]]::new([int[]]@($Root))
     while ($next.Count) {
-        $children = @($All | Where-Object { $_.ParentProcessId -in $next -and $_.ProcessId -notin $found.ProcessId -and $_.ProcessId -ne $Root })
+        $children = @($All | Where-Object { $_.ParentProcessId -in $next -and $seen.Add($_.ProcessId) })
         $found += $children
         $next = @($children | ForEach-Object { $_.ProcessId })
     }
@@ -198,7 +207,7 @@ function Start-PlexiHost {
     $started = Get-Date
     $reply = Invoke-Plexi @('host', 'start', '--timeout-secs', '30') -TimeoutSecs 45 -AllowFailure
     $status = Get-HostStatus
-    Log "host status: $($status | ConvertTo-Json -Compress -Depth 6)"
+    Log "host status: ready=$($status.ready) pid=$($status.pid) panes=$($status.pane_count) endpoint=$($status.socket)"
     Assert ($reply.Code -eq 0) 'host start exited 0'
     Assert ($status.ready -eq $true) "host reports ready=true after $([int]((Get-Date) - $started).TotalSeconds)s"
     $running = Get-Process -Id $status.pid
@@ -253,7 +262,7 @@ function Step-Host {
 }
 function Step-Shell {
     $before = @(Get-Panes)
-    Log "panes at first launch: $($before | ConvertTo-Json -Compress -Depth 5)"
+    Log "panes at first launch: $(Format-Panes $before)"
     $state['one'] = New-Pane @('--name', 'smoke-one', '--cwd', (Join-Path $workRoot 'dir-one'))
     Save-State
     Wait-Prompt $state['one']
@@ -308,9 +317,9 @@ function Step-Caller {
     } while (-not $inner.Count -and (Get-Date) -lt $deadline)
     Log "pane $one shows:`n$((Read-Pane $one | Where-Object { $_.Trim() } | Select-Object -Last 8 | ForEach-Object { "    | $_" }) -join "`n")"
     Assert ($inner.Count -eq 1) 'a pane new typed inside a pane opened one pane'
-    Log "opened from inside: $($inner[0] | ConvertTo-Json -Compress -Depth 5)"
+    Log "opened from inside: $(Format-Panes $inner)"
     $null = Invoke-Plexi @('pane', 'close', "$($inner[0].id)")
-    Assert ("$($inner[0].parent_pane_id)" -eq $one) "the host knew the caller was pane $one"
+    Assert ($inner[0].spawned_by -eq "pane:$one") "the host knew the caller was pane $one"
 }
 function Step-Quit {
     # Leave a layout worth restoring: a second pane below, and a moved shell.
@@ -326,7 +335,7 @@ function Step-Quit {
     $state['cwdTwo'] = Get-Cwd $two
     Assert ($state['cwdTwo'] -eq 'dir-moved') 'the second shell moved to another directory'
     $state['panes'] = @(Get-Panes)
-    Log "panes before quit: $($state['panes'] | ConvertTo-Json -Compress -Depth 5)"
+    Log "panes before quit: $(Format-Panes $state['panes'])"
     $state['layout'] = Get-Layout
     Save-State
     $all = @(Get-AllProcesses)
@@ -350,7 +359,7 @@ function Step-Restart {
     Assert ((Get-HostStatus).ready -ne $true) 'no host is running before the restart'
     Start-PlexiHost
     $panes = @(Get-Panes)
-    Log "panes after restart: $($panes | ConvertTo-Json -Compress -Depth 5)"
+    Log "panes after restart: $(Format-Panes $panes)"
     $layout = Get-Layout
     $names = { param($list) (@($list | ForEach-Object { "$($_.name)" }) | Sort-Object) -join ',' }
     Assert ($panes.Count -eq $state['panes'].Count) "the same number of panes came back ($($panes.Count))"
@@ -366,6 +375,7 @@ function Step-Restart {
     Save-State
     Log "layout before: $($state['layout'])"
     Log "layout after:  $layout"
+    Assert ($layout -eq $state['layout']) 'the columns, their order and their sizes came back'
     Log "working directories: one=$($found['one']) two=$($found['two'])"
     Assert ($found['one'] -eq $state['cwdOne']) "smoke-one is back in $($state['cwdOne'])"
     Assert ($found['two'] -eq $state['cwdTwo']) "smoke-two is back in $($state['cwdTwo'])"

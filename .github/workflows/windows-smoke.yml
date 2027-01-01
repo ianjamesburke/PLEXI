@@ -65,10 +65,6 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-Item target\debug\plexi.exe | Format-List Name, Length, LastWriteTime
 
-      - name: Windows-only unit tests
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: cargo test --test windows_host_launch --test windows_process_info
-
       - name: Save cargo cache
         if: ${{ !cancelled() }}
         uses: actions/cache/save@v5
@@ -123,3 +119,36 @@ jobs:
           name: windows-smoke
           path: smoke-evidence
           if-no-files-found: warn
+
+  # Beside the smoke job, not in it: neither needs the other.
+  unit:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: target
+      RUST_BACKTRACE: 1
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore cargo cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-smoke-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}-${{ github.run_id }}
+          restore-keys: |
+            windows-smoke-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}-
+            windows-smoke-
+
+      - name: Windows-only unit tests
+        run: cargo test --test windows_host_launch --test windows_process_info

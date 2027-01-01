@@ -54,11 +54,11 @@ mod tests {
         let read = unsafe { OwnedHandle::from_raw_handle(read.cast()) };
         let write = unsafe { OwnedHandle::from_raw_handle(write.cast()) };
         let report = dir.path().join("report");
-        let mut env: Vec<_> = std::env::vars().collect();
-        env.push(("=C:".into(), dir.path().to_string_lossy().into_owned()));
+        let mut env: Vec<_> = std::env::vars_os().collect();
+        env.push(("=C:".into(), dir.path().into()));
         env.push((
             "HOST01_REPORT".into(),
-            report.to_string_lossy().into_owned(),
+            report.clone().into(),
         ));
         let pid = spawn(&binary, &[], &env).unwrap();
         // Always release the stand-in, even if an assertion fails.
