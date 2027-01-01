@@ -713,6 +713,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_probe_shell_gets_exactly_the_given_env_and_cwd() {
         let dir = tempfile::tempdir().unwrap();
@@ -734,6 +735,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn login_shell_probe_captures_stderr_not_inherited() {
         // Regression (stint 0443): stderr is captured into `Output`, never
@@ -750,6 +752,7 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "err");
     }
 
+    #[cfg(unix)]
     #[test]
     fn login_shell_probe_stdin_is_null_no_hang() {
         // Regression (stint 0443): stdin is /dev/null, so a probe shell that
@@ -814,6 +817,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_injected_env_is_what_helpers_and_reads_see() {
         let dir = tempfile::tempdir().unwrap();

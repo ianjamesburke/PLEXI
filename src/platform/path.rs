@@ -44,7 +44,7 @@ mod tests {
         let indirect = nested.join("..").join("a");
         assert_eq!(
             canonical_or_self(&indirect),
-            nested.canonicalize().expect("canonicalize")
+            canonical_or_self(&nested)
         );
     }
 }

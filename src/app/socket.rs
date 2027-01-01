@@ -48,17 +48,13 @@ fn handle_connection(stream: IpcStream, mailbox: &UiMailbox<HostRequest>) {
             return;
         }
     };
-    let mut reader = BufReader::new(stream);
-    loop {
-        match read_frame(&mut reader) {
-            Ok(Some(line)) if line.trim().is_empty() => {}
-            Ok(Some(line)) => handle_line(&line, mailbox, &mut reply),
-            Ok(None) => return,
-            Err(error) => {
-                log::debug!("pane_ipc: socket read ended: {error}");
-                return;
-            }
-        }
+    // One request, then the read side is left alone: on a Windows pipe a
+    // pending read blocks every write, so a second read would hold the reply.
+    match read_frame(&mut BufReader::new(stream)) {
+        Ok(Some(line)) if line.trim().is_empty() => {}
+        Ok(Some(line)) => handle_line(&line, mailbox, &mut reply),
+        Ok(None) => {}
+        Err(error) => log::debug!("pane_ipc: socket read ended: {error}"),
     }
 }
 

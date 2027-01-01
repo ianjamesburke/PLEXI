@@ -208,7 +208,11 @@ fn configure_egui(ctx: &egui::Context, colors: &Colors) {
     theme::setup_fonts(ctx);
     ctx.enable_accesskit();
     ctx.set_visuals(egui::Visuals::dark());
-    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    ctx.options_mut(|o| {
+        o.zoom_with_keyboard = false;
+        // Off the Mac egui closes the window on Ctrl+Q, which shells use.
+        o.quit_shortcuts.clear();
+    });
     theme::setup_style(ctx, colors);
 }
 

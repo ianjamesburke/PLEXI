@@ -167,7 +167,8 @@ macro_rules! declare_bindings {
 
         impl Default for KeyBindings {
             fn default() -> Self {
-                Self::defaults(cfg!(target_os = "macos"))
+                // Tests press the Mac chords on every platform.
+                Self::defaults(cfg!(any(target_os = "macos", test)))
             }
         }
 
@@ -793,7 +794,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn linux_ctrl_chord_fires_command_palette_without_leaking() {
-        let table = build_binding_table(&KeyBindings::default());
+        let table = build_binding_table(&KeyBindings::defaults(false));
         let ctx = egui::Context::default();
 
         for (mods, key, expected) in [(

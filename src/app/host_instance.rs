@@ -333,6 +333,8 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         let endpoint = endpoint_in(profile.path());
         let _host = claim_host(profile.path(), &endpoint).unwrap();
+        // Windows refuses to write, or read, a locked file.
+        #[cfg(unix)]
         std::fs::write(profile.path().join(LOCK_FILE), "4242\n").unwrap();
         let events = std::cell::RefCell::new(Vec::new());
         let result = claim_or_hand_off_with(
@@ -411,7 +413,7 @@ mod tests {
     }
 
     fn endpoint_in(dir: &Path) -> PathBuf {
-        dir.join("notify.sock")
+        plexi_distribution::host_presence::endpoint_in(dir)
     }
 
     /// A stand-in host on `endpoint` that answers the next `count` requests
@@ -847,7 +849,7 @@ mod tests {
             refusal,
             Refusal::LockHeld {
                 lock: profile.path().join(LOCK_FILE),
-                pid: Some(std::process::id()),
+                pid: cfg!(unix).then(std::process::id),
                 socket_timed_out: true,
             }
         );

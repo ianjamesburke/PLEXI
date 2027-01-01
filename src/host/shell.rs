@@ -78,6 +78,11 @@ pub fn detect_shell() -> String {
 /// updates, and it is what a developer who installed it expects to get.
 #[cfg(windows)]
 pub fn detect_shell() -> String {
+    #[cfg(test)]
+    if let Some(shell) = TEST_SHELL_OVERRIDE.with(|override_slot| override_slot.borrow().clone()) {
+        return shell;
+    }
+
     if let Ok(shell) = std::env::var("SHELL") {
         if !shell.is_empty() && Path::new(&shell).exists() {
             log::info!("detect_shell: using $SHELL override -> {shell}");
@@ -699,10 +704,39 @@ pub(crate) fn default_shell_args(shell: &str) -> Vec<String> {
 /// any arg containing whitespace or shell metacharacters in single quotes,
 /// with inner `'` escaped as `'\''`.
 pub fn shell_join(args: &[String]) -> String {
+    if cfg!(windows) {
+        return windows_shell_join(args, shell_name(&detect_shell()) == "cmd");
+    }
     args.iter()
         .map(|a| shell_quote(a))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// [`shell_join`] for cmd, or else PowerShell.
+fn windows_shell_join(args: &[String], cmd: bool) -> String {
+    let plain = |arg: &str| {
+        !arg.is_empty()
+            && arg
+                .chars()
+                .all(|c| c.is_alphanumeric() || r"\:/._-+=~".contains(c))
+    };
+    let quoted = args.iter().map(|arg| {
+        if plain(arg) {
+            arg.clone()
+        } else if cmd {
+            format!("\"{arg}\"")
+        } else {
+            format!("'{}'", arg.replace('\'', "''"))
+        }
+    });
+    let line = quoted.collect::<Vec<_>>().join(" ");
+    // PowerShell prints a quoted first word; `&` runs it.
+    if line.starts_with('\'') {
+        format!("& {line}")
+    } else {
+        line
+    }
 }
 
 pub(crate) fn shell_quote(s: &str) -> String {
@@ -747,6 +781,7 @@ pub(crate) fn shell_quote(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn pid_cwd_fresh_bypasses_recent_cached_directory() {
         let root = tempfile::tempdir().unwrap();
@@ -783,11 +818,25 @@ mod tests {
     }
 
     #[test]
+    fn windows_shell_join_runs_a_quoted_program() {
+        let args = [r"C:\Program Files\x.exe", "it's", "$HOME", r"C:\a"].map(String::from);
+        assert_eq!(
+            windows_shell_join(&args, false),
+            r"& 'C:\Program Files\x.exe' 'it''s' '$HOME' C:\a"
+        );
+        assert_eq!(
+            windows_shell_join(&args[..2], true),
+            r#""C:\Program Files\x.exe" "it's""#
+        );
+    }
+
+    #[test]
     fn shell_join_plain_args_no_quoting() {
         let args = vec!["claude".to_string(), "--version".to_string()];
         assert_eq!(shell_join(&args), "claude --version");
     }
 
+    #[cfg(unix)]
     #[test]
     fn shell_join_multi_word_arg_single_quoted() {
         // Regression: args.join(" ") on ["c", "ship something useful"] → "c ship something useful"
@@ -796,18 +845,21 @@ mod tests {
         assert_eq!(shell_join(&args), "c 'ship something useful'");
     }
 
+    #[cfg(unix)]
     #[test]
     fn shell_join_single_quote_in_arg_escaped() {
         let args = vec!["echo".to_string(), "it's alive".to_string()];
         assert_eq!(shell_join(&args), r"echo 'it'\''s alive'");
     }
 
+    #[cfg(unix)]
     #[test]
     fn shell_join_empty_arg_quoted() {
         let args = vec!["echo".to_string(), String::new()];
         assert_eq!(shell_join(&args), "echo ''");
     }
 
+    #[cfg(unix)]
     #[test]
     fn shell_join_special_chars_quoted() {
         let args = vec!["echo".to_string(), "$HOME".to_string()];
@@ -830,6 +882,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn get_pid_name_reports_the_exec_basename() {
         let mut child = std::process::Command::new("/bin/sleep")
@@ -866,6 +919,7 @@ mod tests {
         assert_eq!(name.as_deref(), Some("codex"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn get_pid_name_none_for_dead_pid() {
         let mut child = std::process::Command::new("/bin/sleep")

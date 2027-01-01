@@ -85,29 +85,23 @@ pub fn endpoint_in(profile_dir: &Path) -> PathBuf {
     }
     #[cfg(windows)]
     {
-        PathBuf::from(pipe_name_for_channel(channel_from_profile_dir(profile_dir)))
+        PathBuf::from(pipe_name(profile_dir))
     }
 }
 
-/// `~/.plexi-alpha` → `Some("alpha")`; bare `~/.plexi` → `None`.
+/// `\\.\pipe\plexi-<profile>-<hash>`. Pipe names are shared by everyone on the
+/// machine, so the hash of the profile's full path, which holds the account's
+/// name, keeps two people's hosts apart.
 #[cfg(windows)]
-fn channel_from_profile_dir(profile_dir: &Path) -> Option<&str> {
-    profile_dir
+fn pipe_name(profile_dir: &Path) -> String {
+    use sha2::{Digest as _, Sha256};
+    let name = profile_dir
         .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix(".plexi-"))
-        .filter(|channel| !channel.is_empty())
-}
-
-/// `\\.\pipe\plexi` for the stable channel, `\\.\pipe\plexi-<channel>`
-/// otherwise, mirroring the `~/.plexi` vs `~/.plexi-<channel>` profile-dir
-/// split so each channel is an isolated instance here too.
-#[cfg(windows)]
-pub fn pipe_name_for_channel(channel: Option<&str>) -> String {
-    match channel {
-        Some(channel) if !channel.is_empty() => format!(r"\\.\pipe\plexi-{channel}"),
-        _ => r"\\.\pipe\plexi".to_string(),
-    }
+        .map(|name| name.to_string_lossy().trim_start_matches('.').to_string())
+        .unwrap_or_default();
+    let path = profile_dir.to_string_lossy().to_lowercase();
+    let hash = format!("{:x}", Sha256::digest(path.as_bytes()));
+    format!(r"\\.\pipe\{name}-{}", &hash[..16])
 }
 
 /// What showed a host to be running.
@@ -398,28 +392,12 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn profile_dir_basename_picks_the_pipe() {
-        assert_eq!(
-            endpoint_in(Path::new(r"C:\Users\ian\.plexi-alpha")),
-            PathBuf::from(r"\\.\pipe\plexi-alpha")
-        );
-        assert_eq!(
-            endpoint_in(Path::new(r"C:\Users\ian\.plexi")),
-            PathBuf::from(r"\\.\pipe\plexi")
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn pipe_name_is_channel_scoped() {
-        assert_eq!(pipe_name_for_channel(None), r"\\.\pipe\plexi");
-        assert_eq!(
-            pipe_name_for_channel(Some("alpha")),
-            r"\\.\pipe\plexi-alpha"
-        );
-        assert_eq!(
-            pipe_name_for_channel(Some("pr-1604")),
-            r"\\.\pipe\plexi-pr-1604"
-        );
+    fn each_profile_has_its_own_pipe() {
+        let pipe = |dir: &str| endpoint_in(Path::new(dir)).display().to_string();
+        let alpha = pipe(r"C:\Users\one\.plexi-alpha");
+        assert!(alpha.starts_with(r"\\.\pipe\plexi-alpha-"), "{alpha}");
+        assert_eq!(alpha, pipe(r"c:\users\ONE\.plexi-alpha"));
+        assert_ne!(alpha, pipe(r"C:\Users\one\.plexi"));
+        assert_ne!(alpha, pipe(r"C:\Users\two\.plexi-alpha"));
     }
 }

@@ -163,6 +163,7 @@ fn terminal_selection_tracks_pointer_at_fractional_scale() {
 
 /// Scenes cannot seed terminal PTY output. Exercise the real terminal
 /// widget with the same ANSI fixture used by installed-host validation.
+#[cfg(unix)]
 #[test]
 fn screenshot_terminal_bold_and_shades() {
     for ppp in [1.0, 2.0] {
@@ -239,6 +240,7 @@ fn screenshot_terminal_bold_and_shades() {
 }
 
 /// Reproduce a Neovim-style clock icon against adjacent colored cells.
+#[cfg(unix)]
 #[test]
 fn screenshot_terminal_nvim_clock_narrow() {
     let mut h = PlexiUiHarness::new_sized_ppp(480.0, 240.0, 2.0);
@@ -305,6 +307,7 @@ fn screenshot_terminal_nvim_clock_narrow() {
 }
 
 /// The inverted cursor glyph must not spill into a differently colored cell.
+#[cfg(unix)]
 #[test]
 fn screenshot_terminal_cursor_clock_stays_in_cell() {
     let mut h = PlexiUiHarness::new_sized_ppp(480.0, 240.0, 2.0);
@@ -540,6 +543,7 @@ open(out + ".done", "w").close()
 
 /// Exercise egui input ownership and the real terminal widget/PTY writer.
 /// Scene keys cannot express separate press, repeat and release events.
+#[cfg(unix)]
 #[test]
 fn terminal_kitty_press_repeat_release_reaches_pty_once() {
     let mut h = PlexiUiHarness::new_sized(900.0, 600.0);

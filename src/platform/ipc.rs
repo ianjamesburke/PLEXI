@@ -119,7 +119,7 @@ mod windows_impl {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{
-        ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+        ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -424,7 +424,12 @@ mod windows_impl {
             if connected == 0 {
                 let error = io::Error::last_os_error();
                 // A client can win the small window before ConnectNamedPipe.
-                if error.raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32) {
+                // One that also wrote and left gives ERROR_NO_DATA; what it
+                // wrote is still there to read.
+                let connected = [ERROR_PIPE_CONNECTED, ERROR_NO_DATA]
+                    .iter()
+                    .any(|&code| error.raw_os_error() == Some(code as i32));
+                if !connected {
                     // A cancelled/short-lived client consumes this instance.
                     // Replace its worker before reporting the failed accept;
                     // otherwise a few abandoned CLI connects would silently
