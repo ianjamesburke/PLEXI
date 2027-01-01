@@ -9,6 +9,8 @@ use super::*;
 /// PTY signals: the quiet window comes from the pane's event stream, and the
 /// confirmation comes from the rendered grid.
 #[cfg(test)]
+// Drives Unix shells and scripts.
+#[cfg(unix)]
 mod pane_send_submit_tests;
 /// Stint 0715: the sidebar's context row used to allocate `available_width`
 /// plus one unbudgeted `item_spacing.x`. egui stores a panel's *content* rect

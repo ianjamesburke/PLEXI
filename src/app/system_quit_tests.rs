@@ -6,7 +6,9 @@
 use crate::app::quit::ExitReason;
 use crate::platform::system_quit::{take_cancels, SystemQuitReason};
 use crate::testing::HostHarness;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 

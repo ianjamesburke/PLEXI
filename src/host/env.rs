@@ -832,6 +832,7 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "a|l|unset");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_program_without_a_slash_is_found_on_the_host_env_path() {
         use std::os::unix::fs::PermissionsExt;

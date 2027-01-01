@@ -2510,7 +2510,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let stream = listener.incoming().next().unwrap().unwrap();
             let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
+            BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
             let request: serde_json::Value = serde_json::from_str(&line).unwrap();
             crate::cli::test_env::hold_reply_stream(&request, stream);
             std::thread::sleep(Duration::from_millis(200));

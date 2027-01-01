@@ -100,7 +100,15 @@ jobs:
         if: ${{ !cancelled() && steps.restart.outcome == 'success' }}
         run: scripts\windows-smoke.ps1 -Step moved -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
 
-      - name: 8. Screenshot of the running window
+      - name: 8. Keys from Windows reach the shell and the shortcuts
+        if: ${{ !cancelled() && steps.restart.outcome == 'success' }}
+        run: scripts\windows-smoke.ps1 -Step keys -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
+
+      - name: 9. Windows PowerShell and cmd work too
+        if: ${{ !cancelled() && steps.restart.outcome == 'success' }}
+        run: scripts\windows-smoke.ps1 -Step shells -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
+
+      - name: 10. Screenshot of the running window
         if: ${{ !cancelled() && steps.host.outcome == 'success' }}
         run: scripts\windows-smoke.ps1 -Step screenshot -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
 
@@ -143,5 +151,5 @@ jobs:
             windows-smoke-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}-
             windows-smoke-
 
-      - name: Windows-only unit tests
-        run: cargo test --test windows_host_launch
+      - name: The whole test suite
+        run: cargo test --no-fail-fast

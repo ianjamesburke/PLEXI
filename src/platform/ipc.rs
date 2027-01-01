@@ -160,10 +160,6 @@ mod windows_impl {
         /// signatures exactly — otherwise every call site would need a `cfg`.
         /// Not `Sync`, but a stream is moved between threads, never shared.
         read_timeout: std::cell::Cell<Option<Duration>>,
-        /// True on the handle returned by `IpcListener::accept`. Only a server
-        /// handle may call `DisconnectNamedPipe`; a client calling it is an
-        /// error, so `shutdown` branches on this.
-        is_server: bool,
     }
 
     /// See the Unix counterpart.
@@ -177,11 +173,33 @@ mod windows_impl {
         Ok(IpcStream {
             file: std::io::stdin().as_handle().try_clone_to_owned()?.into(),
             read_timeout: std::cell::Cell::new(None),
-            is_server: false,
         })
     }
 
     impl IpcStream {
+        /// Test only: two connected ends, as `UnixStream::pair` gives.
+        #[cfg(test)]
+        pub(crate) fn pair() -> io::Result<(Self, Self)> {
+            let name = PathBuf::from(format!(r"\\.\pipe\plexi-pair-{}", uuid::Uuid::new_v4()));
+            let listener = IpcListener::bind(&name)?;
+            let ours = Self::connect(&name)?;
+            Ok((ours, listener.accept()?))
+        }
+
+        /// Test only: what has arrived, without waiting for more.
+        #[cfg(test)]
+        pub(crate) fn read_arrived(&mut self, into: &mut Vec<u8>) {
+            while let Ok(waiting @ 1..) = self.peek_available() {
+                let start = into.len();
+                into.resize(start + waiting as usize, 0);
+                let read = io::Read::read(self, &mut into[start..]).unwrap_or(0);
+                into.truncate(start + read);
+                if read == 0 {
+                    break;
+                }
+            }
+        }
+
         pub(super) fn peer_connected(&self) -> bool {
             self.peek_available().is_ok()
         }
@@ -217,7 +235,6 @@ mod windows_impl {
                     return Ok(Self {
                         file: std::fs::File::from(owned),
                         read_timeout: std::cell::Cell::new(None),
-                        is_server: false,
                     });
                 }
 
@@ -250,7 +267,6 @@ mod windows_impl {
             Ok(Self {
                 file: self.file.try_clone()?,
                 read_timeout: std::cell::Cell::new(self.read_timeout.get()),
-                is_server: self.is_server,
             })
         }
 
@@ -355,7 +371,7 @@ mod windows_impl {
     /// different one.  A pane spawn can then claim every bare instance and
     /// make the pipe name disappear, even with a four-handle queue.  Keeping
     /// every instance actively accepting removes that ordering race.
-    const PENDING_PIPE_BACKLOG: usize = 4;
+    pub(super) const PENDING_PIPE_BACKLOG: usize = 4;
 
     #[derive(Debug)]
     pub struct IpcListener {
@@ -446,7 +462,6 @@ mod windows_impl {
             let _ = sender.send(Ok(IpcStream {
                 file: std::fs::File::from(owned),
                 read_timeout: std::cell::Cell::new(None),
-                is_server: true,
             }));
         }
 
@@ -583,6 +598,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn accept_workers_keep_every_backlog_slot_reachable() {
+        use windows_impl::PENDING_PIPE_BACKLOG;
         let endpoint = PathBuf::from(format!(r"\\.\pipe\plexi-ipc-spare-{}", std::process::id()));
         let listener = IpcListener::bind(&endpoint).expect("bind");
 

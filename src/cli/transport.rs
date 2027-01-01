@@ -721,7 +721,7 @@ fn send_connected(payload: serde_json::Value) -> Result<crate::platform::ipc::Ip
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod transport_deadline_tests {
     use super::{connect_unix_deadline, send_line_to_socket, SocketTransportError};
     use std::io::{BufRead as _, BufReader};

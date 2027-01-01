@@ -416,6 +416,7 @@ fn install_panic_hook(panic_log: std::path::PathBuf) {
 
 #[cfg(test)]
 mod cli_tests {
+    #[cfg(unix)]
     use std::fs;
 
     #[cfg(unix)]

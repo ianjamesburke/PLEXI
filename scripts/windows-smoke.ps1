@@ -2,7 +2,7 @@
 #
 # Usage (PowerShell 7): pwsh scripts/windows-smoke.ps1 -Step host -Binary <plexi.exe>
 # Steps, in order: host, shell, typing, split, quit, restart, moved,
-# screenshot, cleanup.
+# keys, shells, screenshot, cleanup.
 # Each step leaves what the next one needs in <Evidence>/state.json. Every step
 # prints the real CLI output and exits 1 on the first claim it cannot prove.
 #
@@ -11,7 +11,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('host', 'shell', 'typing', 'split', 'quit', 'restart', 'moved', 'screenshot', 'cleanup')]
+    [ValidateSet('host', 'shell', 'typing', 'split', 'quit', 'restart', 'moved', 'keys', 'shells', 'screenshot', 'cleanup')]
     [string]$Step,
     [Parameter(Mandatory)][string]$Binary,
     [string]$Evidence = (Join-Path ([IO.Path]::GetTempPath()) 'plexi-windows-smoke')
@@ -138,19 +138,19 @@ function Ask-Pane([string]$Pane, [string]$Command, [string]$Pattern, [int]$Timeo
 }
 # PowerShell takes seconds to start on a busy runner; typing before it owns the
 # console would test the race, not the terminal. Wait for a prompt.
-function Wait-Prompt([string]$Pane, [int]$TimeoutSecs = 30) {
+function Wait-Prompt([string]$Pane, [int]$TimeoutSecs = 30, [string]$Prompt = '^PS .*>\s*$') {
     $deadline = (Get-Date).AddSeconds($TimeoutSecs)
     do {
         $lines = Read-Pane $Pane
         $last = $lines | Where-Object { $_.Trim() } | Select-Object -Last 1
-        if ($last -match '^PS .*>\s*$') {
+        if ($last -match $Prompt) {
             Log "pane $Pane shows:`n$(($lines | Where-Object { $_.Trim() } | ForEach-Object { "    | $_" }) -join "`n")"
             return
         }
         Start-Sleep -Milliseconds 500
     } while ((Get-Date) -lt $deadline)
     Log "pane $Pane shows:`n$(($lines | ForEach-Object { "    | $_" }) -join "`n")"
-    throw "NOT PROVEN: pane $Pane never showed a PowerShell prompt"
+    throw "NOT PROVEN: pane $Pane never showed a prompt matching $Prompt"
 }
 function New-Marker { return -join ((97..122) | Get-Random -Count 6 | ForEach-Object { [char]$_ }) }
 function Get-ShellPid([string]$Pane) {
@@ -367,6 +367,103 @@ function Step-Restart {
 # Apart from Step-Restart, which covers the directories panes were opened in.
 function Step-Moved {
     Assert ((Get-Cwd $state['moved']) -eq 'dir-moved') 'a shell that changed directory is back where it was'
+}
+# Keys through Windows itself, as a keyboard sends them, not through the CLI.
+function Step-Keys {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -Namespace Smoke -Name User32 -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+[DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+'@
+    $one = $state['one']
+    $null = Invoke-Plexi @('pane', 'focus', $one)
+    $window = (Get-Process -Id $state['hostPid']).MainWindowHandle
+    Assert ($window -ne [IntPtr]::Zero) 'the host has a window'
+    # Windows lets a process take the foreground only after input; Alt counts.
+    [Smoke.User32]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+    [Smoke.User32]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    $null = [Smoke.User32]::SetForegroundWindow($window)
+    Start-Sleep -Seconds 1
+    $owner = ((Invoke-Plexi @('pane', 'layout') -Quiet).Out | ConvertFrom-Json).input_owner
+    Log "input owner: $($owner | ConvertTo-Json -Compress)"
+    Assert ($owner.kind -ne 'os_unfocused') 'the window has the keyboard'
+
+    function Wait-Line([string]$Pane, [string]$Pattern, [string]$Claim) {
+        $deadline = (Get-Date).AddSeconds(15)
+        do {
+            Start-Sleep -Milliseconds 300
+            $hit = @(Read-Pane $Pane | Where-Object { $_.Trim() -match "^(?:$Pattern)$" })
+        } while (-not $hit.Count -and (Get-Date) -lt $deadline)
+        if (-not $hit.Count) { Log "pane $Pane shows:`n$((Read-Pane $Pane | Where-Object { $_.Trim() }) -join "`n")" }
+        Assert ([bool]$hit.Count) $Claim
+    }
+    $tag = New-Marker
+    [Windows.Forms.SendKeys]::SendWait("'$tag-' {+} {(}6*7{)}{ENTER}")
+    Wait-Line $one "$tag-42" 'typed keys ran a command'
+
+    $tag = New-Marker
+    [Windows.Forms.SendKeys]::SendWait("Start-Sleep 300{ENTER}")
+    Start-Sleep -Seconds 2
+    [Windows.Forms.SendKeys]::SendWait('^c')
+    Start-Sleep -Seconds 1
+    [Windows.Forms.SendKeys]::SendWait("'$tag-' {+} {(}6*7{)}{ENTER}")
+    Wait-Line $one "$tag-42" 'Ctrl+C stopped a running command'
+
+    $tag = New-Marker
+    Set-Clipboard "'$tag-' + (6*7)"
+    [Windows.Forms.SendKeys]::SendWait('^v{ENTER}')
+    Wait-Line $one "$tag-42" 'Ctrl+V pasted'
+
+    $before = @(Get-Panes)
+    [Windows.Forms.SendKeys]::SendWait('^+d')
+    $deadline = (Get-Date).AddSeconds(15)
+    do {
+        Start-Sleep -Milliseconds 300
+        $new = @(Get-Panes | Where-Object { $_.id -notin $before.id })
+    } while (-not $new.Count -and (Get-Date) -lt $deadline)
+    Assert ($new.Count -eq 1) 'Ctrl+Shift+D split the pane'
+    Wait-Prompt "$($new[0].id)"
+    $focused = { (@(Get-Panes) | Where-Object focused).id }
+    Assert ((& $focused) -eq $new[0].id) 'the new pane has focus'
+    [Windows.Forms.SendKeys]::SendWait('%{LEFT}')
+    Start-Sleep -Seconds 1
+    Assert ((& $focused) -ne $new[0].id) 'Alt+Left moved focus'
+    [Windows.Forms.SendKeys]::SendWait('^+p')
+    Start-Sleep -Seconds 1
+    Save-Screenshots 'palette'
+    [Windows.Forms.SendKeys]::SendWait('{ESC}')
+    $null = Invoke-Plexi @('pane', 'close', "$($new[0].id)")
+}
+# The shells Windows ships with, for people without PowerShell 7.
+function Step-Shells {
+    $null = Invoke-Plexi @('host', 'stop') -AllowFailure
+    $system = [Environment]::SystemDirectory
+    $moved = Join-Path $workRoot 'dir-moved'
+    try {
+        foreach ($shell in @(
+            @{ path = "$system\WindowsPowerShell\v1.0\powershell.exe"; prompt = '^PS .*>\s*$'; ask = { param($t) "`"$t`:`" + `$PSVersionTable.PSVersion.Major" }; answer = '5'; cd = "Set-Location '$moved'" },
+            @{ path = "$system\cmd.exe"; prompt = '^[A-Z]:\\.*>\s*$'; ask = { param($t) "echo $t`:%OS%" }; answer = 'Windows_NT'; cd = "cd /d $moved" }
+        )) {
+            $env:SHELL = $shell.path
+            Start-PlexiHost
+            $pane = New-Pane @('--name', "smoke-$([IO.Path]::GetFileNameWithoutExtension($shell.path))", '--cwd', (Join-Path $workRoot 'dir-one'))
+            Wait-Prompt $pane -Prompt $shell.prompt
+            $tag = New-Marker
+            $null = Ask-Pane $pane (& $shell.ask $tag) "$tag`:$($shell.answer)"
+            $null = Invoke-Plexi @('pane', 'send', $pane, "$($shell.cd)`r")
+            $deadline = (Get-Date).AddSeconds(10)
+            do {
+                Start-Sleep -Milliseconds 300
+                $cwd = (@(Get-Panes) | Where-Object { "$($_.id)" -eq $pane }).cwd
+            } while ($cwd -ne $moved -and (Get-Date) -lt $deadline)
+            Assert ($cwd -eq $moved) "$($shell.path) runs, and Plexi follows its folder ($cwd)"
+            $null = Invoke-Plexi @('pane', 'close', $pane)
+            $null = Invoke-Plexi @('host', 'stop')
+        }
+    } finally {
+        $env:SHELL = $null
+        if (-not (Get-HostStatus).ready) { Start-PlexiHost }
+    }
 }
 function Step-Screenshot {
     Save-Screenshots 'window'

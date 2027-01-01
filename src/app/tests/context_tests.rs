@@ -78,6 +78,7 @@ fn failed_workspace_save_remains_dirty_for_retry() {
 /// Stint 1517: marking the workspace dirty with nothing changed does not
 /// rewrite the file (every write replaces it by rename, so its inode would
 /// change); a real change still writes.
+#[cfg(unix)]
 #[test]
 fn unchanged_workspace_is_not_rewritten() {
     use std::os::unix::fs::MetadataExt;
