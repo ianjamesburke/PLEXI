@@ -24,8 +24,29 @@ pub(crate) fn yield_activation_to_host(pid: u32) -> bool {
             }
         }
     }
+    #[cfg(windows)]
+    if !cfg!(test) {
+        // SAFETY: takes a process id and no pointers.
+        let allowed = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid)
+        };
+        if allowed != 0 {
+            log::info!("host_startup: live host pid={pid} may take the foreground");
+            return true;
+        }
+    }
     log::info!("host_startup: activation yield not available for live host pid={pid}");
     false
+}
+
+/// A process started in its own group, as `plexi host start` does, ignores
+/// Ctrl+C, and so would every shell it starts. Turn it back on.
+pub(crate) fn let_shells_take_ctrl_c() {
+    #[cfg(windows)]
+    // SAFETY: no handler is passed; this only clears the inherited flag.
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+    }
 }
 
 #[cfg(test)]

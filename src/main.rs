@@ -233,6 +233,8 @@ fn run_host(process_start: std::time::Instant) -> eframe::Result {
         log::warn!("host_startup: could not ensure local CLI shim: {error}");
     }
 
+    platform::attention::let_shells_take_ctrl_c();
+
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon.png"))
         .expect("the app icon is a PNG");
 
@@ -287,6 +289,8 @@ fn run_host(process_start: std::time::Instant) -> eframe::Result {
         // destroying the window, leaving a headless process behind.
         run_and_return: false,
         viewport,
+        // Windows would place a window this big partly off a small screen.
+        centered: cfg!(windows),
         ..Default::default()
     };
 

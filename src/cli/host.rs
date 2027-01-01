@@ -406,7 +406,7 @@ fn resolve_channel_paths() -> (PathBuf, PathBuf) {
 
 /// Best-effort PID lookup from the host lock or the Windows pipe owner.
 #[cfg(windows)]
-fn detect_pid(socket_path: &Path) -> Option<u32> {
+pub(crate) fn detect_pid(socket_path: &Path) -> Option<u32> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
     let stream = ipc::connect_timeout(socket_path, Duration::from_millis(100)).ok()?;

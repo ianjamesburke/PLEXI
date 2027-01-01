@@ -188,7 +188,10 @@ fn scheduled_same_size_passes(h: &mut HostHarness, width: f32) -> u32 {
         h.ctx
             .repaint_causes()
             .iter()
-            .any(|cause| cause.file.ends_with("egui_term/src/backend/mod.rs"))
+            .any(|cause| {
+                let file = cause.file.replace('\\', "/");
+                file.ends_with("egui_term/src/backend/mod.rs")
+            })
     };
     // egui answers every immediate request with two passes, the second
     // carrying no cause, so the pass after a shell-output wake is shell

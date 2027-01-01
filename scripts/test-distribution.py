@@ -200,7 +200,9 @@ def main(args):
             output = run(['powershell', '-NoProfile', '-Command', path_command + '; plexi --build-info'], env)
             assert json.loads(output.stdout)['build_id'] == 'old'
             launch_command = next(line.split(': ', 1)[1] for line in initial.stdout.splitlines() if line.startswith('Launch:'))
-            assert json.loads(run(['powershell', '-NoProfile', '-Command', launch_command], env).stdout)['build_id'] == 'old'
+            launched = root / 'launched'
+            run(['powershell', '-NoProfile', '-Command', launch_command], env | {'DISTRIBUTION_TEST_STARTED': str(launched)})
+            assert launched.read_text() == 'old'
         if os.name != 'nt':
             # Ordinary interactive shells must discover the owned command even
             # when an older unrelated command precedes it in the inherited PATH.

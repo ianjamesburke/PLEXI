@@ -62,8 +62,13 @@ fn source_tree_binary_requires_an_explicit_non_channel_profile() {
     assert_eq!(home.path().read_dir().unwrap().count(), 0);
     let named = run(home.path(), &["host", "status"]);
     assert!(named.status.success(), "{named:?}");
+    let endpoint = if cfg!(windows) {
+        format!(r"\\.\pipe\plexi-{PROFILE}-")
+    } else {
+        format!(".plexi-{PROFILE}/notify.sock")
+    };
     assert!(
-        String::from_utf8_lossy(&named.stdout).contains(&format!(".plexi-{PROFILE}/notify.sock")),
+        String::from_utf8_lossy(&named.stdout).contains(&endpoint),
         "{named:?}"
     );
 }

@@ -335,6 +335,7 @@ impl<'a> TerminalView<'a> {
                     egui::Event::Text(_)
                         | egui::Event::Key { .. }
                         | egui::Event::Copy
+                        | egui::Event::Cut
                         | egui::Event::Paste(_)
                 )
             });
@@ -373,6 +374,7 @@ impl<'a> TerminalView<'a> {
                 egui::Event::Text(_)
                 | egui::Event::Key { .. }
                 | egui::Event::Copy
+                | egui::Event::Cut
                 | egui::Event::Paste(_) => {
                     state.cursor_visible = true;
                     state.last_cursor_toggle = Instant::now();
@@ -563,11 +565,14 @@ impl<'a> TerminalView<'a> {
                     {
                         // Windows Terminal convention: Ctrl+C copies a selection
                         // (then clears it so the next Ctrl+C interrupts), else sends ^C.
+                        // Ctrl+Shift+C only ever copies.
                         let content = self.backend.selectable_content();
                         if content.trim().is_empty() {
-                            input_actions.push(InputAction::BackendCall(
-                                BackendCommand::Write([0x3].to_vec()),
-                            ));
+                            if !modifiers.shift {
+                                input_actions.push(InputAction::BackendCall(
+                                    BackendCommand::Write([0x3].to_vec()),
+                                ));
+                            }
                         } else {
                             input_actions
                                 .push(InputAction::WriteToClipboard(content));
@@ -1274,6 +1279,15 @@ fn process_keyboard_event(
                 BackendCommand::Paste(text)
             },
         ),
+        // Off the Mac, Ctrl+X arrives as a cut. A terminal has nothing to cut,
+        // and nano and emacs need the key.
+        egui::Event::Cut
+            if cfg!(not(target_os = "macos"))
+                && modifiers.ctrl
+                && !modifiers.shift =>
+        {
+            InputAction::BackendCall(BackendCommand::Write([0x18].to_vec()))
+        },
         egui::Event::Copy => {
             #[cfg(not(target_os = "windows"))]
             let copy_if_nonempty = |content: String| -> InputAction {

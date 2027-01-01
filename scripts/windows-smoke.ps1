@@ -373,6 +373,8 @@ function Step-Keys {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -Namespace Smoke -Name User32 -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int command);
 [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
 '@
     $one = $state['one']
@@ -414,6 +416,13 @@ function Step-Keys {
     [Windows.Forms.SendKeys]::SendWait("'$tag-' {+} {(}6*7{)}{ENTER}")
     Wait-Line $one "$tag-42" 'Ctrl+C stopped a running command'
 
+    # nano and emacs need Ctrl+X, which Windows apps take as "cut".
+    $tag = New-Marker
+    [Windows.Forms.SendKeys]::SendWait("'$tag-' {+} [int][Console]::ReadKey{(}1{)}.KeyChar{ENTER}")
+    Start-Sleep -Seconds 1
+    [Windows.Forms.SendKeys]::SendWait('^x')
+    Wait-Line $one "$tag-24" 'Ctrl+X reached the program'
+
     $tag = New-Marker
     Set-Clipboard "'$tag-' + (6*7)"
     [Windows.Forms.SendKeys]::SendWait('^v{ENTER}')
@@ -437,6 +446,15 @@ function Step-Keys {
     Start-Sleep -Seconds 1
     Save-Screenshots 'palette'
     [Windows.Forms.SendKeys]::SendWait('{ESC}')
+    # Opening Plexi again brings the running one back.
+    $null = [Smoke.User32]::ShowWindow($window, 6)
+    Start-Sleep -Seconds 1
+    Assert ([Smoke.User32]::GetForegroundWindow() -ne $window) 'the window is minimised'
+    $again = Start-Process -FilePath $Binary -ArgumentList $profileArgs -PassThru
+    $deadline = (Get-Date).AddSeconds(15)
+    do { Start-Sleep -Milliseconds 300 } while ([Smoke.User32]::GetForegroundWindow() -ne $window -and (Get-Date) -lt $deadline)
+    Assert ([Smoke.User32]::GetForegroundWindow() -eq $window) 'opening Plexi again brings its window to the front'
+    Assert ($again.WaitForExit(5000)) 'the second copy handed over and left'
     $null = Invoke-Plexi @('pane', 'close', "$($new[0].id)")
 }
 # The shells Windows ships with, for people without PowerShell 7.
