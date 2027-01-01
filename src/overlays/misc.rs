@@ -1,33 +1,9 @@
 use super::*;
-use crate::broker::permit::ContextRootProof;
+use crate::app::FocusKind;
 use crate::host::keys::{Action, Direction, KeyBindings};
 
 /// Shown in the root editor's title when socket input shared a frame with Enter.
 const SYNTHETIC_NOTE: &str = ": not applied, press Enter again";
-
-pub(crate) struct WindowChosenRoot(());
-
-/// The proof for a root a person chose in the Plexi window: typed or picked in
-/// the root editor, or taken from the focused view by their own keypress or
-/// click. The caller must have checked that the frame carried no synthetic
-/// input; this proves which UI handled the value, not that a human did
-/// (human-input evidence is stint 1283).
-pub(crate) fn window_chosen_root() -> ContextRootProof {
-    ContextRootProof::HostUi(WindowChosenRoot(()))
-}
-
-#[cfg(test)]
-impl PlexiApp {
-    /// Set up a fixture through the same boundary as a window-chosen root.
-    pub(crate) fn set_context_root(&mut self, root: std::path::PathBuf, id: Option<u64>) {
-        self.commit_context_root(
-            root,
-            id.unwrap_or(self.router.active().context_id),
-            window_chosen_root(),
-        )
-        .unwrap();
-    }
-}
 
 pub(super) fn section_label(ui: &mut egui::Ui, title: &str, colors: &Colors) {
     ui.label(
@@ -68,7 +44,9 @@ fn shortcut_section(
                     continue;
                 }
                 let combos: Vec<_> = chords.iter().map(Vec::as_slice).collect();
-                let label = group_label.or_else(|| actions.first()?.command_label());
+                let label = group_label.or_else(|| crate::host::keys::palette_commands()
+                        .find(|entry| Some(&entry.command) == actions.first())
+                        .map(|entry| entry.name));
                 if let [keys] = combos.as_slice() {
                     crate::ui::shortcuts::key_combo(ui, keys, colors);
                 } else {
@@ -113,7 +91,29 @@ fn should_render_changelog_body_line(line: &str) -> bool {
 }
 
 impl PlexiApp {
-    // layout-gap: no layout-report matrix yet
+    /// What an empty window shows.
+    pub(crate) fn draw_welcome_screen(&self, ui: &mut egui::Ui) {
+        use Action::*;
+        let area = egui::Rect::from_center_size(ui.max_rect().center(), egui::vec2(300.0, 200.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            crate::ui::typography::body_strong(ui, "This window has no terminal.", &self.colors);
+            ui.add_space(style::SPACE_MD);
+            shortcut_section(
+                ui,
+                "START",
+                &[
+                    (&[NewPageRight], Some("New terminal")),
+                    (&[ToggleCommandPalette], None),
+                    (&[NewContext], None),
+                    (&[ToggleShortcuts], None),
+                ],
+                area.width() / 2.0,
+                &self.key_bindings,
+                &self.colors,
+            );
+        });
+    }
+
     pub(crate) fn draw_shortcuts_overlay(&mut self, ctx: &egui::Context) {
         if !self.show_shortcuts {
             return;
@@ -147,8 +147,6 @@ impl PlexiApp {
                                 (&[NewPageRight], None),
                                 (&[NewContext], None),
                                 (&[ParkContext], None),
-                                (&[SplitHorizontal], None),
-                                (&[SplitVertical], None),
                                 (&[SplitRight], None),
                                 (&[SplitDown], None),
                                 (&[ClosePane], None),
@@ -159,11 +157,8 @@ impl PlexiApp {
                             shortcut_section(ui, "NAVIGATION", &[
                                 (&[Navigate(Left), Navigate(Down), Navigate(Up), Navigate(Right)], Some("Move focus")),
                                 (&[NextTab, PrevTab], Some("Next or previous tab")),
-                                (&[SelectPane(Left), SelectPane(Down), SelectPane(Up), SelectPane(Right)], Some("Extend pane selection")),
-                                (&[ZoomIn], None),
                                 (&[SwitchContext(0), SwitchContext(1), SwitchContext(2), SwitchContext(3),
                                     SwitchContext(4), SwitchContext(5), SwitchContext(6), SwitchContext(7), SwitchContext(8)], Some("Switch context by position")),
-                                (&[ContextZoomOut], None),
                                 (&[SwapPane(Left), SwapPane(Down), SwapPane(Up), SwapPane(Right)], Some("Swap pane")),
                                 (&[SendPane(Left), SendPane(Down), SendPane(Up), SendPane(Right)], Some("Send pane")),
                             ], cell_width, bindings, colors);
@@ -173,16 +168,9 @@ impl PlexiApp {
                         ui.add_space(style::SPACE_MD);
                         ui.vertical(|ui| {
                             ui.set_width(column_width);
-                            shortcut_section(ui, "PLUGINS & TOOLS", &[
+                            shortcut_section(ui, "TOOLS", &[
                                 (&[ToggleCommandPalette], None),
-                                (&[ShowActions], Some("Actions for the selection")),
-                                (&[OpenFileBrowser], None),
-                                (&[OpenQuickNote], None),
-                                (&[OpenNotesPicker], None),
-                                (&[OpenScratchpad], None),
                                 (&[ToggleSidebar], None),
-                                (&[ToggleAttentionQueue], None),
-                                (&[ToggleMinimap], None),
                             ], cell_width, bindings, colors);
                             ui.add_space(style::SPACE_SM);
                             shortcut_section(ui, "TERMINAL", &[
@@ -195,50 +183,12 @@ impl PlexiApp {
                             shortcut_section(ui, "SETTINGS", &[
                                 (&[OpenConfig], None),
                                 (&[ReloadConfig], None),
-                                (&[OpenSecretsManager], None),
                                 (&[RenamePane], None),
                                 (&[RenameContext], None),
                                 (&[SetContextRootFromCwd], None),
                                 (&[ToggleShortcuts], None),
                                 (&[Quit], None),
                             ], cell_width, bindings, colors);
-                        });
-                    });
-
-                    // ── Explorer: generated from the key table classify_key
-                    // reads, so it cannot drift from the key handling (stint 1555).
-                    ui.add_space(style::SPACE_MD);
-                    section_label(ui, "EXPLORER", colors);
-                    let explorer = crate::file_browser::explorer_shortcut_rows();
-                    let half = explorer.len().div_ceil(2);
-                    // Two equal columns whose gap matches the divider gap above
-                    // (SPACE_MD, the 1 pt divider, SPACE_MD), so the right half
-                    // starts under the right column of the sheet.
-                    let column_width = (ui.available_width() - 2.0 * style::SPACE_MD) / 2.0;
-                    let cell_width = (column_width - style::SPACE_SM) * 0.6;
-                    ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0 * style::SPACE_MD + 1.0;
-                        ui.columns(2, |columns| {
-                            for (index, (column, rows)) in
-                                columns.iter_mut().zip(explorer.chunks(half)).enumerate()
-                            {
-                                egui::Grid::new(("shortcuts_explorer", index))
-                                    .num_columns(2)
-                                    .min_col_width(0.0)
-                                    .max_col_width(cell_width)
-                                    .spacing([style::SPACE_SM, 4.0])
-                                    .show(column, |ui| {
-                                        for (label, combos) in rows {
-                                            let combos: Vec<&[&str]> =
-                                                combos.iter().map(Vec::as_slice).collect();
-                                            crate::ui::shortcuts::key_combo_list(
-                                                ui, &combos, None, colors,
-                                            );
-                                            shortcut_description(ui, label, colors);
-                                            ui.end_row();
-                                        }
-                                    });
-                            }
                         });
                     });
 
@@ -258,16 +208,14 @@ impl PlexiApp {
     pub(crate) fn shortcuts_handle_key(
         &mut self,
         input: &mut crate::app::input_router::PlexiInput,
-    ) -> crate::app::view_trait::KeyDisposition {
+    ) {
         let (modifiers, key) = self.key_bindings.toggle_shortcuts;
         if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
             || input.consume_key(modifiers, key)
         {
             self.show_shortcuts = false;
-            self.sync_shortcuts_focus();
             log::info!("shortcuts: closed from the keyboard");
         }
-        crate::app::view_trait::KeyDisposition::Consumed
     }
 
     pub(crate) fn toggle_changelog(&mut self) {
@@ -275,7 +223,6 @@ impl PlexiApp {
             self.close_changelog();
         } else {
             self.show_changelog = true;
-            self.push_focus_layer(crate::app::FocusKind::Changelog);
             log::info!("changelog: opened");
         }
     }
@@ -284,7 +231,6 @@ impl PlexiApp {
         self.update_confirm_prompt = false;
         if self.show_changelog {
             self.show_changelog = false;
-            self.reconcile_focus_layer(crate::app::FocusKind::Changelog, false);
             log::info!("changelog: closed");
         }
     }
@@ -292,7 +238,7 @@ impl PlexiApp {
     pub(crate) fn changelog_handle_key(
         &mut self,
         input: &mut crate::app::input_router::PlexiInput,
-    ) -> crate::app::view_trait::KeyDisposition {
+    ) {
         if self.update_confirm_prompt && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
         {
             self.update_confirm_prompt = false;
@@ -304,7 +250,6 @@ impl PlexiApp {
             }
             self.close_changelog();
         }
-        crate::app::view_trait::KeyDisposition::Consumed
     }
 
     /// Running version and update status. Ready and its confirm step share
@@ -551,10 +496,9 @@ impl PlexiApp {
                             "TextInputOverlay: set context root id={id} path={}",
                             resolved.display()
                         );
-                        if let Err(error) =
-                            self.commit_context_root(resolved, id, window_chosen_root())
-                        {
+                        if let Err(error) = self.commit_context_root(id, &resolved) {
                             log::info!("TextInputOverlay: root change refused: {error}");
+                            self.notice(&error);
                         }
                     }
                 }
@@ -620,38 +564,12 @@ impl PlexiApp {
             self.renaming_pane = None;
         } else if commit {
             let new_name = self.rename_buffer.trim().to_string();
-            if let Some(pane) = self.windows[self.active_window].panes.get_mut(&pane_id) {
-                if let Some(t) = pane.as_terminal_mut() {
-                    t.name_locked = !new_name.is_empty();
-                    t.name = if new_name.is_empty() {
-                        None
-                    } else {
-                        log::info!("rename_pane: pane {pane_id} name locked to {:?}", new_name);
-                        Some(new_name.clone())
-                    };
-                } else if let Some(a) = pane.as_view_mut() {
-                    // Let the plugin react first — TextEditorView persists the new
-                    // name into the note's frontmatter title.
-                    a.runtime.on_pane_renamed(&new_name);
-                    a.name = if new_name.is_empty() {
-                        a.runtime.display_name()
-                    } else {
-                        new_name.clone()
-                    };
-                    log::info!("rename_pane: view pane {pane_id} named {:?}", a.name);
-                }
+            if let Some(pane) = self.pane_mut(pane_id) {
+                log::info!("rename_pane: pane {pane_id} named {new_name:?}");
+                pane.name_locked = !new_name.is_empty();
+                pane.name = Some(new_name).filter(|name| !name.is_empty());
+                self.mark_workspace_dirty();
             }
-            let context_root = self
-                .origin_for_pane(pane_id)
-                .map(|origin| origin.context_root);
-            crate::host::event_log::emit_scoped(
-                crate::host::event_log::HostEvent::PaneRenamed {
-                    pane_id,
-                    name: new_name,
-                    timestamp: crate::host::event_log::now_timestamp(),
-                },
-                context_root.as_deref(),
-            );
             self.renaming_pane = None;
         }
     }
@@ -697,7 +615,6 @@ impl PlexiApp {
             Some(idx) if idx < self.router.len() => idx,
             _ => {
                 self.editing_description = None;
-                self.pop_focus_layer(&crate::app::FocusKind::ContextDescription);
                 return;
             }
         };
@@ -737,7 +654,6 @@ impl PlexiApp {
         if cancel {
             log::info!("context_description: edit cancelled ctx_idx={ctx_idx}");
             self.editing_description = None;
-            self.pop_focus_layer(&crate::app::FocusKind::ContextDescription);
         } else if commit {
             let new_desc = self.description_buffer.trim().to_string();
             self.router.get_mut(ctx_idx).description = if new_desc.is_empty() {
@@ -746,38 +662,42 @@ impl PlexiApp {
                 Some(new_desc)
             };
             self.editing_description = None;
-            self.pop_focus_layer(&crate::app::FocusKind::ContextDescription);
             self.mark_workspace_dirty();
             log::info!("context_description: updated ctx_idx={ctx_idx}");
         }
     }
 
-    pub(crate) fn rename_pane_handle_key(
+    /// The open dialog's own keys. A field dialog reads its keys as it draws.
+    pub(crate) fn handle_dialog_key(
         &mut self,
-        _input: &mut crate::app::input_router::PlexiInput,
-    ) -> crate::app::view_trait::KeyDisposition {
-        crate::app::view_trait::KeyDisposition::Consumed
+        kind: FocusKind,
+        input: &mut crate::app::input_router::PlexiInput,
+    ) {
+        match kind {
+            FocusKind::CommandPalette => self.palette_handle_key(input),
+            FocusKind::Changelog => self.changelog_handle_key(input),
+            FocusKind::Shortcuts => self.shortcuts_handle_key(input),
+            FocusKind::ConfirmClose
+            | FocusKind::ContextCloseConfirm
+            | FocusKind::RenamePane
+            | FocusKind::ContextRename
+            | FocusKind::ContextDescription
+            | FocusKind::TextInput => {}
+        }
     }
 
-    pub(crate) fn context_rename_handle_key(
-        &mut self,
-        _input: &mut crate::app::input_router::PlexiInput,
-    ) -> crate::app::view_trait::KeyDisposition {
-        crate::app::view_trait::KeyDisposition::Consumed
-    }
-
-    pub(crate) fn context_description_handle_key(
-        &mut self,
-        _input: &mut crate::app::input_router::PlexiInput,
-    ) -> crate::app::view_trait::KeyDisposition {
-        crate::app::view_trait::KeyDisposition::Consumed
-    }
-
-    pub(crate) fn text_input_handle_key(
-        &mut self,
-        _input: &mut crate::app::input_router::PlexiInput,
-    ) -> crate::app::view_trait::KeyDisposition {
-        crate::app::view_trait::KeyDisposition::Consumed
+    pub(crate) fn draw_dialog(&mut self, kind: FocusKind, ctx: &egui::Context) {
+        match kind {
+            FocusKind::ConfirmClose => self.draw_confirm_close(ctx),
+            FocusKind::CommandPalette => self.draw_palette(ctx),
+            FocusKind::RenamePane => self.draw_rename_pane_overlay(ctx),
+            FocusKind::ContextRename => self.draw_rename_context_overlay(ctx),
+            FocusKind::ContextDescription => self.draw_edit_description_overlay(ctx),
+            FocusKind::TextInput => self.draw_text_input_overlay(ctx),
+            FocusKind::ContextCloseConfirm => self.draw_context_close_confirm(ctx),
+            FocusKind::Changelog => self.draw_changelog_overlay(ctx),
+            FocusKind::Shortcuts => self.draw_shortcuts_overlay(ctx),
+        }
     }
 }
 

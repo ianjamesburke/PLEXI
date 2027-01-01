@@ -3,9 +3,7 @@
 //! The CLI writes a request line to the channel's `notify.sock` carrying a
 //! `response_file` correlation token; the host registers the open socket stream
 //! in [`ReplyRegistry`] and writes the response directly back over that stream.
-//! A caller inside the host process (a palette step, a test) registers an
-//! [`InProcessReply`] for its token instead and reads the reply from memory.
-//! A reply with neither has nowhere to go and is dropped with an error: the
+//! A reply with no stream has nowhere to go and is dropped with an error: the
 //! host never writes where a caller points it (stint 1285), in any build.
 
 use std::collections::{hash_map::Entry, HashMap};
@@ -31,15 +29,6 @@ pub(crate) const RESTART_CANCELLED: [u8; 1] = [0x18];
 /// Entries in `rpc/` or `ReplyRegistry` older than this are startup/stale
 /// garbage: no live request/response round trip spans ten minutes.
 const SWEEP_MAX_AGE: Duration = Duration::from_secs(600);
-
-/// Wire prefix distinguishing a `.err` slot-reply frame from raw slot bytes on
-/// the same socket stream.
-const SLOT_ERR_PREFIX: &[u8] = b"\x00PLEXI_ERR:";
-
-/// Wire sentinel representing a valid 0-byte slot payload on a socket stream
-/// so the client can distinguish an empty slot from a disconnected peer that
-/// closed the stream without answering.
-const SLOT_EMPTY_SENTINEL: &[u8] = b"\x00PLEXI_EMPTY\x00";
 
 type StreamMap = Mutex<HashMap<String, (Instant, IpcStream)>>;
 
@@ -70,7 +59,7 @@ fn prune_expired(map: &mut HashMap<String, (Instant, IpcStream)>) {
 pub(crate) struct ReplyRegistry;
 
 impl ReplyRegistry {
-    /// Observe connection closure without taking or consuming the reply stream.
+    #[cfg(test)]
     pub(crate) fn connected(response_file: &str) -> Option<bool> {
         let guard = host_reply_streams()
             .lock()
@@ -122,22 +111,6 @@ impl ReplyRegistry {
         guard.remove(response_file).map(|(_, stream)| stream)
     }
 
-    /// Drop the stream registered for `response_file` if its client has
-    /// gone; `true` when it was dropped or is no longer registered.
-    pub(crate) fn release_if_disconnected(response_file: &str) -> bool {
-        let mut guard = host_reply_streams()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match guard.get(response_file) {
-            None => true,
-            Some((_, stream)) if crate::platform::ipc::peer_connected(stream) => false,
-            Some(_) => {
-                guard.remove(response_file);
-                log::info!("rpc: dropped reply stream: client gone");
-                true
-            }
-        }
-    }
 
     /// Drop any registered stream for `response_file` without writing.
     pub(crate) fn remove(response_file: &str) {
@@ -145,98 +118,6 @@ impl ReplyRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.remove(response_file);
-    }
-}
-
-type InProcessMap = Mutex<HashMap<String, InProcessSlot>>;
-
-struct InProcessSlot {
-    reply: Option<Vec<u8>>,
-    /// Answered once already: like a socket stream, a slot takes one reply.
-    answered: bool,
-    on_reply: Box<dyn Fn() + Send>,
-}
-
-fn in_process_replies() -> &'static InProcessMap {
-    static REGISTRY: OnceLock<InProcessMap> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// A reply slot for a request made from inside the host process. The host
-/// answers it through [`write_response`], the same call that answers a
-/// socket caller, so an in-process caller sees exactly what a CLI caller
-/// would. Dropping it unregisters the token; a reply after that is dropped.
-pub(crate) struct InProcessReply {
-    token: String,
-}
-
-impl InProcessReply {
-    /// Register a fresh token. `on_reply` runs once the reply is stored, off
-    /// the registry lock, so a parked caller can be woken.
-    pub(crate) fn open(prefix: &str, on_reply: impl Fn() + Send + 'static) -> Self {
-        let token = format!("in-process/{prefix}-{}", uuid::Uuid::new_v4());
-        in_process_replies()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                token.clone(),
-                InProcessSlot {
-                    reply: None,
-                    answered: false,
-                    on_reply: Box::new(on_reply),
-                },
-            );
-        Self { token }
-    }
-
-    /// The correlation token to put in the request's `response_file`.
-    pub(crate) fn token(&self) -> &str {
-        &self.token
-    }
-
-    /// The reply, once the host has written it.
-    pub(crate) fn take(&self) -> Option<Vec<u8>> {
-        in_process_replies()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&self.token)
-            .and_then(|slot| slot.reply.take())
-    }
-
-    /// An in-process caller is registered for `token` and not yet answered.
-    pub(crate) fn waiting(token: &str) -> bool {
-        in_process_replies()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(token)
-            .is_some_and(|slot| !slot.answered)
-    }
-
-    /// Store `body` for `token` if an in-process caller registered it and
-    /// has not been answered.
-    fn deliver(token: &str, body: &[u8]) -> bool {
-        let mut guard = in_process_replies()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(slot) = guard.get_mut(token).filter(|slot| !slot.answered) else {
-            return false;
-        };
-        slot.answered = true;
-        slot.reply = Some(body.to_vec());
-        // The callback may take other locks; never run it under this one.
-        let on_reply = std::mem::replace(&mut slot.on_reply, Box::new(|| {}));
-        drop(guard);
-        on_reply();
-        true
-    }
-}
-
-impl Drop for InProcessReply {
-    fn drop(&mut self) {
-        in_process_replies()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.token);
     }
 }
 
@@ -326,9 +207,8 @@ fn read_stream_to_end(
         // Clear any timeout the transport left on the stream.
         let _ = stream.set_read_timeout(None);
     }
-    // A timeout can leave part of a secret reply in either buffer.
-    let mut buf = zeroize::Zeroizing::new(Vec::new());
-    let mut chunk = zeroize::Zeroizing::new([0u8; 8192]);
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
     let read = loop {
         if let Some(deadline) = deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -362,7 +242,7 @@ fn read_stream_to_end(
                 // Peer closed the socket without writing a stream reply.
                 Ok(None)
             } else {
-                Ok(Some(std::mem::take(&mut *buf)))
+                Ok(Some(buf))
             }
         }
         Err(e)
@@ -377,20 +257,6 @@ fn read_stream_to_end(
     }
 }
 
-/// A secret invocation has exactly one reply on its original connection. The
-/// host holds the request while this caller is connected, so there is no deadline.
-pub(crate) fn read_secret_reply(token: &str, stream: IpcStream) -> Result<String, PollError> {
-    drop(take_client_stream(token));
-    let bytes = read_stream_to_end(stream, None)?.unwrap_or_default();
-    String::from_utf8(bytes).map_err(|error| {
-        let _discard = zeroize::Zeroizing::new(error.into_bytes());
-        PollError::Unreadable(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Invalid UTF-8 in secret reply",
-        ))
-    })
-}
-
 /// Wait for the host's reply on the `notify.sock` stream registered for
 /// `response_file`. `None` timeout waits forever (`plexi notify --timeout 0`).
 pub(crate) fn poll_bytes(
@@ -399,7 +265,6 @@ pub(crate) fn poll_bytes(
 ) -> Result<Vec<u8>, PollError> {
     let stream = take_client_stream(response_file).ok_or_else(no_reply_connection)?;
     match read_stream_to_end(stream, timeout)? {
-        Some(bytes) if bytes.as_slice() == SLOT_EMPTY_SENTINEL => Ok(Vec::new()),
         Some(bytes) => Ok(bytes),
         None => Err(closed_without_reply()),
     }
@@ -426,63 +291,8 @@ fn closed_without_reply() -> PollError {
     PollError::Closed
 }
 
-/// Requests answered with the writer's own bytes. A refusal of one needs the
-/// error frame, or its JSON is indistinguishable from a value.
-pub(crate) fn replies_with_raw_bytes(request_type: &str) -> bool {
-    matches!(
-        request_type,
-        "slot_read" | "slot_wait" | "pane_message_recv" | "pane_result_read"
-    )
-}
-
-/// A refusal of `request_type` as it goes on the caller's connection.
-pub(crate) fn refusal_bytes(request_type: &str, reply: &serde_json::Value) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    if replies_with_raw_bytes(request_type) {
-        bytes.extend_from_slice(SLOT_ERR_PREFIX);
-    }
-    bytes.extend_from_slice(reply.to_string().as_bytes());
-    bytes
-}
-
-/// A slot-read round trip answers with either raw payload bytes or a JSON
-/// error (`<response_file>.err`).
-pub(crate) enum SlotReply {
-    Data(Vec<u8>),
-    Err(Vec<u8>),
-}
-
-/// Read a slot reply from the `notify.sock` stream registered for
-/// `response_file`.
-pub(crate) fn poll_slot_reply(
-    response_file: &str,
-    timeout: Option<Duration>,
-) -> Result<SlotReply, PollError> {
-    let stream = take_client_stream(response_file).ok_or_else(no_reply_connection)?;
-    let Some(bytes) = read_stream_to_end(stream, timeout)? else {
-        return Err(closed_without_reply());
-    };
-    Ok(slot_reply(bytes))
-}
-
-/// Split a slot reply's wire bytes into its data or error frame.
-pub(crate) fn slot_reply(bytes: Vec<u8>) -> SlotReply {
-    if let Some(err_bytes) = bytes.strip_prefix(SLOT_ERR_PREFIX) {
-        return SlotReply::Err(err_bytes.to_vec());
-    }
-    if bytes.as_slice() == SLOT_EMPTY_SENTINEL {
-        return SlotReply::Data(Vec::new());
-    }
-    SlotReply::Data(bytes)
-}
-
 fn write_to_registered_stream(mut stream: IpcStream, wire_body: &[u8]) -> std::io::Result<()> {
-    let payload = if wire_body.is_empty() {
-        SLOT_EMPTY_SENTINEL
-    } else {
-        wire_body
-    };
-    stream.write_all(payload)?;
+    stream.write_all(wire_body)?;
     stream.flush()?;
     #[cfg(unix)]
     let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -490,44 +300,21 @@ fn write_to_registered_stream(mut stream: IpcStream, wire_body: &[u8]) -> std::i
 }
 
 /// Host-side response write: sends `body` to the caller registered for
-/// `response_file` (or its base token when `response_file` ends with `.err`):
-/// over its open `notify.sock` stream in [`ReplyRegistry`], or into its
-/// [`InProcessReply`]. With neither the reply is dropped and logged as an
-/// error. Test and production builds take this same path.
+/// `response_file` over its open `notify.sock` stream in [`ReplyRegistry`].
+/// With no stream the reply is dropped and logged as an error. Test and
+/// production builds take this same path.
 pub(crate) fn write_response(response_file: &str, body: &[u8]) -> bool {
-    if let Some(delivered) = deliver(response_file, body) {
-        return delivered;
-    }
-    if let Some(base) = response_file.strip_suffix(".err") {
-        let mut framed = Vec::with_capacity(SLOT_ERR_PREFIX.len() + body.len());
-        framed.extend_from_slice(SLOT_ERR_PREFIX);
-        framed.extend_from_slice(body);
-        if let Some(delivered) = deliver(base, &framed) {
-            return delivered;
+    let Some(stream) = ReplyRegistry::take(response_file) else {
+        log::error!("rpc: no live reply stream; reply dropped");
+        return false;
+    };
+    match write_to_registered_stream(stream, body) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("rpc: stream write failed: {e}");
+            false
         }
     }
-    log::error!("rpc: no live reply stream; reply dropped");
-    false
-}
-
-/// `Some(written)` when a caller is registered for `token`.
-fn deliver(token: &str, body: &[u8]) -> Option<bool> {
-    if let Some(stream) = ReplyRegistry::take(token) {
-        return Some(match write_to_registered_stream(stream, body) {
-            Ok(()) => true,
-            Err(e) => {
-                log::warn!("rpc: stream write failed: {e}");
-                false
-            }
-        });
-    }
-    InProcessReply::deliver(token, body).then_some(true)
-}
-
-/// Alias for [`write_response`] for raw byte payloads.
-#[allow(dead_code)]
-pub(crate) fn write_raw_response(response_file: &str, body: &[u8]) -> bool {
-    write_response(response_file, body)
 }
 
 /// `write_response` for a JSON value.
@@ -537,56 +324,6 @@ pub(crate) fn write_json_response(response_file: &str, value: serde_json::Value)
         Err(e) => {
             log::error!("rpc: could not serialize response: {e}");
             false
-        }
-    }
-}
-
-/// A sensitive JSON reply (the `plexi secret get` value) staged for its
-/// waiting socket stream: the stream is taken from [`ReplyRegistry`] and the
-/// body serialized, so a permit can commit the hand-over without holding its
-/// lock across the blocking write in [`StagedReply::send`]. It never touches
-/// the filesystem, even when no stream is registered.
-pub(crate) struct StagedReply {
-    response_file: String,
-    stream: IpcStream,
-    json: zeroize::Zeroizing<String>,
-}
-
-pub(crate) fn stage_stream_only_json_response(
-    response_file: &str,
-    value: impl serde::Serialize,
-) -> Option<StagedReply> {
-    let json = match serde_json::to_string(&value) {
-        Ok(json) => zeroize::Zeroizing::new(json),
-        Err(e) => {
-            log::error!("rpc: could not serialize stream-only response for {response_file:?}: {e}");
-            return None;
-        }
-    };
-    let Some(stream) = ReplyRegistry::take(response_file) else {
-        log::error!(
-            "rpc: refused to write stream-only response to filesystem for {response_file:?}"
-        );
-        return None;
-    };
-    Some(StagedReply {
-        response_file: response_file.to_string(),
-        stream,
-        json,
-    })
-}
-
-impl StagedReply {
-    pub(crate) fn send(self) -> bool {
-        match write_to_registered_stream(self.stream, self.json.as_bytes()) {
-            Ok(()) => true,
-            Err(e) => {
-                log::warn!(
-                    "rpc: stream-only write failed for {:?}: {e}",
-                    self.response_file
-                );
-                false
-            }
         }
     }
 }
@@ -833,46 +570,7 @@ mod tests {
         peer.join().unwrap();
     }
 
-    /// Stint 1957: an in-process caller gets its reply through the same
-    /// `write_response` that answers a socket caller, and is woken once.
-    #[test]
-    fn an_in_process_reply_arrives_through_write_response() {
-        let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = std::sync::Arc::clone(&woken);
-        let reply = InProcessReply::open("in-process-test", move || {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        });
-        assert_eq!(reply.take(), None);
-        assert!(write_response(reply.token(), b"{\"ok\":true}"));
-        assert!(!write_response(reply.token(), b"second"), "one reply per request");
-        assert_eq!(reply.take().as_deref(), Some(&b"{\"ok\":true}"[..]));
-        assert!(!write_response(reply.token(), b"late"), "taking the reply does not reopen the slot");
-        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let err = InProcessReply::open("in-process-err", || {});
-        assert!(write_response(&format!("{}.err", err.token()), b"{}"));
-        assert!(matches!(
-            err.take().map(slot_reply),
-            Some(SlotReply::Err(bytes)) if bytes == b"{}"
-        ));
-    }
 
-    /// The host never writes where a caller points it, in any build: a
-    /// reply with no registered caller is dropped and leaves no file.
-    #[test]
-    fn a_reply_without_a_caller_is_dropped_and_writes_no_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("w-response.json");
-        assert!(!write_response(path.to_str().unwrap(), b"{\"ok\":true}"));
-        let dropped = InProcessReply::open("dropped", || {});
-        let token = dropped.token().to_string();
-        drop(dropped);
-        assert!(!write_response(&token, b"late"));
-        assert!(!path.exists());
-        assert!(matches!(
-            poll_bytes(path.to_str().unwrap(), Some(Duration::from_millis(1))),
-            Err(PollError::Unreadable(_))
-        ));
-    }
 
     #[test]
     fn sweep_removes_only_stale_entries() {
@@ -905,122 +603,5 @@ mod tests {
         assert!(path.ends_with(".json"));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn request_json_round_trips_over_unix_stream_with_zero_rpc_files() {
-        use std::io::{BufRead, BufReader};
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let _profile = crate::config::set_test_profile_dir(dir.path().to_path_buf());
-        let sock_path = dir.path().join("notify.sock");
-        let listener = crate::platform::ipc::IpcListener::bind(&sock_path).expect("bind");
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        let server = std::thread::spawn(move || {
-            let mut h = crate::testing::HostHarness::new();
-            let pane_id = h.add_focused_terminal();
-            tx.send(pane_id).unwrap();
-            let stream = listener.incoming().next().unwrap().expect("accept");
-            let mut write_half = stream.try_clone().expect("clone");
-            let mut line = String::new();
-            BufReader::new(stream)
-                .read_line(&mut line)
-                .expect("read request");
-            let shell = h.shell_pid(pane_id);
-            crate::app::handle_socket_line(&line, &h.ipc_tx, Some(&[shell]), &mut write_half);
-            drop(write_half);
-            h.hidden_frame();
-        });
-
-        let reply = request_json(
-            &sock_path,
-            serde_json::json!({ "type": "list_panes" }),
-            Duration::from_secs(5),
-        )
-        .unwrap_or_else(|e| panic!("request_json failed: {e}"));
-        let expected_pane = rx.recv().expect("pane_id");
-        server.join().expect("server thread");
-
-        let panes = reply.as_array().expect("list_panes array");
-        assert!(
-            panes.iter().any(|p| p["id"] == expected_pane),
-            "list_panes reply over socket stream must include spawned pane {expected_pane}: {reply}"
-        );
-        assert!(
-            !dir.path().join("rpc").exists(),
-            "socket RPC must not create <profile>/rpc/ or any response files"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn parked_wait_holds_stream_across_logic_frames_until_event_fires() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let _profile = crate::config::set_test_profile_dir(dir.path().to_path_buf());
-        let mut h = crate::testing::HostHarness::new();
-        let pane_id = h.add_focused_terminal();
-
-        let wait_token = response_file_in(dir.path(), "slot-wait", "txt");
-        let (mut server_stream, client_stream) =
-            std::os::unix::net::UnixStream::pair().expect("pair");
-        register_client_stream(wait_token.clone(), client_stream);
-
-        let wait_req = plexi_protocol::HostRequest::SlotWait {
-            pane_id,
-            slot_name: "status".to_string(),
-            pattern: "^done:".to_string(),
-            timeout_secs: 5.0,
-            response_file: wait_token.clone(),
-        };
-        let line = serde_json::to_string(&wait_req).expect("serialize");
-        crate::app::handle_socket_line(&line, &h.ipc_tx, Some(&[h.shell_pid(pane_id)]), &mut server_stream);
-        drop(server_stream);
-
-        let token_for_client = wait_token.clone();
-        let client = std::thread::spawn(move || {
-            poll_slot_reply(&token_for_client, Some(Duration::from_secs(5)))
-        });
-
-        // Multiple App::logic frames run while the waiter is parked; stream stays open.
-        for _ in 0..4 {
-            h.hidden_frame();
-            assert!(
-                !client.is_finished(),
-                "waiter must stay blocked before slot matches"
-            );
-        }
-
-        // Now write a matching slot value; the parked waiter wakes and receives payload + EOF.
-        let write_token = response_file_in(dir.path(), "slot-write", "json");
-        let (mut write_srv, write_cli) = std::os::unix::net::UnixStream::pair().expect("pair");
-        register_client_stream(write_token.clone(), write_cli);
-        let write_req = plexi_protocol::HostRequest::SlotWrite {
-            pane_id,
-            slot_name: "status".to_string(),
-            content: b"done:ok".to_vec(),
-            append: false,
-            replace: true,
-            response_file: write_token.clone(),
-        };
-        let write_line = serde_json::to_string(&write_req).expect("serialize");
-        crate::app::handle_socket_line(&write_line, &h.ipc_tx, Some(&[h.shell_pid(pane_id)]), &mut write_srv);
-        drop(write_srv);
-        h.hidden_frame();
-
-        let write_ack: serde_json::Value = serde_json::from_str(
-            &poll_string(&write_token, Some(Duration::from_secs(2))).expect("slot write ack"),
-        )
-        .expect("slot write json");
-        assert_eq!(write_ack["ok"], true);
-
-        let reply = client
-            .join()
-            .expect("client thread")
-            .unwrap_or_else(|e| panic!("parked slot wait failed: {e}"));
-        assert!(matches!(reply, SlotReply::Data(bytes) if bytes == b"done:ok"));
-        assert!(
-            !dir.path().join("rpc").exists(),
-            "parked wait over socket stream must not create <profile>/rpc/ files"
-        );
-    }
 }

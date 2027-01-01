@@ -74,10 +74,8 @@ do_compile() (
     while IFS= read -r -d '' PATHNAME; do
         PATHS+=("$PATHNAME")
     done < "$LOG"
-    if ! SELECTION=$(bash "$SCRIPT_DIR/scoped-tests.sh" --compile-inputs "${PATHS[@]+"${PATHS[@]}"}"); then
-        echo "ERROR: cannot classify the merged files for PR #$PR on alpha $ALPHA_SHA; compile check incomplete." >&2
-        return 1
-    fi
+    # What can change a build: Rust sources, manifests, the toolchain and cargo's settings.
+    SELECTION=$(printf '%s\n' "${PATHS[@]+"${PATHS[@]}"}" | grep -E '(\.rs|(^|/)Cargo\.(toml|lock)|^rust-toolchain(\.toml)?|^\.cargo/config(\.toml)?)$' || true)
     if [ -z "$SELECTION" ]; then
         echo "==> Skipping alpha test-target compile for PR #$PR (no Rust build inputs changed)"
         return 0

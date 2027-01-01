@@ -77,9 +77,18 @@ impl SystemQuitInbox {
     pub(crate) fn install(wake: Arc<dyn UiWake>) -> Self {
         let (tx, rx) = UiMailbox::channel(wake, "system_quit");
         #[cfg(all(target_os = "macos", not(test)))]
-        macos::install(tx);
-        #[cfg(all(not(target_os = "macos"), not(test)))]
-        drop(tx);
+        macos::install(tx.clone());
+        Self::new(tx, rx)
+    }
+
+    /// An inbox no system request reaches, for an app that has no window yet.
+    pub(crate) fn detached(wake: Arc<dyn UiWake>) -> Self {
+        let (tx, rx) = UiMailbox::channel(wake, "system_quit");
+        Self::new(tx, rx)
+    }
+
+    #[cfg_attr(not(test), expect(unused_variables))]
+    fn new(tx: UiMailbox<SystemQuitReason>, rx: MailboxReceiver<SystemQuitReason>) -> Self {
         Self {
             rx,
             pending: false,

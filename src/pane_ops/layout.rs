@@ -1,16 +1,14 @@
-//! Layout operations on already-created panes: split, tab, close, navigate,
-//! zoom-free tree manipulation, font size, scroll.
+//! Layout operations on already-created panes: split, tab, close, move,
+//! navigate, scroll.
 
 use crate::app::PlexiApp;
-use crate::broker::pane_authority::GrantSource;
-use crate::host::command::Placement;
 use crate::host::context::{replace_child, Window};
 use crate::host::keys::Direction;
-use crate::host::pane::{Pane, TerminalPane};
-use plexi_host_model::model::PaneId;
+use crate::host::pane::Pane;
 use egui_term::BackendCommand;
 use egui_tiles::{Container, Tile, TileId};
-use std::collections::{HashMap, HashSet};
+use plexi_host_model::model::PaneId;
+use std::collections::HashMap;
 
 pub(crate) enum SwapResult {
     Swapped {
@@ -21,20 +19,14 @@ pub(crate) enum SwapResult {
     NoFocus,
 }
 
-/// Which rule of `choose_focus_after_close` picked the focus after a close.
-/// Named in the `close_tile: focus rule=` trace.
+/// Why a pane took focus after a close, for the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CloseFocusRule {
-    /// The tab the tab bar activated in place of the closed tab.
     TabSibling,
-    /// The only adjacent pane, or the first adjacent pane with no history.
     SpatialNeighbour,
-    /// Focus history chose between two equally adjacent panes.
     HistoryTieBreak,
-    /// No pane was adjacent; the newest live focus-history entry.
     History,
-    /// No pane was adjacent and history had no live entry.
-    NearestColumn,
+    LayoutSibling,
 }
 
 impl CloseFocusRule {
@@ -44,144 +36,9 @@ impl CloseFocusRule {
             Self::SpatialNeighbour => "spatial_neighbour",
             Self::HistoryTieBreak => "history_tie_break",
             Self::History => "history",
-            Self::NearestColumn => "nearest_column",
+            Self::LayoutSibling => "layout_sibling",
         }
     }
-}
-
-impl PlexiApp {
-    /// If `pane_id` in `windows[win_idx]` is a view pane that was opened as
-    /// an overlay over another pane (`hint = Some("overlay")`), restore the
-    /// original pane and return `true`. Otherwise return `false` and leave the
-    /// map unchanged. The departing overlay's directed pipes are retired: the
-    /// view that takes its slot back is a different instance (stint 1681).
-    ///
-    /// Restoring NEVER writes into the restored terminal. Cwd handoff is an
-    /// explicit `ViewCommand::CdRequest` only (#2145) — a coding agent may be
-    /// running in the terminal behind the overlay.
-    pub(crate) fn restore_overlay_replacement(&mut self, win_idx: usize, pane_id: PaneId) -> bool {
-        let Some(Pane::View(app)) = self.windows[win_idx].pop_overlay(pane_id) else {
-            return false;
-        };
-        let (plugin_id, type_id) = view_close_ids(&app.manifest_id, app.runtime.type_id());
-        log::info!(
-            "view_closed: plugin_id={plugin_id} type_id={type_id} pane_id={pane_id} reason=overlay_restored"
-        );
-        self.retire_directed_pipes_for(
-            &[(
-                crate::app::view_trait::ViewEmitter {
-                    pane_id,
-                    incarnation: app.incarnation,
-                },
-                plugin_id.clone(),
-            )],
-            plexi_protocol::PipeCloseReason::PeerClosed,
-        );
-        // No router lookup here, so the event is global-only.
-        crate::host::event_log::emit_scoped(
-            crate::host::event_log::HostEvent::ViewClosed {
-                plugin_id,
-                type_id,
-                pane_id,
-                reason: Some("overlay_restored".to_string()),
-                timestamp: crate::host::event_log::now_timestamp(),
-            },
-            None,
-        );
-        // An ephemeral terminal that exited while covered gets its exit rule now.
-        if let Some(term) = self.windows[win_idx]
-            .panes
-            .get(&pane_id)
-            .and_then(Pane::as_terminal)
-            .filter(|term| term.exited && term.ephemeral)
-        {
-            use crate::host::pane_lifecycle::ExitStatus;
-            use egui_term::PtyExitStatus;
-            let status = match term.exit_status {
-                Some(ExitStatus::Code(code)) => PtyExitStatus::Code(code),
-                Some(ExitStatus::Signal(signal)) => PtyExitStatus::Signal(signal),
-                Some(ExitStatus::Unknown) | None => PtyExitStatus::Unknown,
-            };
-            log::info!("pty: pane {pane_id} uncovered after its exit; applying the exit rule");
-            if let Err(error) = self.pty_event_tx.send((pane_id, egui_term::PtyEvent::Exit(status))) {
-                log::error!("pty: pane {pane_id} exit rule not queued: {error}");
-            }
-            self.ctx.request_repaint();
-        }
-        true
-    }
-}
-
-/// Catalog id vs runtime kind for a view close (overlay restore or `close_tile`).
-///
-/// Spawn events already split these: `plugin_id` is the manifest (`balls`) and
-/// `type_id` is the runtime (`python-wasm`). Copying `runtime.type_id()` into
-/// both fields made `plexi demo` wait forever for Balls to close. Builtins
-/// often use the same string for both, so the split is a no-op for them.
-fn view_close_ids(manifest_id: &str, runtime_type_id: &str) -> (String, String) {
-    (manifest_id.to_string(), runtime_type_id.to_string())
-}
-
-/// Pick the default [`plexi_protocol::SubContextLayout`] from `pane_count`
-/// when `--layout` is omitted in `plexi context sub`.
-///
-/// `egui_tiles::Grid` (and the portal minimap's `collect_tile_rects`) arranges
-/// tiles as a near-square grid (`ceil(sqrt(n)) × div_ceil(n, ceil(sqrt(n)))`),
-/// which only fills a multi-row rectangle without empty cells when `pane_count`
-/// is a perfect square (`4` → 2×2, `9` → 3×3, `16` → 4×4, …). Any non-square
-/// multi-pane count (`2`, `3`, `5`, `6`, `7`, `8`, …) would leave dead cells in
-/// a 2D grid, so it defaults to [`plexi_protocol::SubContextLayout::Columns`]
-/// (N equal full-height columns, zero empty cells). A single pane has no
-/// container wrapper in [`build_squad_tree`] regardless of layout.
-pub(crate) fn default_squad_layout(pane_count: usize) -> plexi_protocol::SubContextLayout {
-    if pane_count >= 4 {
-        let root = (pane_count as f64).sqrt() as usize;
-        if root * root == pane_count {
-            return plexi_protocol::SubContextLayout::Tiled;
-        }
-    }
-    if pane_count <= 1 {
-        plexi_protocol::SubContextLayout::Tiled
-    } else {
-        plexi_protocol::SubContextLayout::Columns
-    }
-}
-
-/// Default display name for the `idx`-th (0-based) pane seeded into a
-/// sub-context named `context_name`: `<name>-1`, `<name>-2`, …
-pub(crate) fn default_squad_pane_name(context_name: &str, idx: usize) -> String {
-    format!("{context_name}-{}", idx + 1)
-}
-
-/// Build a fresh tile tree holding `pane_ids` arranged per `layout`.
-/// Pure tile manipulation — no PlexiApp state, no pane creation.
-///
-/// A single pane becomes the root directly (no container wrapper), matching the
-/// shape `create_single_pane_tree` produces. Returns the tree plus the root tile
-/// of the *first* pane, which callers use as the window's initial focus.
-///
-/// Panics if `pane_ids` is empty — every caller seeds at least one pane, and a
-/// rootless window is not a state the host can render.
-pub(crate) fn build_squad_tree(
-    pane_ids: &[PaneId],
-    layout: plexi_protocol::SubContextLayout,
-) -> (egui_tiles::Tree<PaneId>, TileId) {
-    assert!(
-        !pane_ids.is_empty(),
-        "build_squad_tree requires at least one pane"
-    );
-    let mut tiles = egui_tiles::Tiles::default();
-    let pane_tiles: Vec<TileId> = pane_ids.iter().map(|id| tiles.insert_pane(*id)).collect();
-    let first_tile = pane_tiles[0];
-    let root = if pane_tiles.len() == 1 {
-        first_tile
-    } else {
-        match layout {
-            plexi_protocol::SubContextLayout::Tiled => tiles.insert_grid_tile(pane_tiles),
-            plexi_protocol::SubContextLayout::Columns => tiles.insert_horizontal_tile(pane_tiles),
-        }
-    };
-    (egui_tiles::Tree::new("plexi", root, tiles), first_tile)
 }
 
 /// Insert `new_pane_id` as a new tile next to `split_target` in `tree`.
@@ -198,7 +55,6 @@ pub(crate) fn insert_split_tile(
     split_target: Option<egui_tiles::TileId>,
     new_pane_id: PaneId,
     vertical: bool,
-    share: crate::host::command::ShareRatio,
     new_pane_first: bool,
 ) -> egui_tiles::TileId {
     use egui_tiles::LinearDir;
@@ -237,7 +93,6 @@ pub(crate) fn insert_split_tile(
             } else {
                 linear.children.push(new_tile);
             }
-            linear.shares.set_share(new_tile, share.numerator);
             return new_tile;
         }
     }
@@ -274,12 +129,6 @@ pub(crate) fn insert_split_tile(
         } else {
             tree.tiles.insert_vertical_tile(ordered)
         };
-        if let Some(Tile::Container(Container::Linear(ref mut lin))) =
-            tree.tiles.get_mut(container_tile)
-        {
-            lin.shares.set_share(target, share.denominator);
-            lin.shares.set_share(new_tile, share.numerator);
-        }
         if let Some(parent_id) = parent {
             if let Some(Tile::Container(parent_container)) = tree.tiles.get_mut(parent_id) {
                 replace_child(parent_container, target, container_tile);
@@ -295,261 +144,53 @@ pub(crate) fn insert_split_tile(
 /// A pane [`PlexiApp::unlink_pane_tile`] took out of its window.
 pub(crate) struct Unlinked {
     pub(crate) pane_id: PaneId,
-    pub(crate) pane: Option<Pane>,
-    /// Focus moved to a successor tile.
-    pub(crate) refocused: bool,
+    /// Dropping it ends its process.
+    pub(crate) _pane: Option<Pane>,
 }
 
 impl PlexiApp {
-    pub(crate) fn split_with_new_pane_at(
-        &mut self,
-        target_win: usize,
-        new_pane_id: PaneId,
-        vertical: bool,
-        share: crate::host::command::ShareRatio,
-        new_pane_first: bool,
-        keep_focus: bool,
-    ) -> Option<egui_tiles::TileId> {
-        let old_window_id = self.windows[target_win].window_id;
-        let old_focus = self.windows[target_win].focused_pane;
-        let focused =
-            self.windows[target_win].find_first_pane_in(self.windows[target_win].focused_pane?)?;
-        let Some(Tile::Pane(source_id)) = self.windows[target_win].tree.tiles.get(focused) else {
-            return None;
-        };
-        if !self.windows[target_win].panes.contains_key(source_id) {
-            return None;
-        }
-        let split_target = match self.windows[target_win].find_ancestor_tabs(focused) {
-            Some((tabs_id, _)) => tabs_id,
-            None => focused,
-        };
-        self.push_focus_history(old_window_id, old_focus);
-
-        let ctx_id = self.windows[target_win].context_id;
-        let ctx = &mut self.windows[target_win];
-        let new_tile = insert_split_tile(
-            &mut ctx.tree,
-            Some(split_target),
-            new_pane_id,
-            vertical,
-            share,
-            new_pane_first,
-        );
-
-        if !keep_focus {
-            self.windows[target_win].navigate_to(new_tile);
-            self.zoom.context_last_pane.insert(ctx_id, new_pane_id);
-        }
-        // Every caller saves a settled tree, not one the next frame would
-        // re-id (stint 1440). Simplify may move the new pane to another tile.
-        let window = &mut self.windows[target_win];
-        window.simplify_and_reconcile();
-        window.tree.tiles.find_pane(&new_pane_id)
-    }
-
-    /// Split the focused pane in the requested direction, creating a new pane
-    /// that mirrors the focused pane's type:
-    ///
-    /// - Terminal → new terminal in the same cwd
-    /// - App      → fresh instance of the same plugin (`open_view_by_id`)
-    ///
-    /// If no pane is focused, falls back to creating a full-size terminal.
-    pub(crate) fn split_focused_mirror(&mut self, placement: Placement, source: GrantSource) {
-        let active = self.active_window;
-        let Some(focused_tile) = self.windows[active].focused_pane else {
-            // No focused pane → create a full-size terminal in the active context.
-            // The empty-context path: if the context has no panes at all, replace
-            // the tree. If it has panes but none focused (rare), drop into the
-            // standard terminal split path which will no-op for now.
-            if self.windows[active].panes.is_empty() {
-                let context = self.pane_context_env_for_window(active);
-                let cwd = context.root.clone();
-                let launch = self.terminal_launch(source, context, cwd, None);
-                if let Some((tree, panes, root_tile)) = self.create_single_pane_tree(launch) {
-                    self.windows[active].tree = tree;
-                    self.windows[active].panes = panes.into();
-                    self.windows[active].note_tree_rebuilt();
-                    self.set_window_focused_pane(active, root_tile);
-                }
+    /// Split the focused pane and start a terminal in the new half: to the
+    /// right when `vertical`, else below.
+    pub(crate) fn split_focused(&mut self, vertical: bool) -> Option<PaneId> {
+        let win_idx = self.active_window;
+        let window = &self.windows[win_idx];
+        let old_window_id = window.window_id;
+        let old_focus = window.focused_pane;
+        let focused = window.find_first_pane_in(old_focus?)?;
+        // A split beside a tab goes beside the whole tab group.
+        let target_tile = window
+            .find_ancestor_tabs(focused)
+            .map_or(focused, |(tabs, _)| tabs);
+        let context = self.pane_context_env_for_window(win_idx);
+        let cwd = self.resolve_new_pane_cwd(None);
+        let launch = self.terminal_launch(context, cwd, None);
+        let placed = self
+            .construct_terminal(launch)
+            .map_err(|error| error.to_string())
+            .and_then(|pane| {
+                self.install_split(
+                    super::create::SplitPlacement {
+                        win_idx,
+                        target_tile,
+                        vertical,
+                        new_pane_first: false,
+                        keep_focus: false,
+                    },
+                    pane,
+                )
+            });
+        match placed {
+            Ok(pane_id) => {
+                self.push_focus_history(old_window_id, old_focus);
+                self.record_focused_pane_memory();
+                Some(pane_id)
             }
-            return;
-        };
-
-        let Some(Tile::Pane(focused_pane_id)) = self.windows[active].tree.tiles.get(focused_tile)
-        else {
-            return;
-        };
-        let focused_pane_id = *focused_pane_id;
-
-        // Determine the focused pane's type for the mirror decision.
-        // Capture plugin manifest_id up front so we can drop the immutable borrow
-        // before mutating in the App branch.
-        enum Kind {
-            Terminal,
-            View(String),
-        }
-        let kind = match self.windows[active].panes.get(&focused_pane_id) {
-            Some(Pane::Terminal(_)) => Kind::Terminal,
-            Some(Pane::View(a)) => Kind::View(a.manifest_id.clone()),
-            Some(Pane::Portal(_)) | None => return,
-        };
-
-        // `vertical` here follows split_with_new_pane semantics (not split_focused):
-        //   true  → split_h (side-by-side, new pane right) → Placement::Right
-        //   false → split_v (stacked,      new pane below) → Placement::Below
-        let vertical = matches!(placement, Placement::Right);
-
-        match kind {
-            Kind::Terminal => {
-                // `split_focused` uses inverted `vertical` semantics:
-                //   false → Horizontal container (column right)
-                //   true  → Vertical container (stacked below)
-                self.split_focused_from(source, !vertical, None, false, false, None);
-            }
-            Kind::View(manifest_id) => {
-                // Fresh instance of the same plugin at the requested placement.
-                // The layout hint maps directly to the split direction:
-                //   Placement::Right → "split_h" (side-by-side, new pane right)
-                //   Placement::Below → "split_v" (stacked,      new pane below)
-                //
-                // Force a fresh spawn (#0336): a mirror-split of a singleton
-                // (`focus_existing`) plugin must still duplicate the pane, so it
-                // bypasses the on_launch dedup policy that would otherwise focus
-                // the original and silently no-op the split.
-                let layout = if vertical { "split_h" } else { "split_v" };
-                let _ = self.launch_view_by_id_with_layout_forced(
-                    &manifest_id,
-                    Some(layout.to_string()),
-                    &[],
-                    None,
-                );
-            }
-        }
-    }
-
-    /// [`Self::split_focused_from`] for a person at the desktop.
-    #[cfg(test)]
-    pub(crate) fn split_focused(
-        &mut self,
-        vertical: bool,
-        initial_cmd: Option<&str>,
-        close_on_exit: bool,
-        new_pane_first: bool,
-        cwd_override: Option<std::path::PathBuf>,
-    ) -> Option<PaneId> {
-        self.split_focused_from(
-            GrantSource::DesktopInput,
-            vertical,
-            initial_cmd,
-            close_on_exit,
-            new_pane_first,
-            cwd_override,
-        )
-    }
-
-    /// Split the focused pane and spawn a terminal in the new slot. Returns
-    /// the new pane's id, or `None` when nothing was spawned (no focused pane,
-    /// or terminal creation failed).
-    pub(crate) fn split_focused_from(
-        &mut self,
-        source: GrantSource,
-        vertical: bool,
-        initial_cmd: Option<&str>,
-        close_on_exit: bool,
-        new_pane_first: bool,
-        cwd_override: Option<std::path::PathBuf>,
-    ) -> Option<PaneId> {
-        let old_window_id = self.windows[self.active_window].window_id;
-        let old_focus = self.windows[self.active_window].focused_pane;
-        let focused = self.windows[self.active_window]
-            .find_first_pane_in(self.windows[self.active_window].focused_pane?)?;
-
-        let Some(Tile::Pane(source_id)) = self.windows[self.active_window].tree.tiles.get(focused)
-        else {
-            return None;
-        };
-        if !self.windows[self.active_window]
-            .panes
-            .contains_key(source_id)
-        {
-            return None;
-        }
-        let cwd = self.resolve_new_pane_cwd(cwd_override);
-        log::info!(
-            "split_focused: cwd={cwd:?} context_root={:?}",
-            self.router.active().root
-        );
-        let ctx_id = self
-            .windows
-            .get(self.active_window)
-            .map(|w| w.context_id)
-            .unwrap_or(0);
-        let context_env = self.pane_context_env_for_context(ctx_id);
-        let launch = self.terminal_launch(
-            source,
-            context_env,
-            cwd,
-            initial_cmd.map(|command| super::construct::LaunchCommand {
-                command: command.to_string(),
-                close_on_exit,
-            }),
-        );
-        let launch = super::construct::TerminalLaunch {
-            ephemeral: close_on_exit,
-            ..launch
-        };
-        let new_id = launch.pane_id();
-        let pane = match self.construct_terminal(launch) {
-            Ok(pane) => pane,
             Err(error) => {
-                log::error!("Failed to create new terminal pane: {error}");
-                return None;
+                log::error!("split_focused: {error}");
+                self.notice(&error);
+                None
             }
-        };
-        let direction = if vertical { "vertical" } else { "horizontal" }.to_string();
-        log::info!("split_focused: emitting PaneSplit pane_id={new_id} direction={direction}");
-        crate::host::event_log::emit_scoped(
-            crate::host::event_log::HostEvent::PaneSplit {
-                pane_id: new_id,
-                direction,
-                timestamp: crate::host::event_log::now_timestamp(),
-            },
-            Some(&self.router.active().root),
-        );
-        if self.windows[self.active_window]
-            .panes
-            .insert(new_id, Pane::Terminal(Box::new(pane)))
-            .is_err()
-        {
-            return None;
         }
-
-        let split_target = match self.windows[self.active_window].find_ancestor_tabs(focused) {
-            Some((tabs_id, _)) => tabs_id,
-            None => focused,
-        };
-        self.push_focus_history(old_window_id, old_focus);
-
-        let ctx = &mut self.windows[self.active_window];
-        // The terminal shortcut convention uses false for right and true for below.
-        let new_tile = insert_split_tile(
-            &mut ctx.tree,
-            Some(split_target),
-            new_id,
-            !vertical,
-            crate::host::command::ShareRatio {
-                numerator: 1.0,
-                denominator: 1.0,
-            },
-            new_pane_first,
-        );
-        ctx.navigate_to(new_tile);
-        ctx.simplify_and_reconcile();
-        self.zoom.context_last_pane.insert(ctx_id, new_id);
-        log::info!("pane split: pane={new_id} source={focused:?} stacked={vertical}");
-
-        Some(new_id)
     }
 
     /// Construct `launch` and open it as a tab beside `anchor`; see
@@ -558,7 +199,7 @@ impl PlexiApp {
         &mut self,
         target_win_idx: usize,
         anchor: Option<PaneId>,
-        launch: super::construct::TerminalLaunch,
+        launch: super::create::TerminalLaunch,
     ) -> Result<PaneId, String> {
         self.windows
             .get(target_win_idx)
@@ -577,7 +218,7 @@ impl PlexiApp {
         &mut self,
         target_win_idx: usize,
         anchor: Option<PaneId>,
-        pane: TerminalPane,
+        pane: Pane,
     ) -> Result<PaneId, String> {
         let new_id = pane.id;
         // Empty context (welcome screen): the first pane becomes the tree root.
@@ -587,7 +228,7 @@ impl PlexiApp {
             );
             let ctx = &mut self.windows[target_win_idx];
             ctx.panes
-                .insert(new_id, Pane::Terminal(Box::new(pane)))
+                .insert(new_id, pane)
                 .map_err(|_| format!("pane id {new_id} is already installed"))?;
             let pane_tile = ctx.tree.tiles.insert_pane(new_id);
             let tab_tile = ctx.tree.tiles.insert_tab_tile(vec![pane_tile]);
@@ -612,7 +253,7 @@ impl PlexiApp {
         log::info!("install_tab: target_win_idx={target_win_idx} anchor={anchor} pane_id={new_id}");
         self.windows[target_win_idx]
             .panes
-            .insert(new_id, Pane::Terminal(Box::new(pane)))
+            .insert(new_id, pane)
             .map_err(|_| format!("pane id {new_id} is already installed"))?;
         self.push_focus_history(old_window_id, old_focus);
         self.insert_pane_as_tab(target_win_idx, focused, new_id, true);
@@ -781,9 +422,6 @@ impl PlexiApp {
         let moved = tabs.children.remove(from_idx);
         tabs.children.insert(to_idx, moved);
         log::info!("tab_reorder: container={container_tile:?} from_idx={from_idx} to_idx={to_idx}");
-        // A committed drag is a structural edit: a container anchor admitted
-        // before it is stale even after a drag back (stint 1632).
-        ctx.note_structural_edit();
         true
     }
 
@@ -795,25 +433,6 @@ impl PlexiApp {
             Some(f) => f,
             None => return,
         };
-        let focused_pane_id = self.windows[self.active_window]
-            .tree
-            .tiles
-            .get(focused)
-            .and_then(|tile| match tile {
-                Tile::Pane(pane_id) => Some(*pane_id),
-                _ => None,
-            });
-        if let Some(pane_id) = focused_pane_id {
-            if self.restore_overlay_replacement(self.active_window, pane_id) {
-                return;
-            }
-        }
-
-        if !focused_pane_id
-            .is_some_and(|id| self.windows[self.active_window].panes.contains_key(&id))
-        {
-            return;
-        }
         self.close_tile(self.active_window, focused);
     }
 
@@ -827,10 +446,6 @@ impl PlexiApp {
                     return;
                 }
                 let ctx_id = self.windows[ctx_idx].context_id;
-                self.emit_scope_invalidation(crate::host::scope::ScopeInvalidation::PaneClosed {
-                    pane_id,
-                    context_id: ctx_id,
-                });
                 self.close_tile(ctx_idx, tile_id);
                 // Mirror the guard in execute_close_pane: if the window is now empty
                 // and there are other pages in the same context, delete the zombie window.
@@ -848,144 +463,16 @@ impl PlexiApp {
                         self.delete_window(ctx_idx);
                     }
                 }
-                self.dissolve_sole_portal_after_close(ctx_id);
-                // An emptied subcontext collapses entirely — delete it and,
-                // when it was active, zoom back out like Cmd+Escape.
-                self.collapse_subcontext_if_empty(ctx_id);
                 return;
             }
         }
     }
 
-    /// Close a tile in a specific context by its TileId. Handles sibling focus
-    /// transfer, container cleanup, and pane removal.
-    pub(crate) fn close_tile(&mut self, ctx_idx: usize, tile_id: TileId) {
-        let Some(window) = self.windows.get(ctx_idx) else {
-            return;
-        };
-        let Some(Tile::Pane(pane_id)) = window.tree.tiles.get(tile_id) else {
-            return;
-        };
-        if !window.panes.contains_key(pane_id) {
-            return;
-        }
-        crate::app::attention_queue::retire_requester_approvals(self, &[*pane_id], None);
-        let closing = *pane_id;
-        let window_id = window.window_id;
-        if self
-            .host
-            .pane_selection(window_id)
-            .is_some_and(|s| s.panes.contains(pane_id))
-        {
-            self.host.clear_pane_selection(window_id);
-        }
-        self.observe_pane_spawns();
-        // While the pane is still present, so its own registry and plugin id
-        // are reachable.
-        self.retire_directed_pipes_in_slots(
-            &[closing],
-            plexi_protocol::PipeCloseReason::PeerClosed,
-        );
-        // Resolved up front: the unlink takes a mutable borrow of the window
-        // that a `&self` router lookup at the emit site would conflict with.
-        let context_root = self.context_root_for(self.windows[ctx_idx].context_id);
-        let Some(Unlinked {
-            pane_id: unlinked_id,
-            pane: mut removed_pane,
-            refocused,
-        }) = self.unlink_pane_tile(ctx_idx, tile_id)
-        else {
-            return;
-        };
-        log::info!("close_tile: emitting PaneClosed pane_id={unlinked_id}");
-        crate::host::event_log::emit_scoped(
-            crate::host::event_log::HostEvent::PaneClosed {
-                pane_id: unlinked_id,
-                timestamp: crate::host::event_log::now_timestamp(),
-            },
-            context_root.as_deref(),
-        );
-        if let Some(Pane::View(app)) = &removed_pane {
-            let (plugin_id, type_id) = view_close_ids(&app.manifest_id, app.runtime.type_id());
-            log::info!(
-                "view_closed: plugin_id={plugin_id} type_id={type_id} pane_id={unlinked_id} reason=closed"
-            );
-            crate::host::event_log::emit_scoped(
-                crate::host::event_log::HostEvent::ViewClosed {
-                    plugin_id,
-                    type_id,
-                    pane_id: unlinked_id,
-                    reason: Some("closed".to_string()),
-                    timestamp: crate::host::event_log::now_timestamp(),
-                },
-                context_root.as_deref(),
-            );
-        }
-        let closed_pane_id = Some(unlinked_id);
-
-        // ctx borrow is released — reap any routine live-run record for this
-        // pane (the destroy half of the overlap guard's register/reap pair;
-        // without it a closed run would block its routine forever), then park
-        // background WASM plugin runtimes; drop everything else.
-        if let Some(pane_id) = closed_pane_id {
-            let win_context_id = self.windows[ctx_idx].context_id;
-            if let Some(strip) = self.host.strip_mut(win_context_id) {
-                if strip.remove_pane(pane_id) {
-                    log::info!(
-                        "close_tile: removed pane {pane_id} from authoritative strip, cols={}",
-                        strip.column_count()
-                    );
-                }
-            }
-            if let Some(ref pane) = removed_pane {
-                let win_path = self.windows[ctx_idx].path.clone();
-                self.record_closed_agent_pane(win_context_id, &win_path, pane);
-                if let Some(slots) = pane.slots() {
-                    if !slots.is_empty() {
-                        self.closed_pane_slots.insert(pane_id, slots.clone());
-                    }
-                }
-            }
+    /// Close the pane in `tile_id`, ending its process.
+    pub(crate) fn close_tile(&mut self, win_idx: usize, tile_id: TileId) {
+        if let Some(unlinked) = self.unlink_pane_tile(win_idx, tile_id) {
+            log::info!("close_tile: closed pane_id={}", unlinked.pane_id);
             self.mark_workspace_dirty();
-            match crate::host::plugin_timeline::global().lock() {
-                Ok(mut timeline) => timeline.close_lifecycle_pane(pane_id),
-                Err(error) => log::error!("pane_lifecycle: closing pane {pane_id}: {error}"),
-            }
-            if let Some(pane) = removed_pane.as_mut() {
-                pane.revoke_credentials();
-            }
-            if self.pane_heartbeats.remove(&pane_id).is_some() {
-                log::info!("pane_heartbeat: pane_id={pane_id} removed reason=closed");
-            }
-            if self.pane_mailboxes.remove(&pane_id).is_some() {
-                log::info!("pane_mailbox: pane_id={pane_id} cleared reason=closed");
-            }
-            self.mark_panes_closed(&[pane_id]);
-            self.reclaim_pane_worktree(pane_id);
-            for name in self.scheduler.reap_pane(pane_id) {
-                log::info!("scheduler: routine '{name}' run ended — pane {pane_id} closed");
-            }
-        }
-        if let Some(Pane::View(view_pane)) = removed_pane {
-            let pane_id = view_pane.id;
-            // Hot reload (#83): drop any active watcher for this pane.
-            // Idempotent — no-op when the pane wasn't being watched.
-            self.hot_reload.unwatch(pane_id);
-            // State watch (stint 0644): same lifecycle, same idempotence.
-            self.state_watch.unwatch(pane_id);
-            // Tombstone any notifications this pane posted — they stay visible but
-            // their action buttons are hidden since the plugin can no longer respond.
-            self.tombstone_pane_notifications(pane_id);
-            // else: builtin view pane drops here
-        }
-
-        // The settled focus, not the chosen tile: simplify may have re-id'd it.
-        if let Some(new_focus) = self.windows[ctx_idx].focused_pane.filter(|_| refocused) {
-            self.record_close_focus_column(ctx_idx, new_focus);
-        }
-        if closed_pane_id.is_some() {
-            let context_id = self.windows[ctx_idx].context_id;
-            self.dissolve_sole_portal_after_close(context_id);
         }
     }
 
@@ -1128,51 +615,29 @@ impl PlexiApp {
         };
         Some(Unlinked {
             pane_id,
-            pane,
-            refocused: next.is_some(),
+            _pane: pane,
         })
     }
 
     /// Choose focus after closing a focused tile without leaving its window.
+    /// The first rule that finds a visible pane wins:
     ///
-    /// Stint 1251: the successor is the pane the user is looking next to, so
-    /// the rules run in this order and the first one that finds a visible pane
-    /// wins. The order is the whole policy; reorder the blocks below to change
-    /// it (for example, move the history block first to restore history-first).
-    ///
-    /// 1. `TabSibling`: the closed tile was a tab. Phase 2 of `close_tile`
-    ///    already activated the next tab (else the previous one); focus it so
-    ///    the tab bar and focus agree.
-    /// 2. `SpatialNeighbour` / `HistoryTieBreak`: the panes directly below and
-    ///    above in the same column, else the remembered panes of the columns
-    ///    directly left and right. When both sides are candidates, the newer
-    ///    window-local focus-history entry breaks the tie; with no entry, below
-    ///    beats above and left beats right.
-    /// 3. `History`: no adjacent pane; the newest live window-local history entry.
-    /// 4. `NearestColumn`: the closest remaining column, left before right.
-    pub(crate) fn choose_focus_after_close(
+    /// 1. The tab that took the closed tab's place.
+    /// 2. The pane below or above, else left or right, as drawn. When both
+    ///    sides exist, the one focused more recently wins.
+    /// 3. The window's most recently focused pane.
+    /// 4. The next pane in the layout.
+    fn choose_focus_after_close(
         &self,
         ctx_idx: usize,
         closing_tile: TileId,
-    ) -> Option<(TileId, CloseFocusRule)> {
-        self.choose_focus_after_closing(ctx_idx, closing_tile, &HashSet::new())
-    }
-
-    /// [`Self::choose_focus_after_close`] for several panes closing at once:
-    /// the rules run from `closing_tile`'s place and skip every pane in
-    /// `also_closing`, so focus is chosen once against the final layout.
-    pub(crate) fn choose_focus_after_closing(
-        &self,
-        ctx_idx: usize,
-        closing_tile: TileId,
-        also_closing: &HashSet<PaneId>,
     ) -> Option<(TileId, CloseFocusRule)> {
         let window = self.windows.get(ctx_idx)?;
         let is_visible_pane = |tile_id: TileId| {
             tile_id != closing_tile
                 && window.tree.active_tiles().contains(&tile_id)
                 && matches!(window.tree.tiles.get(tile_id), Some(Tile::Pane(pane_id))
-                    if window.panes.contains_key(pane_id) && !also_closing.contains(pane_id))
+                    if window.panes.contains_key(pane_id))
         };
         let newest_in_history = |candidates: &[TileId]| {
             self.pane_focus_history
@@ -1209,72 +674,17 @@ impl PlexiApp {
             }
         }
 
-        // 2. Spatial neighbour. Columns hold only visible panes in tree order,
-        // so the closed pane is found here only when it was not a tab.
-        let closing_pane = match window.tree.tiles.get(closing_tile) {
-            Some(Tile::Pane(pane_id)) => *pane_id,
-            _ => return None,
-        };
-        let window_panes: std::collections::HashSet<PaneId> =
-            window.panes.keys().copied().collect();
-        let columns: Vec<_> = self
-            .columns_for_context(window.context_id)
-            .into_iter()
-            .map(|column| crate::app::zoom::StripColumn {
-                panes: column
-                    .panes
-                    .into_iter()
-                    .filter(|pane_id| window_panes.contains(pane_id))
-                    .collect(),
-                ..column
-            })
-            .filter(|column| !column.panes.is_empty())
-            .collect();
-        let position = columns.iter().enumerate().find_map(|(column_pos, column)| {
-            column
-                .panes
-                .iter()
-                .position(|pane_id| *pane_id == closing_pane)
-                .map(|row_pos| (column_pos, row_pos))
-        });
-        let tile_for_pane = |pane_id: PaneId| {
-            window
-                .tree
-                .tiles
-                .find_pane(&pane_id)
+        // 2. Spatial neighbour.
+        for sides in [
+            [Direction::Down, Direction::Up],
+            [Direction::Left, Direction::Right],
+        ] {
+            let candidates: Vec<TileId> = sides
+                .into_iter()
+                .filter_map(|dir| window.find_pane_in_direction_from(closing_tile, dir))
                 .filter(|tile_id| is_visible_pane(*tile_id))
-        };
-        let column_pick = |column: &crate::app::zoom::StripColumn| {
-            column
-                .last_focused
-                .filter(|pane_id| column.panes.contains(pane_id))
-                .and_then(tile_for_pane)
-                .or_else(|| {
-                    column
-                        .panes
-                        .iter()
-                        .find_map(|pane_id| tile_for_pane(*pane_id))
-                })
-        };
-        if let Some((column_pos, row_pos)) = position {
-            let same_column = &columns[column_pos].panes;
-            let below = same_column[row_pos + 1..]
-                .iter()
-                .find_map(|pane_id| tile_for_pane(*pane_id));
-            let above = same_column[..row_pos]
-                .iter()
-                .rev()
-                .find_map(|pane_id| tile_for_pane(*pane_id));
-            let vertical: Vec<TileId> = [below, above].into_iter().flatten().collect();
-            if let Some(choice) = pick_neighbour(vertical.as_slice()) {
-                return Some(choice);
-            }
-            let left = column_pos
-                .checked_sub(1)
-                .and_then(|pos| column_pick(&columns[pos]));
-            let right = columns.get(column_pos + 1).and_then(column_pick);
-            let lateral: Vec<TileId> = [left, right].into_iter().flatten().collect();
-            if let Some(choice) = pick_neighbour(lateral.as_slice()) {
+                .collect();
+            if let Some(choice) = pick_neighbour(&candidates) {
                 return Some(choice);
             }
         }
@@ -1292,63 +702,13 @@ impl PlexiApp {
             return Some((tile_id, CloseFocusRule::History));
         }
 
-        // 4. Nearest remaining column, left before right.
-        let (column_pos, _) = position?;
-        (2..columns.len())
-            .flat_map(|distance| {
-                [
-                    column_pos.checked_sub(distance),
-                    Some(column_pos + distance).filter(|pos| *pos < columns.len()),
-                ]
-            })
-            .flatten()
-            .find_map(|pos| column_pick(&columns[pos]))
-            .map(|tile_id| (tile_id, CloseFocusRule::NearestColumn))
-    }
-
-    pub(super) fn record_close_focus_column(&mut self, ctx_idx: usize, tile_id: TileId) {
-        let Some(window) = self.windows.get(ctx_idx) else {
-            return;
-        };
-        let Some(Tile::Pane(pane_id)) = window.tree.tiles.get(tile_id) else {
-            return;
-        };
-        let context_id = window.context_id;
-        let pane_id = *pane_id;
-        let vp = self.active_strip_viewport();
-        let (viewport_w, gap) = (vp.canvas_rect.width(), vp.gap);
-        let is_columns = self.zoom.level == crate::app::zoom::ZoomLevel::Columns;
-        let strip = self.ensure_authoritative_strip(context_id);
-        strip.focus_pane(pane_id);
-        if is_columns {
-            if let Some(col_idx) = strip.find_column_for_pane(pane_id) {
-                strip.reveal_column_with_viewport(col_idx, viewport_w, gap);
-            }
-        }
-    }
-
-    /// Reclaim or retain the git worktree owned by `pane_id`, if any (stint 0668).
-    ///
-    /// Idempotent: removes the entry from `pane_worktrees` on first call and
-    /// caches the resulting [`crate::host::worktree::WorktreeCloseReport`] in
-    /// `last_worktree_close_reports` so `ClosePane` can report the disposition
-    /// even if `close_tile` ran first (or vice versa).
-    pub(crate) fn reclaim_pane_worktree(
-        &mut self,
-        pane_id: PaneId,
-    ) -> Option<crate::host::worktree::WorktreeCloseReport> {
-        let wt = self.pane_worktrees.remove(&pane_id)?;
-        let report = crate::host::worktree::reclaim_or_retain_worktree(&wt);
-        log::info!(
-            "pane_worktree: pane_id={pane_id} branch='{}' path='{}' action={} reason={}",
-            report.branch,
-            report.path.display(),
-            report.action,
-            report.reason.as_deref().unwrap_or("clean")
-        );
-        self.last_worktree_close_reports
-            .insert(pane_id, report.clone());
-        Some(report)
+        // 4. Next in the layout.
+        window
+            .tree
+            .active_tiles()
+            .into_iter()
+            .find(|tile_id| is_visible_pane(*tile_id))
+            .map(|tile_id| (tile_id, CloseFocusRule::LayoutSibling))
     }
 
     /// Select a deterministic pane for a window that has none focused.
@@ -1403,8 +763,6 @@ impl PlexiApp {
 
         let moved = if let Some(target) = pane_neighbor {
             self.windows[self.active_window].navigate_to(target);
-            // Signal the newly-focused pane so render_text_inputs auto-focuses
-            // the first TextInput on the next frame.
             true
         } else if dir == Direction::Left {
             log::info!("navigate({:?}): falling through to page navigation", dir);
@@ -1413,7 +771,7 @@ impl PlexiApp {
             self.active_window != old_active_window
         } else if dy != 0 {
             // Vertical boundary: jump to the first or last window in the current
-            // workspace (the minimap list). Down at bottom → last window;
+            // workspace Down at bottom → last window;
             // Up at top → first window. This is a list-end jump, not a one-step move.
             let ws_id = self.router.active().context_id;
             let jump_idx = if dy < 0 {
@@ -1509,7 +867,7 @@ impl PlexiApp {
         // Focus follows content: move focus to the tile now containing this pane.
         ctx.navigate_to(neighbor);
 
-        self.focus_pane_in_strip(pane_a);
+        self.record_focused_pane_memory();
 
         log::info!(
             "swap_pane({:?}): pane {} ↔ pane {} (tiles {:?} ↔ {:?})",
@@ -1762,7 +1120,6 @@ impl PlexiApp {
             grid_y: src_grid_y,
             window_id: win_id,
             context_id: ws_id,
-            tree_history: Default::default(),
         });
 
         self.active_window = self.windows.len() - 1;
@@ -1978,75 +1335,7 @@ impl PlexiApp {
         };
         let pane_id = *pane_id;
         if let Some(pane) = ctx.panes.get_mut(&pane_id) {
-            if let Some(t) = pane.as_terminal_mut() {
-                t.backend.process_command(BackendCommand::Scroll(lines));
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn adjust_focused_pane_font_size(&mut self, delta: f32) {
-        self.adjust_active_or_remembered_pane_font_size(delta);
-    }
-
-    /// Asks the focused plugin whether a user-initiated close may proceed. A plugin
-    /// with unsaved work vetoes and shows its own prompt.
-    pub(crate) fn focused_view_vetoes_close(&mut self) -> bool {
-        let active = self.active_window;
-        let Some(Tile::Pane(pane_id)) = self.windows[active]
-            .focused_pane
-            .and_then(|tile| self.windows[active].find_first_pane_in(tile))
-            .and_then(|tile| self.windows[active].tree.tiles.get(tile))
-        else {
-            return false;
-        };
-        let pane_id = *pane_id;
-        let Some(app) = self.windows[active]
-            .panes
-            .get_mut(&pane_id)
-            .and_then(|pane| pane.as_view_mut())
-        else {
-            return false;
-        };
-        !app.runtime.request_close()
-    }
-
-    /// Close the focused view pane.
-    pub(crate) fn close_focused_view(&mut self) {
-        if self.focused_view_vetoes_close() {
-            return;
-        }
-        let active = self.active_window;
-        let Some(focused_tile) = self.windows[active].focused_pane else {
-            return;
-        };
-        let Some(pane_id) = self.windows[active]
-            .tree
-            .tiles
-            .get(focused_tile)
-            .and_then(|tile| match tile {
-                Tile::Pane(pane_id) => Some(*pane_id),
-                _ => None,
-            })
-        else {
-            return;
-        };
-        if self.restore_overlay_replacement(active, pane_id) {
-            return;
-        }
-
-        let is_plugin = self.windows[active]
-            .panes
-            .get(&pane_id)
-            .and_then(|p| p.as_view())
-            .is_some();
-        if is_plugin {
-            let ctx_id = self.windows[active].context_id;
-            self.close_tile(active, focused_tile);
-            self.windows[active].clear_zoom();
-            // An emptied subcontext collapses entirely — delete it and zoom
-            // back out to the parent, as if Cmd+Escape had been pressed.
-            self.collapse_subcontext_if_empty(ctx_id);
+            pane.backend.process_command(BackendCommand::Scroll(lines));
         }
     }
 
@@ -2061,18 +1350,11 @@ impl PlexiApp {
             })
     }
 
-    /// `pane` with the name the dialog shows: a terminal's title, a view's
-    /// name, a portal's context. When other panes in its window share that
+    /// `pane` with the name the dialog shows. When other panes in its window share that
     /// name, its position among them in reading order says which one closes
     /// (stint 1500).
     pub(crate) fn close_confirm_target_for(&self, pane: u64) -> crate::app::CloseConfirmTarget {
-        let name = |p: &crate::host::pane::Pane| match p {
-            crate::host::pane::Pane::Terminal(t) => {
-                t.display_name().unwrap_or("Terminal").to_string()
-            }
-            crate::host::pane::Pane::View(v) => v.name.clone(),
-            crate::host::pane::Pane::Portal(_) => "Portal".to_string(),
-        };
+        let name = |p: &Pane| p.display_name().unwrap_or("Terminal").to_string();
         let Some(window) = self.windows.iter().find(|w| w.panes.contains_key(&pane)) else {
             return crate::app::CloseConfirmTarget {
                 pane,
@@ -2130,7 +1412,7 @@ impl PlexiApp {
                 "close_confirm: cancel, pane={} is already gone; nothing closed",
                 target.pane
             );
-            self.notify_close_target_gone(&target.label);
+            self.notice(&format!("{} was already closed", target.label));
             return;
         }
         if target.focus_bound && self.active_focused_pane_id() != Some(target.pane) {
@@ -2139,17 +1421,16 @@ impl PlexiApp {
                 target.pane,
                 self.active_focused_pane_id()
             );
-            self.notify_close_not_run(&target.label);
+            self.notice(&format!("Focus moved, so {} was not closed", target.label));
             return;
         }
         log::info!("close_confirm: confirm pane={}", target.pane);
         if target.focus_bound {
             self.execute_close_pane();
-            self.mark_workspace_dirty();
         } else {
-            self.confirmed_pane_close = Some(target.pane);
-            self.ctx.request_repaint();
+            self.close_pane_by_id(target.pane);
         }
+        self.mark_workspace_dirty();
     }
 
     /// Execute the close-pane action (called directly when confirm_close is false,
@@ -2179,10 +1460,6 @@ impl PlexiApp {
                 self.delete_window(closed_window);
             }
         }
-        self.dissolve_sole_portal_after_close(ctx_id);
-        // An emptied subcontext collapses entirely — delete it and zoom back
-        // out to the parent, as if Cmd+Escape had been pressed.
-        self.collapse_subcontext_if_empty(ctx_id);
         log::info!(
             "pane close: host remains running window={}",
             self.windows[self.active_window].window_id
@@ -2238,7 +1515,6 @@ mod close_pane_by_id_tests {
             grid_y,
             window_id,
             context_id,
-            tree_history: Default::default(),
         }
     }
 
@@ -2346,6 +1622,18 @@ mod close_pane_by_id_tests {
         assert!(!h.app.windows[0].panes.contains_key(&pane_id));
     }
 
+    fn pane_in(
+        tree: &egui_tiles::Tree<plexi_host_model::model::PaneId>,
+        tile: egui_tiles::TileId,
+    ) -> Option<plexi_host_model::model::PaneId> {
+        match tree.tiles.get(tile)? {
+            Tile::Pane(id) => Some(*id),
+            Tile::Container(container) => {
+                container.children().find_map(|child| pane_in(tree, *child))
+            }
+        }
+    }
+
     /// Focus must name a `Tile::Pane` holding `expected`. Identity is compared by
     /// pane id: a close runs `simplify`, which re-wraps panes in Tabs and re-ids
     /// the tile, so the pre-close tile id is not a stable handle.
@@ -2357,7 +1645,7 @@ mod close_pane_by_id_tests {
             "{message}: focus must be a pane tile"
         );
         assert_eq!(
-            PlexiApp::find_pane_in_tile(tree, tile),
+            pane_in(tree, tile),
             Some(expected),
             "{message}"
         );
@@ -2467,7 +1755,7 @@ mod close_pane_by_id_tests {
             .zoomed_pane
             .expect("zoom must remain after closing a background pane");
         assert_eq!(
-            PlexiApp::find_pane_in_tile(&app.windows[0].tree, zoom),
+            pane_in(&app.windows[0].tree, zoom),
             Some(zoomed_id),
             "zoom must remain on the originally-zoomed pane after closing a background pane",
         );
@@ -2646,7 +1934,6 @@ mod send_pane_tests {
 #[cfg(test)]
 mod insert_split_tile_tests {
     use super::insert_split_tile;
-    use crate::host::command::ShareRatio;
     use egui_tiles::{Container, LinearDir, Tile, Tiles, Tree};
 
     #[test]
@@ -2663,7 +1950,6 @@ mod insert_split_tile_tests {
             Some(focused),
             3,
             true,
-            ShareRatio::new(1.0, 2.0).unwrap(),
             false,
         );
         match tree.tiles.get(tree.root().unwrap()).unwrap() {
@@ -2695,7 +1981,6 @@ mod insert_split_tile_tests {
             Some(focused),
             2,
             false,
-            ShareRatio::new(1.0, 1.0).unwrap(),
             false,
         );
         match tree.tiles.get(tree.root().unwrap()).unwrap() {
@@ -2709,7 +1994,7 @@ mod insert_split_tile_tests {
     }
 
     #[test]
-    fn root_container_inserts_in_place_and_sets_share() {
+    fn root_container_inserts_in_place() {
         for first in [false, true] {
             let mut tiles = Tiles::default();
             let left = tiles.insert_pane(1);
@@ -2721,7 +2006,6 @@ mod insert_split_tile_tests {
                 None,
                 3,
                 true,
-                ShareRatio::new(2.0, 3.0).unwrap(),
                 first,
             );
             assert_eq!(tree.root(), Some(root));
@@ -2735,7 +2019,6 @@ mod insert_split_tile_tests {
                             vec![left, right, new_tile]
                         }
                     );
-                    assert_eq!(linear.shares[new_tile], 2.0);
                 }
                 other => panic!("expected horizontal columns, got {other:?}"),
             }
@@ -2743,103 +2026,3 @@ mod insert_split_tile_tests {
     }
 }
 
-#[cfg(test)]
-mod squad_tree_tests {
-    use super::build_squad_tree;
-    use plexi_protocol::SubContextLayout;
-
-    /// `--layout tiled` (the `context sub` default) builds a Grid container, so
-    /// an agent squad renders as a near-square block rather than a strip.
-    #[test]
-    fn tiled_layout_builds_a_grid_container() {
-        let (tree, first) = build_squad_tree(&[1, 2, 3, 4], SubContextLayout::Tiled);
-        let root = tree.root.expect("root");
-        match tree.tiles.get(root) {
-            Some(egui_tiles::Tile::Container(egui_tiles::Container::Grid(grid))) => {
-                assert_eq!(grid.children().count(), 4);
-            }
-            other => panic!("tiled layout must be a Grid, got {other:?}"),
-        }
-        assert!(matches!(
-            tree.tiles.get(first),
-            Some(egui_tiles::Tile::Pane(1))
-        ));
-    }
-
-    /// `--layout columns` builds one horizontal linear container: N full-height
-    /// columns, left to right in the order the commands were given.
-    #[test]
-    fn columns_layout_builds_a_horizontal_linear_container() {
-        let (tree, first) = build_squad_tree(&[7, 8, 9], SubContextLayout::Columns);
-        let root = tree.root.expect("root");
-        match tree.tiles.get(root) {
-            Some(egui_tiles::Tile::Container(egui_tiles::Container::Linear(linear))) => {
-                assert_eq!(linear.dir, egui_tiles::LinearDir::Horizontal);
-                assert_eq!(linear.children.len(), 3);
-                assert_eq!(
-                    linear.children[0], first,
-                    "the first pane's tile is the window's initial focus"
-                );
-            }
-            other => panic!("columns layout must be a horizontal Linear, got {other:?}"),
-        }
-    }
-
-    /// A single pane is the root directly — the same tree shape
-    /// `create_single_pane_tree` produces, so the historical single-terminal
-    /// child context is structurally unchanged.
-    #[test]
-    fn single_pane_needs_no_container() {
-        let (tree, first) = build_squad_tree(&[42], SubContextLayout::Tiled);
-        assert_eq!(tree.root, Some(first));
-        assert!(matches!(
-            tree.tiles.get(first),
-            Some(egui_tiles::Tile::Pane(42))
-        ));
-    }
-
-    /// Stint 0581: when `--layout` is omitted, counts that do not fill a square
-    /// grid cleanly (`3`, `5`, `6`, `7`) default to `Columns` so no quadrant is
-    /// left empty, while square counts (`4`, `9`, `16`) default to `Tiled`.
-    #[test]
-    fn default_squad_layout_picks_columns_for_non_square_counts_and_tiled_for_squares() {
-        use super::default_squad_layout;
-
-        assert_eq!(default_squad_layout(1), SubContextLayout::Tiled);
-        for count in [2, 3, 5, 6, 7, 8] {
-            assert_eq!(
-                default_squad_layout(count),
-                SubContextLayout::Columns,
-                "pane count {count} does not fill a multi-row grid cleanly and must default to Columns"
-            );
-        }
-        for count in [4, 9, 16, 25] {
-            assert_eq!(
-                default_squad_layout(count),
-                SubContextLayout::Tiled,
-                "perfect-square pane count {count} fills a square grid cleanly and must default to Tiled"
-            );
-        }
-    }
-
-    #[test]
-    fn default_squad_pane_name_formats_one_based_index() {
-        use super::default_squad_pane_name;
-
-        assert_eq!(default_squad_pane_name("agentsquad", 0), "agentsquad-1");
-        assert_eq!(default_squad_pane_name("agentsquad", 1), "agentsquad-2");
-        assert_eq!(default_squad_pane_name("agentsquad", 2), "agentsquad-3");
-    }
-}
-
-#[cfg(test)]
-mod view_close_ids_tests {
-    use super::view_close_ids;
-
-    #[test]
-    fn wasm_close_keeps_catalog_id_distinct_from_runtime() {
-        let (plugin_id, type_id) = view_close_ids("balls", "python-wasm");
-        assert_eq!(plugin_id, "balls");
-        assert_eq!(type_id, "python-wasm");
-    }
-}

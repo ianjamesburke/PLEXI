@@ -11,9 +11,6 @@ on:
 permissions:
   contents: read
 
-env:
-  PLEXI_CPYTHON_BUNDLE_DIR: /Users/runner/.plexi-ci/wasm-bundles
-
 jobs:
   test:
     name: test
@@ -31,13 +28,7 @@ jobs:
         uses: ./.github/actions/plexi-ci-env
         with:
           cache-key: test
-          cpython-bundle: 'true'
           cache-on-failure: 'true'
-
-      - uses: astral-sh/setup-uv@v6
-
-      - name: Test the SDK and every bundled plugin (pytest)
-        run: bash scripts/test-python-suites.sh
 
       - name: Build host and tests
         # Closed-stdout regression drives the real CLI, never a libtest child.
@@ -50,16 +41,15 @@ jobs:
           python3 scripts/cargo-channel-inputs.py test -p egui_term --no-run
 
       - name: Test host
-        # Every non-ignored test runs, including the network-fetched
-        # CPython-WASI integration test, whose sha256-verified bundle the setup
-        # action restores from the Actions cache (fetching it in its own step on
-        # a miss, so a network failure is attributed to the fetch, not the test).
-        # Ignored tests are skipped here; `real_cpython_bundle_resolves_but_is_abi_blocked`
-        # is #[ignore] and not covered by the PTY step either.
         run: |
           env -u PLEXI_CHANNEL -u PLEXI_CONTEXT_ROOT -u PLEXI_CONTEXT_ID \
             -u PLEXI_CONTEXT_NAME -u PLEXI_SOCKET -u PLEXI_RUNNING -u PLEXI_PANE_ID \
             python3 scripts/cargo-channel-inputs.py test --bin plexi
+
+      - name: Test the command line against the built binary
+        run: |
+          python3 scripts/cargo-channel-inputs.py test --test cli --test profile_free_cli \
+            --test host_profile_target --test pane_default_current
 
       - name: Test plexi-protocol
         run: python3 scripts/cargo-channel-inputs.py test -p plexi-protocol
@@ -71,26 +61,13 @@ jobs:
         # The `#[ignore = "requires-pty"]` tests (stint 1563). The runner can
         # open PTYs and spawn shells, so they run here. Every other ignored
         # test is skipped by name: the perf gates and profile_ workloads need a
-        # quiet machine (profile_ also needs PLEXI_UI_PROFILE=1),
-        # scene_single takes PLEXI_SCENE, the logger test needs an isolated
-        # process, the Pi RPC proof needs Pi on PATH, the CPython bundle test
-        # needs a local bundle, the Explorer's
-        # low-descriptor children run only under their parent test, and the
-        # disk_image_ tests attach disk images with hdiutil. A new
-        # ignored test not on this list runs here and fails loudly.
+        # quiet machine. A new ignored test not on this list runs here.
         run: |
           env -u PLEXI_CHANNEL -u PLEXI_CONTEXT_ROOT -u PLEXI_CONTEXT_ID \
             -u PLEXI_CONTEXT_NAME -u PLEXI_SOCKET -u PLEXI_RUNNING -u PLEXI_PANE_ID \
             python3 scripts/cargo-channel-inputs.py test --bin plexi -- --ignored \
               --skip perf_gate_ \
-              --skip ui_tests::tests::terminal::profile_ \
-              --skip scenes::tests::scene_single \
-              --skip app::registry::manifest_contract::tests::schema2_rejections_emit_info_with_plugin_field_and_reason \
-              --skip assistant::pi_rpc_proof::installed_pi_rpc_ \
-              --skip host::wasm_python::tests::real_cpython_bundle_resolves_but_is_abi_blocked \
-              --skip file_browser::worker_tests::deep_copy_out_of_descriptors_child \
-              --skip file_browser::worker_tests::deep_copy_holds_one_descriptor_per_level_child \
-              --skip file_browser::worker_tests::disk_image_
+              --skip ui_tests::tests::terminal::profile_
 
       - name: Test egui_term
         # deps/egui_term is a path dependency, not a workspace member, so

@@ -32,7 +32,6 @@ fn two_panes(h: &mut HostHarness) -> (u64, u64) {
     let b = h.add_test_pane();
     let context = h.app.router.active().context_id;
     h.app.set_context_columns(context, vec![vec![a], vec![b]]);
-    h.app.focus_pane_in_strip(a);
     h.app.config.confirm_close = Some(true);
     h.run_frames(2);
     (a, b)
@@ -61,88 +60,10 @@ fn open(h: &HostHarness) -> Vec<u64> {
     panes
 }
 
-fn notice_titles(h: &HostHarness) -> Vec<String> {
-    h.app
-        .pending_notifications
-        .iter()
-        .map(|n| n.title.clone())
-        .collect()
-}
 
-fn choose_palette_close(h: &mut HostHarness, pane: u64) {
-    use crate::app::palette_agents::AgentTarget;
 
-    h.app.begin_palette_agents_session();
-    h.app.queue_palette_agent_activation(
-        AgentTarget::Pane {
-            id: pane,
-            ask: None,
-        },
-        "close",
-        Default::default(),
-    );
-    h.app.service_palette_agent_activation();
-}
 
-#[test]
-fn palette_close_confirm_targets_selected_pane() {
-    let mut h = HostHarness::new();
-    let (focused, selected) = two_panes(&mut h);
-    assert_eq!(h.app.active_focused_pane_id(), Some(focused));
 
-    choose_palette_close(&mut h, selected);
-
-    assert!(
-        h.app.confirm_close_wanted(),
-        "palette Close pane must ask first"
-    );
-    let target = h.app.pane_close_dialog.as_ref().expect("close target");
-    assert_eq!(target.pane, selected);
-    assert_eq!(target.label, h.app.close_confirm_target_for(selected).label);
-    assert!(open(&h).contains(&selected));
-    assert_eq!(h.app.active_focused_pane_id(), Some(focused));
-
-    h.run_frames(2);
-    confirm(&mut h);
-    assert_eq!(open(&h), vec![focused], "only the selected pane closes");
-}
-
-#[test]
-fn palette_close_confirm_off_closes_selected_pane_immediately() {
-    let mut h = HostHarness::new();
-    let (focused, selected) = two_panes(&mut h);
-    h.app.config.confirm_close = Some(false);
-
-    choose_palette_close(&mut h, selected);
-
-    assert_eq!(open(&h), vec![focused]);
-    assert!(!h.app.confirm_close_wanted());
-    assert!(h.app.pane_close_dialog.is_none());
-}
-
-/// Focus moves to `b` through the command a CLI `pane focus` sends while
-/// the dialog for `a` is up: confirming closes nothing and says why.
-#[test]
-fn confirm_after_focus_moved_closes_nothing_and_says_so() {
-    let mut h = HostHarness::new();
-    let (a, b) = two_panes(&mut h);
-    ask_to_close(&mut h);
-    h.inject_ipc(HostRequest::FocusPane { pane_id: b });
-    h.run_frames(2);
-    assert_eq!(h.app.active_focused_pane_id(), Some(b));
-
-    confirm(&mut h);
-
-    let mut both = vec![a, b];
-    both.sort_unstable();
-    assert_eq!(open(&h), both, "neither pane was closed");
-    assert!(!h.app.confirm_close_wanted(), "the dialog is gone");
-    assert!(
-        notice_titles(&h).iter().any(|t| t.contains("not closed")),
-        "the user is told: {:?}",
-        notice_titles(&h)
-    );
-}
 
 /// `a` is closed by another route while its dialog is up: confirming
 /// closes nothing, in particular not the newly focused `b`.
@@ -207,7 +128,6 @@ fn close_on_an_empty_extra_page_removes_it_without_a_dialog() {
         grid_y: 1,
         window_id,
         context_id: ctx_id,
-        tree_history: Default::default(),
     });
     h.app.active_window = h.app.windows.len() - 1;
     h.run_frames(2);
@@ -249,63 +169,7 @@ fn quit_dialog_resolution_clears_the_close_target() {
     }
 }
 
-/// Stint 1500: the asking pane is closed another way while its dialog is up.
-/// The dialog closes at once, a notice names the pane, and nothing else
-/// closes.
-#[test]
-fn pane_gone_while_its_dialog_is_up_closes_the_dialog_and_says_so() {
-    let mut h = HostHarness::new();
-    let (a, b) = two_panes(&mut h);
-    ask_to_close(&mut h);
-    let label = h.app.pane_close_dialog.clone().unwrap().label;
-    h.app.notifications_enabled = true;
-    h.inject_ipc(HostRequest::ClosePane {
-        pane_id: a,
-        response_file: None,
-    });
-    h.run_frames(3);
-    assert!(
-        !h.app.confirm_close_wanted(),
-        "the dialog closed with its pane"
-    );
-    assert!(h.app.pane_close_dialog.is_none());
-    assert_eq!(open(&h), vec![b], "nothing else closed");
-    assert!(
-        notice_titles(&h)
-            .iter()
-            .any(|t| t.contains(&label) && t.contains("already closed")),
-        "the user is told: {:?}",
-        notice_titles(&h)
-    );
-}
 
-/// Stint 1500: an unnamed terminal's dialog names it with the title its
-/// header paints.
-#[test]
-#[cfg(unix)]
-fn unnamed_terminal_dialog_label_matches_its_header_title() {
-    let _shell = quiet_shell();
-    let mut h = HostHarness::new();
-    let term = h.add_focused_terminal();
-    h.run_frames(2);
-    let terminal = h.app.windows[0].panes[&term].as_terminal().unwrap();
-    assert!(terminal.name.is_none(), "the terminal is unnamed");
-    let label = h.app.close_confirm_target_for(term).label;
-    let header_titles: Vec<String> = crate::ui::layout_report::snapshot(&h.app.ctx)
-        .into_iter()
-        .filter(|r| r.surface == "pane_header")
-        .flat_map(|r| {
-            r.texts
-                .into_iter()
-                .filter(|t| t.id == "title")
-                .map(|t| t.text)
-        })
-        .collect();
-    assert!(
-        header_titles.contains(&label),
-        "dialog label {label:?} is not a header title {header_titles:?}"
-    );
-}
 
 /// Stint 1500: two terminals in one folder share a title; their dialogs
 /// still say which one closes.
@@ -318,13 +182,11 @@ fn same_folder_terminals_get_distinct_dialog_titles() {
     h.run_frames(2);
     let b = h
         .app
-        .split_focused(true, None, false, false, None)
+        .split_focused(true)
         .expect("a second terminal");
     h.run_frames(3);
     let title = |p: u64| {
         h.app.windows[0].panes[&p]
-            .as_terminal()
-            .unwrap()
             .display_name()
             .map(str::to_string)
     };

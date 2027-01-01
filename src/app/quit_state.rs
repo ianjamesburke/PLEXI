@@ -17,13 +17,6 @@ use crate::platform::ipc::IpcStream;
 /// How long a Cmd+Q press counts toward the next one.
 const KEYBOARD_PRESS_WINDOW: Duration = Duration::from_millis(1500);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UserQuitConfirmation {
-    Keyboard,
-    WorkingAgents,
-    Accepted,
-}
-
 /// Where a quit stands.
 #[derive(Default)]
 pub(crate) enum QuitState {
@@ -31,14 +24,8 @@ pub(crate) enum QuitState {
     Idle,
     /// Cmd+Q was pressed `count` times (one or two); the third press quits.
     CountingPresses { count: u8, last: Instant },
-    /// A text editor vetoed the quit and asks about its unsaved changes.
-    AwaitingEditor {
-        reason: ExitReason,
-        pane: u64,
-        confirmation: UserQuitConfirmation,
-    },
-    /// The "agents are working" dialog is open.
-    ConfirmingAgents { reason: ExitReason },
+    /// Commands are still running and the quit asks whether to end them.
+    ConfirmingRunning { reason: ExitReason },
     /// The quit is decided: save, hide, clean up and exit follow.
     Accepted(AcceptedQuit),
 }
@@ -49,18 +36,16 @@ pub(crate) enum QuitState {
 pub(crate) enum QuitPhase {
     Idle,
     CountingPresses,
-    AwaitingEditor,
-    ConfirmingAgents,
+    ConfirmingRunning,
     Accepted,
 }
 
 impl QuitPhase {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 4] = [
         Self::Idle,
         Self::CountingPresses,
-        Self::AwaitingEditor,
-        Self::ConfirmingAgents,
+        Self::ConfirmingRunning,
         Self::Accepted,
     ];
 
@@ -73,14 +58,9 @@ impl QuitPhase {
             // Anything can be cancelled or reset.
             (_, Idle)
             // A quit starts from rest or from Cmd+Q presses.
-            | (
-                Idle | CountingPresses,
-                CountingPresses | AwaitingEditor | ConfirmingAgents | Accepted
-            )
+            | (Idle | CountingPresses, CountingPresses | ConfirmingRunning | Accepted)
             // `host stop` and a backend teardown overrule an open question.
-            | (AwaitingEditor | ConfirmingAgents, Accepted)
-            // A save retry leaves the UI usable, so an editor can turn dirty.
-            | (Accepted, AwaitingEditor)
+            | (ConfirmingRunning, Accepted)
         )
     }
 }
@@ -90,8 +70,7 @@ impl QuitState {
         match self {
             Self::Idle => QuitPhase::Idle,
             Self::CountingPresses { .. } => QuitPhase::CountingPresses,
-            Self::AwaitingEditor { .. } => QuitPhase::AwaitingEditor,
-            Self::ConfirmingAgents { .. } => QuitPhase::ConfirmingAgents,
+            Self::ConfirmingRunning { .. } => QuitPhase::ConfirmingRunning,
             Self::Accepted(_) => QuitPhase::Accepted,
         }
     }
@@ -108,7 +87,6 @@ pub(crate) struct AcceptedQuit {
     pub(crate) restart: Option<RestartHandoff>,
     pub(crate) restart_scheduled: bool,
     pub(crate) hide: WindowHide,
-    pub(crate) plugin_save_deadline: Option<Instant>,
 }
 
 impl AcceptedQuit {
@@ -120,7 +98,6 @@ impl AcceptedQuit {
             restart: None,
             restart_scheduled: false,
             hide: WindowHide::NotRequested,
-            plugin_save_deadline: None,
         }
     }
 }
@@ -279,15 +256,8 @@ impl QuitCoordinator {
         })
     }
 
-    pub(crate) fn pending_editor(&self) -> Option<u64> {
-        match self.state {
-            QuitState::AwaitingEditor { pane, .. } => Some(pane),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn confirming_agents(&self) -> bool {
-        matches!(self.state, QuitState::ConfirmingAgents { .. })
+    pub(crate) fn confirming_running(&self) -> bool {
+        matches!(self.state, QuitState::ConfirmingRunning { .. })
     }
 
     /// The cause shown by the "Quit without saving" dialog.
@@ -298,9 +268,9 @@ impl QuitCoordinator {
         }
     }
 
-    /// Whether the quit dialog (working agents, or a failed save) is open.
+    /// Whether the quit dialog (running commands, or a failed save) is open.
     pub(crate) fn asks_user(&self) -> bool {
-        self.confirming_agents() || self.save_failure().is_some()
+        self.confirming_running() || self.save_failure().is_some()
     }
 
     pub(crate) fn keyboard_presses(&self) -> u8 {
@@ -398,26 +368,13 @@ impl QuitCoordinator {
     /// The reason of a quit that is asking, waiting or accepted.
     pub(crate) fn reason(&self) -> Option<ExitReason> {
         match &self.state {
-            QuitState::AwaitingEditor { reason, .. } | QuitState::ConfirmingAgents { reason } => {
-                Some(*reason)
-            }
+            QuitState::ConfirmingRunning { reason } => Some(*reason),
             QuitState::Accepted(quit) => Some(quit.reason),
             QuitState::Idle | QuitState::CountingPresses { .. } => None,
         }
     }
 
-    pub(crate) fn retry_pending(&self) -> bool {
-        self.accepted()
-            .is_some_and(|quit| matches!(quit.save, SaveStage::Retrying { .. }))
-    }
 
-    pub(crate) fn make_retry_due(&mut self) {
-        if let Some(quit) = self.accepted_mut() {
-            if let SaveStage::Retrying { at, .. } = &mut quit.save {
-                *at = Instant::now();
-            }
-        }
-    }
 
     /// Drop a scheduled retry, so the next pass saves without the retry's
     /// veto check.
@@ -457,34 +414,8 @@ impl QuitCoordinator {
             .is_some_and(|quit| matches!(quit.restart, Some(RestartHandoff::Detaching(_))))
     }
 
-    pub(crate) fn stop_reply(&self) -> Option<&str> {
-        match &self.queued {
-            Some(QueuedQuit::HostStop {
-                reply: Some(reply), ..
-            }) => Some(reply),
-            _ => self.accepted()?.stop_reply.as_deref(),
-        }
-    }
 
-    /// Show `count` Cmd+Q presses that never time out (0 clears them).
-    pub(crate) fn hold_keyboard_presses(&mut self, count: u8) {
-        let next = if count == 0 {
-            QuitState::Idle
-        } else {
-            QuitState::CountingPresses {
-                count,
-                last: Instant::now() + Duration::from_secs(3600),
-            }
-        };
-        assert!(self.go(next, "test seam"));
-    }
 
-    /// Make the last Cmd+Q press `age` old.
-    pub(crate) fn age_keyboard_presses(&mut self, age: Duration) {
-        if let QuitState::CountingPresses { last, .. } = &mut self.state {
-            *last = Instant::now() - age;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -499,12 +430,7 @@ mod tests {
                 count: 1,
                 last: Instant::now(),
             },
-            AwaitingEditor => QuitState::AwaitingEditor {
-                reason: ExitReason::WindowClosed,
-                pane: 7,
-                confirmation: UserQuitConfirmation::Keyboard,
-            },
-            ConfirmingAgents => QuitState::ConfirmingAgents {
+            ConfirmingRunning => QuitState::ConfirmingRunning {
                 reason: ExitReason::WindowClosed,
             },
             Accepted => QuitState::Accepted(AcceptedQuit::new(ExitReason::WindowClosed, None)),
@@ -518,20 +444,15 @@ mod tests {
         let allowed = [
             (Idle, Idle),
             (Idle, CountingPresses),
-            (Idle, AwaitingEditor),
-            (Idle, ConfirmingAgents),
+            (Idle, ConfirmingRunning),
             (Idle, Accepted),
             (CountingPresses, Idle),
             (CountingPresses, CountingPresses),
-            (CountingPresses, AwaitingEditor),
-            (CountingPresses, ConfirmingAgents),
+            (CountingPresses, ConfirmingRunning),
             (CountingPresses, Accepted),
-            (AwaitingEditor, Idle),
-            (AwaitingEditor, Accepted),
-            (ConfirmingAgents, Idle),
-            (ConfirmingAgents, Accepted),
+            (ConfirmingRunning, Idle),
+            (ConfirmingRunning, Accepted),
             (Accepted, Idle),
-            (Accepted, AwaitingEditor),
         ];
         let mut pairs = 0;
         for from in QuitPhase::ALL {
@@ -548,7 +469,7 @@ mod tests {
                 assert_eq!(coordinator.phase(), landed, "{from:?} -> {to:?}");
             }
         }
-        assert_eq!(pairs, 25);
+        assert_eq!(pairs, 16);
     }
 
     #[test]

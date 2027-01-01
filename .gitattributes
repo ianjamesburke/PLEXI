@@ -1,5 +1,7 @@
+# A Windows checkout must have the same bytes as a Mac one.
+* text=auto eol=lf
+*.ps1 text eol=lf
+
 # Branch-specific channel identity — never overwrite during merges.
 # Requires: git config --global merge.ours.driver true
 .channel merge=ours
-*.wit text eol=lf
-tests/wit-versions/*.sha256 text eol=lf

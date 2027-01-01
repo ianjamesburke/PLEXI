@@ -48,23 +48,6 @@ fn new_context_bound_to_cmd_shift_n() {
     assert!(e.modifiers.shift);
 }
 
-#[test]
-fn split_vertical_and_horizontal_share_key_d_with_different_modifiers() {
-    let table = default_table();
-    let vert = table
-        .iter()
-        .find(|e| matches!(e.action, Action::SplitVertical))
-        .unwrap();
-    let horiz = table
-        .iter()
-        .find(|e| matches!(e.action, Action::SplitHorizontal))
-        .unwrap();
-    assert_eq!(vert.key, egui::Key::D);
-    assert_eq!(horiz.key, egui::Key::D);
-    // Vertical uses Cmd+Shift, horizontal uses Cmd only.
-    assert!(vert.modifiers.shift);
-    assert!(!horiz.modifiers.shift);
-}
 
 #[test]
 fn all_four_navigate_directions_have_bindings() {
@@ -112,25 +95,6 @@ fn no_duplicate_exact_normal_chords() {
     }
 }
 
-/// Every binding table entry must have a non-Global context OR be a globally
-/// available action. Verify the table is non-empty and all contexts are valid enum variants.
-#[test]
-fn binding_table_is_populated() {
-    let table = default_table();
-    assert!(
-        table.len() >= 20,
-        "binding table has too few entries (got {})",
-        table.len()
-    );
-    // Every entry is reachable (context is a valid variant) — just call the match.
-    for e in &table {
-        let _ = match e.context {
-            BindingContext::Global => 0,
-            BindingContext::Normal => 1,
-            BindingContext::ViewActive => 2,
-        };
-    }
-}
 
 /// A rebound `toggle_command_palette` must also *dismiss* the palette. The
 /// overlay used to hardcode Cmd+P for its own dismissal, so a user who
@@ -153,70 +117,15 @@ fn rebound_command_palette_toggle_also_dismisses_the_palette() {
     h.press_key(egui::Key::Y, egui::Modifiers::COMMAND);
     h.run_frames(2);
     assert!(
-        h.app.command_palette_open(),
+        h.app.palette.is_some(),
         "rebound chord must open the palette"
     );
 
     h.press_key(egui::Key::Y, egui::Modifiers::COMMAND);
     h.run_frames(2);
     assert!(
-        !h.app.command_palette_open(),
+        !h.app.palette.is_some(),
         "rebound chord must dismiss the palette it opened"
     );
 }
 
-#[test]
-fn selection_chords_replace_tab_and_context_defaults() {
-    let table = default_table();
-    for (key, direction) in [
-        (egui::Key::H, Direction::Left),
-        (egui::Key::J, Direction::Down),
-        (egui::Key::K, Direction::Up),
-        (egui::Key::L, Direction::Right),
-    ] {
-        let matched: Vec<_> = table
-            .iter()
-            .filter(|entry| {
-                entry.key == key
-                    && entry.modifiers == (egui::Modifiers::COMMAND | egui::Modifiers::SHIFT)
-            })
-            .collect();
-        assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].action, Action::SelectPane(direction));
-        assert!(matched[0].exact);
-    }
-    for (action, key) in [
-        (Action::NextTab, egui::Key::CloseBracket),
-        (Action::PrevTab, egui::Key::OpenBracket),
-    ] {
-        let entry = table.iter().find(|entry| entry.action == action).unwrap();
-        assert_eq!(entry.key, key);
-        assert_eq!(entry.modifiers, egui::Modifiers::COMMAND);
-    }
-    for action in [
-        Action::NextContext,
-        Action::PrevContext,
-        Action::NavBackView,
-        Action::FocusHistoryForward,
-    ] {
-        assert!(!table.iter().any(|entry| entry.action == action));
-    }
-    let overrides = crate::config::KeybindingsConfig {
-        next_context: Some("alt+j".into()),
-        prev_context: Some("alt+k".into()),
-        nav_back: Some("alt+h".into()),
-        focus_history_forward: Some("alt+l".into()),
-        ..Default::default()
-    };
-    let table = build_binding_table(&build_key_bindings(Some(&overrides)));
-    for action in [
-        Action::NextContext,
-        Action::PrevContext,
-        Action::NavBackView,
-        Action::FocusHistoryForward,
-    ] {
-        assert!(table
-            .iter()
-            .any(|entry| entry.action == action && entry.modifiers.alt));
-    }
-}

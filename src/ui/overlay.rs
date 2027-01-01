@@ -381,7 +381,7 @@ mod tests {
         for _ in 0..3 {
             frame(&ctx, screen, style::MODAL_WIDTH_PALETTE);
         }
-        let widened = frame(&ctx, screen, style::MODAL_WIDTH_PALETTE_PREVIEW);
+        let widened = frame(&ctx, screen, style::MODAL_WIDTH_PALETTE + 300.0);
         assert!(
             (widened.center().x - screen.center().x).abs() < 1.0,
             "the widened modal is off-center on its first frame: {widened:?}"

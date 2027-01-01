@@ -103,7 +103,7 @@ fn main() {
 ''')
     run(['rustc', source, '-o', executable], os.environ.copy())
     shutil.copy2(installer, result / ('plexi-installer.exe' if os.name == 'nt' else 'plexi-installer'))
-    for name in ['wasm-bundles/cpython-3.12.12/python.wasm', 'wasm-bundles/cpython-3.12.12/Lib/encodings/__init__.py', 'sdk/plexi_sdk/_v3_process.py', 'smoke-app/manifest.toml']:
+    for name in ['default-config.toml']:
         path = resources / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('transaction fixture\n')
@@ -245,7 +245,7 @@ def main(args):
             assert active() == 'old'
             check_completions('old')
         print('PASS: channel coexistence, spaces, upgrade and rollback')
-        payload = new / 'resources/sdk/plexi_sdk/_v3_process.py'
+        payload = new / 'resources/default-config.toml'
         original = payload.read_bytes()
         payload.write_bytes(b'corrupted')
         install(new, False)

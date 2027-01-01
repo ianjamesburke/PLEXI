@@ -136,43 +136,9 @@ pub(crate) fn wrapped_galley(
     ui.fonts_mut(|f| f.layout_job(job))
 }
 
-/// Locale-independent counts for compact host chrome.
-pub(crate) fn format_count(count: usize) -> String {
-    let digits = count.to_string();
-    let mut result = String::new();
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            result.push(',');
-        }
-        result.push(digit);
-    }
-    result
-}
 
-pub(crate) fn format_count_plural(count: usize, singular: &str, plural: &str) -> String {
-    format!(
-        "{} {}",
-        format_count(count),
-        if count == 1 { singular } else { plural }
-    )
-}
 
-/// Badge labels have a bounded magnitude rather than growing without limit.
-pub(crate) fn compact_count(count: usize) -> String {
-    if count >= 1_000_000 {
-        "1M".into()
-    } else if count >= 1_000 {
-        format!("{}K", count / 1_000)
-    } else {
-        count.to_string()
-    }
-}
 
-/// Reserve a fixed digit capacity with monospace blanks. Choose capacity for
-/// the counter's domain; values exceeding it expand rather than lose digits.
-pub(crate) fn tabular_count(count: usize, capacity: usize, size: f32) -> egui::RichText {
-    egui::RichText::new(format!("{count:>capacity$}")).font(FontId::monospace(size))
-}
 
 #[cfg(test)]
 mod tests {
@@ -218,31 +184,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn count_labels_and_fixed_capacity_numerals() {
-        assert_eq!(format_count_plural(1, "item", "items"), "1 item");
-        assert_eq!(format_count_plural(1284, "item", "items"), "1,284 items");
-        assert_eq!(format_count(1_000_001), "1,000,001");
-        assert_eq!(compact_count(999), "999");
-        assert_eq!(compact_count(1284), "1K");
-        assert_eq!(compact_count(9_000_000), "1M");
-        with_ui(|ui| {
-            let width = |count| {
-                let text = tabular_count(count, 6, 12.0);
-                ui.fonts_mut(|f| {
-                    f.layout_no_wrap(
-                        text.text().to_owned(),
-                        FontId::monospace(12.0),
-                        Color32::WHITE,
-                    )
-                    .size()
-                    .x
-                })
-            };
-            assert_eq!(width(99), width(100));
-            assert_eq!(width(0), width(999999));
-        });
-    }
 
     #[test]
     fn elided_text_fits_the_budget_on_one_line() {

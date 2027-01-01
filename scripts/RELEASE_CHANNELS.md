@@ -22,15 +22,8 @@ when they are built from the same release commit.
 
 ## Feature Gates
 
-Experiments are centralized in `src/release.rs`. Channels do not decide
-features: every experiment is off by default on every channel, including alpha,
-and is turned on per user with `plexi experiments enable <name>` (see
-`docs/CONFIG.md`). Channels still decide update cadence and profile directory.
-
-Use an experiment for product surface that is not part of stable v1. Use config
-sections for stable user preferences, such as `[effects]`. CLI app wrappers
-(`app open --cli`) are part of stable v1; `--mcp` wrappers are the `mcp_client`
-experiment.
+Every channel has the same features. A channel decides update cadence and profile
+directory, nothing else.
 
 ## Local RC Flow
 
@@ -55,8 +48,7 @@ root. For example:
 my-project/.plexi-rc-010/config.toml
 ```
 
-That config affects preferences only. It does not change release tier. The
-running binary name decides release-gated feature availability.
+That config affects preferences only.
 
 ## CLI launchers
 

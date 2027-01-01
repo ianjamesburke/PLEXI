@@ -10,11 +10,3 @@ If an agent runtime doesn't look here natively (e.g. Claude Code reads from
 points here.
 
 Chain: `~/.claude/skills/<name>` -> `.agents/skills/<name>`.
-
-The user-facing **Plexi CLI skill is not here.** It lives at
-`skills/plexi-cli/` and is installed per agent and per channel by
-`plexi skill install` (see `skills/AGENTS.md`). Symlinking it under
-`.agents/skills/` put a second, independently-stale `plexi-cli` on the same
-agent's discovery path as the installed copy, and the two could disagree on
-version and on which channel's surface they documented (stint 1050). There is
-one discovery path: the installed skill.

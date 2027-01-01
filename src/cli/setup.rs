@@ -42,160 +42,6 @@ fn quote_shell(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
-#[cfg(test)]
-pub fn completions_sentinel_path() -> PathBuf {
-    crate::config::config_dir().join("completions_setup_done")
-}
-
-#[cfg(test)]
-pub fn completions_was_prompted() -> bool {
-    completions_sentinel_path().exists()
-}
-
-#[cfg(test)]
-pub fn completions_mark_prompted() {
-    let _ = std::fs::write(completions_sentinel_path(), "");
-}
-
-/// Check whether shell completions for this build are installed.
-///
-/// Detects the current shell from `$SHELL` and checks the expected location.
-/// Returns `true` for unknown shells to avoid a spurious banner.
-pub fn completions_installed() -> bool {
-    let cli = cli_name();
-    let shell = std::env::var("SHELL").unwrap_or_default();
-
-    if let Ok(Some(receipt)) = crate::distribution::installed() {
-        let directory = receipt.root.join("completions");
-        let path = if shell.contains("zsh") {
-            directory.join("zsh").join(format!("_{cli}"))
-        } else if shell.contains("bash") {
-            directory.join("bash").join(&cli)
-        } else {
-            directory.join("fish").join(format!("{cli}.fish"))
-        };
-        if path.is_file() {
-            log::info!("cli_setup: managed completions found for {cli}");
-            return true;
-        }
-    }
-
-    if shell.contains("zsh") {
-        let managed_zsh = crate::config::config_dir()
-            .join("shell-integration/zsh/completions")
-            .join(format!("_{cli}"));
-        if managed_zsh.is_file() {
-            log::info!("cli_setup: zsh completions found in shell-integration for {cli}");
-            return true;
-        }
-        // Prefer Homebrew site-functions; fall back to ~/.zfunc
-        const BREW_PREFIX_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
-        let brew_ok = crate::host::env::helper("brew")
-            .arg("--prefix")
-            .run("`brew --prefix`", BREW_PREFIX_LIMIT)
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|prefix| {
-                PathBuf::from(prefix.trim())
-                    .join("share/zsh/site-functions")
-                    .join(format!("_{cli}"))
-                    .exists()
-            })
-            .unwrap_or(false);
-        if brew_ok {
-            log::info!("cli_setup: completions found in brew site-functions for {cli}");
-            return true;
-        }
-        let zfunc_ok = user_home_dir()
-            .map(|h| h.join(".zfunc").join(format!("_{cli}")).exists())
-            .unwrap_or(false);
-        if zfunc_ok {
-            log::info!("cli_setup: completions found in ~/.zfunc for {cli}");
-        } else {
-            log::info!("cli_setup: zsh completions not found for {cli}");
-        }
-        zfunc_ok
-    } else if shell.contains("bash") {
-        let xdg_ok = {
-            #[cfg(unix)]
-            {
-                plexi_distribution::transaction::dropin_completion_paths(
-                    &cli,
-                    "bash",
-                    &plexi_distribution::transaction::UserDirs::from_env(),
-                )
-                .iter()
-                .any(|p| p.is_file())
-            }
-            #[cfg(not(unix))]
-            {
-                false
-            }
-        };
-        let found = xdg_ok
-            || user_home_dir()
-                .map(|h| h.join(".bash_completion.d").join(&cli).exists())
-                .unwrap_or(false);
-        log::info!("cli_setup: bash completions found={found} for {cli}");
-        found
-    } else if shell.contains("fish") {
-        let xdg_ok = {
-            #[cfg(unix)]
-            {
-                plexi_distribution::transaction::dropin_completion_paths(
-                    &cli,
-                    "fish",
-                    &plexi_distribution::transaction::UserDirs::from_env(),
-                )
-                .iter()
-                .any(|p| p.is_file())
-            }
-            #[cfg(not(unix))]
-            {
-                false
-            }
-        };
-        let found = xdg_ok
-            || user_home_dir()
-                .map(|h| {
-                    h.join(".config/fish/completions")
-                        .join(format!("{cli}.fish"))
-                        .exists()
-                })
-                .unwrap_or(false);
-        log::info!("cli_setup: fish completions found={found} for {cli}");
-        found
-    } else {
-        log::info!("cli_setup: unknown shell {shell:?} — skipping completions check");
-        true
-    }
-}
-
-/// Show the completions banner once when the CLI is installed but completions are not.
-/// Dismissed permanently via sentinel; session-only via the banner's "Not now" button.
-#[cfg(test)]
-pub fn should_prompt_completions() -> bool {
-    if crate::config::build_channel().is_some_and(|channel| channel.starts_with("pr-")) {
-        log::info!("cli_setup: PR build — skipping completions banner");
-        return false;
-    }
-    if completions_was_prompted() {
-        log::info!("cli_setup: completions sentinel present — skipping banner");
-        return false;
-    }
-    if !is_installed() {
-        // Wait until the CLI is installed before nudging about completions.
-        return false;
-    }
-    if completions_installed() {
-        log::info!("cli_setup: completions already installed — writing sentinel");
-        completions_mark_prompted();
-        return false;
-    }
-    log::info!("cli_setup: completions not installed — showing banner");
-    true
-}
-
 /// CLI name for the running build variant (e.g. `plexi`, `plexi-alpha`).
 pub fn cli_name() -> String {
     if let Some(channel) = crate::config::build_channel() {
@@ -204,9 +50,6 @@ pub fn cli_name() -> String {
     crate::config::current_exe_basename()
 }
 
-fn install_path() -> PathBuf {
-    PathBuf::from("/usr/local/bin").join(cli_name())
-}
 
 #[cfg(test)]
 fn install_command_for(channel: &str, windows: bool) -> String {
@@ -221,47 +64,6 @@ fn install_command_for(channel: &str, windows: bool) -> String {
     }
 }
 
-/// Managed installs use the receipt's owned launcher, including custom paths.
-/// Unmanaged legacy installs retain PATH discovery.
-pub fn is_installed() -> bool {
-    match crate::distribution::installed() {
-        Ok(Some(receipt)) => {
-            let name = if cfg!(windows) {
-                format!(
-                    "{}.exe",
-                    plexi_distribution::release::command_name(&receipt.channel)
-                )
-            } else {
-                plexi_distribution::release::command_name(&receipt.channel)
-            };
-            let launcher = receipt.bin_dir.join(name);
-            return receipt.integrations.iter().any(|owned| {
-                owned.path == launcher
-                    && match owned.matches() {
-                        Ok(matches) => matches,
-                        Err(error) => {
-                            log::error!("cli_setup: launcher verification failed: {error}");
-                            false
-                        }
-                    }
-            });
-        }
-        Ok(None) => {}
-        Err(error) => {
-            log::error!("cli_setup: installation receipt failed: {error}");
-            return false;
-        }
-    }
-    if install_path().exists() {
-        return true;
-    }
-    let name = cli_name();
-    if user_home_dir().is_some_and(|h| h.join(".local/bin").join(&name).is_file()) {
-        return true;
-    }
-    crate::host::env::var("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&name).exists()))
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CliSetupReport {
@@ -485,45 +287,6 @@ pub fn run_cli_setup(modify_path: bool, json: bool) -> i32 {
     }
 }
 
-pub fn external_shell_status() -> serde_json::Value {
-    let cli = cli_name();
-    let home = user_home_dir();
-    let shim_path = match crate::distribution::installed() {
-        Ok(Some(ref r)) => r
-            .bin_dir
-            .join(plexi_distribution::release::command_name(&r.channel)),
-        _ => home
-            .as_ref()
-            .map(|h| h.join(".local/bin").join(&cli))
-            .unwrap_or_else(|| PathBuf::from(&cli)),
-    };
-    let shim_exists = shim_path.is_file() || is_installed();
-    let bin_dir = shim_path.parent().map(Path::to_path_buf);
-    let in_path = bin_dir.as_ref().is_some_and(|dir| {
-        crate::host::env::var("PATH")
-            .is_some_and(|path| std::env::split_paths(&path).any(|p| p == *dir))
-    });
-    let rc_configured = crate::distribution::installed()
-        .ok()
-        .flatten()
-        .is_some_and(|r| !r.path_edits.is_empty())
-        || home.as_ref().is_some_and(|h| {
-            [".zshrc", ".bashrc", ".profile", ".zprofile"]
-                .iter()
-                .any(|f| {
-                    std::fs::read_to_string(h.join(f))
-                        .is_ok_and(|s| s.contains("# Plexi command path"))
-                })
-        });
-    serde_json::json!({
-        "cli_name": cli,
-        "shim_path": shim_path,
-        "shim_installed": shim_exists,
-        "in_path": in_path || rc_configured,
-        "rc_path_configured": rc_configured,
-        "completions_installed": completions_installed(),
-    })
-}
 
 #[cfg(test)]
 mod tests {
@@ -537,19 +300,6 @@ mod tests {
             assert!(windows.contains("install.ps1"));
             assert!(windows.ends_with(&format!("-Channel {channel} -InstallOnly")));
         }
-    }
-
-    #[test]
-    fn pr_builds_skip_completions_prompt() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let _profile_guard = crate::config::set_test_profile_dir(tmp.path().to_path_buf());
-        let _channel_guard = crate::config::set_test_channel("pr-2265");
-
-        assert!(!super::should_prompt_completions());
-        assert!(
-            !super::completions_sentinel_path().exists(),
-            "skipping a PR prompt should not create profile state"
-        );
     }
 
     #[cfg(unix)]

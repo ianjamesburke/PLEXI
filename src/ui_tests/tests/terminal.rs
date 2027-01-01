@@ -13,7 +13,7 @@ fn terminal_selection_tracks_pointer_at_fractional_scale() {
         let fixture = "0123456789".repeat(10);
         h.with_app_mut(|app| {
             app.sidebar_visible = false;
-            let terminal = TerminalPane::fixture(
+            let terminal = Pane::fixture(
                 id,
                 app.ctx.clone(),
                 app.pty_event_tx.clone(),
@@ -32,15 +32,13 @@ fn terminal_selection_tracks_pointer_at_fractional_scale() {
             )
             .expect("start selection fixture");
             let win = app.active_window;
-            app.windows[win].replace_pane_for_test(id, Pane::Terminal(Box::new(terminal)));
+            app.windows[win].replace_pane_for_test(id, terminal);
         });
         h.run_steps(3);
         h.with_app_mut(|app| {
             app.windows[app.active_window]
                 .panes
                 .get_mut(&id)
-                .unwrap()
-                .as_terminal_mut()
                 .unwrap()
                 .backend
                 .process_command(egui_term::BackendCommand::Write(b"ready\n".to_vec()));
@@ -53,8 +51,6 @@ fn terminal_selection_tracks_pointer_at_fractional_scale() {
                 app.windows[app.active_window]
                     .panes
                     .get_mut(&id)
-                    .unwrap()
-                    .as_terminal_mut()
                     .unwrap()
                     .backend
                     .capture_lines(20)
@@ -81,8 +77,6 @@ fn terminal_selection_tracks_pointer_at_fractional_scale() {
             let size = app.windows[app.active_window]
                 .panes
                 .get_mut(&id)
-                .unwrap()
-                .as_terminal_mut()
                 .unwrap()
                 .backend
                 .last_content()
@@ -119,8 +113,6 @@ fn terminal_selection_tracks_pointer_at_fractional_scale() {
                     .panes
                     .get_mut(&id)
                     .unwrap()
-                    .as_terminal_mut()
-                    .unwrap()
                     .backend
                     .selectable_content()
             });
@@ -146,8 +138,6 @@ fn terminal_selection_tracks_pointer_at_fractional_scale() {
                     .panes
                     .get_mut(&id)
                     .unwrap()
-                    .as_terminal_mut()
-                    .unwrap()
                     .backend
                     .selectable_content()
             });
@@ -170,82 +160,6 @@ fn terminal_selection_tracks_pointer_at_fractional_scale() {
     }
 }
 
-// Terminal minimum contrast (stint 1188): dark-theme 24-bit colors printed
-// by a program, shown on Dawn and Day (stint 1186) with
-// the default minimum and with the adjustment off.
-#[test]
-fn screenshot_terminal_minimum_contrast() {
-    const FIXTURE: &str = "printf '\\033[38;2;153;153;153mgrey 153 comment text, dark-theme dim\\033[0m\\n'; \
-printf '\\033[38;2;119;119;119mgrey 119 secondary text\\033[0m\\n'; \
-printf '\\033[38;2;177;185;249minline_code() pale blue\\033[0m\\n'; \
-printf '\\033[38;2;230;219;116mpale yellow string\\033[0m  \\033[38;2;166;226;46mlime green keyword\\033[0m\\n'; \
-printf '\\033[38;2;255;121;198mpink function\\033[0m  \\033[38;2;139;233;253mcyan type\\033[0m\\n'; \
-printf '\\033[2m\\033[38;2;200;200;200mfaint SGR2 grey\\033[0m  \\033[2m\\033[38;2;177;185;249mfaint pale blue\\033[0m  \\033[7mreverse video\\033[0m\\n'; \
-printf 'hidden:[\\033[8msecret\\033[0m] must show blank\\n'; \
-printf 'ANSI: \\033[31mred\\033[32m green\\033[33m yellow\\033[34m blue\\033[35m magenta\\033[36m cyan\\033[0m\\n'; \
-printf 'FIXTURE-DONE\\n'; sleep 300";
-    for (name, theme_toml) in [
-        ("dawn", "preset = \"plexi-dawn\"\n"),
-        ("day", "preset = \"plexi-day\"\n"),
-    ] {
-        for (label, terminal_toml) in [
-            ("default", ""),
-            ("off", "[terminal]\nminimum_contrast = 1.0\n"),
-        ] {
-            let mut h = PlexiUiHarness::new_sized_ppp(900.0, 520.0, 1.0);
-            h.step();
-            std::fs::write(
-                crate::config::config_path(),
-                format!("pane_gap = 0.0\n{terminal_toml}[theme]\n{theme_toml}"),
-            )
-            .unwrap();
-            h.with_app_mut(|app| app.reload_config());
-            let expected = if label == "off" { 1.0 } else { 3.0 };
-            h.with_app(|app| {
-                assert_eq!(
-                    app.theme.minimum_contrast(),
-                    expected,
-                    "reload must apply the setting live"
-                )
-            });
-            let pane = h.with_app_mut(|app| {
-                app.spawn_agent_worker_pane(
-                    "fixture", "pi", FIXTURE, "Contrast", None, false, None, None, None, None,
-                    false, None,
-                )
-                .unwrap()
-                .0
-            });
-            let deadline =
-                Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(20));
-            loop {
-                h.run_steps(2);
-                let ready = h.with_app_mut(|app| {
-                    let (win, _) = app.find_pane_in_any_window(pane).unwrap();
-                    app.windows[win]
-                        .panes
-                        .get_mut(&pane)
-                        .unwrap()
-                        .as_terminal_mut()
-                        .unwrap()
-                        .backend
-                        .capture_lines(40)
-                        .iter()
-                        .any(|l| l.contains("FIXTURE-DONE"))
-                });
-                if ready {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "contrast fixture timed out");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            h.focus_pane(pane).unwrap();
-            h.run_steps(3);
-            h.save_screenshot(&evidence_png!(&format!("_{name}_{label}")))
-                .unwrap();
-        }
-    }
-}
 
 /// Scenes cannot seed terminal PTY output. Exercise the real terminal
 /// widget with the same ANSI fixture used by installed-host validation.
@@ -257,7 +171,7 @@ fn screenshot_terminal_bold_and_shades() {
         let id = add_focused_pane(&mut h);
         let workspace = h.workspace_root().to_path_buf();
         h.with_app_mut(|app| {
-            let terminal = crate::host::pane::TerminalPane::fixture(
+            let terminal = crate::host::pane::Pane::fixture(
                 id,
                 app.ctx.clone(),
                 app.pty_event_tx.clone(),
@@ -277,7 +191,7 @@ fn screenshot_terminal_bold_and_shades() {
             app.windows[app.active_window].take_pane(id);
             app.windows[app.active_window]
                 .panes
-                .insert(id, Pane::Terminal(Box::new(terminal)))
+                .insert(id, terminal)
                 .unwrap();
             app.sidebar_visible = false;
         });
@@ -289,7 +203,6 @@ fn screenshot_terminal_bold_and_shades() {
                 app.windows[app.active_window]
                     .panes
                     .get_mut(&id)
-                    .and_then(|pane| pane.as_terminal_mut())
                     .expect("fixture terminal")
                     .backend
                     .capture_lines(50)
@@ -333,7 +246,7 @@ fn screenshot_terminal_nvim_clock_narrow() {
     let id = add_focused_pane(&mut h);
     let workspace = h.workspace_root().to_path_buf();
     h.with_app_mut(|app| {
-        let terminal = crate::host::pane::TerminalPane::fixture(
+        let terminal = crate::host::pane::Pane::fixture(
             id,
             app.ctx.clone(),
             app.pty_event_tx.clone(),
@@ -353,7 +266,7 @@ fn screenshot_terminal_nvim_clock_narrow() {
         app.windows[app.active_window].take_pane(id);
         app.windows[app.active_window]
             .panes
-            .insert(id, Pane::Terminal(Box::new(terminal)))
+            .insert(id, terminal)
             .unwrap();
         app.sidebar_visible = false;
     });
@@ -364,7 +277,6 @@ fn screenshot_terminal_nvim_clock_narrow() {
             app.windows[app.active_window]
                 .panes
                 .get_mut(&id)
-                .and_then(|pane| pane.as_terminal_mut())
                 .expect("fixture terminal")
                 .backend
                 .capture_lines(50)
@@ -400,7 +312,7 @@ fn screenshot_terminal_cursor_clock_stays_in_cell() {
     let id = add_focused_pane(&mut h);
     let workspace = h.workspace_root().to_path_buf();
     h.with_app_mut(|app| {
-        let terminal = crate::host::pane::TerminalPane::fixture(
+        let terminal = crate::host::pane::Pane::fixture(
             id,
             app.ctx.clone(),
             app.pty_event_tx.clone(),
@@ -423,7 +335,7 @@ fn screenshot_terminal_cursor_clock_stays_in_cell() {
         app.windows[app.active_window].take_pane(id);
         app.windows[app.active_window]
             .panes
-            .insert(id, Pane::Terminal(Box::new(terminal)))
+            .insert(id, terminal)
             .unwrap();
         app.sidebar_visible = false;
     });
@@ -434,7 +346,6 @@ fn screenshot_terminal_cursor_clock_stays_in_cell() {
             let backend = &mut app.windows[app.active_window]
                 .panes
                 .get_mut(&id)
-                .and_then(|pane| pane.as_terminal_mut())
                 .expect("fixture terminal")
                 .backend;
             let content = backend.last_content();
@@ -471,7 +382,6 @@ fn screenshot_terminal_cursor_clock_stays_in_cell() {
         app.windows[app.active_window]
             .panes
             .get_mut(&id)
-            .and_then(|pane| pane.as_terminal_mut())
             .expect("fixture terminal")
             .backend
             .last_content()
@@ -544,7 +454,7 @@ open(out + ".done", "w").close()
     let id = add_focused_pane(&mut h);
     let out_arg = out.to_string_lossy().to_string();
     h.with_app_mut(|app| {
-        let terminal = crate::host::pane::TerminalPane::fixture(
+        let terminal = crate::host::pane::Pane::fixture(
             id,
             app.ctx.clone(),
             app.pty_event_tx.clone(),
@@ -565,7 +475,7 @@ open(out + ".done", "w").close()
             .expect("the helper installed a pane");
         app.windows[win]
             .panes
-            .insert(id, Pane::Terminal(Box::new(terminal)))
+            .insert(id, terminal)
             .unwrap();
     });
     let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
@@ -575,8 +485,6 @@ open(out + ".done", "w").close()
             app.windows[app.active_window]
                 .panes
                 .get_mut(&id)
-                .unwrap()
-                .as_terminal_mut()
                 .unwrap()
                 .backend
                 .capture_lines(50)
@@ -608,8 +516,6 @@ open(out + ".done", "w").close()
             .panes
             .get_mut(&id)
             .unwrap()
-            .as_terminal_mut()
-            .unwrap()
             .backend
             .take_input_tap()
     });
@@ -640,7 +546,7 @@ fn terminal_kitty_press_repeat_release_reaches_pty_once() {
     h.step();
     let id = add_focused_pane(&mut h);
     h.with_app_mut(|app| {
-        let terminal = crate::host::pane::TerminalPane::fixture(
+        let terminal = crate::host::pane::Pane::fixture(
             id,
             app.ctx.clone(),
             app.pty_event_tx.clone(),
@@ -661,7 +567,7 @@ fn terminal_kitty_press_repeat_release_reaches_pty_once() {
         app.windows[app.active_window].take_pane(id);
         app.windows[app.active_window]
             .panes
-            .insert(id, Pane::Terminal(Box::new(terminal)))
+            .insert(id, terminal)
             .unwrap();
     });
     let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
@@ -671,8 +577,6 @@ fn terminal_kitty_press_repeat_release_reaches_pty_once() {
             app.windows[app.active_window]
                 .panes
                 .get_mut(&id)
-                .unwrap()
-                .as_terminal_mut()
                 .unwrap()
                 .backend
                 .capture_lines(50)
@@ -706,8 +610,6 @@ fn terminal_kitty_press_repeat_release_reaches_pty_once() {
             .panes
             .get_mut(&id)
             .unwrap()
-            .as_terminal_mut()
-            .unwrap()
             .backend
             .take_input_tap()
     });
@@ -722,8 +624,6 @@ fn terminal_kitty_press_repeat_release_reaches_pty_once() {
             app.windows[app.active_window]
                 .panes
                 .get_mut(&id)
-                .unwrap()
-                .as_terminal_mut()
                 .unwrap()
                 .backend
                 .capture_lines(50)
@@ -762,7 +662,7 @@ fn profile_four_terminal_window_resize() {
         let ids: Vec<PaneId> = (0..4)
             .map(|_| {
                 let id = app.host.alloc_pane_id();
-                let terminal = crate::host::pane::TerminalPane::fixture(
+                let terminal = crate::host::pane::Pane::fixture(
                     id,
                     app.ctx.clone(),
                     app.pty_event_tx.clone(),
@@ -780,7 +680,7 @@ fn profile_four_terminal_window_resize() {
                 .expect("spawn resize fixture terminal");
                 app.windows[app.active_window]
                     .panes
-                    .insert(id, Pane::Terminal(Box::new(terminal)))
+                    .insert(id, terminal)
                     .expect("insert resize fixture pane");
                 id
             })
@@ -797,7 +697,6 @@ fn profile_four_terminal_window_resize() {
                 app.windows[app.active_window]
                     .panes
                     .get_mut(id)
-                    .and_then(|p| p.as_terminal_mut())
                     .is_some_and(|t| {
                         t.backend
                             .capture_lines(4)
@@ -821,8 +720,6 @@ fn profile_four_terminal_window_resize() {
             ids.iter()
                 .map(|id| {
                     app.windows[app.active_window].panes[id]
-                        .as_terminal()
-                        .unwrap()
                         .backend
                         .resize_commits()
                 })
@@ -868,7 +765,7 @@ fn screenshot_terminals_settle_after_window_drag() {
     add_focused_pane(&mut h);
     h.step();
     for _ in 0..3 {
-        h.with_app_mut(|app| app.split_focused(false, None, false, false, None));
+        h.with_app_mut(|app| app.split_focused(false));
         h.run_steps(2);
     }
 
@@ -876,7 +773,7 @@ fn screenshot_terminals_settle_after_window_drag() {
         app.windows[app.active_window]
             .panes
             .iter()
-            .filter(|(_, pane)| matches!(pane, Pane::Terminal(_)))
+            .filter(|(_, pane)| matches!(pane, _))
             .map(|(id, _)| *id)
             .collect()
     });
@@ -927,7 +824,6 @@ fn seed_wrapping_text(h: &mut PlexiUiHarness, terminals: &[plexi_host_model::mod
             if let Some(terminal) = app.windows[app.active_window]
                 .panes
                 .get_mut(id)
-                .and_then(|pane| pane.as_terminal_mut())
             {
                 terminal
                     .backend
@@ -946,7 +842,6 @@ fn seed_wrapping_text(h: &mut PlexiUiHarness, terminals: &[plexi_host_model::mod
                 app.windows[app.active_window]
                     .panes
                     .get_mut(id)
-                    .and_then(|pane| pane.as_terminal_mut())
                     .is_some_and(|terminal| {
                         terminal
                             .backend
@@ -971,7 +866,6 @@ fn max_terminal_cols(app: &mut PlexiApp, terminals: &[plexi_host_model::model::P
             app.windows[app.active_window]
                 .panes
                 .get_mut(id)
-                .and_then(|pane| pane.as_terminal_mut())
                 .map(|terminal| terminal.backend.committed_grid().0)
         })
         .max()

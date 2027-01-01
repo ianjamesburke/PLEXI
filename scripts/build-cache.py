@@ -20,7 +20,7 @@ from build_volume import tree_bytes
 
 MARKER = "plexi-owned-build-cache-v1"
 GIB = 1024**3
-# Defaults; both overridable (stint 1495). Documented in src/testing/TESTING.md.
+# Defaults; both overridable (stint 1495).
 DEFAULT_MIN_FREE_BYTES = 12 * GIB
 DEFAULT_TOTAL_MAX_BYTES = 64 * GIB  # two warm lanes plus headroom
 # The release binary a slot keeps through pruning.

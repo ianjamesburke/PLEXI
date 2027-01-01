@@ -1,14 +1,6 @@
 name: Plexi CI environment
 description: >
-  Rust toolchain, cargo cache, and the verified CPython-WASI bundle. The single
-  definition of what a Plexi CI job needs to build and to run Python guests.
-
-# Why this exists: more than one workflow needs this setup, and a second one
-# was once written by hand-copying the first. The CPython-WASI bundle
-# steps were dropped in the copy, so every scene spawning a Python guest failed
-# with wait_app_frame_failed and no deadline could have fixed it — there was no
-# interpreter to produce a first frame. Define it once; a new workflow cannot
-# then be born missing a piece.
+  Rust toolchain and cargo cache: what a Plexi CI job needs to build.
 
 inputs:
   cache-key:
@@ -18,12 +10,6 @@ inputs:
       a --test cfg build, clippy metadata — so sharing one namespace means only
       one write survives and later runs restore a cache matching none of them.
     required: true
-  cpython-bundle:
-    description: >
-      "true" when the job runs Python guests (any scene with wait_app_frame).
-      Restores and verifies the pinned CPython-WASI bundle.
-    required: false
-    default: 'false'
   just:
     description: '"true" when the job invokes a justfile recipe.'
     required: false
@@ -49,8 +35,7 @@ runs:
       if: runner.os != 'macOS'
       uses: dtolnay/rust-toolchain@stable
 
-    # A cold Cargo cache recompiles the full plexi crate graph, including
-    # rodio -> alsa-sys, whose build script shells out to pkg-config. Without
+    # A cold Cargo cache recompiles the full plexi crate graph, and some of its build scripts shell out to pkg-config. Without
     # these system packages the build fails before any job logic runs.
     # release.yml installs the same list for its own Linux build leg.
     - name: Install Linux system libraries
@@ -62,7 +47,7 @@ runs:
           build-essential pkg-config cmake libssl-dev \
           libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
           libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-          libasound2-dev libfontconfig1-dev libfreetype6-dev libgtk-3-dev \
+          libfontconfig1-dev libfreetype6-dev libgtk-3-dev \
           libudev-dev libegl1-mesa-dev libgles2-mesa-dev \
           mesa-vulkan-drivers libgl1-mesa-dri vulkan-tools python3-dev
 
@@ -98,26 +83,3 @@ runs:
         # part and is valid regardless of test outcome.
         cache-on-failure: ${{ inputs.cache-on-failure }}
 
-    # Pins the exact verified release. Bump both keys when
-    # scripts/fetch-cpython-bundle.sh changes VERSION/WASI_SDK.
-    - name: Restore CPython WASI bundle cache
-      if: inputs.cpython-bundle == 'true' && github.event_name == 'pull_request'
-      uses: actions/cache/restore@v4
-      with:
-        path: ${{ env.PLEXI_CPYTHON_BUNDLE_DIR }}
-        key: cpython-wasi-3.12.12-wasi_sdk-20
-
-    - name: Restore and save CPython WASI bundle cache
-      if: inputs.cpython-bundle == 'true' && github.event_name != 'pull_request'
-      uses: actions/cache@v4
-      with:
-        path: ${{ env.PLEXI_CPYTHON_BUNDLE_DIR }}
-        key: cpython-wasi-3.12.12-wasi_sdk-20
-
-    - name: Prefetch verified CPython WASI bundle
-      if: inputs.cpython-bundle == 'true'
-      # No-op on a cache hit (the script verifies sha256 and exits). On a miss
-      # this is the only step that touches the network for the bundle, so a
-      # fetch failure is attributed here rather than inside a test binary.
-      shell: bash
-      run: bash scripts/fetch-cpython-bundle.sh

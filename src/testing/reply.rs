@@ -1,69 +1,53 @@
-//! Replies to requests a test injects without a socket.
+//! Replies to requests a test sends without the command socket.
 //!
-//! A test is an in-process caller: [`expect`] registers an
-//! [`InProcessReply`](crate::rpc::InProcessReply) and returns its token for
-//! the request's `response_file`. The host answers through the production
-//! `rpc::write_response`, the same path that answers a CLI caller; there is no
-//! test-only reply path. Registrations live until the test's thread ends.
+//! [`expect`] registers one end of a connected stream as the caller waiting on
+//! a token, exactly as the socket listener does, and keeps the other end to
+//! read. The host answers through the production `rpc::write_response`.
+//! Registrations live until the test's thread ends.
+#![cfg(unix)]
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-
-use crate::rpc::{InProcessReply, SlotReply};
+use std::io::Read;
+use std::os::unix::net::UnixStream;
 
 struct Expected {
-    reply: InProcessReply,
-    /// The last reply received, kept so a test can look at it more than once.
-    seen: Option<Vec<u8>>,
+    stream: UnixStream,
+    /// Everything received so far.
+    seen: Vec<u8>,
 }
 
 thread_local! {
     static REPLIES: RefCell<HashMap<String, Expected>> = RefCell::new(HashMap::new());
 }
 
-/// Register a reply slot and return the token to send as `response_file`.
+/// Register a waiting caller and return the token to send as `response_file`.
 pub(crate) fn expect(name: &str) -> String {
-    let reply = InProcessReply::open(name, || {});
-    let token = reply.token().to_string();
-    let expected = Expected { reply, seen: None };
+    let token = format!("test/{name}-{}", uuid::Uuid::new_v4());
+    let (ours, hosts) = UnixStream::pair().expect("a stream pair");
+    ours.set_nonblocking(true).expect("a nonblocking stream");
+    assert!(crate::rpc::ReplyRegistry::register(token.as_str(), hosts));
+    let expected = Expected {
+        stream: ours,
+        seen: Vec::new(),
+    };
     REPLIES.with(|replies| replies.borrow_mut().insert(token.clone(), expected));
     token
 }
 
-fn with_slot<T>(token: &str, f: impl FnOnce(&mut Expected) -> T) -> T {
+/// The reply to `token` once the host has written it, left in place.
+pub(crate) fn peek(token: &str) -> Option<Vec<u8>> {
     REPLIES.with(|replies| {
-        f(replies
-            .borrow_mut()
+        let mut replies = replies.borrow_mut();
+        let expected = replies
             .get_mut(token)
-            .unwrap_or_else(|| panic!("no reply slot registered for {token}")))
+            .unwrap_or_else(|| panic!("no reply registered for {token}"));
+        // Nothing to read yet is `WouldBlock`; what arrived is kept either way.
+        let _ = expected.stream.read_to_end(&mut expected.seen);
+        (!expected.seen.is_empty()).then(|| expected.seen.clone())
     })
 }
 
-/// The reply to `token`, once the host has written it. Taking it empties the
-/// slot.
-pub(crate) fn take(token: &str) -> Option<Vec<u8>> {
-    with_slot(token, |slot| slot.reply.take().or_else(|| slot.seen.take()))
-}
-
-/// The newest reply to `token`, left in place. A slot verb's refusal is read
-/// under `<token>.err`, as a caller of `rpc::poll_slot_reply` tells the two
-/// apart; the base token then has no data.
-pub(crate) fn peek(token: &str) -> Option<Vec<u8>> {
-    let (base, wants_err) = match token.strip_suffix(".err") {
-        Some(base) => (base, true),
-        None => (token, false),
-    };
-    let bytes = with_slot(base, |slot| {
-        if let Some(newer) = slot.reply.take() {
-            slot.seen = Some(newer);
-        }
-        slot.seen.clone()
-    })?;
-    match crate::rpc::slot_reply(bytes) {
-        SlotReply::Err(err) => wants_err.then_some(err),
-        SlotReply::Data(data) => (!wants_err).then_some(data),
-    }
-}
 
 /// Whether the host has answered `token`.
 pub(crate) fn answered(token: &str) -> bool {

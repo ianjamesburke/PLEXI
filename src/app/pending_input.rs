@@ -61,15 +61,13 @@ impl PlexiApp {
         true
     }
 
-    /// From `App::logic`: expire host keys even when no UI pass comes, keep
-    /// passes coming while any wait, and drop pane input that can no longer be
-    /// delivered.
+    /// From `App::logic`: expire host keys even when no UI pass comes, and keep
+    /// passes coming while any wait.
     pub(crate) fn service_pending_input(&mut self, ctx: &egui::Context) {
         self.expire_host_keys(ctx.input(|input| input.viewport().visible()));
         if let Some(first) = self.pending_host_keys.front() {
             ctx.request_repaint_after(first.expires_at.saturating_duration_since(Instant::now()));
         }
-        self.drop_undeliverable_pane_input();
     }
 
     fn expire_host_keys(&mut self, visible: Option<bool>) {
@@ -90,36 +88,6 @@ impl PlexiApp {
             );
             log::warn!("pane_ipc: host_key: {error}");
             write_json_response(&expired.response_file, serde_json::json!({"error": error}));
-        }
-    }
-
-    /// The pane `raw_input_hook` feeds queued pane input to.
-    pub(crate) fn pane_input_target(&self) -> Option<plexi_host_model::model::PaneId> {
-        let window = self.windows.get(self.active_window)?;
-        match window.tree.tiles.get(window.focused_pane?)? {
-            egui_tiles::Tile::Pane(pane_id) => Some(*pane_id),
-            egui_tiles::Tile::Container(_) => None,
-        }
-    }
-
-    /// Input for a closed pane would wait forever. A live pane's input was
-    /// already acknowledged, so it waits for that pane's focus instead.
-    fn drop_undeliverable_pane_input(&mut self) {
-        let gone: Vec<_> = self
-            .pending_pane_inputs
-            .keys()
-            .chain(self.pending_pane_pointer_frames.keys())
-            .chain(self.pending_pane_clicks.keys())
-            .chain(self.pending_pane_drags.keys())
-            .copied()
-            .filter(|pane| self.find_pane_in_any_window(*pane).is_none())
-            .collect();
-        for pane in gone {
-            self.pending_pane_inputs.remove(&pane);
-            self.pending_pane_pointer_frames.remove(&pane);
-            self.pending_pane_clicks.remove(&pane);
-            self.pending_pane_drags.remove(&pane);
-            log::info!("pane_ipc: dropped queued input for closed pane_id={pane}");
         }
     }
 }

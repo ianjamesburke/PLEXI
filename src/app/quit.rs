@@ -23,8 +23,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::quit_state::{
-    AcceptedQuit, QuitState, RestartCoordinator, RestartHandoff, SaveStage, UserQuitConfirmation,
-    WindowHide,
+    AcceptedQuit, QuitState, RestartCoordinator, RestartHandoff, SaveStage, WindowHide,
 };
 
 /// Schedules the relaunch into the installed build for an update restart.
@@ -33,6 +32,7 @@ use super::quit_state::{
 pub(crate) type RestartScheduler = fn() -> Result<(), String>;
 
 /// Look up this machine's installed receipt and schedule the relaunch.
+#[cfg(not(test))]
 pub(crate) fn schedule_installed_restart() -> Result<(), String> {
     let receipt = crate::distribution::installed()?
         .ok_or_else(|| "no managed installation available for restart".to_string())?;
@@ -240,12 +240,6 @@ impl super::PlexiApp {
                 quit.stop_reply = stop_reply;
             }
         } else {
-            if reason == ExitReason::HostStop {
-                if let Some(files) = self.unsaved_editor_files() {
-                    refuse_host_stop_for_unsaved_editor(stop_reply, &files);
-                    return;
-                }
-            }
             trace("quit_accepted");
             log::info!("quit: coordinator accepted reason={}", reason.label());
             self.quit_coordinator.go(
@@ -259,20 +253,6 @@ impl super::PlexiApp {
         self.ctx
             .send_viewport_cmd(egui::ViewportCommand::CancelClose);
         self.ui_wake.wake("quit_coordinator");
-    }
-
-    /// Workspace snapshots only remember the editor's file and view state.
-    /// Host stop has no one to answer a save prompt, so keep dirty buffers live.
-    fn unsaved_editor_files(&self) -> Option<String> {
-        let dirty_files: Vec<_> = self
-            .windows
-            .iter()
-            .flat_map(|window| window.panes.values())
-            .filter_map(|pane| pane.as_view()?.runtime.editor_buffer())
-            .filter(|buffer| buffer.dirty)
-            .map(|buffer| format!("{:?}", buffer.path))
-            .collect();
-        (!dirty_files.is_empty()).then(|| dirty_files.join(", "))
     }
 
     pub(crate) fn persist_quit_state(&mut self) -> bool {
@@ -453,14 +433,6 @@ impl super::PlexiApp {
         frame: &eframe::Frame,
         schedule_restart: impl FnOnce() -> Result<(), String>,
     ) -> bool {
-        if let Some(pane) = self.quit_coordinator.pending_editor() {
-            if !self.windows.iter().any(|w| w.panes.contains_key(&pane)) {
-                self.quit_coordinator
-                    .go(QuitState::Idle, "awaited editor pane closed");
-                log::info!("quit: editor pane={pane} closed while awaiting an answer");
-            }
-            return false;
-        }
         let Some(quit) = self.quit_coordinator.accepted() else {
             return false;
         };
@@ -488,29 +460,11 @@ impl super::PlexiApp {
         }
         self.ctx
             .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        let retrying = match self.quit_coordinator.accepted().map(|quit| &quit.save) {
+        match self.quit_coordinator.accepted().map(|quit| &quit.save) {
             // Waiting on the user's answer to the dialog.
             Some(SaveStage::AskingUser { .. }) => return false,
             Some(SaveStage::Retrying { at, .. }) if Instant::now() < *at => return false,
-            Some(SaveStage::Retrying { .. }) => true,
-            _ => false,
-        };
-        // A failed save leaves the UI usable, so the editor may now be dirty.
-        if retrying {
-            if reason == ExitReason::HostStop {
-                if let Some(files) = self.unsaved_editor_files() {
-                    let reply = self
-                        .quit_coordinator
-                        .accepted_mut()
-                        .and_then(|quit| quit.stop_reply.take());
-                    refuse_host_stop_for_unsaved_editor(reply, &files);
-                    self.quit_coordinator
-                        .go(QuitState::Idle, "host stop refused for unsaved editor");
-                    return false;
-                }
-            } else if !self.prepare_user_quit_for(reason) {
-                return false;
-            }
+            _ => {}
         }
         if !self.persist_quit_state() {
             let Some(quit) = self.quit_coordinator.accepted_mut() else {
@@ -547,18 +501,6 @@ impl super::PlexiApp {
             trace("restart_scheduled");
         }
         if quit.hide == WindowHide::NotRequested {
-            if crate::host::plugin_state::saves_pending() {
-                let now = Instant::now();
-                let deadline = quit
-                    .plugin_save_deadline
-                    .get_or_insert(now + Duration::from_secs(2));
-                if now < *deadline {
-                    self.ctx
-                        .request_repaint_after(Duration::from_millis(15).min(*deadline - now));
-                    return true;
-                }
-                crate::host::plugin_state::warn_unsettled_saves();
-            }
             trace("window_hide_requested");
             // AppKit confirmation is distinct from egui's occlusion flag:
             // occluded means covered, and cannot prove the window disappeared.
@@ -596,26 +538,7 @@ impl super::PlexiApp {
     /// `on_exit`. The final save has already run.
     fn finish_exit(&mut self) -> ! {
         self.begin_quit_cleanup();
-        self.settle_launches_for_exit();
         self.flush_ui_scale_persist_now();
-        self.flush_explorer_prefs_persist_now();
-        self.flush_editor_positions_now();
-        self.flush_palette_usage_now();
-        self.bank_final_focus_segment();
-        self.flush_admission_summaries();
-        // The pane sinks' destructors will not run when the host calls `_exit`.
-        let panes = self
-            .windows
-            .iter_mut()
-            .flat_map(|window| window.panes.values_mut());
-        for pane in panes {
-            if let Some((failures, _)) = pane
-                .as_view_mut()
-                .and_then(|view| view.runtime.plugin_failures())
-            {
-                failures.flush_repeat_summary();
-            }
-        }
         let reason = self
             .quit_coordinator
             .accepted_reason()
@@ -628,14 +551,6 @@ impl super::PlexiApp {
         exit_host(reason, durability, reply)
     }
 
-    /// Palette picks are saved on a debounce, on their own thread; `_exit`
-    /// would end the process with the last of them still pending.
-    fn flush_palette_usage_now(&self) {
-        if let Err(err) = self.palette_sources.usage.flush(exit_flush_deadline()) {
-            log::warn!("quit: palette usage is not saved: {err}");
-        }
-    }
-
     pub(super) fn begin_quit_cleanup(&self) {
         crate::platform::logging::mark_shutdown_cleanup(
             &self.ui_phase,
@@ -644,47 +559,68 @@ impl super::PlexiApp {
         );
     }
 
-    pub(crate) fn working_agent_count(&self) -> usize {
+    /// Panes running something other than their shell.
+    fn running_command_count(&self) -> usize {
         self.windows
             .iter()
             .flat_map(|window| window.panes.values())
-            .filter(|pane| {
-                pane.agent()
-                    .is_some_and(|agent| agent.state == plexi_protocol::AgentState::Working)
-            })
+            .filter(|pane| !pane.exited && !pane.is_idle_shell())
             .count()
     }
 
+    /// The answer to "commands are still running".
     pub(crate) fn resolve_quit_confirmation(&mut self, confirmed: bool) {
-        trace(if confirmed {
-            "confirmation_accepted"
-        } else {
-            "confirmation_cancelled"
-        });
         self.pane_close_dialog = None;
-        let QuitState::ConfirmingAgents { reason } = *self.quit_coordinator.state() else {
-            self.reset_keyboard_quit_confirmation();
+        let QuitState::ConfirmingRunning { reason } = *self.quit_coordinator.state() else {
             return;
         };
         self.quit_coordinator
-            .go(QuitState::Idle, "working-agent confirmation answered");
+            .go(QuitState::Idle, "running commands answered");
         if confirmed {
-            log::info!(
-                "quit: working-agent confirmation accepted reason={}",
-                reason.label()
-            );
-            self.continue_user_quit(reason, UserQuitConfirmation::Accepted);
+            trace("confirmation_accepted");
+            self.request_quit(reason);
         } else {
+            trace("confirmation_cancelled");
             self.ctx
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            log::info!("quit: working-agent confirmation cancelled");
         }
     }
 
+    /// Cmd+Q. Pressing it three times is the confirmation, so nothing else is
+    /// asked; with `confirm_quit` off it asks about running commands.
     pub(super) fn request_keyboard_quit(&mut self, ctx: &egui::Context) {
         trace("quit_action");
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        self.continue_user_quit(ExitReason::WindowClosed, UserQuitConfirmation::Keyboard);
+        if !self.confirm_quit() {
+            self.ask_then_quit(ExitReason::WindowClosed);
+        } else if self.advance_keyboard_quit_confirmation() {
+            self.request_quit(ExitReason::WindowClosed);
+        }
+    }
+
+    /// Quit now, or first ask when that would end running commands.
+    pub(super) fn ask_then_quit(&mut self, reason: ExitReason) {
+        if self.quit_coordinator.is_active() || self.quit_coordinator.confirming_running() {
+            return;
+        }
+        let running = self.running_command_count();
+        if running == 0 {
+            self.request_quit(reason);
+            return;
+        }
+        trace("confirmation_required");
+        log::info!("quit: {running} running commands; asking");
+        self.quit_coordinator
+            .go(QuitState::ConfirmingRunning { reason }, "commands are running");
+        self.ctx.request_repaint();
+    }
+
+    /// What the quit dialog says is still running.
+    pub(crate) fn running_commands_summary(&self) -> String {
+        match self.running_command_count() {
+            1 => "1 pane is still running a command. Quitting ends it.".to_string(),
+            n => format!("{n} panes are still running commands. Quitting ends them."),
+        }
     }
 
     pub(super) fn keyboard_quit_timed_out(&self, now: Instant) -> bool {
@@ -700,7 +636,7 @@ impl super::PlexiApp {
 
     fn advance_keyboard_quit_confirmation(&mut self) -> bool {
         // An accepted quit (a save retry) has no presses left to count.
-        if !self.confirm_quit() || self.quit_coordinator.is_active() {
+        if self.quit_coordinator.is_active() {
             return true;
         }
         let now = Instant::now();
@@ -716,38 +652,6 @@ impl super::PlexiApp {
         );
         log::info!("quit: keyboard confirmation press={count}");
         false
-    }
-
-    fn continue_user_quit(&mut self, reason: ExitReason, confirmation: UserQuitConfirmation) {
-        if reason == ExitReason::UpdateRestart && self.update_status.ready().is_none() {
-            log::info!("update: restart cancelled because the update is no longer ready");
-            return;
-        }
-        if self.prepare_user_quit_with_confirmation(reason, confirmation) {
-            self.request_quit(reason);
-        }
-    }
-
-    pub(super) fn resolve_quit_editor(&mut self, pane: u64, cancelled: bool) {
-        let QuitState::AwaitingEditor {
-            reason,
-            pane: pending,
-            confirmation,
-        } = *self.quit_coordinator.state()
-        else {
-            return;
-        };
-        if pane != pending {
-            return;
-        }
-        self.quit_coordinator
-            .go(QuitState::Idle, "unsaved editor answered");
-        if cancelled {
-            log::info!("quit: cancelled at unsaved editor pane={pane}");
-        } else {
-            log::info!("quit: continuing after unsaved editor pane={pane}");
-            self.continue_user_quit(reason, confirmation);
-        }
     }
 
     /// Dock Quit, a quit Apple event, logout, restart and shutdown (stint
@@ -769,13 +673,7 @@ impl super::PlexiApp {
                 continue;
             }
             trace("system_quit");
-            if self.prepare_user_quit() {
-                log::info!(
-                    "quit: system quit reason={} accepted; nothing to ask",
-                    reason.label()
-                );
-                self.request_quit(ExitReason::WindowClosed);
-            }
+            self.ask_then_quit(ExitReason::WindowClosed);
         }
         if self.system_quit.pending && !self.quit_coordinator.blocks_input() {
             self.system_quit.pending = false;
@@ -784,109 +682,6 @@ impl super::PlexiApp {
         }
     }
 
-    pub(crate) fn prepare_user_quit(&mut self) -> bool {
-        self.prepare_user_quit_for(ExitReason::WindowClosed)
-    }
-
-    /// Check for interactive vetoes before accepting a user quit.
-    pub(super) fn prepare_user_quit_for(&mut self, reason: ExitReason) -> bool {
-        let confirmation = if self.quit_coordinator.is_active() {
-            // The coordinator may be retrying a save after accepting the quit.
-            UserQuitConfirmation::Accepted
-        } else {
-            UserQuitConfirmation::WorkingAgents
-        };
-        self.prepare_user_quit_with_confirmation(reason, confirmation)
-    }
-
-    fn prepare_user_quit_with_confirmation(
-        &mut self,
-        reason: ExitReason,
-        confirmation: UserQuitConfirmation,
-    ) -> bool {
-        if self.quit_coordinator.accepted_reason() == Some(ExitReason::HostStop) {
-            return false;
-        }
-        if let Some(pane) = self.quit_coordinator.pending_editor() {
-            if self.focused_pane_id() != Some(pane) {
-                self.pane_navigate(pane);
-            }
-            return false;
-        }
-        if self.quit_coordinator.confirming_agents() {
-            return false;
-        }
-        let working = self.working_agent_count();
-        // Cmd+Q confirms before any editor asks about unsaved files (stint
-        // 1924): the working-agent dialog or the third press is the gate, and
-        // the editor prompts that follow carry the quit as already confirmed.
-        let confirmation = match confirmation {
-            UserQuitConfirmation::Keyboard if working == 0 => {
-                if !self.advance_keyboard_quit_confirmation() {
-                    return false;
-                }
-                log::info!(
-                    "quit: keyboard confirmation complete; checking unsaved editors reason={}",
-                    reason.label()
-                );
-                UserQuitConfirmation::Accepted
-            }
-            other => other,
-        };
-        if !self.quit_coordinator.is_active()
-            && !matches!(confirmation, UserQuitConfirmation::Accepted)
-            && working > 0
-        {
-            self.quit_coordinator
-                .go(QuitState::ConfirmingAgents { reason }, "agents are working");
-            trace("confirmation_required");
-            log::info!("quit: confirmation required working_agents={working}");
-            return false;
-        }
-        let veto = self.windows.iter_mut().find_map(|window| {
-            window.panes.iter_mut().find_map(|(id, pane)| {
-                let view = pane.as_view_mut()?;
-                match &mut view.runtime {
-                    crate::host::pane::ViewRuntime::Builtin(app) => {
-                        (!app.request_quit()).then_some(*id)
-                    }
-                    _ => None,
-                }
-            })
-        });
-        if let Some(pane) = veto {
-            self.quit_coordinator.go(
-                QuitState::AwaitingEditor {
-                    reason,
-                    pane,
-                    confirmation,
-                },
-                "unsaved editor vetoed the quit",
-            );
-            self.pane_navigate(pane);
-            log::info!(
-                "quit: awaiting unsaved editor pane={pane} reason={}",
-                reason.label()
-            );
-            return false;
-        }
-        true
-    }
-}
-
-/// Answer a `host stop` refused because editors hold unsaved changes.
-fn refuse_host_stop_for_unsaved_editor(reply: Option<String>, files: &str) {
-    log::info!("quit: host stop refused for unsaved editors: {files}");
-    if let Some(reply) = reply {
-        crate::rpc::write_json_response(
-            &reply,
-            serde_json::json!({
-                "ok": false,
-                "error_code": "unsaved_editor_changes",
-                "error": format!("Save or discard the editor changes in {files} before stopping the host"),
-            }),
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1160,20 +955,6 @@ pub(crate) fn stop_reply(
     })
 }
 
-/// Stamp a clean shutdown only when no owned process is left, so the next
-/// start can tell a clean quit from a death (stint 1523). Returns whether the
-/// stamp was written.
-pub(crate) fn record_quit_integrity(remaining: usize, dir: &std::path::Path) -> bool {
-    if remaining == 0 {
-        crate::broker::integrity::mark_clean_shutdown(dir);
-        trace("integrity_written");
-        true
-    } else {
-        log::error!("quit: refusing clean-shutdown stamp; {remaining} owned processes remain");
-        false
-    }
-}
-
 /// Tear the host down and end the process. Never returns. `stop_reply` is
 /// `plexi host stop`'s reply token, answered with the real outcome before the
 /// process ends.
@@ -1198,7 +979,9 @@ pub(crate) fn exit_host(
         k.kill.as_millis(),
         start.elapsed().as_millis()
     );
-    record_quit_integrity(k.remaining, &crate::config::config_dir());
+    if k.remaining > 0 {
+        log::error!("quit: {} pane processes outlived the quit", k.remaining);
+    }
     trace("socket_release_begin");
     let socket = release_notify_socket();
     trace("socket_release_end");
@@ -1219,15 +1002,6 @@ pub(crate) fn exit_host(
         );
         log::info!("quit: host stop reply status={status} delivered={delivered}");
     }
-    // The event log is written on its own thread; `_exit` would end the
-    // process with the last events (the Shutdown focus segment) still queued.
-    let flush_deadline = exit_flush_deadline();
-    if !crate::host::event_log::flush_global(flush_deadline) {
-        log::warn!(
-            "quit: event log writer did not confirm within {}ms; ending without it",
-            flush_deadline.as_millis()
-        );
-    }
     // The log file is the only record of a quit; flush before the fd dies.
     trace("exit_call");
     log::logger().flush();
@@ -1238,23 +1012,6 @@ pub(crate) fn exit_host(
     end_process(status);
 }
 
-/// Longest the quit waits for each background writer, the palette usage one
-/// and the event-log one, to drain (stint 1537).
-const EXIT_FLUSH_DEADLINE: Duration = Duration::from_millis(250);
-
-/// `EXIT_FLUSH_DEADLINE`; tests running the real quit in a child set
-/// their own so they never race the production deadline on a slow runner.
-fn exit_flush_deadline() -> Duration {
-    #[cfg(test)]
-    if let Some(ms) = std::env::var("PLEXI_TEST_EXIT_FLUSH_MS")
-        .ok()
-        .and_then(|ms| ms.parse().ok())
-    {
-        return Duration::from_millis(ms);
-    }
-    EXIT_FLUSH_DEADLINE
-}
-
 /// End the host process now, without C exit handlers (stint 1537).
 ///
 /// `std::process::exit` runs the handlers registered with `atexit`; on macOS
@@ -1262,13 +1019,8 @@ fn exit_flush_deadline() -> Duration {
 /// quits of a young host, with the window already hidden, which left a
 /// window for "The application is not open anymore". `_exit` skips them.
 /// What exit used to do for us is done before this:
-/// - the integrity stamp and the `host stop` reply are written synchronously
-///   (an atomic file write, or a socket write that is flushed and shut down);
+/// - the `host stop` reply is written, flushed and its socket shut down;
 /// - the notify socket is removed;
-/// - palette picks, saved on their own thread, are flushed by `finish_exit`
-///   (bounded);
-/// - the event log, written on its own `plexi-event-log` thread, is drained
-///   by `exit_host` (`event_log::flush_global`, bounded);
 /// - the logger is flushed by `exit_host` (its file writes are unbuffered);
 /// - Rust's stdout buffer is flushed here, which `exit` did in
 ///   `std::rt::cleanup`. That cleanup only `try_lock`s stdout so a thread
@@ -1388,349 +1140,14 @@ mod tests {
 
     use super::*;
 
-    /// Marks that a C exit handler ran, for the `_exit` tests (stint 1537).
-    extern "C" fn mark_atexit_ran() {
-        if let Ok(dir) = std::env::var("PLEXI_TEST_EXIT_DIR") {
-            let _ = std::fs::write(std::path::Path::new(&dir).join("atexit-ran"), "atexit ran");
-        }
-    }
 
-    /// Run `exit_host(HostStop)` in a child copy of this test binary, with a
-    /// C exit handler registered and the event log writing to `dir`, after
-    /// queueing `events` events and a final marker. Nothing exits here.
-    /// `writer_delay_ms` slows the event-log writer per event; `flush_ms`, when
-    /// set, replaces the quit's event-log flush deadline for this child.
-    fn run_exit_host_child(
-        test: &str,
-        dir: &std::path::Path,
-        events: usize,
-        writer_delay_ms: u64,
-        flush_ms: Option<u128>,
-    ) -> std::process::Output {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        if let Some(ms) = flush_ms {
-            command.env("PLEXI_TEST_EXIT_FLUSH_MS", ms.to_string());
-        }
-        let child = command
-            .args(["--exact", test, "--nocapture"])
-            .env("PLEXI_TEST_EXIT_HOST_CHILD", "1")
-            .env("PLEXI_TEST_EXIT_DIR", dir)
-            .env("PLEXI_TEST_EXIT_EVENTS", events.to_string())
-            .env("PLEXI_TEST_EVENT_LOG_DELAY_MS", writer_delay_ms.to_string())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("run exit_host in a child");
-        let pid = child.id();
-        let output = child.wait_with_output().expect("child output");
-        // The child's test profile fallback (`config_dir`), left by its quit.
-        let _ = std::fs::remove_dir_all(format!("/tmp/plexi-t-{pid}"));
-        output
-    }
 
-    /// The child half of the `_exit` tests: register the exit handler, queue
-    /// the events, quit. Returns only when not running as the child.
-    fn exit_host_child_if_asked() {
-        if std::env::var("PLEXI_TEST_EXIT_HOST_CHILD").is_err() {
-            return;
-        }
-        // Warn and error lines reach stdout, for the parent to read.
-        crate::testing::test_log::install();
-        let dir = std::path::PathBuf::from(std::env::var("PLEXI_TEST_EXIT_DIR").unwrap());
-        assert_eq!(
-            unsafe { libc::atexit(mark_atexit_ran) },
-            0,
-            "atexit registration"
-        );
-        std::fs::write(dir.join("registered"), "yes").unwrap();
-        crate::host::event_log::init_global(dir.join("events.jsonl"));
-        let events: usize = std::env::var("PLEXI_TEST_EXIT_EVENTS")
-            .unwrap()
-            .parse()
-            .unwrap();
-        for index in 0..=events {
-            let title = if index == events {
-                "FINAL-MARK".to_string()
-            } else {
-                format!("event-{index}")
-            };
-            crate::host::event_log::emit_scoped(
-                crate::host::event_log::HostEvent::NotificationPosted {
-                    id: index.to_string(),
-                    title,
-                    timestamp: crate::host::event_log::now_timestamp(),
-                },
-                None,
-            );
-        }
-        // A parent that reads the stop reply listens here; connect as the
-        // socket caller `plexi host stop` is.
-        let stop_socket = dir.join("stop-reply.sock");
-        let stop_reply_to = stop_socket.exists().then(|| {
-            let stream = std::os::unix::net::UnixStream::connect(&stop_socket)
-                .expect("connect the stop reply socket");
-            let token = "exit-host-stop".to_string();
-            assert!(crate::rpc::ReplyRegistry::register(token.clone(), stream));
-            token
-        });
-        exit_host(ExitReason::HostStop, WorkspaceDurability::Saved, stop_reply_to);
-    }
 
-    fn child_report(output: &std::process::Output) -> String {
-        format!(
-            "child status {:?}\nstderr:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        )
-    }
 
-    /// Stint 1537: `exit_host` ends in `_exit`, so a C exit handler (where
-    /// macOS spent 300 ms) never runs, while the `host stop` reply it owes is
-    /// still written and the exit status is the one it reports.
-    #[test]
-    fn exit_host_ends_without_running_exit_handlers() {
-        exit_host_child_if_asked();
-        let dir = tempfile::tempdir().unwrap();
-        let stop_socket =
-            std::os::unix::net::UnixListener::bind(dir.path().join("stop-reply.sock")).unwrap();
-        stop_socket.set_nonblocking(true).unwrap();
-        let output = run_exit_host_child(
-            "app::quit::tests::exit_host_ends_without_running_exit_handlers",
-            dir.path(),
-            0,
-            0,
-            None,
-        );
-        let report = child_report(&output);
-        assert!(
-            dir.path().join("registered").exists(),
-            "the child never registered its handler\n{report}"
-        );
-        assert!(
-            !dir.path().join("atexit-ran").exists(),
-            "a C exit handler ran: exit_host did not end in _exit\n{report}"
-        );
-        // The child has exited: its connection and reply are already queued.
-        let (mut connection, _) = stop_socket.accept().expect("the host stop connection");
-        connection.set_nonblocking(false).unwrap();
-        let mut body = String::new();
-        std::io::Read::read_to_string(&mut connection, &mut body).expect("the host stop reply");
-        let reply: serde_json::Value = serde_json::from_str(&body).expect("the reply is JSON");
-        assert_eq!(
-            reply["status"],
-            output.status.code().expect("exit code"),
-            "{reply}\n{report}"
-        );
-    }
 
-    /// Stint 1537: the event log is written on its own thread, and `_exit`
-    /// does not wait for it, so `exit_host` waits for the writer. Every event
-    /// queued before the quit, the last one included, is in the file whole.
-    #[test]
-    fn exit_host_waits_for_the_event_log_writer() {
-        exit_host_child_if_asked();
-        let dir = tempfile::tempdir().unwrap();
-        // Writing takes about 10 ms per event here, so the last of these is
-        // still queued when cleanup ends unless the quit waits. The child's
-        // flush deadline is load-scaled, so a slow runner cannot make the
-        // quit give up before the writer finishes.
-        let events = 15;
-        let output = run_exit_host_child(
-            "app::quit::tests::exit_host_waits_for_the_event_log_writer",
-            dir.path(),
-            events,
-            10,
-            Some(crate::testing::load_aware_timeout(Duration::from_secs(10)).as_millis()),
-        );
-        let report = child_report(&output);
-        assert!(
-            dir.path().join("registered").exists(),
-            "the child never registered its handler\n{report}"
-        );
-        let text = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap_or_default();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(
-            lines.len(),
-            events + 1,
-            "events written before the quit\n{report}"
-        );
-        let last: serde_json::Value =
-            serde_json::from_str(lines[events]).expect("the last line is whole JSON");
-        assert_eq!(last["title"], "FINAL-MARK", "{last}");
-    }
 
-    #[test]
-    fn normal_quit_flushes_plugin_failure_repeats() {
-        const CHILD_ROOT: &str = "PLEXI_TEST_QUIT_PLUGIN_FAILURE_ROOT";
-        const WARNING: &str = "plugin::quit-repeat-probe: View update refused — detail";
-        if let Some(root) = std::env::var_os(CHILD_ROOT) {
-            let profile = PathBuf::from(root).join("profile");
-            {
-                let _profile = crate::config::set_test_profile_dir(profile.clone());
-                crate::platform::logging::init(log::LevelFilter::Info, 1, false);
-            }
-            let mut h = crate::testing::HostHarness::from_profile_dir(profile);
-            let pane_id = h.launch_dev_view_without_render("counter");
-            let view = h.app.windows[h.app.active_window]
-                .panes
-                .get_mut(&pane_id)
-                .and_then(crate::host::pane::Pane::as_view_mut)
-                .expect("counter view pane");
-            let (failures, _) = view.runtime.plugin_failures().expect("plugin failure sink");
-            for _ in 0..10 {
-                failures.record("quit-repeat-probe", "View update refused", "detail");
-            }
 
-            h.app.request_quit(ExitReason::WindowClosed);
-            let frame = eframe::Frame::_new_kittest();
-            assert!(h.app.service_quit_with_restart(&frame, || Ok(())));
-            h.app.service_quit_with_restart(&frame, || Ok(()));
-            panic!("the normal quit never reached exit_host");
-        }
 
-        let dir = tempfile::tempdir().unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "app::quit::tests::normal_quit_flushes_plugin_failure_repeats",
-            ])
-            .env(CHILD_ROOT, dir.path())
-            .env("TMPDIR", dir.path())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("run normal quit in a child");
-        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(20));
-        while child.try_wait().unwrap().is_none() {
-            if Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("the normal quit hung");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let output = child.wait_with_output().unwrap();
-        let log = std::fs::read_to_string(dir.path().join("profile/plexi.log"))
-            .expect("the child wrote a host log");
-        assert!(
-            output.status.success() && log.contains("phase=exit_call"),
-            "the normal quit did not exit cleanly: {:?}\n{}\n{log}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout)
-        );
-        let failure_lines: Vec<&str> = log
-            .lines()
-            .filter_map(|line| line.split_once("] ").map(|(_, entry)| entry))
-            .filter(|entry| entry.contains(WARNING))
-            .collect();
-        assert_eq!(
-            failure_lines,
-            [
-                format!("[WARN] [plexi::host::plugin_failure] {WARNING}"),
-                format!("[INFO] [plexi::host::plugin_failure] {WARNING} (9 identical repeats)"),
-            ]
-        );
-        for line in failure_lines {
-            println!("{line}");
-        }
-    }
-
-    /// Stint 1537: a writer that never confirms cannot hold the quit. The
-    /// writer is stuck on its first event; the quit gives up at its flush
-    /// deadline, logs that, and still exits.
-    #[test]
-    fn exit_host_gives_up_on_a_stuck_event_log_writer() {
-        exit_host_child_if_asked();
-        let dir = tempfile::tempdir().unwrap();
-        let started = std::time::Instant::now();
-        let output = run_exit_host_child(
-            "app::quit::tests::exit_host_gives_up_on_a_stuck_event_log_writer",
-            dir.path(),
-            1,
-            600_000,
-            Some(200),
-        );
-        let report = child_report(&output);
-        assert!(output.status.code().is_some(), "the child exited\n{report}");
-        assert!(
-            started.elapsed() < crate::testing::load_aware_timeout(Duration::from_secs(20)),
-            "the quit waited on the writer: {:?}\n{report}",
-            started.elapsed()
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stdout)
-                .contains("quit: event log writer did not confirm within 200ms; ending without it"),
-            "{report}"
-        );
-    }
-
-    #[test]
-    fn ordinary_quit_waits_for_a_queued_plugin_state_save() {
-        use crate::host::plugin_state::{self, PluginState};
-        use crate::host::state_scope::StateScope;
-
-        const CHILD: &str = "PLEXI_TEST_QUEUED_SAVE_QUIT_ROOT";
-        if let Some(root) = std::env::var_os(CHILD) {
-            let root = PathBuf::from(root);
-            let resource =
-                PluginState::resolve(StateScope::Context, "test.quit-save", &root).unwrap();
-            plugin_state::tests::queue_test_commit(resource);
-            std::fs::write(root.join("queued"), "").unwrap();
-
-            let mut h = crate::testing::HostHarness::new();
-            h.add_test_pane();
-            HIDE_RESULT.with(|slot| slot.set(Some(Err("test window"))));
-            h.app.request_quit(ExitReason::WindowClosed);
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                h.app
-                    .service_quit_with_restart(&eframe::Frame::_new_kittest(), || Ok(()));
-                assert!(Instant::now() < deadline, "ordinary quit did not exit");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-
-        let root = tempfile::tempdir().unwrap();
-        let resource =
-            PluginState::resolve(StateScope::Context, "test.quit-save", root.path()).unwrap();
-        std::fs::create_dir_all(resource.directory()).unwrap();
-        let held = plugin_state::tests::hold_directory_lock(resource.directory());
-        let mut host = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "app::quit::tests::ordinary_quit_waits_for_a_queued_plugin_state_save",
-                "--nocapture",
-            ])
-            .env(CHILD, root.path())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let pid = host.id();
-        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
-        while !root.path().join("queued").exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // Let the quit coordinator reach the exit path while the lock is held.
-        std::thread::sleep(Duration::from_millis(300));
-        let before_release = host.try_wait().unwrap();
-        held.release();
-        while host.try_wait().unwrap().is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        if host.try_wait().unwrap().is_none() {
-            host.kill().unwrap();
-        }
-        let output = host.wait_with_output().unwrap();
-        let _ = std::fs::remove_dir_all(format!("/tmp/plexi-t-{pid}"));
-        assert!(
-            before_release.is_none(),
-            "quit exited while the save was queued: {}",
-            child_report(&output)
-        );
-        assert!(output.status.success(), "{}", child_report(&output));
-        assert_eq!(std::fs::read(&resource.path).unwrap(), b"{}");
-    }
 
     /// Stint 1542: the window is cosmetic and the quit is not. A native hide
     /// that fails is logged and the quit goes on to cleanup and `exit_host`.
@@ -1896,40 +1313,6 @@ mod tests {
         assert!(!h.app.workspace_dirty);
     }
 
-    #[test]
-    fn quit_confirmation_does_not_close_after_failed_save() {
-        let mut h = crate::testing::HostHarness::new();
-        let pane = h.add_test_pane();
-        let path = crate::workspace::workspace_path_in(h.profile_dir());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"invalid workspace").unwrap();
-        h.app.windows[0]
-            .panes
-            .get_mut(&pane)
-            .unwrap()
-            .set_agent(Some(plexi_protocol::PaneAgentState {
-                pane_id: pane,
-                state: plexi_protocol::AgentState::Working,
-                agent: "test-agent".into(),
-                detail: None,
-                session_id: None,
-            }));
-        assert!(!h.app.prepare_user_quit());
-        let output = h.app.ctx.clone().run_ui(egui::RawInput::default(), |_| {
-            h.app.resolve_quit_confirmation(true);
-        });
-        assert_eq!(
-            h.app.quit_coordinator.reason(),
-            Some(ExitReason::WindowClosed)
-        );
-        assert!(
-            !output.viewport_output[&egui::ViewportId::ROOT]
-                .commands
-                .iter()
-                .any(|command| matches!(command, egui::ViewportCommand::Close)),
-            "failed durability must not allow eframe to destroy the window"
-        );
-    }
 
     #[test]
     fn quit_reasons_preserve_window_host_stop_and_update_grace() {
@@ -2003,70 +1386,6 @@ mod tests {
         }
     }
 
-    /// Stint 1738: a pick still inside the usage writer's debounce when the
-    /// host quits is on disk afterwards. `on_exit` ends in `exit_host`, so it
-    /// runs in a child copy of this test binary.
-    #[test]
-    fn a_palette_pick_right_before_the_quit_is_saved() {
-        use crate::host::picker_sources::usage::{load_usage, UsageBook, USAGE_FILE};
-        const DIR: &str = "PLEXI_TEST_PALETTE_PICK_DIR";
-        if let Ok(dir) = std::env::var(DIR) {
-            let mut h = crate::testing::HostHarness::new();
-            h.add_test_pane();
-            let usage = &mut h.app.palette_sources.usage;
-            usage.start(Path::new(&dir).join(USAGE_FILE));
-            let deadline =
-                Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
-            while usage.book().get("files:seeded").is_none() {
-                assert!(Instant::now() < deadline, "usage never loaded");
-                usage.poll();
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            usage.record("files:picked");
-            eframe::App::on_exit(&mut h.app);
-            panic!("on_exit returned instead of exiting");
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(USAGE_FILE);
-        let mut seeded = UsageBook::default();
-        seeded.record("files:seeded", std::time::SystemTime::now());
-        std::fs::write(&path, seeded.to_json().unwrap()).unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "app::quit::tests::a_palette_pick_right_before_the_quit_is_saved",
-                "--nocapture",
-            ])
-            .env(DIR, dir.path())
-            .env(
-                "PLEXI_TEST_EXIT_FLUSH_MS",
-                crate::testing::load_aware_timeout(Duration::from_secs(10))
-                    .as_millis()
-                    .to_string(),
-            )
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("run on_exit in a child");
-        let pid = child.id();
-        let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(30));
-        while child.try_wait().unwrap().is_none() {
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let output = child.wait_with_output().unwrap();
-        let _ = std::fs::remove_dir_all(format!("/tmp/plexi-t-{pid}"));
-        let report = child_report(&output);
-        assert_eq!(output.status.code(), Some(0), "{report}");
-        let saved = load_usage(&path).expect("read saved usage");
-        assert!(
-            saved.get("files:picked").is_some(),
-            "the pick was lost: {saved:?}\n{report}"
-        );
-    }
 
     /// Stint 1539: the real `on_exit` (Dock Quit, logout) with a save that
     /// keeps failing ends the process within its bound and reports the
@@ -2306,67 +1625,6 @@ mod tests {
         (h, path)
     }
 
-    /// Stint 1127: a workspace file that exists but cannot be restored is
-    /// surfaced with its path, and the fresh session never saves over it.
-    #[test]
-    fn unusable_workspace_at_boot_blocks_every_save_and_is_surfaced() {
-        let profile = tempfile::tempdir().unwrap();
-        let (mut h, path) = harness_with_corrupt_workspace(profile.path());
-        let block = h
-            .app
-            .workspace_save_block()
-            .expect("boot must record the unusable workspace");
-        assert!(block.contains(&path.display().to_string()), "{block}");
-        h.add_test_pane();
-        h.app.mark_workspace_dirty();
-        assert!(
-            !h.app.save_workspace_now(),
-            "a blocked session must not save"
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), b"{corrupt workspace");
-
-        // A host integrity notice ignores the notifications master switch.
-        h.app.notifications_enabled = false;
-        h.app.surface_workspace_load_failure();
-        assert!(
-            h.app.pending_notifications.iter().any(|notification| {
-                notification.title == "Workspace not restored"
-                    && notification.body.contains(&path.display().to_string())
-            }),
-            "the load failure must be surfaced with the file path even with notifications off"
-        );
-    }
-
-    /// Stint 1127: a valid workspace beside a retired plugin layout must not be
-    /// replaced by the fresh session the host falls back to.
-    #[test]
-    fn retired_plugin_layout_at_boot_never_saves_over_the_workspace() {
-        let profile = tempfile::tempdir().unwrap();
-        {
-            let mut first =
-                crate::testing::HostHarness::from_profile_dir(profile.path().to_path_buf());
-            first.add_test_pane();
-            assert!(first.app.save_workspace_now());
-        }
-        let path = crate::workspace::workspace_path_in(profile.path());
-        let original = std::fs::read(&path).unwrap();
-        std::fs::create_dir_all(profile.path().join("apps/legacy")).unwrap();
-        let mut h = crate::testing::HostHarness::from_profile_dir(profile.path().to_path_buf());
-        let block = h
-            .app
-            .workspace_save_block()
-            .expect("a retired plugin layout blocks saves");
-        assert!(
-            block.contains(&profile.path().join("apps").display().to_string())
-                && block.contains("Plexi 0.5.2")
-                && block.contains("the file itself is intact"),
-            "an intact file must not be blamed: {block}"
-        );
-        h.add_test_pane();
-        h.app.mark_workspace_dirty();
-        assert!(!h.app.save_workspace_now());
-        assert_eq!(std::fs::read(&path).unwrap(), original);
-    }
 
     /// Stint 1127: a block cannot clear by retrying, so the quit asks at once.
     #[test]
@@ -2394,61 +1652,6 @@ mod tests {
         );
         assert!(!h.app.quit_coordinator.hide_requested());
         assert_eq!(std::fs::read(&path).unwrap(), b"{corrupt workspace");
-    }
-
-    /// Stint 1127: `plexi host stop` (IPC `Shutdown`) on a session whose
-    /// workspace never restored has nobody to answer the save dialog. It
-    /// exits unsaved instead of hanging until the CLI kills it, and the file
-    /// is left as found. The file parses but fails validation, so the boot
-    /// block, not `save_to`'s refusal of unparseable JSON, is what is tested.
-    #[test]
-    fn host_stop_over_ipc_on_a_blocked_workspace_exits_unsaved_without_asking() {
-        let profile = tempfile::tempdir().unwrap();
-        {
-            let mut first =
-                crate::testing::HostHarness::from_profile_dir(profile.path().to_path_buf());
-            first.add_test_pane();
-            assert!(first.app.save_workspace_now());
-        }
-        let path = crate::workspace::workspace_path_in(profile.path());
-        let mut value: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        value["active_context"] = serde_json::json!(999);
-        let original = serde_json::to_vec_pretty(&value).unwrap();
-        std::fs::write(&path, &original).unwrap();
-
-        let mut h = crate::testing::HostHarness::from_profile_dir(profile.path().to_path_buf());
-        let block = h
-            .app
-            .workspace_save_block()
-            .expect("a workspace that fails validation blocks saves");
-        assert!(block.contains("invalid workspace"), "{block}");
-        h.add_test_pane();
-        h.app.mark_workspace_dirty();
-        h.inject_ipc(plexi_protocol::HostRequest::Shutdown {
-            response_file: Some("host-stop-reply".to_string()),
-        });
-        h.hidden_frame();
-        assert_eq!(h.app.quit_coordinator.reason(), Some(ExitReason::HostStop));
-        assert_eq!(
-            h.app.quit_coordinator.stop_reply(),
-            Some("host-stop-reply"),
-            "the reply token reaches exit_host (stint 1430)"
-        );
-        assert!(
-            !h.app.confirm_close_wanted(),
-            "host stop must not raise the dialog"
-        );
-        assert!(h.app.quit_coordinator.save_failure().is_none());
-        assert!(
-            h.app.quit_coordinator.hide_requested(),
-            "host stop must proceed to exit"
-        );
-        assert_eq!(
-            h.app.quit_workspace_durability(),
-            WorkspaceDurability::Unsaved
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
     /// Stint 1430: the reply `exit_host` sends `plexi host stop` carries the

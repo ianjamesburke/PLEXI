@@ -6,67 +6,7 @@ fn git(args: &[&str]) -> String {
     Command::new("git").args(args).output().ok().filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
 }
-/// One libtest test per `tests/scenes/*.toml`, so libtest schedules scenes in
-/// parallel and a new scene file is a new test with no hand edit.
-fn generate_suite_scene_tests() {
-    println!("cargo:rerun-if-changed=tests/scenes");
-    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
-    let dir = std::path::Path::new(&manifest).join("tests").join("scenes");
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
-        .map(|e| e.unwrap_or_else(|e| panic!("read entry in {}: {e}", dir.display())).path())
-        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("toml"))
-        .map(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .expect("UTF8 scene file name")
-                .to_string()
-        })
-        .collect();
-    names.sort();
-    let mut seen = std::collections::BTreeMap::new();
-    let mut out = String::new();
-    for name in &names {
-        let stem = name.trim_end_matches(".toml");
-        let ident: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-        if let Some(other) = seen.insert(ident.clone(), name.clone()) {
-            panic!("scene files {other} and {name} map to the same test name scene_suite_{ident}; rename one");
-        }
-        out.push_str(&format!("#[test]\nfn scene_suite_{ident}() {{ run_suite_scene({name:?}); }}\n"));
-    }
-    out.push_str(&format!("const SUITE_SCENE_FILES: &[&str] = &{names:?};\n"));
-    let target = std::path::Path::new(&std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("suite_scenes.rs");
-    std::fs::write(&target, out).unwrap_or_else(|e| panic!("write {}: {e}", target.display()));
-}
-/// How the one AUTHORING.md paragraph about driving a test host opens. It names
-/// a hook that no release build reads, so a release binary must not carry it.
-const TEST_HOST_PASSAGE: &str = "Production shows a native dialog, which no test can click.";
-
-/// The authoring guide `plexi plugin guide` embeds: AUTHORING.md without the
-/// test-host paragraph. Fails the build when that paragraph is not there once.
-fn generate_plugin_guide() {
-    const SOURCE: &str = "sdk/python/AUTHORING.md";
-    println!("cargo:rerun-if-changed={SOURCE}");
-    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
-    let source = std::path::Path::new(&manifest).join(SOURCE);
-    let text = std::fs::read_to_string(&source)
-        .unwrap_or_else(|e| panic!("read {}: {e}", source.display()));
-    let (kept, dropped): (Vec<&str>, Vec<&str>) =
-        text.split("\n\n").partition(|paragraph| !paragraph.starts_with(TEST_HOST_PASSAGE));
-    assert_eq!(
-        dropped.len(),
-        1,
-        "{SOURCE} must have one paragraph that opens with {TEST_HOST_PASSAGE:?}; update build.rs to match it"
-    );
-    let target = std::path::Path::new(&std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("plugin_guide.md");
-    std::fs::write(&target, kept.join("\n\n")).unwrap_or_else(|e| panic!("write {}: {e}", target.display()));
-}
 fn main() {
-    generate_suite_scene_tests();
-    generate_plugin_guide();
-    for tree in ["extensions", "src", "skills", "prompts"] {
-        println!("cargo:rerun-if-changed=packages/pi-plexi/{tree}");
-    }
     println!("cargo:rustc-check-cfg=cfg(plexi_test_channel)");
     println!("cargo:rerun-if-env-changed=PLEXI_BUILD_TEST_CHANNEL");
     if std::env::var("PLEXI_BUILD_TEST_CHANNEL")
@@ -103,7 +43,7 @@ fn main() {
     let tag = std::env::var("PLEXI_BUILD_TAG").unwrap_or_else(|_| git(&["describe", "--tags", "--exact-match", "HEAD"]));
     let mut hash = Sha256::new();
     // Include unstaged and newly added sources: two dogfood builds from the
-    // same commit must not claim to contain the same SDK or core apps.
+    // same commit must not claim to be the same build.
     #[expect(clippy::disallowed_methods, reason = "build: the build identity hashes the git file list")]
     let output = Command::new("git").args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"]).output().expect("git ls-files for build identity");
     assert!(output.status.success(), "git ls-files for build identity failed");

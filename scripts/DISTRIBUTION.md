@@ -112,10 +112,6 @@ removal APIs, which can block on authorization even during cancellation.
 The temporary Keychain is prepended to the runner's search list for codesign's
 internal identity lookup; cleanup restores the saved original list.
 
-During alpha package verification, `scripts/test-macos-keychain-continuity.py`
-installs distinct A and B packages into temporary destinations, files a question
-under A, and requires the same sealed Needs-you record under B without key
-recreation, rotation, or recovery.
 It uses a disposable private Keychain and checks that the user's default
 Keychain and search list are unchanged. CI rebuilds B with a different compiled
 build tag; identical executable bytes are rejected as insufficient evidence.

@@ -26,112 +26,11 @@ use super::reply::HostReply;
 
 use crate::platform::ipc::{self, IpcStream};
 use plexi_distribution::host_presence::{self, endpoint_in, Presence};
-use serde::Deserialize;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-
-/// One declarative pane to seed on `host start`, either parsed from a
-/// `--pane` flag (`parse_pane_flag`) or a `[[pane]]` table in a `--layout`
-/// TOML file (`LayoutFile`).
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-pub struct PaneSpec {
-    pub cwd: Option<String>,
-    pub cmd: Option<String>,
-    pub placement: Option<String>,
-}
-
-/// `--layout <file.toml>` wrapper: one or more `[[pane]]` tables.
-///
-/// Not to be confused with the `[[steps]]` scene format under `src/testing/`
-/// — that is an unrelated format for the in-process headless test harness.
-#[derive(Debug, Deserialize)]
-pub struct LayoutFile {
-    #[serde(default)]
-    pub pane: Vec<PaneSpec>,
-}
-
-/// Parse a `--pane 'cwd=<dir>[,cmd=<command>][,tab|window]'` flag.
-///
-/// Comma-separated `key=value` pairs (`cwd`, `cmd`) plus bare `tab`/`window`
-/// placement tokens. `cwd` is required. Omitting a placement token maps to a
-/// plain split (`"split_h"`) at seed time — see `placement_to_layout`.
-///
-/// Known limitation: this format has no escaping, so a `cmd` value that
-/// itself contains a comma will be split incorrectly. Accepted as a
-/// consequence of the flag format specified for this task; commands needing
-/// commas should go through `--layout` instead, where TOML string values are
-/// unambiguous.
-pub fn parse_pane_flag(s: &str) -> Result<PaneSpec, String> {
-    let mut spec = PaneSpec::default();
-    let mut have_cwd = false;
-    for segment in s.split(',') {
-        let segment = segment.trim();
-        if segment.is_empty() {
-            return Err(format!("malformed --pane spec {s:?}: empty segment"));
-        }
-        if let Some((key, value)) = segment.split_once('=') {
-            match key.trim() {
-                "cwd" => {
-                    if have_cwd {
-                        return Err(format!("malformed --pane spec {s:?}: duplicate cwd"));
-                    }
-                    spec.cwd = Some(value.to_string());
-                    have_cwd = true;
-                }
-                "cmd" => {
-                    if spec.cmd.is_some() {
-                        return Err(format!("malformed --pane spec {s:?}: duplicate cmd"));
-                    }
-                    spec.cmd = Some(value.to_string());
-                }
-                other => {
-                    return Err(format!(
-                        "malformed --pane spec {s:?}: unknown key {other:?} (expected cwd or cmd)"
-                    ));
-                }
-            }
-        } else {
-            match segment {
-                "tab" | "window" => {
-                    if spec.placement.is_some() {
-                        return Err(format!(
-                            "malformed --pane spec {s:?}: duplicate placement token"
-                        ));
-                    }
-                    spec.placement = Some(segment.to_string());
-                }
-                other => {
-                    return Err(format!(
-                        "malformed --pane spec {s:?}: unrecognized token {other:?} \
-                         (expected key=value or tab/window)"
-                    ));
-                }
-            }
-        }
-    }
-    if !have_cwd {
-        return Err(format!(
-            "malformed --pane spec {s:?}: cwd=<dir> is required"
-        ));
-    }
-    Ok(spec)
-}
-
-/// Maps `PaneSpec.placement` to the `"layout"` field values already
-/// understood by `drain_spawn_queue`/`PaneLaunchSpec::from_spawn_pane`.
-fn placement_to_layout(spec: &PaneSpec) -> Result<&'static str, String> {
-    match spec.placement.as_deref() {
-        None => Ok("split_h"),
-        Some("tab") => Ok("tab"),
-        Some("window") => Ok("new_window"),
-        Some(other) => Err(format!(
-            "invalid pane placement {other:?}: expected \"tab\" or \"window\" (omit for default split)"
-        )),
-    }
-}
 
 /// The only names a launched host takes from the environment it was launched
 /// in. The launcher may be a pane, whose environment carries its injected
@@ -167,17 +66,9 @@ const LAUNCH_ENV: &[&str] = &[
     "WGPU_BACKEND",
     "XDG_DATA_HOME",
     "PLEXI_DISTRIBUTION_HOME",
-    "PLEXI_SDK_PATH",
-    crate::host::wasm_python::CPYTHON_BUNDLE_CACHE_ENV,
     "PLEXI_QUIT_GRACE_MS",
-    "PLEXI_DEBUG_CARD_GALLERY",
     "PLEXI_UI_LAYOUT_REPORT",
     "PLEXI_UI_PROFILE",
-    "PLEXI_VIDEO",
-    "PLEXI_VIDEO_WIDTH",
-    "PLEXI_VIDEO_HEIGHT",
-    "PLEXI_VIDEO_FPS",
-    "PLEXI_VIDEO_DURATION_MS",
 ];
 
 type HostEnv = Vec<(OsString, OsString)>;
@@ -187,16 +78,10 @@ type HostEnv = Vec<(OsString, OsString)>;
 /// directly) so it is deterministically testable without mutating real
 /// process env. `PLEXI_CHANNEL` is never inherited, only set from `channel`.
 pub(crate) fn filter_child_env(parent_env: HostEnv, channel: Option<&str>) -> HostEnv {
-    let test_channel = crate::config::is_test_channel(channel);
     let mut env: HostEnv = parent_env
         .into_iter()
         .filter(|(key, _)| {
-            key.to_str().is_some_and(|name| {
-                LAUNCH_ENV.contains(&name)
-                    || (test_channel
-                        && (name == crate::plexi_ai::broker::TEST_CHANNEL_API_KEY_ENV
-                            || crate::config::test_hooks::is_hook(name)))
-            })
+            key.to_str().is_some_and(|name| LAUNCH_ENV.contains(&name))
         })
         .collect();
     if let Some(c) = channel {
@@ -303,11 +188,6 @@ impl HostTarget {
         self.profile.is_some()
     }
 
-    /// The dir `host start` seeds panes into, covered by [`Self::validated`].
-    fn spawn_queue(&self) -> PathBuf {
-        self.dir.join(SPAWN_QUEUE_DIR)
-    }
-
     /// The command a user runs to repeat `subcommand` against this host,
     /// naming the invoking binary and any explicit profile.
     fn command_line(&self, exe: &str, subcommand: &str) -> String {
@@ -347,8 +227,6 @@ pub(crate) fn addresses_profile_host(command: &crate::cli::args::Commands) -> bo
     }
 }
 
-/// The profile's spawn-queue dir, which the host drains on its first frame.
-const SPAWN_QUEUE_DIR: &str = "spawn-queue";
 
 /// Resolve and validate the [`HostTarget`] for this invocation from
 /// `--profile` and the binary's channel. Every lifecycle path (status, start,
@@ -415,7 +293,6 @@ fn ensure_real_profile_below(home: &Path, profile: &Path) -> Result<(), String> 
         ensure_real_directory(&path)?;
     }
     ensure_real_directory(&profile.join("host"))?;
-    ensure_real_directory(&profile.join(SPAWN_QUEUE_DIR))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -789,98 +666,24 @@ fn wait_for_ready(
     ))
 }
 
-/// Write one spawn-queue JSON file for `spec`, matching the schema
-/// `open.rs`'s fallback (no-`PLEXI_SOCKET`) spawn path writes and
-/// `drain_spawn_queue` reads: `type_id`, `args`, `layout`, `cwd`.
-fn seed_pane(queue_dir: &Path, index: usize, spec: &PaneSpec) -> Result<PathBuf, String> {
-    let layout = placement_to_layout(spec)?;
-    let args: Vec<String> = spec.cmd.clone().into_iter().collect();
-    let payload = serde_json::json!({
-        "type_id": "terminal",
-        "args": args,
-        "layout": layout,
-        "cwd": spec.cwd,
-        "origin": "host start",
-        "queued_at_ms": crate::cli::spawn_queued_at_ms(),
-    });
-    let id = crate::platform::clock::now_nanos();
-    let file = queue_dir.join(format!("{id}-{index}.json"));
-    std::fs::write(&file, payload.to_string())
-        .map_err(|e| format!("could not write spawn-queue file {file:?}: {e}"))?;
-    log::info!(
-        "host_start: seeded pane index={index} type_id=terminal cwd={:?} cmd_present={} placement={layout}",
-        spec.cwd,
-        spec.cmd.is_some()
-    );
-    Ok(file)
-}
-
-/// Collect the ordered pane list from `--layout <file>` (its `[[pane]]`
-/// tables first) followed by repeated `--pane` flags in the order given on
-/// the command line.
-fn collect_pane_specs(
-    layout_file: Option<&str>,
-    panes: &[String],
-) -> Result<Vec<PaneSpec>, String> {
-    let mut specs = Vec::new();
-    if let Some(path) = layout_file {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| format!("could not read layout file {path:?}: {e}"))?;
-        let layout: LayoutFile = toml::from_str(&content)
-            .map_err(|e| format!("could not parse layout file {path:?}: {e}"))?;
-        specs.extend(layout.pane);
-    }
-    for raw in panes {
-        specs.push(parse_pane_flag(raw)?);
-    }
-    Ok(specs)
-}
-
 /// Launches this channel's plugin bundle detached (survives the CLI process
 /// exiting), seeds any declared panes via the spawn-queue before launch, and
 /// blocks until a `notify.sock` round trip confirms the host is ready (or the
 /// timeout elapses). Errors non-zero if a host for this channel is already
 /// running.
 pub fn host_start_cli(
-    layout_file: Option<&str>,
-    panes: &[String],
     timeout_secs: Option<u64>,
     ephemeral: bool,
     background: bool,
 ) -> i32 {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.unwrap_or(15));
-    let specs = match collect_pane_specs(layout_file, panes) {
-        Ok(s) => s,
-        Err(e) => {
-            log::error!("host_start: {e}");
-            eprintln!("error: {e}");
-            return 1;
-        }
-    };
-    // Validate every spec's placement before writing anything to the
-    // spawn-queue. Codex review (attempt 1 fix) flagged that writing specs
-    // one at a time let an earlier valid pane's JSON file survive a later
-    // spec's validation failure — the next unrelated `host start` (or any
-    // `plexi` launch) would then drain and open that stale, half-seeded
-    // layout. Fail the whole batch atomically instead.
-    for spec in &specs {
-        if let Err(e) = placement_to_layout(spec) {
-            log::error!("host_start: {e}");
-            eprintln!("error: {e}");
-            return 1;
-        }
-    }
-
     let target = match cli_host_target() {
         Ok(target) => target,
         Err(code) => return code,
     };
     let (bundle_path, binary_path) = resolve_channel_paths();
     let socket_path = target.socket();
-    log::info!(
-        "host_start: socket={socket_path:?} pane_count={}",
-        specs.len()
-    );
+    log::info!("host_start: socket={socket_path:?}");
 
     if matches!(
         probe_notify_socket(
@@ -928,30 +731,6 @@ pub fn host_start_cli(
             binary_path.display()
         );
         return 1;
-    }
-
-    let queue_dir = target.spawn_queue();
-    if let Err(e) = std::fs::create_dir_all(&queue_dir) {
-        log::error!("host_start: could not create spawn-queue dir {queue_dir:?}: {e}");
-        eprintln!("error: could not create spawn queue: {e}");
-        return 1;
-    }
-    let mut seeded_files = Vec::with_capacity(specs.len());
-    for (i, spec) in specs.iter().enumerate() {
-        match seed_pane(&queue_dir, i, spec) {
-            Ok(file) => seeded_files.push(file),
-            Err(e) => {
-                log::error!(
-                    "host_start: {e} — removing {} already-seeded file(s)",
-                    seeded_files.len()
-                );
-                for f in &seeded_files {
-                    let _ = std::fs::remove_file(f);
-                }
-                eprintln!("error: {e}");
-                return 1;
-            }
-        }
     }
 
     let parent_env: HostEnv = crate::host::env::vars()
@@ -1161,7 +940,7 @@ fn shutdown_complete(pid: Option<u32>, socket_path: &Path) -> bool {
     }
     matches!(
         super::send_line_to_socket(socket_path, b"", Duration::from_millis(100)),
-        Err(super::SocketTransportError::Connect(error))
+        Err(super::transport::SocketTransportError::Connect(error))
             if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused)
     )
 }
@@ -2098,16 +1877,6 @@ fn reported_pid(info: &serde_json::Value) -> Option<u32> {
     (pid != 0).then_some(pid)
 }
 
-/// Query the running host independently of its profile markers or installed package.
-pub(crate) fn running_build_info() -> Option<serde_json::Value> {
-    match host_target() {
-        Ok(target) => running_build_info_in(&target.dir),
-        Err(error) => {
-            log::warn!("host: build info not queried: {error}");
-            None
-        }
-    }
-}
 
 /// [`running_build_info`] for the host of `profile`.
 fn running_build_info_in(profile: &Path) -> Option<serde_json::Value> {
@@ -2208,17 +1977,6 @@ fn not_ready_host_message(pid: Option<u32>, socket_exists: bool, socket: &Path) 
     }
 }
 
-/// CLI discovery follows the running host, or the next startup config when stopped.
-pub(crate) fn plugin_mode_core_only() -> bool {
-    running_build_info()
-        .and_then(|v| v.get("core_only").and_then(serde_json::Value::as_bool))
-        .unwrap_or_else(|| {
-            crate::config::PlexiConfig::load()
-                .core_only
-                .unwrap_or(false)
-        })
-}
-
 /// `plexi host status [--json]` — ready/not-ready, pane count, pid, socket path.
 pub fn host_status_cli(json: bool) -> i32 {
     let target = match cli_host_target() {
@@ -2246,7 +2004,6 @@ pub fn host_status_cli(json: bool) -> i32 {
         let payload = serde_json::json!({
             "ready": ready,
             "cli": crate::distribution::build_info(),
-            "core_only": running.as_ref().and_then(|v| v.get("core_only")).cloned(),
             "running": running,
             "installed": crate::distribution::installed().ok().flatten(),
             "pane_count": pane_count,
@@ -2985,24 +2742,6 @@ while True:\n    c,_=s.accept();c.recv(65536);held.append(c)\n";
         );
     }
 
-    /// Round 7: `host start` seeds panes only into the selected profile's own
-    /// spawn-queue, never one linked to another profile's queue.
-    #[cfg(unix)]
-    #[test]
-    fn a_lifecycle_target_refuses_a_linked_spawn_queue() {
-        let home = tempfile::tempdir().unwrap();
-        let other_queue = home.path().join(".plexi-other/spawn-queue");
-        std::fs::create_dir_all(&other_queue).unwrap();
-        let profile = home.path().join(".plexi-t1655");
-        std::fs::create_dir(&profile).unwrap();
-        std::os::unix::fs::symlink(&other_queue, profile.join("spawn-queue")).unwrap();
-        let target = HostTarget::resolve(None, Some("t1655".to_string()), home.path());
-
-        let error = target.validated().unwrap_err();
-
-        assert!(error.contains("spawn-queue"), "{error}");
-    }
-
     /// A host that answers `ok: false` is still running: the reply is not an
     /// exit report and must not end `host stop` (stint 1430 critic item 4).
     #[cfg(unix)]
@@ -3110,241 +2849,29 @@ while True:\n    c,_=s.accept();c.recv(65536);held.append(c)\n";
         assert!(!dir.path().join("rpc").exists());
     }
 
-    /// Actual framed IPC -> HostHarness application dispatch -> response file.
-    /// Complements pane-lifecycle.toml: repeated fresh transports must survive
-    /// readiness, spawn, focus, list, close and list, without a paint pass.
-    #[test]
-    fn readiness_then_pane_new_focus_close_burst() {
-        use crate::platform::ipc::IpcListener;
-        use std::io::{BufRead, BufReader};
-        let dir = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        let endpoint = dir.path().join("burst.sock");
-        #[cfg(windows)]
-        let endpoint = PathBuf::from(format!(r"\\.\pipe\plexi-burst-{}", uuid::Uuid::new_v4()));
-        let listener = IpcListener::bind(&endpoint).unwrap();
-        let server = std::thread::spawn(move || {
-            let mut host = crate::testing::HostHarness::new();
-            host.add_test_pane();
-            loop {
-                let stream = listener.incoming().next().unwrap().unwrap();
-                let mut line = String::new();
-                BufReader::new(&stream).read_line(&mut line).unwrap();
-                if line.trim() == "stop" {
-                    break;
-                }
-                crate::cli::test_env::hold_reply_stream(
-                    &serde_json::from_str(&line).unwrap(),
-                    stream,
-                );
-                let request: plexi_protocol::HostRequest =
-                    serde_json::from_str(&line).unwrap();
-                host.inject_in_process(request);
-                host.hidden_frame();
-            }
-        });
-        let timeout = crate::testing::load_aware_timeout(Duration::from_secs(5));
-        wait_for_ready(
-            &endpoint,
-            timeout,
-            dir.path(),
-            &mut LaunchedHost::running_for_test(),
-        )
-        .expect("application ready");
-        let send = |request: serde_json::Value| {
-            super::super::send_line_to_socket(
-                &endpoint,
-                format!("{request}\n").as_bytes(),
-                timeout,
-            )
-            .unwrap();
-        };
-        let list = || {
-            let response = crate::rpc::response_file_in(dir.path(), "list", "json");
-            send(serde_json::json!({"type":"list_panes", "response_file": response}));
-            serde_json::from_str::<Vec<serde_json::Value>>(
-                &crate::rpc::poll_string(&response, Some(timeout))
-                    .unwrap_or_else(|e| panic!("{e}")),
-            )
-            .unwrap()
-        };
-        for cycle in 0..20 {
-            let response = crate::rpc::response_file_in(dir.path(), "spawn", "json");
-            send(
-                serde_json::json!({"type":"spawn_pane", "type_id":"file_browser",
-                "name": format!("host01-{cycle}"), "response_file": response}),
-            );
-            let reply =
-                crate::rpc::poll_string(&response, Some(timeout)).unwrap_or_else(|e| panic!("{e}"));
-            let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
-            let id = reply["pane_id"].as_u64().expect("spawn pane id");
-            send(serde_json::json!({"type":"focus_pane", "pane_id":id}));
-            assert!(list().iter().any(|p| p["id"] == id && p["focused"] == true));
-            send(serde_json::json!({"type":"close_pane", "pane_id":id}));
-            assert!(list().iter().all(|p| p["id"] != id));
-        }
-        super::super::send_line_to_socket(&endpoint, b"stop\n", timeout).unwrap();
-        server.join().unwrap();
-    }
 
     // ── parse_pane_flag ─────────────────────────────────────────────────
 
-    #[test]
-    fn parse_pane_flag_cwd_only() {
-        let spec = parse_pane_flag("cwd=/tmp").expect("valid spec");
-        assert_eq!(
-            spec,
-            PaneSpec {
-                cwd: Some("/tmp".to_string()),
-                cmd: None,
-                placement: None,
-            }
-        );
-    }
 
-    #[test]
-    fn parse_pane_flag_cwd_and_cmd() {
-        let spec = parse_pane_flag("cwd=/tmp,cmd=htop").expect("valid spec");
-        assert_eq!(spec.cwd, Some("/tmp".to_string()));
-        assert_eq!(spec.cmd, Some("htop".to_string()));
-        assert_eq!(spec.placement, None);
-    }
 
-    #[test]
-    fn parse_pane_flag_tab_placement() {
-        let spec = parse_pane_flag("cwd=/tmp,tab").expect("valid spec");
-        assert_eq!(spec.placement, Some("tab".to_string()));
-    }
 
-    #[test]
-    fn parse_pane_flag_window_placement() {
-        let spec = parse_pane_flag("cwd=/tmp,cmd=top,window").expect("valid spec");
-        assert_eq!(spec.placement, Some("window".to_string()));
-        assert_eq!(spec.cmd, Some("top".to_string()));
-    }
 
-    #[test]
-    fn parse_pane_flag_errors_on_missing_cwd() {
-        let err = parse_pane_flag("cmd=htop").unwrap_err();
-        assert!(
-            err.contains("cwd"),
-            "error should mention missing cwd: {err}"
-        );
-    }
 
-    #[test]
-    fn parse_pane_flag_errors_on_unknown_key() {
-        let err = parse_pane_flag("cwd=/tmp,bogus=1").unwrap_err();
-        assert!(
-            err.contains("bogus"),
-            "error should name the bad key: {err}"
-        );
-    }
 
-    #[test]
-    fn parse_pane_flag_errors_on_unrecognized_token() {
-        let err = parse_pane_flag("cwd=/tmp,overlay").unwrap_err();
-        assert!(
-            err.contains("overlay"),
-            "error should name the bad token: {err}"
-        );
-    }
 
-    #[test]
-    fn parse_pane_flag_errors_on_empty_string() {
-        assert!(parse_pane_flag("").is_err());
-    }
 
-    #[test]
-    fn parse_pane_flag_errors_on_duplicate_cwd() {
-        assert!(parse_pane_flag("cwd=/tmp,cwd=/other").is_err());
-    }
 
     // ── PaneSpec / LayoutFile TOML deserialization ─────────────────────
 
-    #[test]
-    fn layout_file_parses_multiple_pane_tables() {
-        let toml_src = r#"
-            [[pane]]
-            cwd = "/tmp"
-            cmd = "htop"
 
-            [[pane]]
-            cwd = "/tmp/two"
-            placement = "tab"
-        "#;
-        let layout: LayoutFile = toml::from_str(toml_src).expect("valid layout toml");
-        assert_eq!(layout.pane.len(), 2);
-        assert_eq!(layout.pane[0].cwd, Some("/tmp".to_string()));
-        assert_eq!(layout.pane[0].cmd, Some("htop".to_string()));
-        assert_eq!(layout.pane[1].placement, Some("tab".to_string()));
-    }
 
-    #[test]
-    fn layout_file_defaults_to_empty_pane_list() {
-        let layout: LayoutFile = toml::from_str("").expect("empty layout toml is valid");
-        assert!(layout.pane.is_empty());
-    }
-
-    #[test]
-    fn pane_spec_placement_omitted_is_none() {
-        let toml_src = r#"cwd = "/tmp""#;
-        let spec: PaneSpec = toml::from_str(toml_src).expect("valid pane toml");
-        assert_eq!(spec.placement, None);
-    }
 
     // ── placement_to_layout ─────────────────────────────────────────────
 
-    #[test]
-    fn placement_to_layout_defaults_to_split_h() {
-        let spec = PaneSpec::default();
-        assert_eq!(placement_to_layout(&spec).unwrap(), "split_h");
-    }
 
-    #[test]
-    fn placement_to_layout_maps_tab_and_window() {
-        let tab = PaneSpec {
-            placement: Some("tab".to_string()),
-            ..Default::default()
-        };
-        let window = PaneSpec {
-            placement: Some("window".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(placement_to_layout(&tab).unwrap(), "tab");
-        assert_eq!(placement_to_layout(&window).unwrap(), "new_window");
-    }
 
-    #[test]
-    fn placement_to_layout_rejects_unknown_value() {
-        let spec = PaneSpec {
-            placement: Some("overlay".to_string()),
-            ..Default::default()
-        };
-        assert!(placement_to_layout(&spec).is_err());
-    }
 
-    #[test]
-    fn anchors_release_child_env_strips_test_overrides() {
-        let parent = test_hook_env();
-        // Even a value that cannot be decoded must be discarded by name.
-        #[cfg(unix)]
-        let parent = {
-            use std::os::unix::ffi::OsStringExt;
-            let mut parent = parent;
-            parent[0].1 = OsString::from_vec(vec![0xff]);
-            parent
-        };
-        let child = filter_child_env(parent, Some("alpha"));
-        assert_eq!(child, [("PLEXI_CHANNEL".into(), "alpha".into())]);
-    }
 
-    fn test_hook_env() -> HostEnv {
-        crate::config::test_hooks::TEST_HOOKS
-            .iter()
-            .map(|hook| (hook.name.into(), "fixture".into()))
-            .collect()
-    }
 
     #[cfg(plexi_test_channel)]
     #[test]
@@ -3370,7 +2897,6 @@ while True:\n    c,_=s.accept();c.recv(65536);held.append(c)\n";
             ("HOME", "/Users/someone"),
             ("PATH", "/usr/bin"),
             ("SSH_AUTH_SOCK", "/tmp/agent"),
-            ("PLEXI_SDK_PATH", "/sdk"),
         ]
         .map(|(key, value)| (key.into(), value.into()))
         .into()
@@ -3381,7 +2907,7 @@ while True:\n    c,_=s.accept();c.recv(65536);held.append(c)\n";
         names.sort_unstable();
         assert_eq!(
             names,
-            ["HOME", "PATH", "PLEXI_CHANNEL", "PLEXI_SDK_PATH", "SSH_AUTH_SOCK"]
+            ["HOME", "PATH", "PLEXI_CHANNEL", "SSH_AUTH_SOCK"]
         );
     }
 
@@ -3423,16 +2949,6 @@ while True:\n    c,_=s.accept();c.recv(65536);held.append(c)\n";
         assert!(filter_child_env(parent, None).is_empty());
     }
 
-    #[test]
-    fn test_api_key_never_crosses_to_a_release_channel() {
-        let parent: HostEnv = vec![(
-            crate::plexi_ai::broker::TEST_CHANNEL_API_KEY_ENV.into(),
-            "mock".into(),
-        )];
-        for channel in [None, Some("alpha"), Some("beta")] {
-            assert!(!filter_child_env(parent.clone(), channel).contains(&parent[0]));
-        }
-    }
 
     #[test]
     fn restart_coordinator_command_drops_the_launching_panes_secrets() {
@@ -3596,50 +3112,6 @@ while True:\n    c,_=s.accept();c.recv(65536);held.append(c)\n";
 
     // ── HostTarget ──────────────────────────────────────────────────────
 
-    #[test]
-    fn launcher_and_cli_resolve_the_same_profile() {
-        // Check release addresses before validation would inspect a real profile.
-        #[cfg(unix)]
-        if let Ok(channel) = std::env::var("PLEXI_1288_TEST_CHANNEL") {
-            let _channel = crate::config::set_test_channel(&channel);
-            crate::config::set_profile(crate::config::ProfileSelection::parse("review").unwrap());
-            let home = dirs::home_dir().unwrap();
-            let (target, expected_home) = if crate::config::profile_home::honors_home() {
-                (host_target().unwrap(), home)
-            } else {
-                let account = crate::config::profile_home::login_home_dir().unwrap();
-                assert_ne!(account, home);
-                (HostTarget::for_invocation().unwrap(), account)
-            };
-            assert_eq!(target.dir(), expected_home.join(".plexi-review"));
-            assert_eq!(crate::cli::resolve_command_socket(), Some(target.socket()));
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let env = tmp.path().to_path_buf();
-        let account = tmp.path().join("account");
-        #[cfg(unix)]
-        for channel in ["alpha", option_env!("PLEXI_BUILD_TEST_CHANNEL").unwrap_or("pr-1288")] {
-            const TEST_NAME: &str = "cli::host::tests::launcher_and_cli_resolve_the_same_profile";
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST_NAME])
-                .env("PLEXI_1288_TEST_CHANNEL", channel)
-                .env("HOME", &env)
-                .env_remove("PLEXI_SOCKET")
-                .status()
-                .unwrap();
-            assert!(status.success(), "profile resolution failed for {channel}");
-        }
-        for (test_channel, expected) in [(true, &env), (false, &account)] {
-            let home = crate::config::profile_home::profile_home_from(
-                test_channel, Some(env.clone()), Some(account.clone()),
-            ).unwrap();
-            let target = HostTarget::resolve(Some("pr-1288".into()), None, &home);
-            let cli = crate::cli::resolve_command_socket_from(None, Some("pr-1288"), None, None, || home);
-            assert_eq!(target.dir(), expected.join(".plexi-pr-1288"));
-            assert_eq!(cli, Some(target.socket()));
-        }
-    }
 
     #[test]
     fn host_target_depends_only_on_its_arguments() {
@@ -3697,34 +3169,5 @@ while True:\n    c,_=s.accept();c.recv(65536);held.append(c)\n";
 
     // ── collect_pane_specs ordering ───────────────────────────────────────
 
-    #[test]
-    fn collect_pane_specs_layout_file_before_cli_panes() {
-        let dir = std::env::temp_dir().join(format!("plexi-host-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let layout_path = dir.join("layout.toml");
-        std::fs::write(&layout_path, "[[pane]]\ncwd = \"/from/layout\"\n").unwrap();
 
-        let panes = vec!["cwd=/from/flag".to_string()];
-        let specs = collect_pane_specs(Some(layout_path.to_str().unwrap()), &panes)
-            .expect("valid combined specs");
-
-        assert_eq!(specs.len(), 2);
-        assert_eq!(specs[0].cwd, Some("/from/layout".to_string()));
-        assert_eq!(specs[1].cwd, Some("/from/flag".to_string()));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn collect_pane_specs_errors_on_malformed_layout_toml() {
-        let dir = std::env::temp_dir().join(format!("plexi-host-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let layout_path = dir.join("bad.toml");
-        std::fs::write(&layout_path, "not valid toml [[[").unwrap();
-
-        let err = collect_pane_specs(Some(layout_path.to_str().unwrap()), &[]).unwrap_err();
-        assert!(err.contains("could not parse layout file"), "got: {err}");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

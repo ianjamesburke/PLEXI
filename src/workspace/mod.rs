@@ -1,5 +1,4 @@
 pub mod router;
-pub mod secrets;
 
 use crate::host::context::Context;
 use plexi_host_model::model::PaneId;
@@ -23,15 +22,9 @@ pub struct WorkspaceFile {
     pub next_pane_id: u64,
     pub contexts: Vec<Context>,
     pub windows: Vec<SavedWindow>,
-    #[serde(default, serialize_with = "sorted_map")]
-    pub strips: HashMap<u64, plexi_host_model::strip::Strip>,
     /// context_id → last active window_id for that context.
     #[serde(default, serialize_with = "sorted_map")]
     pub context_active_window: HashMap<u64, u64>,
-    /// context_id → the Assistant tool mode chosen in that context's pane.
-    /// Profile-owned, so a cloned repository cannot set it.
-    #[serde(default, serialize_with = "sorted_map")]
-    pub assistant_tool_modes: HashMap<u64, crate::config::AssistantToolMode>,
 }
 
 /// Writes a map in key order. A `HashMap`'s own order changes between
@@ -73,290 +66,30 @@ pub struct SavedPane {
     pub cwd: PathBuf,
     #[serde(default)]
     pub name: Option<String>,
-    // Disk names are permanent user-data addresses, independent of public API vocabulary.
-    #[serde(default, rename = "app_id")]
-    pub plugin_id: Option<String>,
-    #[serde(default, rename = "app_state")]
-    pub plugin_state: Option<serde_json::Value>,
-    #[serde(default)]
-    pub heartbeat: Option<SavedPaneHeartbeat>,
-    /// `ViewRuntime::type_id()` at save time (`"python-wasm"` / `"wasm"` /
-    /// a builtin's own type id). Distinct from `plugin_id`, which is the plugin's
-    /// *manifest* identity — the runtime kind alone cannot relaunch anything.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runtime_kind: Option<String>,
-    /// Enough launch context to relaunch a Python/WASM view pane through the
-    /// normal open path on restore. `None` for builtins (restored via
-    /// `restore_builtin_view_pane`) and for saves written before this field
-    /// existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launch: Option<SavedViewLaunch>,
-    /// Named file-backed pane slots (`slot_name -> path`) persisted across restarts.
-    #[serde(
-        default,
-        skip_serializing_if = "HashMap::is_empty",
-        serialize_with = "sorted_map"
-    )]
-    pub slots: HashMap<String, PathBuf>,
-    /// Saved agent session state for agent terminal panes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_session: Option<SavedAgentSession>,
-    /// The terminal's grant and effective scope, one
-    /// `broker::pane_authority::SavedPaneAuthority`, saved for every terminal
-    /// whether or not it has a resumable agent session (stint 1632). Kept
-    /// undecoded here: a corrupt record or an unknown version must never fail
-    /// the workspace load, and restore decides what it means. `None` for
-    /// other panes and for saves that predate it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) authority: Option<serde_json::Value>,
-}
-
-/// Queued structured result from a child agent pane waiting to be delivered
-/// to an interactive parent pane once the parent transitions to Idle.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
-pub struct QueuedChildResult {
-    pub child_pane_id: u64,
-    pub child_agent: String,
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    pub result_json: String,
-    pub finished_at_epoch_secs: u64,
-}
-
-/// Persisted agent session state for an agent terminal pane.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
-pub struct SavedAgentSession {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fleet_result: Option<serde_json::Value>,
-    #[serde(default)]
-    pub fleet_seen: bool,
-    #[serde(default)]
-    pub fleet_dismissed: bool,
-    #[serde(default)]
-    pub fleet_done_unseen: bool,
-    #[serde(default)]
-    pub fleet_since: u64,
-    #[serde(default)]
-    pub last_interaction_at: u64,
-    pub harness: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_name: Option<String>,
-    /// Named Claude memory attested by the original host launch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) claude_memory: Option<crate::agent::memory::ClaudeMemoryIdentity>,
-    /// Where the launched definition came from. `None` for records that
-    /// predate it, and for a command composed by its caller.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) definition_source: Option<crate::agent::source::DefinitionSource>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_posture: Option<crate::broker::PermissionPosture>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    pub last_state: plexi_protocol::AgentState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_blocked_reason: Option<plexi_protocol::AgentBlockedReason>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_detail: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_pane_id: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spawned_by: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_child_results: Vec<QueuedChildResult>,
-    #[serde(default)]
-    pub ephemeral: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tail_preview: Option<String>,
-    /// Saved terminal scrollback shown while a lazily restored pane is in Standby.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub standby_scrollback_tail: Option<Vec<String>>,
-    /// See [`crate::host::pane::TerminalPane::turn_since_completed`].
+    /// The user named this pane, so terminal titles leave the name alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub turn_since_completed: bool,
+    pub name_locked: bool,
 }
 
-/// Closed-run history ledger record written to `~/.plexi-<channel>/agent_history.jsonl`
-/// whenever an agent pane or ephemeral squad worker closes.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
-pub struct AgentHistoryRecord {
-    #[serde(default)]
-    pub fleet_seen: bool,
-    #[serde(default)]
-    pub fleet_dismissed: bool,
-    /// Set when a New chat replaced this chat (stint 1397): `agent open` no
-    /// longer resumes it, and `agent reopen <run-id>` still does. Rows written
-    /// before the field existed are not archived.
-    #[serde(default)]
-    pub chat_archived: bool,
-    pub run_id: String,
-    pub pane_id: u64,
-    pub context_id: u64,
-    pub context_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_pane_id: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spawned_by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pane_name: Option<String>,
-    pub harness: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_name: Option<String>,
-    /// Named Claude memory attested by the original host launch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) claude_memory: Option<crate::agent::memory::ClaudeMemoryIdentity>,
-    /// Where the launched definition came from. `None` for records that
-    /// predate it, and for a command composed by its caller.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) definition_source: Option<crate::agent::source::DefinitionSource>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_posture: Option<crate::broker::PermissionPosture>,
-    /// The closed pane's grant (a `broker::pane_authority::PaneAuthority`),
-    /// kept undecoded: a reopen is a new admission narrowed by it (stint
-    /// 1632). `None` for records that predate it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) authority: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    pub cwd: PathBuf,
-    #[serde(default)]
-    pub ephemeral: bool,
-    pub last_state: plexi_protocol::AgentState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_blocked_reason: Option<plexi_protocol::AgentBlockedReason>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_detail: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tail_preview: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "HashMap::is_empty",
-        serialize_with = "sorted_map"
-    )]
-    pub slots: HashMap<String, PathBuf>,
-    pub closed_at: u64,
-}
 
-impl SavedPane {
-    /// True for a pre-0680 save of a Python/WASM view pane: `plugin_id` holds the
-    /// *runtime kind* (`ViewRuntime::type_id()`), not the plugin's manifest id,
-    /// and `runtime_kind`/`launch` are absent because the field didn't exist
-    /// yet. There is no recoverable manifest identity in this record, so
-    /// restore renders a launch-failed pane naming the runtime kind rather
-    /// than the (unknown) plugin id — it must never silently substitute a
-    /// terminal.
-    pub fn is_legacy_runtime_kind_id(&self) -> bool {
-        self.runtime_kind.is_none()
-            && matches!(self.plugin_id.as_deref(), Some("python-wasm" | "wasm"))
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
-pub struct SavedPaneHeartbeat {
-    pub every_ms: u64,
-    pub text: String,
-    pub while_idle_only: bool,
-}
-
+/// What a saved pane was. This build writes only terminals; the other kinds
+/// are read from workspaces an earlier Plexi saved.
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum SavedPaneKind {
     #[default]
     Terminal,
+    /// A plugin view. Restored as a terminal in the same directory.
     #[serde(rename = "app")]
     View,
+    /// A window onto a child context. Restored as nothing: the child context
+    /// itself becomes an ordinary one.
     #[serde(alias = "sub_context")]
-    Portal {
-        context_id: u64,
-    },
-}
-
-/// Launch context saved alongside a Python/WASM `SavedPane`, sufficient to
-/// relaunch the same plugin through the normal open path on restore. Never
-/// carries granted capabilities — those live in the permission broker and are
-/// re-derived at restore time, not persisted into the workspace file.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
-#[serde(tag = "runtime", rename_all = "snake_case")]
-pub enum SavedViewLaunch {
-    Python {
-        #[serde(rename = "app_dir")]
-        plugin_dir: PathBuf,
-        #[serde(default)]
-        args: Vec<String>,
-    },
-    Wasm {
-        wasm_path: PathBuf,
-        #[serde(default)]
-        args: Vec<String>,
-    },
+    Portal { context_id: u64 },
 }
 
 pub fn workspace_path_in(profile_dir: &Path) -> PathBuf {
     profile_dir.join("workspaces").join("default.json")
-}
-
-pub fn agent_history_path_in(profile_dir: &Path) -> PathBuf {
-    profile_dir.join("agent_history.jsonl")
-}
-
-pub fn append_agent_history(record: &AgentHistoryRecord) -> io::Result<()> {
-    append_agent_history_to(&crate::config::config_dir(), record)
-}
-
-pub fn append_agent_history_to(profile_dir: &Path, record: &AgentHistoryRecord) -> io::Result<()> {
-    let path = agent_history_path_in(profile_dir);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut line = serde_json::to_string(record).map_err(io::Error::other)?;
-    line.push('\n');
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-    file.write_all(line.as_bytes())?;
-    log::info!(
-        "agent_history: recorded closed run run_id={} pane_id={} harness={} session_id={:?} state={:?}",
-        record.run_id,
-        record.pane_id,
-        record.harness,
-        record.session_id,
-        record.last_state
-    );
-    Ok(())
-}
-
-pub fn load_agent_history() -> Vec<AgentHistoryRecord> {
-    load_agent_history_from(&crate::config::config_dir())
-}
-
-pub fn load_agent_history_from(profile_dir: &Path) -> Vec<AgentHistoryRecord> {
-    let path = agent_history_path_in(profile_dir);
-    let data = match std::fs::read_to_string(&path) {
-        Ok(d) => d,
-        Err(_) => return Vec::new(),
-    };
-    let records = data
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(
-            |line| match serde_json::from_str::<AgentHistoryRecord>(line) {
-                Ok(rec) => Some(rec),
-                Err(e) => {
-                    log::warn!(
-                        "agent_history: skipping malformed line in {}: {e}",
-                        path.display()
-                    );
-                    None
-                }
-            },
-        )
-        .map(|r| (r.run_id.clone(), r))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let mut records: Vec<_> = records.into_values().collect();
-    records.sort_by_key(|r| r.closed_at);
-    records
 }
 
 /// Env switch for a hermetic host session, set by `plexi host start
@@ -438,13 +171,22 @@ pub enum WorkspaceLoadError {
 pub enum UnusableCause {
     /// The workspace file itself is unreadable, malformed or inconsistent.
     WorkspaceFile,
-    /// The file is intact; a plugin layout it depends on is retired (stint 1314).
-    RetiredLayout,
     /// The file is a layout version whose converter was deleted (stint 1312).
     RetiredVersion,
+    /// The file is fine, but a pane in it could not start its shell.
+    NotStarted,
 }
 
 impl WorkspaceLoadError {
+    /// The layout was read, but a pane in it did not start.
+    pub fn not_started(profile_dir: &Path, reason: String) -> Self {
+        Self::unusable(
+            &workspace_path_in(profile_dir),
+            reason,
+            UnusableCause::NotStarted,
+        )
+    }
+
     fn unusable(path: &Path, reason: String, cause: UnusableCause) -> Self {
         log::error!(
             "workspace_load: cannot restore {} ({cause:?}): {reason}; preserving original",
@@ -457,19 +199,6 @@ impl WorkspaceLoadError {
         }
     }
 
-    /// The file is a layout version whose converter was deleted. No build
-    /// that carried the converter (Plexi 0.4.1 to 0.4.6, 0.5 Groundwork beta 1)
-    /// has opened that profile. A profile that can still hold never-migrated
-    /// pre-tier notes was opened by no 0.3 or later build, so it has one too.
-    pub fn is_retired_version(&self) -> bool {
-        matches!(
-            self,
-            Self::Unusable {
-                cause: UnusableCause::RetiredVersion,
-                ..
-            }
-        )
-    }
 
     /// Why a session started after this outcome must not save its workspace.
     /// `None` when there was simply nothing to restore.
@@ -491,18 +220,16 @@ impl std::fmt::Display for WorkspaceLoadError {
                 cause,
             } => {
                 let remedy = match cause {
+                    UnusableCause::NotStarted => "restart Plexi to try again".to_owned(),
                     UnusableCause::WorkspaceFile => {
                         "repair or move the file, then restart Plexi".to_owned()
                     }
-                    UnusableCause::RetiredLayout => {
-                        "the file itself is intact; fix the old plugin folder, then restart Plexi"
-                            .to_owned()
-                    }
-                    UnusableCause::RetiredVersion => format!(
+                    UnusableCause::RetiredVersion => {
                         "open this profile once with Plexi 0.4.1 to 0.4.6, which converts it to \
-                         version {CURRENT_VERSION}, then update again; or move the file aside to \
+                         version 3, then update again; or move the file aside to \
                          start with an empty layout"
-                    ),
+                        .to_owned()
+                    }
                 };
                 write!(
                     f,
@@ -527,14 +254,6 @@ impl WorkspaceFile {
     }
 
     pub fn save_to(&self, profile_dir: &Path) -> io::Result<()> {
-        self.save_to_with_migration_source(profile_dir, None)
-    }
-
-    fn save_to_with_migration_source(
-        &self,
-        profile_dir: &Path,
-        migration_source: Option<&[u8]>,
-    ) -> io::Result<()> {
         let path = workspace_path_in(profile_dir);
         if self.version != CURRENT_VERSION {
             return Err(io::Error::new(
@@ -564,16 +283,12 @@ impl WorkspaceFile {
             })?;
             match std::fs::read(&path) {
                 Ok(data) => {
-                    if migration_source.is_some_and(|source| source != data) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "workspace changed while migrating; preserving original",
-                        ));
-                    }
                     if saved_version(&data) == Some(RETIRED_VERSION) {
                         return Err(retired_version_error(&path));
                     }
-                    let mut existing: Self = serde_json::from_slice(&data).map_err(|error| {
+                    // Never replace a file this build cannot read: it may hold
+                    // a layout only another version understands.
+                    let existing: Self = serde_json::from_slice(&data).map_err(|error| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!(
@@ -582,7 +297,7 @@ impl WorkspaceFile {
                             ),
                         )
                     })?;
-                    if existing.version != CURRENT_VERSION {
+                    if !READABLE_VERSIONS.contains(&existing.version) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!(
@@ -592,21 +307,17 @@ impl WorkspaceFile {
                             ),
                         ));
                     }
-                    existing.heal_stale_focus();
-                    // The file being replaced may predate the removal of pane
-                    // hiding; read it the way `load_from` does.
-                    existing.restore_once_hidden_panes_to_strips(&once_hidden_panes(
-                        &String::from_utf8_lossy(&data),
-                    ))?;
-                    existing.validate()?;
                     // One comparison at the one write point covers every save
                     // trigger (stint 1517): identical bytes are not rewritten.
                     if data == json.as_bytes() {
                         return Ok(None);
                     }
+                    if existing.version != CURRENT_VERSION {
+                        keep_original(&path, &data)
+                            .map_err(|error| save_error("keep original", &temp_path, error))?;
+                    }
                 }
-                Err(error)
-                    if error.kind() == io::ErrorKind::NotFound && migration_source.is_none() => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
             atomic_save(&path, &temp_path, json.as_bytes(), |file, bytes| {
@@ -658,13 +369,6 @@ impl WorkspaceFile {
         let unusable = |reason: String| {
             WorkspaceLoadError::unusable(&path, reason, UnusableCause::WorkspaceFile)
         };
-        let retired_layout = |error: crate::app::retired_layout::RetiredLayout| {
-            WorkspaceLoadError::unusable(
-                &path,
-                error.to_string().trim_end_matches('.').to_owned(),
-                UnusableCause::RetiredLayout,
-            )
-        };
         let data = match std::fs::read_to_string(&path) {
             Ok(data) => data,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -685,151 +389,45 @@ impl WorkspaceFile {
         }
         let mut ws: Self = serde_json::from_str(&data)
             .map_err(|error| unusable(format!("not valid workspace JSON: {error}")))?;
-        let once_hidden = once_hidden_panes(&data);
-        for pane in &once_hidden {
-            log::info!(
-                "workspace_restore: pane {pane} was saved hidden; pane hiding was removed, restoring it visible"
-            );
-        }
-        if ws.version != CURRENT_VERSION {
+        if !READABLE_VERSIONS.contains(&ws.version) {
             return Err(unusable(format!(
-                "unsupported workspace version {} (this build reads version {CURRENT_VERSION})",
+                "unsupported workspace version {} (this build reads versions {READABLE_VERSIONS:?})",
                 ws.version
             )));
         }
-        ws.heal_stale_focus();
-        ws.restore_once_hidden_panes_to_strips(&once_hidden)
-            .map_err(|error| unusable(format!("invalid workspace: {error}")))?;
+        ws.version = CURRENT_VERSION;
+        ws.repair();
         ws.validate()
             .map_err(|error| unusable(format!("invalid workspace: {error}")))?;
-        let mut migrated = false;
-        crate::app::retired_layout::check(profile_dir).map_err(retired_layout)?;
-        for window in &mut ws.windows {
-            for pane in &mut window.panes {
-                if matches!(pane.plugin_id.as_deref(), Some("command" | "command-view")) {
-                    pane.plugin_id = Some("agents-dashboard".into());
-                    migrated = true;
-                }
-                let launch_path = match &pane.launch {
-                    Some(SavedViewLaunch::Python { plugin_dir, .. }) => Some(plugin_dir),
-                    Some(SavedViewLaunch::Wasm { wasm_path, .. }) => Some(wasm_path),
-                    None => None,
-                };
-                if let Some(launch_path) = launch_path {
-                    crate::app::retired_layout::check_launch_root(launch_path)
-                        .map_err(retired_layout)?;
-                }
-            }
-        }
-        if migrated {
-            ws.save_to_with_migration_source(profile_dir, Some(data.as_bytes()))
-                .map_err(|error| {
-                    unusable(format!("saving renamed plugin ids failed: {error}"))
-                })?;
-            log::info!(
-                "workspace migration: saved agents-dashboard panes under their current plugin id"
-            );
-        }
         Ok(ws)
     }
 
-    /// A saved `focused_pane` can name a container: `Tree::simplify` re-wraps
-    /// panes in Tabs and the container takes over the old pane's tile id. Move
-    /// such focus to the first visible pane, as `Window::reconcile_stale_tiles`
-    /// does for a live window, so an invalid file on disk neither fails to load
-    /// nor blocks every later save. `validate` is unchanged.
-    /// A build that hid a pane kept it in its window tree but out of its
-    /// context's strip. Put each such pane back into the strip at its tree
-    /// position, keeping every other column's width, shares and focus, so the
-    /// strip matches the tree again. Any other mismatch is left for
-    /// [`Self::validate`] to report.
-    fn restore_once_hidden_panes_to_strips(
-        &mut self,
-        once_hidden: &std::collections::HashSet<PaneId>,
-    ) -> io::Result<()> {
-        if once_hidden.is_empty() {
-            return Ok(());
+    /// Make the layout consistent without losing a pane. A save must not fail
+    /// because one tile points nowhere: refusing it means every later change
+    /// is lost at the next quit (89 such saves were refused in one beta log).
+    /// Each repair is logged, since it means a layout operation went wrong.
+    pub(crate) fn repair(&mut self) {
+        if self.active_context >= self.contexts.len() {
+            self.active_context = 0;
+        }
+        for window in &mut self.windows {
+            window.repair_tree();
+            window.heal_stale_focus();
         }
         let windows = &self.windows;
-        for (context, strip) in &mut self.strips {
-            let expected = saved_strip_columns(windows, *context)?;
-            let actual: Vec<Vec<PaneId>> = strip
-                .columns
+        self.context_active_window.retain(|context, id| {
+            windows
                 .iter()
-                .map(|column| column.panes.clone())
-                .collect();
-            let without_once_hidden: Vec<Vec<PaneId>> = expected
-                .iter()
-                .map(|panes| {
-                    panes
-                        .iter()
-                        .copied()
-                        .filter(|pane| !once_hidden.contains(pane))
-                        .collect::<Vec<_>>()
-                })
-                .filter(|panes| !panes.is_empty())
-                .collect();
-            if actual == expected || without_once_hidden != actual {
-                continue;
-            }
-            let mut next_id = strip
-                .columns
-                .iter()
-                .map(|column| column.id.0 + 1)
-                .max()
-                .unwrap_or(0)
-                .max(strip.next_column_id);
-            let mut kept = std::mem::take(&mut strip.columns).into_iter();
-            for panes in expected {
-                let column = if panes.iter().all(|pane| once_hidden.contains(pane)) {
-                    let id = plexi_host_model::strip::ColumnId(next_id);
-                    next_id += 1;
-                    plexi_host_model::strip::Column::new_stacked(id, panes, Default::default())
-                } else {
-                    let mut column = kept.next().ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("strip {context} lost a column while restoring hidden panes"),
-                        )
-                    })?;
-                    if column.panes.len() != panes.len() {
-                        column.heights = vec![1.0; panes.len()];
-                    }
-                    column.panes = panes;
-                    column
-                };
-                strip.columns.push(column);
-            }
-            strip.next_column_id = next_id;
-            log::info!(
-                "workspace_restore: strip {context} takes back its once-hidden panes ({} columns)",
-                strip.columns.len()
-            );
-        }
-        Ok(())
-    }
-
-    fn heal_stale_focus(&mut self) {
-        for window in &mut self.windows {
-            let Some(old) = window.focused_pane else { continue };
-            if matches!(window.tree.tiles.get(old), Some(egui_tiles::Tile::Pane(_))) {
-                continue;
-            }
-            let new = crate::host::context::first_visible_pane_in(&window.tree, old);
-            if new.is_none() && !window.panes.is_empty() {
-                log::warn!(
-                    "workspace: window {} focus {old:?} is not a pane and has no \
-                     visible pane; focus cleared",
-                    window.window_id
-                );
-            } else {
-                log::info!(
-                    "workspace: healed stale focus window={} old={old:?} new={new:?}",
-                    window.window_id
-                );
-            }
-            window.focused_pane = new;
-        }
+                .any(|window| window.context_id == *context && window.window_id == *id)
+        });
+        let after_last_pane = self
+            .windows
+            .iter()
+            .flat_map(|window| &window.panes)
+            .map(|pane| pane.id + 1)
+            .max()
+            .unwrap_or(1);
+        self.next_pane_id = self.next_pane_id.max(after_last_pane);
     }
 
     fn validate(&self) -> io::Result<()> {
@@ -845,30 +443,10 @@ impl WorkspaceFile {
                 self.active_context
             )));
         }
-        let parents: HashMap<_, _> = self
-            .contexts
-            .iter()
-            .map(|context| (context.context_id, context.parent_id))
-            .collect();
-        for context in &self.contexts {
-            let mut seen = std::collections::HashSet::new();
-            let mut next = Some(context.context_id);
-            while let Some(id) = next {
-                if !seen.insert(id) {
-                    return Err(invalid(format!(
-                        "context hierarchy contains a cycle at {id}"
-                    )));
-                }
-                next = *parents.get(&id).ok_or_else(|| {
-                    invalid(format!("context hierarchy references missing context {id}"))
-                })?;
-            }
-        }
         let mut owners = HashMap::new();
         let mut window_ids = std::collections::HashSet::new();
         for window in &self.windows {
-            if self.version == 3 && (window.window_id == 0 || !window_ids.insert(window.window_id))
-            {
+            if window.window_id == 0 || !window_ids.insert(window.window_id) {
                 return Err(invalid(format!(
                     "invalid or duplicate window identity {}",
                     window.window_id
@@ -881,20 +459,6 @@ impl WorkspaceFile {
                 )));
             }
             for pane in &window.panes {
-                if matches!(pane.kind, SavedPaneKind::View) && pane.plugin_id.is_none() {
-                    return Err(invalid(format!(
-                        "view pane {} has no plugin identity",
-                        pane.id
-                    )));
-                }
-                if let SavedPaneKind::Portal { context_id, .. } = pane.kind {
-                    if !context_ids.contains(&context_id) {
-                        return Err(invalid(format!(
-                            "portal {} references missing context {context_id}",
-                            pane.id
-                        )));
-                    }
-                }
                 if owners.insert(pane.id, window.context_id).is_some() {
                     return Err(invalid(format!("duplicate pane identity {}", pane.id)));
                 }
@@ -931,87 +495,78 @@ impl WorkspaceFile {
                 self.next_pane_id
             )));
         }
-        if self.version == 3 && self.strips.len() != context_ids.len() {
-            return Err(invalid("version 3 must have one strip per context".into()));
-        }
         for window in &self.windows {
             if let Some(root) = window.tree.root() {
                 validate_saved_tree(window, root, &owners, &mut std::collections::HashSet::new())?;
             }
         }
-        if self.version != 3 {
-            return Ok(());
-        }
-        let mut membership = std::collections::HashSet::new();
-        for (context, strip) in &self.strips {
-            if !context_ids.contains(context) || strip.context_id != *context {
-                return Err(invalid(format!(
-                    "strip references invalid context {context}"
-                )));
-            }
-            if !strip.scroll_offset_px.is_finite() || strip.scroll_offset_px < 0.0 {
-                return Err(invalid(format!(
-                    "strip {context} has invalid scroll offset"
-                )));
-            }
-            let mut column_ids = std::collections::HashSet::new();
-            for column in &strip.columns {
-                if !column_ids.insert(column.id)
-                    || column.panes.is_empty()
-                    || column.panes.len() != column.heights.len()
-                {
-                    return Err(invalid(format!(
-                        "strip {context} has invalid column {:?}",
-                        column.id
-                    )));
-                }
-                let valid_width = match column.width {
-                    plexi_host_model::strip::ColumnWidth::Preset(_) => true,
-                    plexi_host_model::strip::ColumnWidth::CustomRatio(value) => {
-                        value.is_finite() && (0.05..=0.95).contains(&value)
-                    }
-                    plexi_host_model::strip::ColumnWidth::CustomPixels(value)
-                    | plexi_host_model::strip::ColumnWidth::FixedPx(value) => value.is_finite() && value > 0.0,
-                };
-                if !valid_width {
-                    return Err(invalid(format!("strip {context} has invalid column width")));
-                }
-                if column.heights.iter().any(|h| !h.is_finite() || *h <= 0.0) {
-                    return Err(invalid(format!("strip {context} has invalid stack shares")));
-                }
-                if column
-                    .last_focused
-                    .is_some_and(|pane| !column.panes.contains(&pane))
-                {
-                    return Err(invalid(format!("strip {context} has invalid column focus")));
-                }
-                for pane in &column.panes {
-                    if owners.get(pane) != Some(context) || !membership.insert(*pane) {
-                        return Err(invalid(format!(
-                            "strip {context} has invalid or duplicate pane {pane}"
-                        )));
-                    }
-                }
-            }
-            if strip
-                .focused_pane
-                .is_some_and(|pane| !strip.contains_pane(pane))
-            {
-                return Err(invalid(format!("strip {context} has invalid focus")));
-            }
-            let expected = saved_strip_columns(&self.windows, *context)?;
-            let actual: Vec<_> = strip
-                .columns
-                .iter()
-                .map(|column| column.panes.clone())
-                .collect();
-            if actual != expected {
-                return Err(invalid(format!(
-                    "strip {context} does not match saved window tree membership"
-                )));
-            }
-        }
         Ok(())
+    }
+}
+
+impl SavedWindow {
+    /// Drop links to tiles that do not exist, drop tiles whose pane is gone,
+    /// and put back any pane no tile shows.
+    fn repair_tree(&mut self) {
+        use egui_tiles::{Container, Tile};
+        let known: std::collections::HashSet<PaneId> =
+            self.panes.iter().map(|pane| pane.id).collect();
+        let mut repair = TreeRepair {
+            tiles: &mut self.tree.tiles,
+            known: &known,
+            seen: Default::default(),
+            shown: Default::default(),
+            dropped: 0,
+        };
+        self.tree.root = self.tree.root.filter(|&root| repair.keep(root));
+        let TreeRepair { shown, dropped, .. } = repair;
+        let lost: Vec<PaneId> = self
+            .panes
+            .iter()
+            .map(|pane| pane.id)
+            .filter(|id| !shown.contains(id))
+            .collect();
+        for &pane in &lost {
+            // A tile for it may exist outside the tree; start from a new one.
+            if let Some(orphan) = self.tree.tiles.find_pane(&pane) {
+                self.tree.tiles.remove(orphan);
+            }
+            let tile = self.tree.tiles.insert_pane(pane);
+            self.tree.root = Some(match self.tree.root {
+                None => tile,
+                Some(root) => match self.tree.tiles.get_mut(root) {
+                    Some(Tile::Container(Container::Linear(linear)))
+                        if linear.dir == egui_tiles::LinearDir::Horizontal =>
+                    {
+                        linear.add_child(tile);
+                        root
+                    }
+                    _ => self.tree.tiles.insert_horizontal_tile(vec![root, tile]),
+                },
+            });
+        }
+        if dropped > 0 || !lost.is_empty() {
+            log::error!(
+                "workspace: repaired window {}: dropped {dropped} dead tiles, put back panes {lost:?}",
+                self.window_id
+            );
+        }
+    }
+
+    /// A saved `focused_pane` can name a container: `Tree::simplify` re-wraps
+    /// panes in Tabs and the container takes over the old pane's tile id. Move
+    /// the focus to the pane that is showing there.
+    fn heal_stale_focus(&mut self) {
+        let Some(old) = self.focused_pane else { return };
+        if matches!(self.tree.tiles.get(old), Some(egui_tiles::Tile::Pane(_))) {
+            return;
+        }
+        let new = crate::host::context::first_visible_pane_in(&self.tree, old);
+        log::info!(
+            "workspace: healed stale focus window={} old={old:?} new={new:?}",
+            self.window_id
+        );
+        self.focused_pane = new;
     }
 }
 
@@ -1053,83 +608,6 @@ fn validate_saved_tree(
         egui_tiles::Tile::Container(container) => {
             for &child in container.children() {
                 validate_saved_tree(window, child, owners, visited)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn saved_strip_columns(windows: &[SavedWindow], context_id: u64) -> io::Result<Vec<Vec<PaneId>>> {
-    use egui_tiles::{Container, LinearDir, Tile};
-    let mut windows: Vec<_> = windows
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| w.context_id == context_id)
-        .collect();
-    windows.sort_by_key(|(index, w)| (w.grid_x, w.grid_y, *index));
-    let mut columns = Vec::new();
-    for (_, window) in windows {
-        let Some(root) = window.tree.root() else {
-            continue;
-        };
-        let children: Vec<_> = match window.tree.tiles.get(root) {
-            Some(Tile::Container(Container::Linear(linear)))
-                if linear.dir == LinearDir::Horizontal =>
-            {
-                linear.children.clone()
-            }
-            Some(Tile::Container(Container::Grid(grid))) => grid.children().copied().collect(),
-            _ => vec![root],
-        };
-        let mut visited = std::collections::HashSet::new();
-        for child in children {
-            let mut panes = Vec::new();
-            collect_saved_strip_panes(window, child, &mut visited, &mut panes)?;
-            if !panes.is_empty() {
-                columns.push(panes);
-            }
-        }
-    }
-    Ok(columns)
-}
-
-fn collect_saved_strip_panes(
-    window: &SavedWindow,
-    tile_id: TileId,
-    visited: &mut std::collections::HashSet<TileId>,
-    panes: &mut Vec<PaneId>,
-) -> io::Result<()> {
-    use egui_tiles::{Container, Tile};
-    if !visited.insert(tile_id) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("window {} has a repeated tile", window.window_id),
-        ));
-    }
-    let tile = window.tree.tiles.get(tile_id).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("window {} references a missing tile", window.window_id),
-        )
-    })?;
-    match tile {
-        Tile::Pane(id) => {
-            if window
-                .panes
-                .iter()
-                .any(|pane| pane.id == *id && !matches!(pane.kind, SavedPaneKind::Portal { .. }))
-            {
-                panes.push(*id);
-            }
-        }
-        Tile::Container(Container::Tabs(tabs)) => {
-            if let Some(active) = tabs.active.or_else(|| tabs.children.first().copied()) {
-                collect_saved_strip_panes(window, active, visited, panes)?;
-            }
-        }
-        Tile::Container(container) => {
-            for &child in container.children() {
-                collect_saved_strip_panes(window, child, visited, panes)?;
             }
         }
     }
@@ -1184,8 +662,7 @@ where
 
         std::fs::rename(temp_path, path)
             .map_err(|error| save_error("replace workspace", temp_path, error))?;
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
+        sync_directory(parent)
             .map_err(|error| save_error("sync workspace directory", temp_path, error))
     })();
 
@@ -1193,6 +670,31 @@ where
         let _ = std::fs::remove_file(temp_path);
     }
     result
+}
+
+/// Make a rename in `directory` durable. Windows cannot open a directory as a
+/// file, and NTFS journals the rename itself.
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    File::open(directory)?.sync_all()
+}
+
+/// Keep the workspace an earlier Plexi saved with panes this build no longer
+/// has, once, so the first save here cannot lose them.
+fn keep_original(path: &Path, data: &[u8]) -> io::Result<()> {
+    let kept = path.with_extension("json.before-slim");
+    match OpenOptions::new().write(true).create_new(true).open(&kept) {
+        Ok(mut file) => {
+            file.write_all(data)?;
+            file.sync_all()?;
+            log::info!("workspace_save: kept the original at {}", kept.display());
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn unique_temp_path(path: &Path) -> PathBuf {
@@ -1214,8 +716,72 @@ fn save_error(operation: &str, temp_path: &Path, error: io::Error) -> io::Error 
     )
 }
 
-/// The only workspace version this build reads or writes.
-const CURRENT_VERSION: u32 = 3;
+/// One walk over a saved tree, dropping what does not belong in it.
+struct TreeRepair<'a> {
+    tiles: &'a mut egui_tiles::Tiles<PaneId>,
+    known: &'a std::collections::HashSet<PaneId>,
+    seen: std::collections::HashSet<TileId>,
+    shown: std::collections::HashSet<PaneId>,
+    dropped: usize,
+}
+
+impl TreeRepair<'_> {
+    /// Whether `id` still shows anything once its own children are repaired.
+    fn keep(&mut self, id: TileId) -> bool {
+        use egui_tiles::{Container, Linear, LinearDir, Tile};
+        let children: Vec<TileId> = match self.tiles.get(id) {
+            // Seen twice: the first place keeps it.
+            Some(_) if !self.seen.insert(id) => {
+                self.dropped += 1;
+                return false;
+            }
+            None => {
+                self.dropped += 1;
+                return false;
+            }
+            Some(Tile::Pane(pane)) => {
+                let keep = self.known.contains(pane) && self.shown.insert(*pane);
+                if !keep {
+                    self.dropped += 1;
+                    self.tiles.remove(id);
+                }
+                return keep;
+            }
+            Some(Tile::Container(container)) => container.children().copied().collect(),
+        };
+        let kept: Vec<TileId> = children
+            .iter()
+            .copied()
+            .filter(|&child| self.keep(child))
+            .collect();
+        if kept.is_empty() {
+            self.tiles.remove(id);
+            return false;
+        }
+        match self.tiles.get_mut(id) {
+            Some(Tile::Container(Container::Linear(linear))) => linear.children = kept,
+            Some(Tile::Container(Container::Tabs(tabs))) => {
+                if tabs.active.is_none_or(|active| !kept.contains(&active)) {
+                    tabs.active = kept.first().copied();
+                }
+                tabs.children = kept;
+            }
+            Some(Tile::Container(grid)) => {
+                *grid = Container::Linear(Linear::new(LinearDir::Horizontal, kept));
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+/// The workspace version this build writes.
+pub(crate) const CURRENT_VERSION: u32 = 4;
+
+/// Version 3 also holds app panes, contexts inside contexts, and a second copy
+/// of the layout (`strips`). It is converted on load, and the first save keeps
+/// the original file beside the new one.
+const READABLE_VERSIONS: [u32; 2] = [3, CURRENT_VERSION];
 
 /// The pre-strip layout. Its converter shipped in Plexi 0.4.1 to 0.4.6 and was
 /// deleted in stint 1312; a file at this version is reported, never rewritten.
@@ -1226,31 +792,6 @@ const RETIRED_VERSION: u32 = 2;
 #[derive(Deserialize)]
 struct SavedVersion {
     version: u32,
-}
-
-/// Pane hiding was removed (stint 1457). A workspace saved by an older build
-/// may still mark panes `"hidden": true`; serde ignores that unknown field and
-/// every pane restores visible. Returns those panes; the next save drops the
-/// field because `SavedPane` no longer has it.
-fn once_hidden_panes(data: &str) -> std::collections::HashSet<PaneId> {
-    let mut once_hidden = std::collections::HashSet::new();
-    let Ok(doc) = serde_json::from_str::<serde_json::Value>(data) else {
-        return once_hidden;
-    };
-    let panes = doc["windows"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|window| window["panes"].as_array())
-        .flatten();
-    for pane in panes {
-        if pane["hidden"].as_bool() == Some(true) {
-            if let Some(id) = pane["id"].as_u64() {
-                once_hidden.insert(id);
-            }
-        }
-    }
-    once_hidden
 }
 
 fn saved_version(bytes: &[u8]) -> Option<u32> {
@@ -1265,58 +806,12 @@ fn retired_version_error(path: &Path) -> io::Error {
         format!(
             "workspace {} is a version {RETIRED_VERSION} layout, which this Plexi no longer \
              converts. It was left unchanged and nothing from it was restored. Fix: open this \
-             profile once with Plexi 0.4.1 to 0.4.6, which converts it to version \
-             {CURRENT_VERSION}, then update again; or move {} aside to start with an empty \
+             profile once with Plexi 0.4.1 to 0.4.6, which converts it to version 3, then update again; or move {} aside to start with an empty \
              layout.",
             path.display(),
             path.display()
         ),
     )
-}
-
-#[cfg(test)]
-impl WorkspaceFile {
-    /// Fixture builder: a hand-built layout made current, with one strip per
-    /// context whose columns follow the saved window trees exactly as
-    /// `validate` expects. Focus follows the context's active window.
-    pub(crate) fn with_strips_from_windows(mut self) -> Self {
-        use plexi_host_model::strip::ColumnWidthPreset;
-        use plexi_host_model::strip::{Column, ColumnWidth, Strip};
-        self.version = CURRENT_VERSION;
-        self.strips.clear();
-        for context in &self.contexts {
-            let columns = saved_strip_columns(&self.windows, context.context_id)
-                .expect("fixture window trees must be valid");
-            let count = columns.len();
-            let mut strip = Strip::new(context.context_id);
-            for (index, panes) in columns.into_iter().enumerate() {
-                let preset = if count > 1 && index == 0 {
-                    ColumnWidthPreset::Parent35
-                } else {
-                    ColumnWidthPreset::Child65
-                };
-                let id = strip.alloc_column_id();
-                strip.push_column(Column::new_stacked(id, panes, ColumnWidth::Preset(preset)));
-            }
-            let focused = self
-                .context_active_window
-                .get(&context.context_id)
-                .and_then(|id| self.windows.iter().find(|w| w.window_id == *id))
-                .and_then(|window| {
-                    window
-                        .focused_pane
-                        .and_then(|tile| match window.tree.tiles.get(tile) {
-                            Some(egui_tiles::Tile::Pane(pane)) => Some(*pane),
-                            _ => None,
-                        })
-                });
-            if let Some(pane) = focused {
-                strip.focus_pane(pane);
-            }
-            self.strips.insert(context.context_id, strip);
-        }
-        self
-    }
 }
 
 #[cfg(test)]
@@ -1512,7 +1007,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), original);
 
         let mut current: WorkspaceFile = serde_json::from_slice(original).unwrap();
-        current.version = 3;
+        current.version = CURRENT_VERSION;
         let message = current
             .save_to(profile.path())
             .expect_err("a save must not replace a version 2 file")
@@ -1537,58 +1032,6 @@ mod tests {
         assert_eq!(entries, [std::ffi::OsString::from("default.json")]);
     }
 
-    #[test]
-    fn invalid_v3_strip_does_not_load_or_get_overwritten() {
-        let profile = tempfile::tempdir().unwrap();
-        let path = workspace_path_in(profile.path());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut workspace: WorkspaceFile = serde_json::from_str(
-            r#"{"version":3,"active_context":0,"sidebar_visible":true,"next_pane_id":1,"contexts":[],"windows":[]}"#,
-        ).unwrap();
-        workspace.strips.insert(42, plexi_host_model::strip::Strip::new(42));
-        let original = serde_json::to_vec(&workspace).unwrap();
-        std::fs::write(&path, &original).unwrap();
-        assert!(WorkspaceFile::load_from(profile.path()).is_err());
-        workspace.strips.clear();
-        assert!(workspace.save_to(profile.path()).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), original);
-    }
-
-    #[test]
-    fn invalid_context_cycle_is_not_loaded() {
-        let profile = tempfile::tempdir().unwrap();
-        let path = workspace_path_in(profile.path());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let original = br#"{"version":3,"active_context":0,"sidebar_visible":true,"next_pane_id":1,"contexts":[{"name":"a","root":"/tmp","context_id":1,"parent_id":2},{"name":"b","root":"/tmp","context_id":2,"parent_id":1}],"windows":[]}"#;
-        std::fs::write(&path, original).unwrap();
-        assert!(WorkspaceFile::load_from(profile.path()).is_err());
-        assert_eq!(std::fs::read(path).unwrap(), original);
-    }
-
-    #[test]
-    fn invalid_active_window_reference_is_not_loaded() {
-        let profile = tempfile::tempdir().unwrap();
-        let path = workspace_path_in(profile.path());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let original = br#"{"version":3,"active_context":0,"sidebar_visible":true,"next_pane_id":1,"contexts":[{"name":"a","root":"/tmp","context_id":1}],"windows":[],"context_active_window":{"1":88}}"#;
-        std::fs::write(&path, original).unwrap();
-        assert!(WorkspaceFile::load_from(profile.path()).is_err());
-        assert_eq!(std::fs::read(path).unwrap(), original);
-    }
-
-    #[test]
-    fn invalid_next_pane_id_is_not_loaded() {
-        let profile = tempfile::tempdir().unwrap();
-        let path = workspace_path_in(profile.path());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let tree: Tree<PaneId> = Tree::empty("counter-fixture");
-        let original = serde_json::json!({"version":3, "active_context":0, "sidebar_visible":true, "next_pane_id":1,
-            "contexts":[{"name":"a", "root":"/tmp", "context_id":1}],
-            "windows":[{"name":"a", "path":"/tmp", "tree":tree, "panes":[{"id":1, "cwd":"/tmp"}], "focused_pane":null, "window_id":1, "context_id":1}]}).to_string();
-        std::fs::write(&path, &original).unwrap();
-        assert!(WorkspaceFile::load_from(profile.path()).is_err());
-        assert_eq!(std::fs::read(path).unwrap(), original.as_bytes());
-    }
 
     #[test]
     fn atomic_save_replaces_workspace_without_temp_residue() {
@@ -1668,78 +1111,6 @@ mod tests {
                 .contains(".tmp-")));
     }
 
-    /// `SavedPaneKind` must serialise every Pane variant produced by mirror-split
-    /// (Cmd+N / Cmd+Shift+N): Terminal, App. Round-tripping through JSON
-    /// preserves the kind so a workspace saved after a split restores the same
-    /// pane type on next launch.
-    #[test]
-    fn workspace_save_restore_preserves_split_panes() {
-        let kinds = [SavedPaneKind::Terminal, SavedPaneKind::View];
-        for kind in kinds {
-            let pane = SavedPane {
-                authority: None,
-                id: 42,
-                kind: kind.clone(),
-                cwd: PathBuf::from("/tmp"),
-                name: Some("split-pane".to_string()),
-                plugin_id: matches!(kind, SavedPaneKind::View).then(|| "snake".to_string()),
-                plugin_state: None,
-                heartbeat: None,
-                runtime_kind: None,
-                launch: None,
-                slots: HashMap::new(),
-                agent_session: None,
-            };
-            let json = serde_json::to_string(&pane).expect("serialize");
-            let restored: SavedPane = serde_json::from_str(&json).expect("deserialize");
-            assert_eq!(restored.kind, kind, "kind {kind:?} must round-trip");
-            assert_eq!(restored.id, 42);
-            assert_eq!(restored.cwd, PathBuf::from("/tmp"));
-        }
-        // Portal round-trips with embedded context_id.
-        let portal_pane = SavedPane {
-            authority: None,
-            id: 99,
-            kind: SavedPaneKind::Portal {
-                context_id: 42,
-            },
-            cwd: PathBuf::new(),
-            name: None,
-            plugin_id: None,
-            plugin_state: None,
-            heartbeat: None,
-            runtime_kind: None,
-            launch: None,
-            slots: HashMap::new(),
-            agent_session: None,
-        };
-        let json = serde_json::to_string(&portal_pane).expect("serialize portal");
-        let restored: SavedPane = serde_json::from_str(&json).expect("deserialize portal");
-        assert!(
-            matches!(
-                restored.kind,
-                SavedPaneKind::Portal {
-                    context_id: 42,
-                }
-            ),
-            "Portal kind must round-trip with correct context_id"
-        );
-        assert_eq!(restored.id, 99);
-
-        // Backward compat: old "sub_context" JSON still deserializes to Portal.
-        let legacy_json = r#"{"id":99,"kind":{"sub_context":{"context_id":42}},"cwd":"","name":null,"plugin_id":null,"app_state":null}"#;
-        let legacy: SavedPane =
-            serde_json::from_str(legacy_json).expect("deserialize legacy sub_context");
-        assert!(
-            matches!(
-                legacy.kind,
-                SavedPaneKind::Portal {
-                    context_id: 42,
-                }
-            ),
-            "legacy sub_context must deserialize to Portal"
-        );
-    }
 
     /// SavedWindow omits `grid_x` / `grid_y` defaults cleanly.
     #[test]
@@ -1779,46 +1150,7 @@ mod tests {
         assert_eq!(restored.kind, SavedPaneKind::Terminal);
     }
 
-    /// Context (formerly SavedContext) round-trips through JSON and handles
-    /// legacy files missing optional fields (root, description, parent_id, depth).
-    #[test]
-    fn context_serde_round_trip() {
-        let ctx = Context {
-            name: "dev".to_string().into(),
-            root: PathBuf::from("/projects/dev/src"),
-            description: Some("main workspace".to_string()),
-            context_id: 42,
-            parent_id: Some(1),
-            depth: 1,
-            parked: false,
-        };
-        let json = serde_json::to_string(&ctx).expect("serialize");
-        let restored: Context = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(restored.name, "dev");
-        assert_eq!(restored.context_id, 42);
-        assert_eq!(restored.parent_id, Some(1));
-        assert_eq!(restored.depth, 1);
-        assert_eq!(restored.root, PathBuf::from("/projects/dev/src"));
-    }
 
-    /// Legacy workspace JSON written before the path→root collapse: a
-    /// required `path` and no `root`. The anchor folds to `path`.
-    #[test]
-    fn legacy_context_with_only_path_deserializes() {
-        let legacy_json = r#"{
-            "name": "old-ctx",
-            "path": "/tmp",
-            "context_id": 7
-        }"#;
-        let restored: Context =
-            serde_json::from_str(legacy_json).expect("legacy Context must deserialize");
-        assert_eq!(restored.name, "old-ctx");
-        assert_eq!(restored.context_id, 7);
-        assert_eq!(restored.parent_id, None);
-        assert_eq!(restored.depth, 0);
-        assert_eq!(restored.root, PathBuf::from("/tmp"));
-        assert_eq!(restored.description, None);
-    }
 
     /// Legacy workspace JSON carrying both `path` and an explicit `root`
     /// keeps the root — it was the field `set-root` wrote and the only one
@@ -1849,192 +1181,5 @@ mod tests {
         assert!(error.to_string().contains("broken-ctx"), "{error}");
     }
 
-    #[test]
-    fn saved_pane_round_trips_slots_and_agent_session_and_append_load_agent_history() {
-        use plexi_protocol::{AgentBlockedReason, AgentState};
-        let mut slots = HashMap::new();
-        slots.insert("summary".to_string(), PathBuf::from("/tmp/slot_summary"));
-        let pane = SavedPane {
-            authority: None,
-            id: 42,
-            kind: SavedPaneKind::Terminal,
-            cwd: PathBuf::from("/tmp/work"),
-            name: Some("worker-1".to_string()),
-            plugin_id: None,
-            plugin_state: None,
-            heartbeat: None,
-            runtime_kind: None,
-            launch: None,
-            slots: slots.clone(),
-            agent_session: Some(SavedAgentSession {
-                fleet_result: None,
-                fleet_seen: false,
-                fleet_dismissed: false,
-                fleet_done_unseen: false,
-                fleet_since: 0,
-                last_interaction_at: 0,
-                harness: "claude".to_string(),
-                config_name: Some("implementer".to_string()),
-                claude_memory: None,
-                definition_source: None,
-                permission_posture: None,
-                session_id: Some("sess-42".to_string()),
-                last_state: AgentState::Blocked,
-                last_blocked_reason: Some(AgentBlockedReason::PermissionPrompt),
-                last_detail: Some("Bash: git push".to_string()),
-                parent_pane_id: Some(1),
-                spawned_by: Some("agent:coordinator".to_string()),
-                pending_child_results: Vec::new(),
-                ephemeral: true,
-                tail_preview: Some("Waiting for permission...".to_string()),
-                turn_since_completed: false,
-                standby_scrollback_tail: Some(vec!["Waiting for permission...".to_string()]),
-            }),
-        };
-        let json = serde_json::to_string(&pane).expect("serialize SavedPane");
-        let restored: SavedPane = serde_json::from_str(&json).expect("deserialize SavedPane");
-        assert_eq!(restored.slots, slots);
-        let session = restored.agent_session.expect("restored agent_session");
-        assert_eq!(session.harness, "claude");
-        assert_eq!(session.config_name.as_deref(), Some("implementer"));
-        assert_eq!(session.session_id.as_deref(), Some("sess-42"));
-        assert_eq!(session.last_state, AgentState::Blocked);
-        assert_eq!(
-            session.last_blocked_reason,
-            Some(AgentBlockedReason::PermissionPrompt)
-        );
-        assert_eq!(session.parent_pane_id, Some(1));
-        assert!(session.ephemeral);
-        assert_eq!(
-            session.tail_preview.as_deref(),
-            Some("Waiting for permission...")
-        );
-        assert_eq!(
-            session.standby_scrollback_tail,
-            Some(vec!["Waiting for permission...".to_string()])
-        );
-
-        let mut legacy_json: serde_json::Value =
-            serde_json::from_str(&json).expect("saved pane JSON");
-        legacy_json["agent_session"]
-            .as_object_mut()
-            .expect("agent session object")
-            .remove("standby_scrollback_tail");
-        let legacy: SavedPane = serde_json::from_value(legacy_json).expect("legacy SavedPane");
-        assert_eq!(
-            legacy
-                .agent_session
-                .expect("legacy agent session")
-                .standby_scrollback_tail,
-            None,
-            "old workspaces without a Standby scrollback tail remain readable"
-        );
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let rec = AgentHistoryRecord {
-            fleet_seen: false,
-            fleet_dismissed: false,
-            chat_archived: false,
-            run_id: "run-42-100".to_string(),
-            pane_id: 42,
-            pane_name: Some("worker-1".to_string()),
-            context_id: 2,
-            context_name: "squad-ctx".to_string(),
-            cwd: PathBuf::from("/tmp/work"),
-            harness: "claude".to_string(),
-            config_name: Some("implementer".to_string()),
-            claude_memory: None,
-            definition_source: None,
-            permission_posture: None,
-            authority: None,
-            session_id: Some("sess-42".to_string()),
-            last_state: AgentState::Completed,
-            last_blocked_reason: None,
-            last_detail: Some("Done".to_string()),
-            parent_pane_id: Some(1),
-            spawned_by: Some("agent:coordinator".to_string()),
-            ephemeral: true,
-            closed_at: 100,
-            summary: Some("Implemented feature".to_string()),
-            result: None,
-            slots,
-            tail_preview: Some("All tests passed.".to_string()),
-        };
-        append_agent_history_to(dir.path(), &rec).expect("append history");
-        let loaded = load_agent_history_from(dir.path());
-        assert_eq!(loaded, vec![rec]);
-    }
 }
 
-/// Preserve an unseen completion before restore discards its finished ephemeral PTY.
-pub(crate) fn archive_saved_completion(
-    profile: &Path,
-    pane: &SavedPane,
-    context_id: u64,
-    context_name: &str,
-) {
-    let Some(session) = &pane.agent_session else {
-        return;
-    };
-    if load_agent_history_from(profile)
-        .iter()
-        .any(|r| r.pane_id == pane.id && r.session_id == session.session_id)
-    {
-        return;
-    }
-    let result = session.fleet_result.clone().or_else(|| {
-        pane.slots.get("result").and_then(|path| {
-            match std::fs::read_to_string(path)
-                .and_then(|data| serde_json::from_str(&data).map_err(io::Error::other))
-            {
-                Ok(value) => Some(value),
-                Err(error) => {
-                    log::warn!(
-                        "agents: restore completion result {}: {error}",
-                        path.display()
-                    );
-                    None
-                }
-            }
-        })
-    });
-    let record = AgentHistoryRecord {
-        fleet_seen: session.fleet_seen,
-        fleet_dismissed: session.fleet_dismissed,
-        chat_archived: false,
-        run_id: format!("run-{}-{}", pane.id, session.fleet_since),
-        pane_id: pane.id,
-        context_id,
-        context_name: context_name.into(),
-        parent_pane_id: session.parent_pane_id,
-        spawned_by: session.spawned_by.clone(),
-        pane_name: pane.name.clone(),
-        harness: session.harness.clone(),
-        config_name: session.config_name.clone(),
-        claude_memory: None,
-        definition_source: session.definition_source.clone(),
-        permission_posture: session.permission_posture.clone(),
-        // The saved pane's grant record, as saved.
-        authority: pane
-            .authority
-            .as_ref()
-            .and_then(|saved| saved.get("grant").cloned()),
-        session_id: session.session_id.clone(),
-        cwd: pane.cwd.clone(),
-        ephemeral: session.ephemeral,
-        last_state: plexi_protocol::AgentState::Completed,
-        last_blocked_reason: None,
-        last_detail: session.last_detail.clone(),
-        summary: session.last_detail.clone(),
-        result,
-        tail_preview: session.tail_preview.clone(),
-        slots: pane.slots.clone(),
-        closed_at: session.fleet_since,
-    };
-    if let Err(error) = append_agent_history_to(profile, &record) {
-        log::error!(
-            "agents: archive restored completion pane={}: {error}",
-            pane.id
-        );
-    }
-}

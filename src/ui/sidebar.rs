@@ -1,8 +1,10 @@
-// layout-gap: no layout-report matrix yet
+//! The sidebar: the contexts, the parked ones below them, and dragging one to
+//! another place.
+
 use crate::host::context::WindowMenuAction;
 use crate::ui::button;
 use crate::ui::list::ListDropdownHeader;
-use crate::ui::sidebar_row::{PaneDots, PanePip, SidebarAction, SidebarRow};
+use crate::ui::sidebar_row::{DotGroup, PaneDot, SidebarAction, SidebarRow};
 use crate::workspace::router::ContextMove;
 use egui::{Align, Layout, Rect, RichText, Stroke};
 use egui_tiles::Tile;
@@ -74,226 +76,54 @@ fn reorder_line_y(rects: &[Rect], slot: usize) -> f32 {
 }
 
 impl PlexiApp {
-    fn sidebar_ancestry_levels(&self, root: usize) -> Vec<crate::ui::sidebar_row::AncestryLevel> {
-        let path = self.router.active_ancestry();
-        if path.first() != Some(&root) || path.len() < 2 { return Vec::new(); }
-        path.iter().map(|&index| {
-            let context = self.router.get(index);
-            crate::ui::sidebar_row::AncestryLevel {
-                context_id: context.context_id,
-                name: context.name.to_string(),
-                dots: self.sidebar_pane_dots(context.context_id, index == self.router.active_idx()),
-            }
-        }).collect()
-    }
-
-    /// Hover label for a pane pip: the same names the close dialog shows.
-    fn sidebar_pane_label(&self, ctx_id: u64, pane_id: u64) -> String {
-        let pane = self
+    /// A dot for each pane the context shows, grouped by window. The focused
+    /// one is where going to the context lands.
+    fn sidebar_dots(&self, ctx_id: u64) -> Vec<DotGroup> {
+        let active = &self.windows[self.active_window];
+        let mut windows: Vec<&crate::host::context::Window> = self
             .windows
             .iter()
             .filter(|window| window.context_id == ctx_id)
-            .find_map(|window| window.panes.get(&pane_id));
-        match pane {
-            Some(crate::host::pane::Pane::Terminal(t)) => {
-                t.display_name().unwrap_or("Terminal").to_string()
-            }
-            Some(crate::host::pane::Pane::View(v)) if v.name.is_empty() => {
-                v.runtime.display_name()
-            }
-            Some(crate::host::pane::Pane::View(v)) => v.name.clone(),
-            Some(crate::host::pane::Pane::Portal(p)) => {
-                self.context_name_for(p.target_context_id)
-            }
-            None => format!("pane {pane_id}"),
-        }
-    }
-
-    /// Sidebar pane dots retain the window and pane that context activation
-    /// will restore, even while another context is active.
-    fn sidebar_pane_dots(&self, ctx_id: u64, is_active_context: bool) -> Option<PaneDots> {
-        let return_window_id = if is_active_context {
-            self.windows
-                .get(self.active_window)
-                .map(|window| window.window_id)
+            .collect();
+        let lands_on = if active.context_id == ctx_id {
+            Some(active.window_id)
         } else {
             self.context_active_window
                 .get(&ctx_id)
                 .copied()
-                .or_else(|| {
-                    self.windows
-                        .iter()
-                        .find(|window| window.context_id == ctx_id)
-                        .map(|window| window.window_id)
-                })
+                .or_else(|| windows.first().map(|window| window.window_id))
         };
-        let mut ctx_windows: Vec<usize> = self
-            .windows
-            .iter()
-            .enumerate()
-            .filter(|(_, window)| window.context_id == ctx_id)
-            .map(|(idx, _)| idx)
-            .collect();
-        ctx_windows.sort_by_key(|&idx| {
-            let window = &self.windows[idx];
-            (window.grid_y, window.grid_x)
-        });
-
-        let mut pane_ids = Vec::new();
-        let mut windows = Vec::new();
-        for &win_idx in &ctx_windows {
-            let window = &self.windows[win_idx];
-            let start = pane_ids.len();
-            if let Some(root) = window.tree.root() {
-                pane_ids.extend(crate::spatial::tiling::collect_pane_ids_spatial(
-                    &window.tree.tiles,
-                    root,
-                ));
-            }
-            let count = pane_ids.len() - start;
-            if count > 0 {
-                windows.push(crate::ui::sidebar_row::PaneDotWindow {
-                    start,
-                    count,
-                    is_return_target: return_window_id == Some(window.window_id),
-                    is_active: is_active_context && self.active_window == win_idx,
-                });
-            }
-        }
-
-        if pane_ids.is_empty() {
-            return None;
-        }
-        let focused_idx = return_window_id
-            .and_then(|window_id| {
-                self.windows
-                    .iter()
-                    .find(|window| window.window_id == window_id && window.context_id == ctx_id)
+        windows.sort_by_key(|window| (window.grid_y, window.grid_x));
+        windows
+            .into_iter()
+            .filter_map(|window| {
+                let root = window.tree.root()?;
+                let focused = window
+                    .focused_pane
+                    .filter(|_| lands_on == Some(window.window_id))
+                    .and_then(|tile| match window.tree.tiles.get(tile) {
+                        Some(Tile::Pane(pane)) => Some(*pane),
+                        _ => None,
+                    });
+                let panes: Vec<PaneDot> =
+                    crate::spatial::tiling::visible_panes(&window.tree.tiles, root)
+                        .into_iter()
+                        .filter_map(|id| {
+                            let pane = window.panes.get(&id)?;
+                            Some(PaneDot {
+                                id,
+                                name: pane.display_name().unwrap_or("Terminal").to_string(),
+                                focused: focused == Some(id),
+                                failed: pane.failed(),
+                            })
+                        })
+                        .collect();
+                (!panes.is_empty()).then_some(DotGroup {
+                    panes,
+                    is_active: window.window_id == active.window_id,
+                })
             })
-            .and_then(|window| window.focused_pane.map(|tile| (window, tile)))
-            .and_then(|(window, tile)| match window.tree.tiles.get(tile) {
-                Some(Tile::Pane(pane_id)) => pane_ids.iter().position(|&id| id == *pane_id),
-                _ => None,
-            });
-        let mut static_health_pips = std::collections::HashSet::new();
-        let mut activities = Vec::with_capacity(pane_ids.len());
-        for (dot_idx, &pane_id) in pane_ids.iter().enumerate() {
-            let pane = self
-                .windows
-                .iter()
-                .filter(|window| window.context_id == ctx_id)
-                .find_map(|window| window.panes.get(&pane_id));
-            if pane.is_some_and(|pane| pane.static_health_pip()) {
-                static_health_pips.insert(dot_idx);
-            }
-            let activity = pane.and_then(|pane| {
-                if let Some(act) = pane.effective_activity() {
-                    return Some(act.clone());
-                }
-                if let Some(t) = pane.as_terminal() {
-                    if t.standby_session.is_some() {
-                        return Some(plexi_protocol::AgentState::NeedsYou);
-                    }
-                }
-                if let Some(portal) = pane.as_portal() {
-                    let status = crate::host::context_state::compute_context_state(
-                        portal.target_context_id,
-                        self.router.as_slice(),
-                        &self.windows,
-                    )
-                    .status;
-                    let effective_status = if matches!(
-                        status,
-                        plexi_protocol::ContextStatus::Idle
-                    ) {
-                        portal
-                            .context_state
-                            .as_ref()
-                            .map(|s| s.status.clone())
-                            .unwrap_or(status)
-                    } else {
-                        status
-                    };
-                    return match effective_status {
-                        plexi_protocol::ContextStatus::NeedsYou => {
-                            Some(plexi_protocol::AgentState::NeedsYou)
-                        }
-                        plexi_protocol::ContextStatus::Blocked => {
-                            Some(plexi_protocol::AgentState::Blocked)
-                        }
-                        plexi_protocol::ContextStatus::Working => {
-                            Some(plexi_protocol::AgentState::Working)
-                        }
-                        plexi_protocol::ContextStatus::Done => {
-                            Some(plexi_protocol::AgentState::Idle)
-                        }
-                        plexi_protocol::ContextStatus::Error
-                        | plexi_protocol::ContextStatus::Idle => None,
-                    };
-                }
-                None
-            });
-            activities.push(activity);
-        }
-        let ancestry = self.router.active_ancestry();
-        let child = ancestry
-            .windows(2)
-            .find(|pair| self.router.get(pair[0]).context_id == ctx_id)
-            .map(|pair| self.router.get(pair[1]).context_id);
-        let route_idx = child.and_then(|child| {
-            pane_ids.iter().position(|id| {
-                self.windows
-                    .iter()
-                    .filter(|w| w.context_id == ctx_id)
-                    .find_map(|w| w.panes.get(id))
-                    .and_then(|p| p.as_portal())
-                    .is_some_and(|portal| portal.target_context_id == child)
-            })
-        });
-        let route_idx = route_idx.or_else(|| {
-            (is_active_context && ancestry.len() > 1).then_some(focused_idx).flatten()
-        });
-        let focused_idx = if child.is_some() { None } else { focused_idx };
-        let panes = pane_ids
-            .iter()
-            .map(|&id| PanePip {
-                id,
-                name: self.sidebar_pane_label(ctx_id, id),
-            })
-            .collect();
-        Some(PaneDots {
-            panes,
-            route_idx,
-            count: pane_ids.len(),
-            focused_idx,
-            activities,
-            static_health_pips,
-            windows,
-        })
-    }
-
-    /// Rolled-up semantic indicator color for a sidebar context row when the
-    /// context (or one of its sub-contexts) is in `NeedsYou` (coral),
-    /// `Blocked` (amber), or `Error` (danger).
-    #[cfg(test)]
-    pub(crate) fn sidebar_context_indicator_color(&self, ctx_id: u64) -> Option<egui::Color32> {
-        let state = crate::host::context_state::compute_context_state(
-            ctx_id,
-            self.router.as_slice(),
-            &self.windows,
-        );
-        match state.status {
-            plexi_protocol::ContextStatus::NeedsYou => {
-                Some(crate::ui::activity::needs_you_color(&self.colors))
-            }
-            plexi_protocol::ContextStatus::Blocked => {
-                Some(crate::ui::activity::blocked_color(&self.colors))
-            }
-            plexi_protocol::ContextStatus::Error => Some(self.colors.danger),
-            plexi_protocol::ContextStatus::Working
-            | plexi_protocol::ContextStatus::Done
-            | plexi_protocol::ContextStatus::Idle => None,
-        }
+            .collect()
     }
 }
 
@@ -433,9 +263,8 @@ impl PlexiApp {
         ui.add_space(4.0);
 
         let num_contexts = self.router.len();
-        let mut clicked_workspace: Option<usize> = None;
-        let mut ancestor_navigation = None;
-        let mut pane_jump: Option<u64> = None;
+        let mut clicked_context: Option<usize> = None;
+        let mut go_to_pane: Option<u64> = None;
         let mut delete_context: Option<usize> = None;
         let mut menu_action: Option<(usize, WindowMenuAction)> = None;
         let mut active_rects: Vec<Rect> = Vec::with_capacity(num_contexts);
@@ -443,25 +272,9 @@ impl PlexiApp {
         let mut drag_released = false;
         let mut unpark_context: Option<usize> = None;
         let mut parked_header_rect: Option<Rect> = None;
-
-        // Build display order: top-level contexts only. Subcontexts never appear
-        // as independent entries. Only the active ancestry is disclosed inside
-        // its root card, without changing numbering or drag order.
-        let display_order: Vec<usize> = self.router.top_level_order();
-        let ancestry = self.router.active_ancestry();
-        let active_root = ancestry.first().copied();
-
-        // Partition: active contexts render in the main list, parked ones below.
-        let active_order: Vec<usize> = display_order
-            .iter()
-            .copied()
-            .filter(|&i| !self.router.get(i).parked)
-            .collect();
-        let parked_order: Vec<usize> = display_order
-            .iter()
-            .copied()
-            .filter(|&i| self.router.get(i).parked)
-            .collect();
+        let active_idx = self.router.active_idx();
+        let (parked_order, active_order): (Vec<usize>, Vec<usize>) =
+            (0..num_contexts).partition(|&i| self.router.get(i).parked);
 
         egui::ScrollArea::vertical()
             .id_salt("sidebar_contexts")
@@ -470,30 +283,17 @@ impl PlexiApp {
                 // ── Active contexts ─────────────────────────────────────────────
                 let active_count = active_order.len();
                 for (display_idx, &i) in active_order.iter().enumerate() {
-                    let is_active = i == self.router.active_idx();
-                    let is_dragging = self.drag_context == Some(i);
-                    let any_dragging = self.drag_context.is_some();
-
-                    let ctx_id = self.router.get(i).context_id;
-                    let pane_dots = self.sidebar_pane_dots(ctx_id, is_active);
-
-                    // --- Normal row via SidebarRow ---
-                    let ctx_name = self.router.get(i).name.to_string();
-                    let badge_count = self.sidebar_context_badge_count(ctx_id);
-                    let subtitle = Some(self.router.get(i).root.display().to_string());
-
+                    let context = self.router.get(i);
+                    let ctx_id = context.context_id;
                     let (action, response) = SidebarRow {
-                        ancestry: self.sidebar_ancestry_levels(i),
-                        is_active: active_root == Some(i),
-                        is_dragging,
-                        any_dragging,
-                        action_enabled: num_contexts > 1 && !any_dragging,
-                        ctx_name,
-                        ctx_index: Some(display_idx),
-                        badge_count,
-                        subtitle,
-                        pane_dots,
-                        draggable: true,
+                        name: &context.name.to_string(),
+                        root: &context.root,
+                        index: Some(display_idx),
+                        groups: &self.sidebar_dots(ctx_id),
+                        is_active: i == active_idx,
+                        is_dragging: self.drag_context == Some(i),
+                        any_dragging: self.drag_context.is_some(),
+                        can_delete: num_contexts > 1 && self.drag_context.is_none(),
                     }
                     .show(ui, egui::Id::new(("ctx", i)), &self.colors);
 
@@ -510,7 +310,6 @@ impl PlexiApp {
                     }
 
                     if delete_context.is_none() {
-                        let num_ctxs = num_contexts;
                         response.context_menu(|ui| {
                             if crate::ui::button::menu_item(ui, "Rename", &self.colors).clicked() {
                                 menu_action = Some((i, WindowMenuAction::Rename));
@@ -553,7 +352,7 @@ impl PlexiApp {
                             }
                             ui.separator();
                             if let Some(source) =
-                                self.windows[self.active_window].focused_root_source(ctx_id)
+                                self.windows[self.active_window].focused_root_source()
                             {
                                 if crate::ui::button::menu_item(
                                     ui,
@@ -572,7 +371,7 @@ impl PlexiApp {
                                 menu_action = Some((i, WindowMenuAction::OpenRootOverlay(ctx_id)));
                                 ui.close();
                             }
-                            if num_ctxs > 1 {
+                            if num_contexts > 1 {
                                 ui.separator();
                                 if crate::ui::button::menu_item(ui, "Park", &self.colors).clicked()
                                 {
@@ -589,24 +388,17 @@ impl PlexiApp {
                         });
 
                         match action {
-                            SidebarAction::Ancestor { source, target } => {
-                                ancestor_navigation = Some((source, target));
-                            }
                             SidebarAction::Delete => {
                                 delete_context = Some(i);
                             }
                             SidebarAction::Rename => {
                                 menu_action = Some((i, WindowMenuAction::Rename));
                             }
-                            SidebarAction::PaneJump(pane) => {
-                                pane_jump = Some(pane);
+                            SidebarAction::GoToPane(pane) => {
+                                go_to_pane = Some(pane);
                             }
                             SidebarAction::Activate => {
-                                log::debug!(
-                                    "sidebar: activate ctx={i} active={}",
-                                    self.router.active_idx()
-                                );
-                                clicked_workspace = Some(i);
+                                clicked_context = Some(i);
                             }
                             _ => {}
                         }
@@ -621,7 +413,8 @@ impl PlexiApp {
                     ui.add_space(8.0);
 
                     let divider_id = egui::Id::new("parked_divider");
-                    let expanded = self.parked_section_expanded || active_root.is_some_and(|i| self.router.get(i).parked);
+                    let expanded = self.parked_section_expanded
+                        || self.router.get(active_idx).parked;
                     let label = if parked_count > 0 {
                         format!("Parked ({parked_count})")
                     } else {
@@ -641,31 +434,18 @@ impl PlexiApp {
 
                     if expanded {
                         for &i in &parked_order {
-                            let ctx = self.router.get(i);
-                            let ctx_name = ctx.name.to_string();
-                            let ctx_id = ctx.context_id;
-                            let subtitle = Some(ctx.root.display().to_string());
-
-                            let pane_dots = self.sidebar_pane_dots(ctx_id, i == self.router.active_idx());
-
+                            let context = self.router.get(i);
                             let (action, response) = SidebarRow {
-                                ancestry: self.sidebar_ancestry_levels(i),
-                                is_active: active_root == Some(i),
+                                name: &context.name.to_string(),
+                                root: &context.root,
+                                index: None,
+                                groups: &self.sidebar_dots(context.context_id),
+                                is_active: i == active_idx,
                                 is_dragging: self.drag_context == Some(i),
                                 any_dragging: self.drag_context.is_some(),
-                                action_enabled: false,
-                                ctx_name,
-                                ctx_index: None,
-                                badge_count: 0,
-                                subtitle,
-                                pane_dots,
-                                draggable: true,
+                                can_delete: false,
                             }
-                            .show(
-                                ui,
-                                egui::Id::new(("parked_ctx", i)),
-                                &self.colors,
-                            );
+                            .show(ui, egui::Id::new(("parked_ctx", i)), &self.colors);
 
                             parked_rects.push(response.rect);
 
@@ -679,16 +459,15 @@ impl PlexiApp {
                             });
 
                             match action {
-                                SidebarAction::Ancestor { source, target } => { ancestor_navigation = Some((source, target)); }
                                 SidebarAction::DragStart => {
                                     self.drag_context = Some(i);
                                 }
                                 SidebarAction::DragEnd => {
                                     drag_released = true;
                                 }
-                                SidebarAction::PaneJump(pane) => {
+                                SidebarAction::GoToPane(pane) => {
                                     unpark_context = Some(i);
-                                    pane_jump = Some(pane);
+                                    go_to_pane = Some(pane);
                                 }
                                 SidebarAction::Activate => {
                                     unpark_context = Some(i);
@@ -790,10 +569,6 @@ impl PlexiApp {
                 self.router.get_mut(src).parked = drop.parked;
                 let mut new_order = new_active;
                 new_order.extend(new_parked);
-                // These lists hold top-level rows only; re-inflate each row's
-                // hidden subtree so `apply_order` receives a full permutation
-                // and the subcontexts travel with their parent.
-                let new_order = self.router.expand_subtrees(&new_order);
                 self.router.apply_order(&new_order);
                 self.cancel_context_rename("sidebar reorder");
 
@@ -831,7 +606,7 @@ impl PlexiApp {
             self.drag_context = None;
         }
 
-        if let Some(pane) = pane_jump {
+        if let Some(pane) = go_to_pane {
             if let Some(i) = unpark_context.take() {
                 self.unpark_context(i);
             }
@@ -849,22 +624,25 @@ impl PlexiApp {
                 }
                 WindowMenuAction::MoveToTop => {
                     self.cancel_context_rename("sidebar reorder");
-                    self.router.reorder_top_level(i, ContextMove::Top);
+                    self.router.reorder(i, ContextMove::Top);
                 }
                 WindowMenuAction::MoveUp => {
                     self.cancel_context_rename("sidebar reorder");
-                    self.router.reorder_top_level(i, ContextMove::Up);
+                    self.router.reorder(i, ContextMove::Up);
                 }
                 WindowMenuAction::MoveDown => {
                     self.cancel_context_rename("sidebar reorder");
-                    self.router.reorder_top_level(i, ContextMove::Down);
+                    self.router.reorder(i, ContextMove::Down);
                 }
                 WindowMenuAction::MoveToBottom => {
                     self.cancel_context_rename("sidebar reorder");
-                    self.router.reorder_top_level(i, ContextMove::Bottom);
+                    self.router.reorder(i, ContextMove::Bottom);
                 }
                 WindowMenuAction::SetRoot(source) => {
-                    self.set_root_from_pane(source, self.input_origin())
+                    let context_id = self.router.get(i).context_id;
+                    if let Err(error) = self.commit_context_root(context_id, &source) {
+                        self.notice(&format!("Could not set the context's folder: {error}"));
+                    }
                 }
                 WindowMenuAction::OpenRootOverlay(id) => {
                     let Some(root) = self.context_root_for(id) else {
@@ -892,53 +670,19 @@ impl PlexiApp {
             }
         } else if let Some(i) = delete_context {
             self.delete_context(i);
-        } else if let Some((source, target)) = ancestor_navigation {
-            self.navigate_context_ancestor(source, target);
-        } else if let Some(i) = clicked_workspace {
-            // Only top-level rows are rendered, so a click here is always a
-            // lateral move between master contexts — never a descent into a
-            // child, which is what the Portal tile is for. No depth push.
+        } else if let Some(i) = clicked_context {
             self.switch_workspace(i);
         }
 
         if add_clicked {
-            self.new_context_from_input();
+            self.new_context();
+            self.mark_workspace_dirty();
         }
-    }
-
-    pub(crate) fn sidebar_context_badge_count(&self, ctx_id: u64) -> usize {
-        self.attention_queue.ask_count_for_context(ctx_id)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn sidebar_ancestry_projection_tracks_ids_empty_state_and_background_rename() {
-        let mut h = crate::testing::HostHarness::new();
-        let pane = h.add_test_pane();
-        h.add_test_pane();
-        let root = h.app.router.active().context_id;
-        h.app.router.get_mut(0).name = "duplicate".to_string().into();
-        h.app.push_pane_to_subcontext(Some("duplicate".into()), Some(pane));
-        let child_index = h.app.router.position(|c| c.parent_id == Some(root)).unwrap();
-        let child = h.app.router.get(child_index).context_id;
-        h.app.switch_workspace(child_index);
-        let levels = h.app.sidebar_ancestry_levels(0);
-        assert_eq!(levels.iter().map(|l| l.context_id).collect::<Vec<_>>(), vec![root, child]);
-        assert_eq!(levels[0].name, levels[1].name);
-        let focus = h.app.active_window;
-        h.app.router.get_mut(0).parked = true;
-        h.app.router.get_mut(0).name = "renamed in background".to_string().into();
-        assert_eq!(h.app.sidebar_ancestry_levels(0)[0].name, "renamed in background");
-        assert_eq!(h.app.active_window, focus);
-        h.app.windows[focus].panes = Default::default();
-        h.app.windows[focus].tree = egui_tiles::Tree::empty("empty restored child");
-        assert!(h.app.sidebar_ancestry_levels(0)[1].dots.is_none());
-        h.app.switch_workspace(0);
-        assert!(h.app.sidebar_ancestry_levels(0).is_empty());
-    }
-
     use super::*;
     use egui::{pos2, vec2, Rect};
 
@@ -958,53 +702,6 @@ mod tests {
     }
     fn header() -> Rect {
         Rect::from_min_size(pos2(0.0, 50.0), vec2(100.0, 20.0))
-    }
-
-    #[test]
-    fn sidebar_pane_dots_marks_the_saved_window_and_pane_for_inactive_contexts() {
-        let ctx = egui::Context::default();
-        let tick = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let (mut app, _) = PlexiApp::new_for_test(ctx, tick);
-        let _ = app.add_test_pane();
-
-        let context_id = 41;
-        app.router.push(crate::host::context::Context {
-            name: "return target".to_string().into(),
-            root: std::path::PathBuf::from("/tmp"),
-            description: None,
-            context_id,
-            parent_id: None,
-            depth: 0,
-            parked: false,
-        });
-        for (window_id, grid_x, pane_id) in [(42, 0, 420), (43, 1, 430)] {
-            let mut tree = egui_tiles::Tree::empty(format!("sidebar-{window_id}"));
-            let tile = tree.tiles.insert_pane(pane_id);
-            tree.root = Some(tile);
-            app.windows.push(crate::host::context::Window {
-                name: String::new(),
-                path: std::path::PathBuf::from("/tmp"),
-                tree,
-                panes: Default::default(),
-                focused_pane: (window_id == 43).then_some(tile),
-                zoomed_pane: None,
-                grid_x,
-                grid_y: 0,
-                window_id,
-                context_id,
-                tree_history: Default::default(),
-            });
-        }
-        app.context_active_window.insert(context_id, 43);
-
-        let dots = app
-            .sidebar_pane_dots(context_id, false)
-            .expect("inactive context panes should render");
-        assert_eq!(dots.focused_idx, Some(1));
-        assert_eq!(dots.windows.len(), 2);
-        assert!(!dots.windows[0].is_return_target);
-        assert!(dots.windows[1].is_return_target);
-        assert!(!dots.windows[1].is_active);
     }
 
     fn resolve(

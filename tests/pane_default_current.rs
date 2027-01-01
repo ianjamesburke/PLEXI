@@ -1,4 +1,4 @@
-//! `pane state|status|wait|heartbeat` (and the older defaulting commands) act on
+//! `pane state|info|close|zoom` act on
 //! the calling pane when no id is given: explicit id, else `PLEXI_PANE_ID`,
 //! else exit 1 with one shared message. Stint 1227.
 #![cfg(unix)]
@@ -88,9 +88,9 @@ fn run_failing(args: &[&str], pane_env: Option<&str>) -> Output {
 
 const SELF_COMMANDS: &[(&[&str], &str)] = &[
     (&["pane", "state"], "get_pane_state"),
-    (&["pane", "status"], "pane_status"),
-    (&["pane", "wait", "--until", "idle"], "pane_lifecycle_wait"),
-    (&["pane", "heartbeat", "--off"], "pane_heartbeat"),
+    (&["pane", "info"], "get_pane_info"),
+    (&["pane", "close"], "close_pane"),
+    (&["pane", "zoom"], "pane_zoom"),
 ];
 
 #[test]
@@ -111,34 +111,20 @@ fn current_pane_explicit_id_wins_over_plexi_pane_id() {
 
 #[test]
 fn current_pane_unset_variable_fails_with_shared_message() {
-    let mut commands: Vec<Vec<&str>> = SELF_COMMANDS.iter().map(|(a, _)| a.to_vec()).collect();
-    commands.extend([
-        vec!["pane", "capture"],
-        vec!["pane", "close"],
-        vec!["pane", "zoom"],
-    ]);
-    for args in commands {
-        let output = run_failing(&args, None);
+    for (args, _) in SELF_COMMANDS {
+        let output = run_failing(args, None);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
-        assert!(
-            stderr.contains("no pane id given and PLEXI_PANE_ID is not set"),
-            "{args:?}: {stderr}"
-        );
-        assert!(stderr.contains("plexi pane list"), "{args:?}: {stderr}");
+        assert!(stderr.contains("which pane?"), "{args:?}: {stderr}");
     }
 }
 
 #[test]
-fn current_pane_invalid_variable_fails_naming_variable_and_value() {
+fn current_pane_invalid_variable_counts_as_unset() {
     for raw in ["", "abc"] {
         let output = run_failing(&["pane", "state"], Some(raw));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{raw:?}: {stderr}");
-        assert!(
-            stderr.contains("PLEXI_PANE_ID is not a valid pane id"),
-            "{stderr}"
-        );
-        assert!(stderr.contains(&format!("{raw:?}")), "{stderr}");
+        assert!(stderr.contains("which pane?"), "{stderr}");
     }
 }

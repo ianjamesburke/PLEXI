@@ -420,25 +420,13 @@ fn ms(d: Duration) -> f32 {
 /// starts from zero spans and frames.
 #[cfg(test)]
 pub(crate) fn reset_measurement() {
-    #[cfg(unix)]
-    CPU_FRAMES.lock().unwrap().clear();
     set_drag_active(false);
     set_drag_active(true);
 }
 
-/// Test-only: print the open window's summary plus, on Unix, render-thread
-/// CPU percentiles (CPU excludes scheduler delay on a loaded builder).
+/// Test-only: print the open window's summary.
 #[cfg(test)]
 pub(crate) fn print_measurement() {
-    #[cfg(unix)]
-    {
-        let cpu = CPU_FRAMES.lock().unwrap();
-        let (p50, p95, max) = percentiles(&cpu);
-        println!(
-            "UI_THREAD_CPU frames={} p50_ms={p50:.2} p95_ms={p95:.2} max_ms={max:.2}",
-            cpu.len()
-        );
-    }
     let window = WINDOW.lock().unwrap();
     let w = window.as_ref().expect("an open measurement window");
     let (p50, p95, max) = percentiles(&w.frame_ms);
@@ -453,36 +441,6 @@ pub(crate) fn print_measurement() {
             &drain_spans()
         )
     );
-}
-
-#[cfg(all(test, unix))]
-static CPU_FRAMES: Mutex<Vec<f32>> = Mutex::new(Vec::new());
-
-/// Test-only render-thread CPU clock. Unix only: the pinned `libc` has no
-/// `clock_gettime` or `CLOCK_THREAD_CPUTIME_ID` on Windows.
-#[cfg(all(test, unix))]
-pub(crate) fn thread_cpu_time() -> Duration {
-    let mut value = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `value` is a valid writable timespec; the clock is per-thread.
-    let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut value) };
-    assert_eq!(
-        result,
-        0,
-        "thread CPU clock: {}",
-        std::io::Error::last_os_error()
-    );
-    Duration::new(value.tv_sec as u64, value.tv_nsec as u32)
-}
-
-#[cfg(all(test, unix))]
-pub(crate) fn note_cpu_frame(total: Duration) {
-    CPU_FRAMES
-        .lock()
-        .unwrap()
-        .push(total.as_secs_f32() * 1000.0);
 }
 
 #[cfg(test)]

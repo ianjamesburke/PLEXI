@@ -1,29 +1,11 @@
 # Prefer minimal recipes. Any recipe with real logic belongs in scripts/ and
 # should be invoked here with a single `bash scripts/<name>.sh` call.
 
-PYTHON_VERSION := "3.12.13"
-PYTHON_PBS_DATE := "20260414"
-
 export RUSTFLAGS := "-D warnings"
 
 # Pane-inherited Plexi vars that must not reach a test process: they would let
 # a test resolve real channel state instead of its own isolated profile.
 TEST_ENV_SCRUB := "env -u PLEXI_CHANNEL -u PLEXI_CONTEXT_ROOT -u PLEXI_CONTEXT_ID -u PLEXI_CONTEXT_NAME -u PLEXI_SOCKET -u PLEXI_RUNNING -u PLEXI_PANE_ID"
-
-# Download the python-build-standalone runtime into assets/python/ for bundling.
-# Skips if the correct version is already present. macOS only.
-fetch-python-runtime:
-    PYTHON_VERSION={{PYTHON_VERSION}} PYTHON_PBS_DATE={{PYTHON_PBS_DATE}} bash scripts/fetch-python-runtime.sh
-
-# Download the pinned CPython WASI bundle used by SDK v3 python_compat probes.
-# Override cache root with PLEXI_CPYTHON_BUNDLE_DIR=/path/to/wasm-bundles.
-fetch-cpython-bundle:
-    bash scripts/fetch-cpython-bundle.sh
-
-# Build the SDK v3 CPython lifecycle shim POC component and refresh its fixture.
-# If PLEXI_CPYTHON_BUNDLE_DIR is set, also stages the shim beside python.wasm.
-wasm-python-shim:
-    bash scripts/build-wasm-python-shim.sh
 
 dev:
     bash scripts/cargo-with-lease.sh python3 scripts/cargo-channel-inputs.py build
@@ -37,24 +19,13 @@ web:
 website-deploy:
     railway up --detach -m "website deploy from $(git branch --show-current)@$(git rev-parse --short HEAD)"
 
-# Package every public app and regenerate the hosted registry index + artifacts
-# under website/public/registry/v1/. Republishing after an app fix is one
-# command. Builds the binary first so packaging uses the current tree.
-website-registry:
-    bash scripts/cargo-with-lease.sh python3 scripts/cargo-channel-inputs.py build --bin plexi
-    python3 website/scripts/build-registry.py
-
 # Smoke-check production: pages, install redirect, registry index + artifact checksums.
 website-smoke:
     bash website/scripts/prod-smoke.sh
 
-# Run the host test suite MINUS the patterns below. This is not the full suite:
-# libtest --skip is a substring match on the full test path, so each pattern also
-# drops unrelated tests whose names contain it. The recipe prints how many tests
-# were skipped, and by which pattern, before and after the run.
-# `just release-host-gate` is the full suite.
-test:
-    {{TEST_ENV_SCRUB}} python3 scripts/filter_check.py suite -- assistant daw cloud account:: marketplace ledger routine changes scene_suite
+# Every host test that needs no extra setup; about a minute once built.
+test *args:
+    {{TEST_ENV_SCRUB}} bash scripts/cargo-with-lease.sh cargo test --bin plexi --tests -- {{args}}
 
 # Full release host suite, test-target compilation and strict lint.
 release-host-gate:
@@ -70,47 +41,6 @@ release-host-gate:
 [positional-arguments, no-exit-message]
 run-logged name *command:
     @python3 scripts/run_logged.py "$@"
-
-# Run selected host tests with the same flags and isolation as `just scene`.
-# Pass libtest filters and options after the recipe name. A filter that matches
-# no test fails (exit 1) with the nearest real module and test names; it never
-# reports a pass for zero tests. See scripts/filter_check.py.
-test-host +args:
-    {{TEST_ENV_SCRUB}} python3 scripts/run_logged.py --tee test-host -- python3 scripts/filter_check.py host -- {{args}} < /dev/null
-
-# Run the layout check and suites selected for the current branch diff.
-[no-exit-message]
-test-changed:
-    @{{TEST_ENV_SCRUB}} python3 scripts/filter_check.py changed < /dev/null
-
-# Run the same selector for one path.
-#   just test-for crates/plexi-host-model/src/model.rs
-[positional-arguments]
-test-for path:
-    {{TEST_ENV_SCRUB}} python3 scripts/run_logged.py --tee test-for -- python3 scripts/filter_check.py for "$1" < /dev/null
-
-# Rebuild the WASM POC components and refresh the committed test fixtures the
-# host runtime gate tests load (G3/G5 etc). Run after changing any
-# plugins/wasm-poc/* source. Requires cargo-component + the wasm32-wasip2 target.
-# Note: cargo-component emits the adapted component under the wasip1 path.
-wasm-fixtures:
-    cd plugins/wasm-poc/timer-only && bash ../../../scripts/cargo-with-lease.sh cargo component build --release --target wasm32-wasip2
-    cp target/wasm32-wasip1/release/timer_only.wasm tests/wasm-fixtures/timer-only.wasm
-    cd plugins/wasm-poc/sysmon && bash ../../../scripts/cargo-with-lease.sh cargo component build --release --target wasm32-wasip2
-    cp target/wasm32-wasip1/release/sysmon.wasm tests/wasm-fixtures/sysmon.wasm
-    cd plugins/wasm-poc/audio-synth && bash ../../../scripts/cargo-with-lease.sh cargo component build --release --target wasm32-wasip2
-    cp target/wasm32-wasip1/release/audio_synth.wasm tests/wasm-fixtures/audio-synth.wasm
-    cd plugins/wasm-poc/pong && bash ../../../scripts/cargo-with-lease.sh cargo component build --release --target wasm32-wasip2
-    cp target/wasm32-wasip1/release/pong.wasm tests/wasm-fixtures/pong.wasm
-    cd plugins/wasm-poc/counter && bash ../../../scripts/cargo-with-lease.sh cargo component build --release --target wasm32-wasip2
-    cp target/wasm32-wasip1/release/counter.wasm tests/wasm-fixtures/counter.wasm
-    cd plugins/wasm-poc/daw-engine && bash ../../../scripts/cargo-with-lease.sh cargo component build --release --target wasm32-wasip2
-    cp target/wasm32-wasip1/release/daw_engine_poc.wasm tests/wasm-fixtures/daw-engine.wasm
-    cd plugins/wasm-poc/jukebox && bash ../../../scripts/cargo-with-lease.sh cargo component build --release --target wasm32-wasip2
-    cp target/wasm32-wasip1/release/jukebox.wasm tests/wasm-fixtures/jukebox.wasm
-    cd plugins/wasm-poc/pipe-peer && bash ../../../scripts/cargo-with-lease.sh cargo component build --release --target wasm32-wasip2
-    cp target/wasm32-wasip1/release/pipe_peer.wasm tests/wasm-fixtures/pipe-peer.wasm
-    bash scripts/build-wasm-python-shim.sh
 
 # Generate an HTML line-coverage report and open it in the browser.
 # Requires: cargo install cargo-llvm-cov && rustup component add llvm-tools-preview
@@ -128,28 +58,12 @@ perf-clippy:
     RUSTC_WRAPPER= RUSTFLAGS= bash scripts/cargo-with-lease.sh python3 scripts/cargo-channel-inputs.py clippy --all-targets --all-features --locked -- -A clippy::all -D clippy::perf -D clippy::redundant_clone -D clippy::needless_collect -D clippy::large_enum_variant -D clippy::clone_on_copy
 
 # Strict lint gate with the same managed build inputs and warning flags.
-clippy: check-sysinfo-features
+clippy:
     python3 scripts/run_logged.py --tee clippy -- bash scripts/cargo-with-lease.sh python3 scripts/cargo-channel-inputs.py clippy --bin plexi -- -D warnings
-
-# Fail if any resolved sysinfo can run on rayon's global pool (stint 1633).
-check-sysinfo-features:
-    python3 scripts/check-sysinfo-features.py
-
-# Verify host surface registration and scoped raw-composition exceptions.
-check-ui-layout:
-    python3 scripts/check-ui-layout.py --test
-
-# Shrink the frozen raw-call debt in src/ui/layout_raw_sites.json; never adds
-prune-ui-layout-legacy:
-    python3 scripts/check-ui-layout.py --prune-legacy
 
 # Check a release artifact before packaging it.
 check-release-hook-names $binary:
     bash scripts/check-release-hook-names.sh "$binary"
-
-# Exercise keychain entry-point preflights with inert fixture binaries.
-check-keychain-binary-guard:
-    bash scripts/test-keychain-binary-guard.sh
 
 build:
     bash scripts/cargo-with-lease.sh python3 scripts/cargo-channel-inputs.py build --release
@@ -159,158 +73,9 @@ build:
 linux-smoke pr:
     bash scripts/linux-smoke.sh "$(command -v plexi-pr-{{pr}})"
 
-# Live Pi + Plexi integration test harness: exercises interactive Pi TUI inside
-# a Plexi host, non-interactive `pi -p --mode json`, tool discovery/invocation,
-# Needs-you continuation across restart, and OpenRouter/mock turns.
-pi-plexi-live:
-    bash scripts/pi-plexi-live.sh
-
-# Regenerate the canonical PGAP JSON Schema and Python protocol models.
-# Run after any change to crates/plexi-protocol/src/.
-gen-schema:
-    bash scripts/gen-doc-safe.sh sdk/protocol/pgap.schema.json -- bash scripts/cargo-with-lease.sh --class short cargo run -p gen_schema
-    python3 tools/gen_protocol_py.py
-    @echo "Schema and Python protocol models regenerated."
-
-# Regenerate the CLI reference docs from the clap Command tree.
-# Run after any change to src/cli_args.rs.
-gen-cli-docs:
-    bash scripts/gen-doc-safe.sh website/src/content/docs/cli.md -- bash scripts/cargo-with-lease.sh --class short cargo run -p gen_cli_docs
-    @echo "CLI reference regenerated."
-    git add website/src/content/docs/cli.md
-    git diff --cached --quiet || git commit -m "chore(website): regenerate CLI reference docs"
-    git push
-
-# Verify one committed generated artifact still matches its generator's output.
-# `generator` writes the fresh artifact to stdout; `regen` names the recipe that
-# refreshes the committed copy; `ok` is the line printed when it matches.
-[private]
-check-generated artifact generator regen ok:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    fresh="$(mktemp)"
-    trap 'rm -f "$fresh"' EXIT
-    {{generator}} > "$fresh"
-    if ! diff -q {{artifact}} "$fresh" > /dev/null; then
-        echo "ERROR: {{artifact}} is stale. Run 'just {{regen}}'."
-        diff {{artifact}} "$fresh" || true
-        exit 1
-    fi
-    echo "{{ok}}"
-
-# Verify the committed CLI docs are up to date with the current Rust source.
-# Fails if website/src/content/docs/cli.md is stale.
-check-cli-docs: (check-generated "website/src/content/docs/cli.md" "bash scripts/cargo-with-lease.sh --class short cargo run -p gen_cli_docs" "gen-cli-docs" "CLI docs are up to date.")
-
-# Generate the installed agent skill without committing or pushing.
-gen-skill-docs:
-    bash scripts/gen-doc-safe.sh skills/plexi-cli/SKILL.md -- bash scripts/cargo-with-lease.sh --class short cargo run -p gen_cli_docs -- --skill
-
-check-skill-docs: (check-generated "skills/plexi-cli/SKILL.md" "bash scripts/cargo-with-lease.sh --class short cargo run -p gen_cli_docs -- --skill" "gen-skill-docs" "CLI skill is up to date.")
-
-# Regenerate the config reference docs from the serde config structs.
-# Run after any change to src/config/mod.rs or scripts/default-config.toml.
-gen-config-docs:
-    bash scripts/gen-doc-safe.sh website/src/content/docs/config.md -- bash scripts/cargo-with-lease.sh --class short cargo run -p gen_config_docs
-    @echo "Config reference regenerated."
-    git add website/src/content/docs/config.md
-    git diff --cached --quiet || git commit -m "chore(website): regenerate config reference docs"
-    git push
-
-# Verify the committed config docs are up to date with the current Rust source.
-# Fails if website/src/content/docs/config.md is stale.
-check-config-docs: (check-generated "website/src/content/docs/config.md" "bash scripts/cargo-with-lease.sh --class short cargo run -p gen_config_docs" "gen-config-docs" "Config docs are up to date.")
-
-# Verify the committed schema is up to date with the current Rust source.
-# Fails if sdk/protocol/pgap.schema.json is stale.
-check-schema: (check-generated "sdk/protocol/pgap.schema.json" "bash scripts/cargo-with-lease.sh --class short cargo run -p gen_schema" "gen-schema" "Schema is up to date.")
-
-# Generate SDK reference docs from Python docstrings.
-# Run after any change to sdk/python/plexi_sdk/.
-gen-sdk-docs:
-    python3 tools/gen_sdk_docs.py
-
-# Verify the committed SDK docs are up to date with the current SDK source.
-# Fails if website/src/content/docs/sdk.md is stale.
-check-sdk-docs: (check-generated "website/src/content/docs/sdk.md" "python3 tools/gen_sdk_docs.py --stdout" "gen-sdk-docs" "SDK docs are up to date.")
-
-# Generate PGAP capability reference docs from the protocol JSON schema.
-# Run after any change to crates/plexi-protocol/src/ (via just gen-schema first).
-gen-capability-docs:
-    python3 tools/gen_capability_docs.py
-
-# Verify the committed PGAP docs are up to date with the current schema.
-# Fails if website/src/content/docs/pgap.md is stale.
-check-capability-docs: (check-generated "website/src/content/docs/pgap.md" "python3 tools/gen_capability_docs.py --stdout" "gen-capability-docs" "PGAP capability docs are up to date.")
-
-# Assert every non-hidden CLI command is mentioned in at least one docs page.
-check-docs-coverage:
-    bash tools/check_docs_coverage.sh
-
-# Verify the app-authoring guidance has not drifted from the SDK: every effect/
-# component named in AUTHORING.md and the `plexi app init --help` block exists in
-# the SDK, and every relative link in the authoring docs resolves.
-check-authoring-docs:
-    python3 tools/check_authoring_docs.py
-
-# Generate/check the manifest reference from its Rust owners and fixture.
-gen-manifest-docs:
-    uv run --no-project python tools/gen_manifest_docs.py
-
-check-manifest-docs: (check-generated "website/src/content/docs/plugin-manifest.md" "uv run --no-project python tools/gen_manifest_docs.py --stdout" "gen-manifest-docs" "Manifest reference is up to date.")
-
-# Run all docs checks (CLI freshness + config freshness + SDK freshness + capability docs + command coverage + authoring drift).
-# Verify sdk/python/uv.lock matches sdk/python/pyproject.toml.
-# Fails when a version bump moved pyproject.toml without re-locking.
-check-sdk-lock:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if ! (cd sdk/python && uv lock --check); then
-        echo "ERROR: sdk/python/uv.lock is stale. Run 'uv lock' in sdk/python/."
-        exit 1
-    fi
-    echo "SDK lock is up to date."
-
-check-docs: check-manifest-docs check-parity check-cli-docs check-skill-docs check-config-docs check-sdk-docs check-capability-docs check-docs-coverage check-authoring-docs check-sdk-lock
-
 run:
     bash scripts/cargo-with-lease.sh python3 scripts/cargo-channel-inputs.py build --release
     target/release/plexi --profile dev
-
-# Regenerate generated artifacts only when their source files changed.
-# When adding a new generated artifact, add a stale check here.
-#
-# Source file                        → Generated artifact(s)                     → Generator / Checker
-# Cargo.toml                         → website/src/content/docs/cli.md           → cargo run -p gen_cli_docs
-# src/cli/args.rs                    → website/src/content/docs/cli.md           → cargo run -p gen_cli_docs
-# src/config/mod.rs                  → website/src/content/docs/config.md        → cargo run -p gen_config_docs
-# scripts/default-config.toml        → website/src/content/docs/config.md        → cargo run -p gen_config_docs
-# crates/plexi-protocol/src/*.rs     → sdk/protocol/pgap.schema.json             → cargo run -p gen_schema
-#                                    → sdk/python/plexi_sdk/_protocol.py         → python3 tools/gen_protocol_py.py
-# website/src/content/docs/          → (coverage assertion)                      → tools/check_docs_coverage.sh
-regen-if-stale:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [[ Cargo.toml -nt website/src/content/docs/cli.md || src/cli/args.rs -nt website/src/content/docs/cli.md ]]; then
-        echo "CLI docs source changed — regenerating CLI docs..."
-        bash scripts/gen-doc-safe.sh website/src/content/docs/cli.md -- bash scripts/cargo-with-lease.sh --class short cargo run -p gen_cli_docs
-    fi
-    for source in Cargo.toml src/cli/args.rs src/release/catalog.rs skills/plexi-cli/intro.md tools/gen_cli_docs/Cargo.toml tools/gen_cli_docs/src/main.rs tools/gen_cli_docs/src/skill.rs; do
-        if [[ "$source" -nt skills/plexi-cli/SKILL.md ]]; then
-            echo "CLI skill source changed — regenerating skill..."
-            bash scripts/gen-doc-safe.sh skills/plexi-cli/SKILL.md -- bash scripts/cargo-with-lease.sh --class short cargo run -p gen_cli_docs -- --skill
-            break
-        fi
-    done
-    if [[ src/config/mod.rs -nt website/src/content/docs/config.md || scripts/default-config.toml -nt website/src/content/docs/config.md ]]; then
-        echo "Config source changed — regenerating config docs..."
-        bash scripts/gen-doc-safe.sh website/src/content/docs/config.md -- bash scripts/cargo-with-lease.sh --class short cargo run -p gen_config_docs
-    fi
-    if [[ -n "$(find crates/plexi-protocol/src -name '*.rs' -newer sdk/protocol/pgap.schema.json -print -quit)" ]]; then
-        echo "crates/plexi-protocol/src/ changed — regenerating schema..."
-        bash scripts/gen-doc-safe.sh sdk/protocol/pgap.schema.json -- bash scripts/cargo-with-lease.sh --class short cargo run -p gen_schema
-        python3 tools/gen_protocol_py.py
-    fi
 
 # One-time: create a stable self-signed "Plexi Dev" code-signing identity in the
 # login keychain so `just install` signs the bundle with a persistent designated
@@ -322,24 +87,8 @@ codesign-setup:
 
 # Derives channel from git branch (main/alpha/beta). Alias for: just channel-install
 # Run from repo root or any worktree: just install
-install: regen-if-stale
+install:
     bash scripts/install.sh --from-source
-
-# Editable install of plexi-sdk into your virtual environment for local development.
-# Makes `plexi_sdk` importable in your IDE/type-checker with live source changes.
-# Does not affect the SDK bundled into the Plexi app (use `just install` for that).
-sdk-dev:
-    uv pip install -e sdk/python
-
-# SDK suite plus every bundled plugin suite, one result line each; needs uv only.
-python-suites:
-    bash scripts/test-python-suites.sh
-
-# Headless SDK/app contract smoke: Init -> Ready -> Render -> FrameDone.
-# Pin to the bundled runtime's minor version so uv never falls back to a
-# system Python (e.g. CommandLineTools 3.9) that predates the SDK's floor.
-sdk-smoke:
-    uv run --python 3.12 --project sdk/python --with pytest --with pytest-asyncio pytest sdk/python/tests/test_v3_adapter.py sdk/python/tests/test_v3_runtime_regression.py -q
 
 # Installs as "Plexi PR<number>.app" with isolated profile ~/.plexi-pr-<number>/;
 # removes the previous managed PR installation and profile first. This does not
@@ -431,7 +180,7 @@ _pr-prepare number seed="":
 #   just channel-install gpui     — install as plexi-gpui channel
 #   just channel-install pr-123   — install as PR build
 #   just channel-install rc-010   — install a stable-tier local release candidate
-channel-install channel="": regen-if-stale
+channel-install channel="":
     bash scripts/install.sh --from-source {{channel}}
 
 # Remove a channel installation (retains user data for main/alpha/beta; removes ephemeral profile & keychain for pr-*/hex/test channels).
@@ -536,7 +285,6 @@ promote to:
 check-roadmap roadmap_ref="" commits_ref="":
     uv run --no-project python scripts/check_roadmap.py {{ if roadmap_ref == "" { "" } else { "--roadmap-ref " + roadmap_ref } }} {{ if commits_ref == "" { "" } else { "--commits-ref " + commits_ref } }}
 
-
 # Remove a Plexi channel and its profile dir, app bundle, and CLI binary.
 # Defaults to removing all channels plus shell integration and completions.
 # Backlog folders inside profile dirs are archived to ~/plexi-backlog-archive/.
@@ -562,21 +310,15 @@ test-build-inputs:
 
 # Infrastructure checks, including offline Cargo build-input fixtures.
 test-infra-scripts: test-build-inputs
-    uv run --no-project python scripts/test_wit_snapshots.py
-    uv run --no-project python scripts/test_skill_check.py
     uv run --no-project python scripts/test_release_next_tag.py
     uv run --no-project python scripts/test_changelog_since_release.py
-    uv run --no-project python scripts/test_docs_gate_scope.py
-    uv run --no-project python tools/test_gen_sdk_docs.py
     uv run --no-project --with pyyaml python scripts/test_release_workflow.py
-    uv run --no-project python scripts/test_filter_check.py
     uv run --no-project python scripts/test_run_logged.py
     uv run --no-project python scripts/test_build_lifecycle.py
     uv run --no-project python scripts/test_build_cache_sources.py
     uv run --no-project python scripts/test_build_volume.py
     uv run --no-project python scripts/test_distribution_cache.py
     uv run --no-project python scripts/test_publish_pr_image.py
-    uv run --no-project python scripts/test_probe_one_note_authority.py
     uv run --no-project python scripts/test_check_roadmap.py
     bash scripts/merge-pr.sh test-resolve-issue
     bash scripts/merge-pr.sh test-resolve-stints
@@ -605,58 +347,3 @@ merge-close ISSUE PR:
 merge-close-stints PR +STINTS:
     bash scripts/merge-pr.sh close-stints {{PR}} {{STINTS}}
 
-# Run one UI scene file headlessly. Writes screenshots + a SceneReport JSON to
-# the out dir. shots="0" skips screenshot steps (state-only, faster).
-scene FILE out="/tmp/plexi-scenes" shots="1":
-    PLEXI_SCENE={{FILE}} PLEXI_SCENE_OUT={{out}} \
-    {{ if shots == "0" { "PLEXI_SCENE_NO_SHOTS=1" } else { "" } }} \
-    bash scripts/cargo-with-lease.sh {{TEST_ENV_SCRUB}} python3 scripts/cargo-channel-inputs.py test --bin plexi scene_single -- --ignored --exact scenes::tests::scene_single --nocapture
-
-# Run the same TOML scene against an explicit installed host channel.
-# The runner owns and tears down the host unless PLEXI_SCENE_ATTACH=1 is set.
-scene-live FILE channel out="/tmp/plexi-scenes-live":
-    bash scripts/run-live-scene.sh {{FILE}} {{channel}} {{out}}
-
-# Installed-host editor release gate: run every editor scene against an
-# installed PR build, collect reports + artifacts, and write summary.json
-# (stint 0479).
-editor-gate pr:
-    bash scripts/editor-gate.sh pr-{{pr}}
-
-# Installed-host DAW release gate: core model qualification + every DAW scene
-# against an installed PR build, reports + artifacts + summary.json (stint 0519).
-daw-gate pr:
-    bash scripts/daw-gate.sh pr-{{pr}}
-
-# Run one agent-drives-agent app-authoring E2E session from a prompt fixture.
-# Provisions an isolated session and leaves a capture dir under benchmarks/app-authoring/sessions.
-#   just e2e-session tools/e2e_authoring/fixtures/counter.toml            — live (needs channel + display)
-#   just e2e-session tools/e2e_authoring/fixtures/counter.toml e2e --dry-run   — plumbing check, no host
-e2e-session fixture channel="e2e" *flags="":
-    uv run --python 3.12 --project tools/e2e_authoring plexi-e2e run {{fixture}} \
-        --channel {{channel}} --sessions-root benchmarks/app-authoring/sessions {{flags}}
-
-# Run the whole app-authoring benchmark suite over every prompt fixture, then
-# regenerate the session index. This is the baseline sweep (stint 0215).
-#   just e2e-baseline e2e --dry-run       — structural baseline, no host (runs anywhere)
-#   just e2e-baseline e2e --fresh-profile — live sweep (needs channel installed + a display + child creds)
-e2e-baseline channel="e2e" *flags="":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    for fx in tools/e2e_authoring/fixtures/*.toml; do
-        uv run --python 3.12 --project tools/e2e_authoring plexi-e2e run "$fx" \
-            --channel {{channel}} --sessions-root benchmarks/app-authoring/sessions {{flags}}
-    done
-    uv run --python 3.12 --project tools/e2e_authoring plexi-e2e index \
-        --sessions-root benchmarks/app-authoring/sessions
-
-# Runner unit tests (command construction + dry-run plumbing, fully host-free).
-e2e-test:
-    uv run --python 3.12 --project tools/e2e_authoring --extra dev python -m pytest tools/e2e_authoring
-
-# Verify every host Action has a CLI mapping or explicit UI-only waiver.
-check-parity: (check-generated "docs/cli/PARITY.md" "bash scripts/cargo-with-lease.sh --class short cargo run -p gen_cli_docs -- --parity" "gen-parity" "UI-to-CLI parity is up to date.")
-
-# Regenerate the UI-to-CLI parity table.
-gen-parity:
-    bash scripts/gen-doc-safe.sh docs/cli/PARITY.md -- bash scripts/cargo-with-lease.sh --class short cargo run -p gen_cli_docs -- --parity

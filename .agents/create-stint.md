@@ -3,7 +3,7 @@
 Apply these rules with the global `create-stint` skill.
 
 - Read the relevant PRM before scoping work. Stint is the operating graph; do not maintain a separate priority projection.
-- Plan qualification against `src/testing/TESTING.md`: affected behavior and risk, checks, scene or visual review, installed boundary, and evidence. Record the provisional plan in `## Qualification`; reassess it against the actual implementation diff.
+- Plan qualification against the `testing` skill: affected behavior and risk, checks, visual review, installed boundary, and evidence. Record the provisional plan in `## Qualification`; reassess it against the actual implementation diff.
 - Use a flat task list. Do not use sprint commands or add sprint fields. Order work with priority and real `blocked_by` dependencies.
 - Set priority, size, at least one existing area, and at least one of the `v1` or `v2` tags. Size means effort, not validation risk. Do not add a `time_estimate` field.
 - Set exactly one risk tag: `risk-low`, `risk-normal` or `risk-high`. Risk decides the landing path; size stays effort, because a one-line broker change can be high risk.

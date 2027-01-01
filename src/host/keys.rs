@@ -1,5 +1,3 @@
-use crate::app::registry::RegistrySource;
-use crate::cli::UserCommandScope;
 use crate::config::KeybindingsConfig;
 
 // The command registry defines workspace shortcuts. The input router claims
@@ -15,19 +13,14 @@ pub enum Direction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    SplitHorizontal,
-    SplitVertical,
-    /// Split the focused pane to the right; new pane mirrors the focused pane's type.
-    /// Bound to Cmd+\. If no pane is focused, creates a full-size terminal.
+    /// A new terminal to the right of the focused pane.
     SplitRight,
-    /// Split the focused pane below; new pane mirrors the focused pane's type.
-    /// Bound to Cmd+Shift+\. If no pane is focused, creates a full-size terminal.
+    /// A new terminal below the focused pane.
     SplitDown,
     Navigate(Direction),
-    SelectPane(Direction),
-    CancelPaneSelection,
     ClosePane,
     NewTab,
+    /// Switch to the context in this row of the sidebar.
     SwitchContext(usize),
     NextTab,
     PrevTab,
@@ -38,118 +31,42 @@ pub enum Action {
     Quit,
     ToggleSidebar,
     ToggleShortcuts,
-    /// Open the actions menu for the focused view's selection: the keyboard
-    /// right-click (stint 1940). Bound to Ctrl+Enter.
-    ShowActions,
-    OpenChangelog,
     ToggleZoom,
     ToggleCommandPalette,
     RenamePane,
-    /// Increase the focused pane's text size.
     IncreasePaneFontSize,
-    /// Decrease the focused pane's text size.
     DecreasePaneFontSize,
-    /// Reset the focused pane's text size to default.
     ResetPaneFontSize,
-    /// App-wide UI scale (browser-style zoom): terminal text, UI text, spacing.
+    /// The whole interface, as a browser zooms a page.
     UiScaleUp,
     UiScaleDown,
     UiScaleReset,
     ScrollUp,
     ScrollDown,
-    /// Dismiss the active plugin surface and return to full terminal.
-    CloseView,
-    /// Open the file browser plugin in the focused terminal.
-    OpenFileBrowser,
-    OpenAgents,
-    NextBlockedAgent,
-    /// Open the quick note plugin (full pane, no terminal split).
-    OpenQuickNote,
-    /// Open config file in the text editor.
+    /// Show the palette's config files.
     OpenConfig,
-    /// Open the secrets manager (read-only vault viewer).
-    OpenSecretsManager,
-    /// Open (or focus) the host Assistant pane. Bound to Cmd+Ctrl+A.
-    OpenAssistant,
-    /// Rename the active context. Bound to Cmd+Shift+R.
     RenameContext,
-    /// Toggle the attention queue list (Cmd+I).
-    ToggleAttentionQueue,
-    /// Zoom in one level on the zoom ladder (Cmd+Enter).
-    ZoomIn,
-    /// Force-reload the focused view pane (#83). Bound to Cmd+Option+R.
-    /// Cmd+R is RenamePane and Cmd+Shift+R is RenameContext, so the
-    /// Option (Alt) modifier is the next free chord. No-op when the
-    /// focused pane isn't a process-backed plugin.
-    ForceReloadView,
-    /// Create a new window to the right of the active one on the same
-    /// grid row. Bound to Cmd+N.
+    /// A new window to the right on the same grid row.
     NewPageRight,
-    /// Create a new context (sidebar item) with an automatic cwd-derived name.
-    /// Bound to Cmd+Shift+N.
     NewContext,
-    /// Toggle the minimap overlay. Bound to Cmd+Shift+M.
-    ToggleMinimap,
-    /// Reload configuration from disk. Bound to Cmd+Shift+,.
     ReloadConfig,
-    /// Pop plugin navigation, falling back to focus history. Unbound by default.
-    NavBackView,
-    /// Step forward through pane focus history. Unbound by default.
+    FocusHistoryBack,
     FocusHistoryForward,
-    /// Swap the focused pane with its neighbor in the given direction.
-    /// Bound to Cmd+Ctrl+H/J/K/L.
+    /// Swap the focused pane with its neighbor, and follow it.
     SwapPane(Direction),
-    /// Send the focused pane in a direction without following focus.
-    /// Focus stays at the vacated tile (on whatever pane fills that slot).
-    /// Bound to Cmd+Ctrl+Opt+H/J/K/L.
+    /// Move the focused pane and leave focus where it was.
     SendPane(Direction),
-    /// Create a new scratch note in the inbox and open it in a text-editor pane.
-    /// Bound to Cmd+Shift+Space.
-    OpenScratchpad,
-    /// Push the focused pane into a new sub-context. The pane becomes a portal
-    /// and its content moves into the child. Bound to Cmd+Option+N.
-    PushPaneToSubcontext,
-    /// Create a new empty child context under the current context and auto-zoom
-    /// into it. Bound to Cmd+Shift+Option+N.
-    NewChildContext,
-    /// Zoom out of the current sub-context to the parent. Bound to Cmd+Escape.
-    ContextZoomOut,
-    /// Set the active context root to the focused pane's CWD. Bound to Cmd+Shift+I.
+    /// Make the focused pane's directory the context's root.
     SetContextRootFromCwd,
-    /// Park/unpark the focused context. Bound to Cmd+Shift+U.
     ParkContext,
-    /// Open the notes picker overlay from any pane type. Bound to Cmd+O.
-    OpenNotesPicker,
-    /// Close the active context with a confirm dialog. Bound to Cmd+Shift+W.
     CloseContext,
-    OpenGlobalConfig,
-    OpenWorkspaceConfig,
-    StatePreset(&'static str),
-    OpenGlobalCommands,
-    OpenWorkspaceCommands,
-    SwitchCommandsScope,
-    OpenAttention,
     SetupCli,
-    UiUpcycle(&'static str),
     CheckForUpdates,
     RestartToUpdate,
-    CloseSelectedPanes,
-    /// Open the installed app from the invoking workspace's registry view.
-    LaunchApp(String, RegistrySource),
-    /// Run a user-authored command from `commands.toml` (bound via `[keys]` `"<chord>" = "run:<name>"`).
-    /// A discovered row also carries the scope of the definition it displayed.
-    RunUserCommand(String, Option<UserCommandScope>),
-    /// Run a view's command (a plugin manifest handler or a built-in view's
-    /// command) on the live view that offered it. Discovery captures the
-    /// view; dispatch revalidates it.
-    RunViewCommand(ViewCommandTarget),
 }
 
 const fn cmd() -> egui::Modifiers {
     egui::Modifiers::COMMAND
-}
-const fn ctrl() -> egui::Modifiers {
-    egui::Modifiers::CTRL
 }
 const fn cmd_shift() -> egui::Modifiers {
     egui::Modifiers {
@@ -165,13 +82,6 @@ const fn cmd_ctrl() -> egui::Modifiers {
 }
 const fn cmd_alt() -> egui::Modifiers {
     egui::Modifiers {
-        alt: true,
-        ..egui::Modifiers::COMMAND
-    }
-}
-const fn cmd_shift_alt() -> egui::Modifiers {
-    egui::Modifiers {
-        shift: true,
         alt: true,
         ..egui::Modifiers::COMMAND
     }
@@ -193,58 +103,19 @@ const fn cmd_shift_ctrl() -> egui::Modifiers {
 #[path = "command_registry.rs"]
 mod command_registry;
 pub(crate) use command_registry::commands;
-#[path = "command_discovery.rs"]
-mod command_discovery;
-pub(crate) use command_discovery::{
-    builtin_view_commands, discover_commands, plugin_view_commands, CommandMark, DiscoveredCommand,
-    ViewCommandKind, ViewCommandOffer, ViewCommandScope, ViewCommandSet, ViewCommandTarget,
-    ViewCommands,
-};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CommandTarget {
-    Host,
-    Context,
-    Window,
-    Pane,
-    Selection,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CommandArguments {
-    None,
-    Text(&'static str),
-    Picker(&'static str),
-    Choice(&'static str),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum CommandRequirement {
-    Always,
-    Workspace,
-    Selection,
-    Update,
-    Assistant,
-}
-
-/// The host's declaration for a visible action, including the existing entry UI.
+/// How a command reads in the palette.
 pub(crate) struct PaletteCommandEntry {
-    pub id: &'static str,
     pub command: Action,
     pub name: &'static str,
     pub description: &'static str,
     pub search_text: &'static str,
-    pub target: CommandTarget,
-    pub arguments: CommandArguments,
-    pub requirement: CommandRequirement,
     palette_rank: u8,
 }
 
 struct CommandBinding {
     id: &'static str,
-    aliases: &'static [&'static str],
     command: Action,
-    default: Option<Chord>,
     chord: fn(&KeyBindings) -> Option<Chord>,
     context: BindingContext,
     exact: bool,
@@ -255,7 +126,6 @@ struct CommandBinding {
 enum CommandVisibility {
     Show(PaletteCommandEntry),
     Except {
-        label: &'static str,
         reason: &'static str,
     },
 }
@@ -269,14 +139,12 @@ macro_rules! declare_bindings {
         #[derive(Clone)]
         pub struct KeyBindings {
             $(pub $id: declare_bindings!(@type $mode),)*
-            pub user_commands: Vec<(Chord, String)>,
         }
 
         impl Default for KeyBindings {
             fn default() -> Self {
                 Self {
                     $($id: $default,)*
-                    user_commands: Vec::new(),
                 }
             }
         }
@@ -284,9 +152,7 @@ macro_rules! declare_bindings {
         static COMMAND_BINDINGS: &[CommandBinding] = &[
             $(CommandBinding {
                 id: stringify!($id),
-                aliases: &[$($alias),*],
                 command: $action,
-                default: declare_bindings!(@chord $mode $default),
                 chord: |bindings| declare_bindings!(@chord $mode bindings.$id),
                 context: BindingContext::$context,
                 exact: $exact,
@@ -312,25 +178,19 @@ macro_rules! declare_bindings {
     (@chord optional $value:expr) => { $value };
     (@chord override default $value:expr) => { $value };
     (@chord override optional $value:expr) => { Some($value) };
-    (@visibility $id:ident $action:expr, Show($name:literal, $description:literal, $search:literal, $target:ident, $kind:ident $(($arg:literal))? $(, $requirement:ident)? $(; $rank:literal)?)) => {
+    (@visibility $id:ident $action:expr, Show($name:literal, $description:literal, $search:literal $(; $rank:literal)?)) => {
         CommandVisibility::Show(PaletteCommandEntry {
-            id: stringify!($id),
             command: $action,
             name: $name,
             description: $description,
             search_text: $search,
-            target: CommandTarget::$target,
-            arguments: CommandArguments::$kind $(($arg))?,
-            requirement: declare_bindings!(@require $($requirement)?),
             palette_rank: declare_bindings!(@rank $($rank)?),
         })
     };
     (@rank) => { u8::MAX };
     (@rank $rank:literal) => { $rank };
-    (@require) => { CommandRequirement::Always };
-    (@require $requirement:ident) => { CommandRequirement::$requirement };
     (@visibility $id:ident $action:expr, Except($label:literal, $reason:literal)) => {
-        CommandVisibility::Except { label: $label, reason: $reason }
+        CommandVisibility::Except { reason: $reason }
     };
 }
 commands!(declare_bindings);
@@ -355,57 +215,12 @@ pub(crate) fn palette_commands() -> impl Iterator<Item = &'static PaletteCommand
 }
 
 impl Action {
-    pub(crate) fn palette_entry(&self) -> Option<&'static PaletteCommandEntry> {
-        palette_commands().find(|entry| entry.command == *self)
-    }
-
-    pub(crate) fn command_label(&self) -> Option<&'static str> {
-        let entry = COMMAND_BINDINGS
-            .iter()
-            .find(|entry| entry.command == *self)?;
-        Some(match &entry.visibility {
-            CommandVisibility::Show(command) => command.name,
-            CommandVisibility::Except { label, .. } => label,
-        })
-    }
-
-    /// What a person calls this command in a refusal: a built-in view
-    /// command's title, the registry name, or else its command id.
-    pub(crate) fn display_name(&self) -> std::borrow::Cow<'static, str> {
-        if let Self::RunViewCommand(target) = self {
-            if let ViewCommandKind::Builtin { title, .. } = &target.kind {
-                return (*title).into();
-            }
-        }
-        self.command_label()
-            .map_or_else(|| self.command_id(), std::borrow::Cow::Borrowed)
-    }
-
-    pub(crate) fn command_id(&self) -> std::borrow::Cow<'static, str> {
-        if let Some(id) = self.dynamic_command_id() {
-            return id.into();
-        }
+    /// The registry name, which is also the command's `[keybindings]` name.
+    pub(crate) fn command_id(&self) -> &'static str {
         COMMAND_BINDINGS
             .iter()
             .find(|entry| entry.command == *self)
-            .map_or_else(|| self.non_registry_action().0, |entry| entry.id)
-            .into()
-    }
-
-    pub(crate) fn dynamic_command_id(&self) -> Option<String> {
-        match self {
-            Self::LaunchApp(id, _) => Some(format!("view/{id}")),
-            Self::RunUserCommand(name, _) => Some(format!("run/{name}")),
-            Self::RunViewCommand(target) => Some(target.command_id()),
-            _ => None,
-        }
-    }
-
-    fn non_registry_action(&self) -> (&'static str, &'static str) {
-        match self {
-            Self::CloseView => ("close_view", "Bare Escape is a focused-view fallback after text input and modal dismissal."),
-            _ => ("unregistered", ""),
-        }
+            .map_or("unregistered", |entry| entry.id)
     }
 }
 
@@ -518,43 +333,14 @@ pub fn build_key_bindings(overrides: Option<&KeybindingsConfig>) -> KeyBindings 
     bindings
 }
 
-fn reserved_host_shortcuts(bindings: &KeyBindings) -> std::collections::HashMap<u64, &'static str> {
-    let mut reserved = std::collections::HashMap::new();
-    for entry in COMMAND_BINDINGS {
-        for (mods, key) in [entry.default, (entry.chord)(bindings)]
-            .into_iter()
-            .flatten()
-        {
-            reserved.insert(binding_id(mods, key), entry.id);
-        }
-    }
-    reserved.insert(
-        binding_id(egui::Modifiers::NONE, egui::Key::Escape),
-        "close_view",
-    );
-    reserved
-}
-
 impl KeyBindings {
     pub(crate) fn chord_for_action(&self, action: &Action) -> Option<Chord> {
-        if let Action::RunUserCommand(name, _) = action {
-            return self
-                .user_commands
-                .iter()
-                .find_map(|(chord, bound_name)| (bound_name == name).then_some(*chord));
-        }
         COMMAND_BINDINGS
             .iter()
             .find(|entry| entry.command == *action)
             .and_then(|entry| (entry.chord)(self))
     }
 
-    pub(crate) fn chord_for_id(&self, id: &str) -> Option<Chord> {
-        COMMAND_BINDINGS
-            .iter()
-            .find(|entry| entry.id == id || entry.aliases.contains(&id))
-            .and_then(|entry| (entry.chord)(self))
-    }
 
     pub(crate) fn conflicts(&self) -> Vec<String> {
         let mut seen = std::collections::HashMap::new();
@@ -575,122 +361,13 @@ impl KeyBindings {
     }
 }
 
-/// Validate `[keys]` entries (`"<chord>" = "run:<command>"`) against reserved
-/// Plexi shortcuts and syntax rules. Returns human-readable error strings for
-/// `plexi config check`.
-pub fn validate_user_keys(
-    keys: &std::collections::HashMap<String, String>,
-    bindings: &KeyBindings,
-) -> Vec<String> {
-    let reserved = reserved_host_shortcuts(bindings);
-    let mut errors = Vec::new();
-    let mut sorted_entries: Vec<(&String, &String)> = keys.iter().collect();
-    sorted_entries.sort_by(|a, b| a.0.cmp(b.0));
-
-    let mut seen_user: std::collections::HashMap<u64, &str> = std::collections::HashMap::new();
-    for (chord, target) in sorted_entries {
-        let Some((mods, key)) = parse_chord(chord) else {
-            errors.push(format!("invalid key chord `{chord}` in [keys]"));
-            continue;
-        };
-        let Some(cmd_name) = target
-            .strip_prefix("run:")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            errors.push(format!(
-                "invalid [keys] target `{target}` for `{chord}` (expected `run:<command>`)"
-            ));
-            continue;
-        };
-        let _ = cmd_name;
-        let id = binding_id(mods, key);
-        if let Some(reserved_name) = reserved.get(&id) {
-            errors.push(format!(
-                "[keys] `{chord}` (\"{target}\") conflicts with reserved shortcut `{reserved_name}`"
-            ));
-            continue;
-        }
-        if let Some(prev_chord) = seen_user.insert(id, chord.as_str()) {
-            errors.push(format!(
-                "[keys] `{chord}` duplicates key chord `{prev_chord}`"
-            ));
-        }
-    }
-    errors
-}
-
-impl KeyBindings {
-    /// Apply validated `[keys]` user-command bindings to this `KeyBindings`.
-    /// Entries that fail validation or collide with reserved shortcuts are logged
-    /// and skipped.
-    pub fn apply_user_keys(
-        &mut self,
-        user_keys: Option<&std::collections::HashMap<String, String>>,
-    ) {
-        self.user_commands.clear();
-        let Some(keys) = user_keys else {
-            return;
-        };
-        let reserved = reserved_host_shortcuts(self);
-        let mut sorted_entries: Vec<(&String, &String)> = keys.iter().collect();
-        sorted_entries.sort_by(|a, b| a.0.cmp(b.0));
-        let mut seen_user: std::collections::HashSet<u64> = std::collections::HashSet::new();
-
-        for (chord, target) in sorted_entries {
-            let Some((mods, key)) = parse_chord(chord) else {
-                log::warn!("keys: ignoring invalid chord '{chord}'");
-                continue;
-            };
-            let Some(cmd_name) = target
-                .strip_prefix("run:")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                log::warn!("keys: ignoring invalid target '{target}' for '{chord}' (expected 'run:<name>')");
-                continue;
-            };
-            let id = binding_id(mods, key);
-            if let Some(reserved_name) = reserved.get(&id) {
-                log::error!(
-                    "keys: '{chord}' ('{target}') conflicts with reserved shortcut '{reserved_name}' — ignoring"
-                );
-                continue;
-            }
-            if !seen_user.insert(id) {
-                log::error!("keys: duplicate user chord '{chord}' — ignoring");
-                continue;
-            }
-            self.user_commands.push(((mods, key), cmd_name.to_string()));
-        }
-        if !self.user_commands.is_empty() {
-            log::info!(
-                "keys: registered {} user command binding(s)",
-                self.user_commands.len()
-            );
-        }
-    }
-}
-
-pub fn build_key_bindings_with_user_keys(
-    overrides: Option<&KeybindingsConfig>,
-    user_keys: Option<&std::collections::HashMap<String, String>>,
-) -> KeyBindings {
-    let mut bindings = build_key_bindings(overrides);
-    bindings.apply_user_keys(user_keys);
-    bindings
-}
-
-/// Context under which a binding is active.
+/// When a binding applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingContext {
-    /// Always active — even when overlays/keyboard capture is on.
-    /// Use for Quit, ClosePane, CommandPalette, QuickNote, ToggleNotificationModal.
+    /// Always, even while a dialog or the palette is open.
     Global,
-    /// Active only when no overlay holds focus and no plugin has keyboard capture.
+    /// Only while no dialog or palette is open.
     Normal,
-    /// Active only when a plugin surface is focused AND no overlay/capture is active.
-    ViewActive,
 }
 
 /// A single entry in the declarative binding table.
@@ -757,26 +434,6 @@ pub fn build_binding_table(b: &KeyBindings) -> Vec<BindingEntry> {
             })
         })
         .collect();
-    // Bare Escape is the focused-view fallback, after the view sees the key.
-    entries.push(BindingEntry {
-        modifiers: egui::Modifiers::NONE,
-        key: egui::Key::Escape,
-        exact: false,
-        no_repeat: false,
-        context: BindingContext::ViewActive,
-        action: Action::CloseView,
-    });
-
-    for ((modifiers, key), cmd_name) in &b.user_commands {
-        entries.push(BindingEntry {
-            modifiers: *modifiers,
-            key: *key,
-            exact: true,
-            no_repeat: true,
-            context: BindingContext::Normal,
-            action: Action::RunUserCommand(cmd_name.clone(), None),
-        });
-    }
 
     // Physical Equals and Plus companion bindings: if a chord is bound to Equals,
     // also accept Plus with the same modifiers (and vice versa) for layout / numpad parity.
@@ -818,34 +475,15 @@ pub fn build_binding_table(b: &KeyBindings) -> Vec<BindingEntry> {
     entries
 }
 
-/// Poll global keyboard actions using the pre-built binding table.
-///
-/// `view_active` — focused pane has an active plugin surface (affects Escape/Tab).
-/// `keyboard_capture_active` — the focused pane's runtime reports `keyboard_capture()`.
-///   When true, all host shortcuts are suppressed *except* Global-context bindings
-///   (Quit, ClosePane, CommandPalette, QuickNote, ToggleNotificationModal).
-/// `overlay_open` — an overlay owns keyboard focus. Same suppression as `keyboard_capture_active`.
-///   Each overlay's `*_handle_key` method owns its own key contract and runs before this function.
-/// `shortcuts_overlay_open` — the shortcuts overlay is open; suppresses CloseView (Escape)
-///   so the overlay can own Escape for dismissal.
-///
-/// `input` is a [`crate::app::input_router::PlexiInput`] buffer already taken
-/// out of `ctx` for this frame (stint 0240's ownership-transfer router).
-/// The host calls this after the focused overlay owner in two passes: Global
-/// and Normal bindings before focused-plugin key dispatch, then ViewActive
-/// bindings afterward. Thus host chords are structurally removed before a
-/// guest runtime can see them, while a plugin or focused text field still owns
-/// bare Escape before CloseView.
-/// The result retains each action's original input position. The dispatcher
-/// captures its target after applying preceding actions in delivery order.
+/// Take every bound chord out of `input` and return its action with the
+/// event's position, so the caller can run actions in typing order. Runs
+/// before the focused terminal reads the input, so a bound chord never
+/// reaches a shell.
 pub fn poll_actions(
     input: &mut crate::app::input_router::PlexiInput,
     table: &[BindingEntry],
     claimed_key_releases: &mut std::collections::HashSet<egui::Key>,
-    view_active: bool,
-    keyboard_capture_active: bool,
     overlay_open: bool,
-    shortcuts_overlay_open: bool,
 ) -> Vec<(usize, Action)> {
     let mut actions = Vec::new();
 
@@ -868,20 +506,9 @@ pub fn poll_actions(
         }
 
         let entry = table.iter().find(|entry| {
-            if entry.key != *key || (entry.no_repeat && *repeat) {
-                return false;
-            }
-            let active = match entry.context {
-                BindingContext::Global => true,
-                BindingContext::Normal => !keyboard_capture_active && !overlay_open,
-                BindingContext::ViewActive => {
-                    view_active
-                        && !keyboard_capture_active
-                        && !overlay_open
-                        && (!shortcuts_overlay_open || !matches!(entry.action, Action::CloseView))
-                }
-            };
-            active
+            entry.key == *key
+                && !(entry.no_repeat && *repeat)
+                && (entry.context == BindingContext::Global || !overlay_open)
                 && if entry.exact {
                     modifiers_match_exact_for_os(
                         modifiers,
@@ -929,111 +556,12 @@ mod tests {
 
     #[test]
     fn every_palette_command_is_bindable() {
-        // Keep an explicit inventory so a new row requires review of its
-        // stable ID. For each ID exercise config parsing and the event table.
-        let expected = [
-            "cancel_pane_selection",
-            "check_for_updates",
-            "close_context",
-            "close_pane",
-            "close_selected_panes",
-            "context_zoom_out",
-            "decrease_font_size",
-            "focus_history_forward",
-            "force_reload_view",
-            "increase_font_size",
-            "move_context_down",
-            "move_context_up",
-            "nav_back",
-            "navigate_down",
-            "navigate_left",
-            "navigate_right",
-            "navigate_up",
-            "new_child_context",
-            "new_context",
-            "new_page_right",
-            "new_tab",
-            "next_blocked_agent",
-            "next_context",
-            "next_tab",
-            "open_agents",
-            "open_assistant",
-            "open_attention",
-            "open_changelog",
-            "open_config",
-            "open_file_browser",
-            "open_global_commands",
-            "open_global_config",
-            "open_notes_picker",
-            "open_quick_note",
-            "open_scratchpad",
-            "open_secrets_manager",
-            "open_workspace_commands",
-            "open_workspace_config",
-            "park_context",
-            "prev_context",
-            "prev_tab",
-            "push_to_subcontext",
-            "quit",
-            "reload_config",
-            "rename_context",
-            "rename_pane",
-            "reset_font_size",
-            "restart_to_update",
-            "scroll_down",
-            "scroll_up",
-            "select_pane_down",
-            "select_pane_left",
-            "select_pane_right",
-            "select_pane_up",
-            "send_pane_down",
-            "send_pane_left",
-            "send_pane_right",
-            "send_pane_up",
-            "set_context_root_from_cwd",
-            "setup_cli",
-            "split_down",
-            "split_horizontal",
-            "split_right",
-            "split_vertical",
-            "state_preset_default",
-            "state_preset_high_contrast",
-            "state_preset_mono",
-            "state_preset_okabe_ito",
-            "swap_pane_down",
-            "swap_pane_left",
-            "swap_pane_right",
-            "swap_pane_up",
-            "switch_commands_scope",
-            "switch_context_1",
-            "switch_context_2",
-            "switch_context_3",
-            "switch_context_4",
-            "switch_context_5",
-            "switch_context_6",
-            "switch_context_7",
-            "switch_context_8",
-            "switch_context_9",
-            "toggle_attention_queue",
-            "toggle_minimap",
-            "toggle_shortcuts",
-            "toggle_sidebar",
-            "toggle_zoom",
-            "ui_scale_down",
-            "ui_scale_reset",
-            "ui_scale_up",
-            "ui_upcycle_cargo",
-            "ui_upcycle_gh",
-            "ui_upcycle_git",
-            "zoom_in",
-        ];
-        let mut actual: Vec<_> = palette_commands().map(|entry| entry.id).collect();
-        actual.sort_unstable();
-        assert_eq!(actual, expected);
-
-        for descriptor in palette_commands() {
+        for binding in COMMAND_BINDINGS {
+            let CommandVisibility::Show(descriptor) = &binding.visibility else {
+                continue;
+            };
             let config: crate::config::PlexiConfig =
-                toml::from_str(&format!("[keybindings]\n{} = 'cmd+alt+c'", descriptor.id)).unwrap();
+                toml::from_str(&format!("[keybindings]\n{} = 'cmd+alt+c'", binding.id)).unwrap();
             let bindings = build_key_bindings(config.keybindings.as_ref());
             let chord = (cmd_alt(), egui::Key::C);
             assert_eq!(bindings.chord_for_action(&descriptor.command), Some(chord));
@@ -1042,14 +570,14 @@ mod tests {
                     entry.action == descriptor.command && (entry.modifiers, entry.key) == chord
                 }),
                 "{} must resolve into keyboard dispatch",
-                descriptor.id
+                binding.id
             );
         }
     }
 
     fn uncovered_action_variants(source: &str) -> Vec<String> {
-        let file = syn::parse_file(source).unwrap();
-        let actions = file
+        let actions = syn::parse_file(source)
+            .unwrap()
             .items
             .into_iter()
             .find_map(|item| match item {
@@ -1057,41 +585,13 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let exceptions = [Action::CloseView];
-        let dynamic = [
-            Action::LaunchApp("sample".into(), RegistrySource::Global),
-            Action::RunUserCommand("sample".into(), Some(UserCommandScope::Global)),
-            Action::RunViewCommand(ViewCommandTarget {
-                command: "sample".into(),
-                pane_id: 1,
-                incarnation: Default::default(),
-                kind: ViewCommandKind::Plugin {
-                    handler: "sample".into(),
-                    plugin: "sample".into(),
-                    plugin_name: "Sample".into(),
-                },
-            }),
-        ];
-        assert!(dynamic
+        let covered: std::collections::HashSet<String> = COMMAND_BINDINGS
             .iter()
-            .all(|action| action.dynamic_command_id().is_some()));
-        let mut covered = std::collections::HashSet::new();
-        for action in COMMAND_BINDINGS
-            .iter()
-            .map(|entry| &entry.command)
-            .chain(&exceptions)
-            .chain(&dynamic)
-        {
-            if exceptions.contains(action) {
-                let (id, reason) = action.non_registry_action();
-                assert!(
-                    !id.is_empty() && !reason.is_empty(),
-                    "{action:?} needs a reason"
-                );
-            }
-            let debug = format!("{action:?}");
-            covered.insert(debug.split('(').next().unwrap().to_owned());
-        }
+            .map(|entry| {
+                let debug = format!("{:?}", entry.command);
+                debug.split('(').next().unwrap().to_owned()
+            })
+            .collect();
         actions
             .into_iter()
             .map(|variant| variant.ident.to_string())
@@ -1118,41 +618,13 @@ mod tests {
     }
 
     #[test]
-    fn registry_resolves_legacy_reload_name_and_parent_context_remap() {
-        let config: KeybindingsConfig = toml::from_str(
-            "force_reload_plugin = 'cmd+alt+f'\ncontext_zoom_out = 'cmd+alt+escape'",
-        )
-        .unwrap();
-        let bindings = build_key_bindings(Some(&config));
-        assert_eq!(bindings.force_reload_view, (cmd_alt(), egui::Key::F));
-        assert_eq!(bindings.context_zoom_out, (cmd_alt(), egui::Key::Escape));
-        assert_eq!(
-            bindings.chord_for_id("force_reload_plugin"),
-            bindings.chord_for_id("force_reload_view")
-        );
-    }
-
-    #[test]
     fn registry_reports_a_conflict_with_a_previously_unbound_command() {
-        let config: KeybindingsConfig = toml::from_str("open_changelog = 'cmd+p'").unwrap();
+        let config: KeybindingsConfig = toml::from_str("nav_back = 'cmd+p'").unwrap();
         let bindings = build_key_bindings(Some(&config));
         assert_eq!(
             bindings.conflicts(),
-            ["'open_changelog' and 'toggle_command_palette' share the same key combo"]
+            ["'nav_back' and 'toggle_command_palette' share the same key combo"]
         );
-    }
-
-    #[test]
-    fn changelog_is_bindable_without_a_default_chord() {
-        let config: KeybindingsConfig = toml::from_str("open_changelog = 'cmd+alt+c'").unwrap();
-        assert!(!build_binding_table(&KeyBindings::default())
-            .iter()
-            .any(|entry| entry.action == Action::OpenChangelog));
-        assert!(build_binding_table(&build_key_bindings(Some(&config)))
-            .iter()
-            .any(|entry| entry.action == Action::OpenChangelog
-                && entry.modifiers == cmd_alt()
-                && entry.key == egui::Key::C));
     }
 
     #[test]
@@ -1188,212 +660,11 @@ mod tests {
             ("ui_scale_up", b.ui_scale_up),
             ("ui_scale_down", b.ui_scale_down),
             ("ui_scale_reset", b.ui_scale_reset),
-            ("open_quick_note", b.open_quick_note),
         ] {
             assert!(seen.insert(binding_id(m, k)), "{name} shares a chord");
         }
     }
 
-    #[test]
-    fn ui_scale_reset_is_not_swallowed_by_quick_note() {
-        let b = KeyBindings::default();
-        let table = build_binding_table(&b);
-        let reset = table
-            .iter()
-            .position(|e| e.action == Action::UiScaleReset)
-            .unwrap();
-        let quick = table
-            .iter()
-            .position(|e| e.action == Action::OpenQuickNote)
-            .unwrap();
-        assert!(table[reset].exact);
-        assert!(
-            reset < quick,
-            "exact reset must sort before subset quick note"
-        );
-    }
-
-    #[test]
-    fn attention_keys_preserve_notifications_and_use_free_binding() {
-        let b = KeyBindings::default();
-        let table = build_binding_table(&b);
-        assert_eq!(b.toggle_attention_queue, (cmd(), egui::Key::I));
-        assert!(table
-            .iter()
-            .any(|e| (e.modifiers, e.key) == b.toggle_attention_queue
-                && e.action == Action::ToggleAttentionQueue));
-        assert!(!table
-            .iter()
-            .any(|e| (e.modifiers, e.key) == (cmd_shift(), egui::Key::A)));
-        assert_eq!(b.next_blocked_agent, (cmd_alt(), egui::Key::B));
-        let overrides: crate::config::KeybindingsConfig =
-            toml::from_str("next_blocked_agent = \"cmd+alt+g\"").unwrap();
-        assert_eq!(
-            build_key_bindings(Some(&overrides)).next_blocked_agent,
-            (cmd_alt(), egui::Key::G)
-        );
-        assert_eq!(
-            table
-                .iter()
-                .filter(|e| (e.modifiers, e.key) == b.next_blocked_agent)
-                .count(),
-            1
-        );
-        assert!(table.iter().any(|e| e.action == Action::NextBlockedAgent));
-    }
-
-    /// Run `poll_actions` for a single Tab keypress with an active plugin surface.
-    fn poll_tab() -> Vec<Action> {
-        let table = build_binding_table(&KeyBindings::default());
-        let ctx = egui::Context::default();
-        let mut raw = egui::RawInput::default();
-        raw.events.push(egui::Event::Key {
-            key: egui::Key::Tab,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        let mut actions = Vec::new();
-        let mut claimed_key_releases = std::collections::HashSet::new();
-        let _ = ctx.run_ui(raw, |ui| {
-            let ctx = ui.ctx();
-            let mut input = crate::app::input_router::PlexiInput::take_from(ctx);
-            actions = poll_actions(
-                &mut input,
-                &table,
-                &mut claimed_key_releases,
-                /* view_active */ true,
-                /* keyboard_capture */ false,
-                /* overlay_open */ false,
-                /* shortcuts_overlay_open */ false,
-            )
-            .into_iter()
-            .map(|(_, action)| action)
-            .collect();
-        });
-        actions
-    }
-
-    #[test]
-    fn tab_passes_through_to_active_view() {
-        let actions = poll_tab();
-        assert!(
-            actions.is_empty(),
-            "plain Tab should not be consumed by host plugin focus; plugins own it"
-        );
-    }
-
-    #[test]
-    fn font_and_ui_scale_chords_claim_press_repeat_release_and_modal_edges() {
-        let table = build_binding_table(&KeyBindings::default());
-        let ctx = egui::Context::default();
-        let mut claimed_key_releases = std::collections::HashSet::new();
-        let poll =
-            |events: Vec<egui::Event>,
-             overlay_open: bool,
-             claimed_key_releases: &mut std::collections::HashSet<egui::Key>| {
-                let mut raw = egui::RawInput::default();
-                raw.events = events;
-                let mut actions = Vec::new();
-                let mut remaining_events = 0;
-                let _ = ctx.run_ui(raw, |ui| {
-                    let mut input = crate::app::input_router::PlexiInput::take_from(ui.ctx());
-                    actions = poll_actions(
-                        &mut input,
-                        &table,
-                        claimed_key_releases,
-                        /* view_active */ true,
-                        /* keyboard_capture */ false,
-                        overlay_open,
-                        /* shortcuts_overlay_open */ false,
-                    )
-                    .into_iter()
-                    .map(|(_, action)| action)
-                    .collect::<Vec<_>>();
-                    remaining_events = input.events().len();
-                });
-                (actions, remaining_events)
-            };
-        let key_event = |key, pressed, repeat, modifiers| egui::Event::Key {
-            key,
-            physical_key: Some(key),
-            pressed,
-            repeat,
-            modifiers,
-        };
-
-        let (actions, remaining) = poll(
-            vec![key_event(egui::Key::Equals, true, false, cmd())],
-            false,
-            &mut claimed_key_releases,
-        );
-        assert_eq!(actions, vec![Action::IncreasePaneFontSize]);
-        assert_eq!(
-            remaining, 0,
-            "font-size press must not reach the focused pane"
-        );
-
-        let (actions, remaining) = poll(
-            vec![key_event(
-                egui::Key::Equals,
-                false,
-                false,
-                egui::Modifiers::NONE,
-            )],
-            false,
-            &mut claimed_key_releases,
-        );
-        assert!(
-            actions.is_empty(),
-            "key release must not trigger a second action"
-        );
-        assert_eq!(
-            remaining, 0,
-            "font-size release must not leak to the focused pane"
-        );
-
-        let (actions, remaining) = poll(
-            vec![key_event(egui::Key::Equals, true, true, cmd())],
-            false,
-            &mut claimed_key_releases,
-        );
-        assert_eq!(actions, vec![Action::IncreasePaneFontSize]);
-        assert_eq!(
-            remaining, 0,
-            "font-size repeat must be claimed exactly once"
-        );
-
-        let (actions, remaining) = poll(
-            vec![key_event(egui::Key::Plus, true, false, cmd_shift())],
-            true,
-            &mut claimed_key_releases,
-        );
-        assert_eq!(actions, vec![Action::UiScaleUp]);
-        assert_eq!(
-            remaining, 0,
-            "modal ui-scale chord must not leak to the focused pane"
-        );
-
-        let (actions, remaining) = poll(
-            vec![key_event(
-                egui::Key::Plus,
-                false,
-                false,
-                egui::Modifiers::NONE,
-            )],
-            true,
-            &mut claimed_key_releases,
-        );
-        assert!(
-            actions.is_empty(),
-            "modal key release must not trigger a second action"
-        );
-        assert_eq!(
-            remaining, 0,
-            "modal ui-scale release must not leak to the focused pane"
-        );
-    }
 
     #[test]
     fn modifiers_match_exact_treats_command_and_ctrl_as_one_on_non_mac_and_distinct_on_mac() {
@@ -1502,10 +773,7 @@ mod tests {
                     &mut input,
                     &table,
                     &mut claimed_key_releases,
-                    /* view_active */ false,
-                    /* keyboard_capture */ false,
                     /* overlay_open */ false,
-                    /* shortcuts_overlay_open */ false,
                 )
                 .into_iter()
                 .map(|(_, action)| action)
@@ -1518,5 +786,113 @@ mod tests {
                 "chord must be consumed from PlexiInput so it does not leak to the terminal"
             );
         }
+    }
+
+    #[test]
+    fn font_and_ui_scale_chords_claim_press_repeat_release_and_modal_edges() {
+        let table = build_binding_table(&KeyBindings::default());
+        let ctx = egui::Context::default();
+        let mut claimed_key_releases = std::collections::HashSet::new();
+        let poll =
+            |events: Vec<egui::Event>,
+             overlay_open: bool,
+             claimed_key_releases: &mut std::collections::HashSet<egui::Key>| {
+                let mut raw = egui::RawInput::default();
+                raw.events = events;
+                let mut actions = Vec::new();
+                let mut remaining_events = 0;
+                let _ = ctx.run_ui(raw, |ui| {
+                    let mut input = crate::app::input_router::PlexiInput::take_from(ui.ctx());
+                    actions = poll_actions(
+                        &mut input,
+                        &table,
+                        claimed_key_releases,
+                        overlay_open,
+                    )
+                    .into_iter()
+                    .map(|(_, action)| action)
+                    .collect::<Vec<_>>();
+                    remaining_events = input.events().len();
+                });
+                (actions, remaining_events)
+            };
+        let key_event = |key, pressed, repeat, modifiers| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat,
+            modifiers,
+        };
+
+        let (actions, remaining) = poll(
+            vec![key_event(egui::Key::Equals, true, false, cmd())],
+            false,
+            &mut claimed_key_releases,
+        );
+        assert_eq!(actions, vec![Action::IncreasePaneFontSize]);
+        assert_eq!(
+            remaining, 0,
+            "font-size press must not reach the focused pane"
+        );
+
+        let (actions, remaining) = poll(
+            vec![key_event(
+                egui::Key::Equals,
+                false,
+                false,
+                egui::Modifiers::NONE,
+            )],
+            false,
+            &mut claimed_key_releases,
+        );
+        assert!(
+            actions.is_empty(),
+            "key release must not trigger a second action"
+        );
+        assert_eq!(
+            remaining, 0,
+            "font-size release must not leak to the focused pane"
+        );
+
+        let (actions, remaining) = poll(
+            vec![key_event(egui::Key::Equals, true, true, cmd())],
+            false,
+            &mut claimed_key_releases,
+        );
+        assert_eq!(actions, vec![Action::IncreasePaneFontSize]);
+        assert_eq!(
+            remaining, 0,
+            "font-size repeat must be claimed exactly once"
+        );
+
+        let (actions, remaining) = poll(
+            vec![key_event(egui::Key::Plus, true, false, cmd_shift())],
+            true,
+            &mut claimed_key_releases,
+        );
+        assert_eq!(actions, vec![Action::UiScaleUp]);
+        assert_eq!(
+            remaining, 0,
+            "modal ui-scale chord must not leak to the focused pane"
+        );
+
+        let (actions, remaining) = poll(
+            vec![key_event(
+                egui::Key::Plus,
+                false,
+                false,
+                egui::Modifiers::NONE,
+            )],
+            true,
+            &mut claimed_key_releases,
+        );
+        assert!(
+            actions.is_empty(),
+            "modal key release must not trigger a second action"
+        );
+        assert_eq!(
+            remaining, 0,
+            "modal ui-scale release must not leak to the focused pane"
+        );
     }
 }

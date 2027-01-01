@@ -9,8 +9,6 @@ use std::{
 };
 
 pub const MANIFEST: &str = "package.json";
-pub const WASI_FILE: &str = "wasm-bundles/cpython-3.12.12/python.wasm";
-pub const STDLIB_FILE: &str = "wasm-bundles/cpython-3.12.12/Lib/encodings/__init__.py";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Manifest {
@@ -179,10 +177,7 @@ impl Package {
         for required in [
             PathBuf::from(installer),
             relative(&m.executable)?.to_path_buf(),
-            resources.join(WASI_FILE),
-            resources.join(STDLIB_FILE),
-            resources.join("sdk/plexi_sdk/_v3_process.py"),
-            resources.join("smoke-app/manifest.toml"),
+            resources.join("default-config.toml"),
         ] {
             let key = required.to_string_lossy().replace('\\', "/");
             if !m.files.contains_key(&key) {
@@ -241,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_runtime_fails_before_activation() {
+    fn an_incomplete_package_fails_before_activation() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("package.json"), r#"{"schema":1,"version":"0.3.4","tag":"v0.3.4","build_id":"abc","source_commit":"abc","channel":"stable","platform":"macos-arm64","executable":"plexi","resources":"resources","files":{}}"#).unwrap();
         assert!(Package::load(dir.path()).unwrap().validate().is_err());

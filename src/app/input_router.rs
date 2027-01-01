@@ -87,9 +87,6 @@ impl PlexiInput {
         Self::synthetic(events, modifiers)
     }
 
-    pub(crate) fn modifiers(&self) -> egui::Modifiers {
-        self.modifiers
-    }
 
     /// Build a buffer over a hand-picked subset of another frame's events,
     /// e.g. forwarding only the vertical-arrow presses to `App::handle_key`
@@ -106,17 +103,7 @@ impl PlexiInput {
         }
     }
 
-    /// The frame's owned input-intent events, in arrival order. Consumers that
-    /// need the raw event stream (e.g. `App::handle_key` for WASM/Python panes
-    /// that forward every key/text edge to their guest) read this instead of
-    /// `ctx.input(|i| &i.events)`.
-    pub(crate) fn events(&self) -> &[egui::Event] {
-        &self.events
-    }
 
-    pub(crate) fn retain_events(&mut self, mut keep: impl FnMut(&egui::Event) -> bool) {
-        self.retain_positioned_events(|_, event| keep(event));
-    }
 
     /// Keep original positions across ownership passes so actions claimed in
     /// different passes can still dispatch in delivery order.
@@ -144,19 +131,6 @@ impl PlexiInput {
         self.positions.remove(index);
     }
 
-    /// Was `key` pressed this frame? Mirrors `egui::InputState::key_pressed`
-    /// exactly — any `Event::Key { pressed: true }` for this logical key,
-    /// modifiers ignored, key-repeat included — but over this frame's owned
-    /// buffer so `App::handle_key` classifies from the router rather than a
-    /// second read of the shared `ctx` queue.
-    pub(crate) fn key_pressed(&self, key: egui::Key) -> bool {
-        self.events.iter().any(|e| {
-            matches!(
-                e,
-                egui::Event::Key { key: k, pressed: true, .. } if *k == key
-            )
-        })
-    }
 
     /// True when the buffer holds no more input-intent events (everything was
     /// claimed by a consumer this frame, or none arrived).
@@ -164,12 +138,6 @@ impl PlexiInput {
         self.events.is_empty()
     }
 
-    /// Swallow all remaining input-intent events in this frame's buffer so
-    /// nothing leaks to underlying panes or widgets.
-    pub(crate) fn clear(&mut self) {
-        self.events.clear();
-        self.positions.clear();
-    }
 
     /// Consume the whole buffer into its owned events + modifiers. Used by the
     /// focused-terminal handoff, which hands every remaining event straight to
@@ -222,85 +190,13 @@ impl PlexiInput {
         }
     }
 
-    /// Consume a key press only if it isn't a synthetic OS auto-repeat.
-    /// Mirrors `keys::consume_key_no_repeat`'s intent for callers holding a
-    /// `PlexiInput` instead of a raw `InputState`.
-    pub(crate) fn consume_key_no_repeat(
-        &mut self,
-        modifiers: egui::Modifiers,
-        key: egui::Key,
-    ) -> bool {
-        if let Some(pos) = self.events.iter().position(|e| {
-            matches!(
-                e,
-                egui::Event::Key { key: k, pressed: true, repeat: false, modifiers: m, .. }
-                    if *k == key && m.matches_logically(modifiers)
-            )
-        }) {
-            self.remove_event(pos);
-            true
-        } else {
-            false
-        }
-    }
 
-    /// Consume a Copy action (Cmd+C key press or synthetic `egui::Event::Copy`).
-    pub(crate) fn consume_copy(&mut self) -> bool {
-        if self.consume_key(egui::Modifiers::COMMAND, egui::Key::C) {
-            return true;
-        }
-        if let Some(pos) = self
-            .events
-            .iter()
-            .position(|e| matches!(e, egui::Event::Copy))
-        {
-            self.remove_event(pos);
-            true
-        } else {
-            false
-        }
-    }
 
-    /// Consume a Cut action (Cmd+X key press or synthetic `egui::Event::Cut`).
-    pub(crate) fn consume_cut(&mut self) -> bool {
-        if self.consume_key(egui::Modifiers::COMMAND, egui::Key::X) {
-            return true;
-        }
-        if let Some(pos) = self
-            .events
-            .iter()
-            .position(|e| matches!(e, egui::Event::Cut))
-        {
-            self.remove_event(pos);
-            true
-        } else {
-            false
-        }
-    }
 
-    /// Suppress an approval decision key until its physical release. The
-    /// matching text/paste events are suppressed too, because OS key repeat can
-    /// emit them after the approval overlay has returned focus to a pane.
-    pub(crate) fn suppress_held_keys(&mut self, held: &mut std::collections::HashSet<egui::Key>) {
-        if held.is_empty() {
-            return;
-        }
-        let mut suppress_text = true;
-        self.retain_events(|event| {
-            if suppress_text && matches!(event, egui::Event::Text(_) | egui::Event::Paste(_)) {
-                return false;
-            }
-            if let egui::Event::Key { key, pressed, .. } = event {
-                if held.contains(key) {
-                    if !pressed {
-                        held.remove(key);
-                        suppress_text = !held.is_empty();
-                    }
-                    return false;
-                }
-            }
-            true
-        });
+
+    #[cfg(test)]
+    pub(crate) fn events(&self) -> &[egui::Event] {
+        &self.events
     }
 
     /// This buffer's events that arrived before delivery position `position`.
@@ -421,6 +317,24 @@ mod tests {
         });
     }
 
+
+
+    #[test]
+    fn into_events_and_modifiers_yields_the_owned_buffer() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.modifiers = egui::Modifiers::COMMAND;
+        raw.events
+            .push(key_event(egui::Key::A, egui::Modifiers::COMMAND));
+        let _ = ctx.run_ui(raw, |ui| {
+            let ctx = ui.ctx();
+            let input = PlexiInput::take_from(ctx);
+            let (events, modifiers) = input.into_events_and_modifiers();
+            assert_eq!(events.len(), 1);
+            assert!(modifiers.command);
+        });
+    }
+
     #[test]
     fn take_from_claims_copy_and_cut_but_leaves_ime() {
         let ctx = egui::Context::default();
@@ -438,36 +352,6 @@ mod tests {
                 assert_eq!(i.events.len(), 1);
                 assert!(matches!(i.events[0], egui::Event::Ime(_)));
             });
-        });
-    }
-
-    #[test]
-    fn key_pressed_matches_buffer_ignoring_modifiers() {
-        let ctx = egui::Context::default();
-        let mut raw = egui::RawInput::default();
-        raw.events
-            .push(key_event(egui::Key::A, egui::Modifiers::COMMAND));
-        let _ = ctx.run_ui(raw, |ui| {
-            let ctx = ui.ctx();
-            let input = PlexiInput::take_from(ctx);
-            assert!(input.key_pressed(egui::Key::A));
-            assert!(!input.key_pressed(egui::Key::B));
-        });
-    }
-
-    #[test]
-    fn into_events_and_modifiers_yields_the_owned_buffer() {
-        let ctx = egui::Context::default();
-        let mut raw = egui::RawInput::default();
-        raw.modifiers = egui::Modifiers::COMMAND;
-        raw.events
-            .push(key_event(egui::Key::A, egui::Modifiers::COMMAND));
-        let _ = ctx.run_ui(raw, |ui| {
-            let ctx = ui.ctx();
-            let input = PlexiInput::take_from(ctx);
-            let (events, modifiers) = input.into_events_and_modifiers();
-            assert_eq!(events.len(), 1);
-            assert!(modifiers.command);
         });
     }
 }

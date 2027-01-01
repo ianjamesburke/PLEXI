@@ -28,12 +28,10 @@ def profile_home_for(channel, temp_home, account_home):
     return account_home
 
 
-def person_terminal(panes):
-    humans = [p['id'] for p in panes if p.get('type') == 'terminal' and p.get('spawned_by') == 'human']
-    if len(humans) != 1:
-        listing = ', '.join(f"{p.get('id')}:{p.get('type')}:{p.get('spawned_by')}" for p in panes)
-        raise AssertionError(f'expected exactly one human terminal in pane list, got [{listing}]')
-    return humans[0]
+def only_terminal(panes):
+    if len(panes) != 1:
+        raise AssertionError(f'expected exactly one pane in pane list, got {panes}')
+    return panes[0]['id']
 
 
 def verify_macos_minimum(binary, target):
@@ -168,17 +166,10 @@ def main(args):
                     run([executable, 'host', 'start', '--ephemeral', '--pane', f'cwd={home}', '--timeout-secs', '90'])
                 status = json.loads(run([executable, 'host', 'status', '--json']))
                 assert status['ready'] and status['running']['build_id'] == manifest['build_id'], status
-                if os.name != 'nt':
-                    hook = profile_home / '.plexi/hooks/claude-code-agent-state.sh'
-                    assert hook.is_file() and os.access(hook, os.X_OK), 'host startup did not restore shared hook'
-                    run([hook])  # Outside a pane the registered hook exits cleanly.
-                if channel == 'alpha' or channel.startswith('pr-'):
-                    seeded = profile_home / ('.plexi-' + channel) / 'plugins/calc/manifest.toml'
-                    assert seeded.is_file(), f'host startup did not seed packaged maintained plugins: {seeded}'
                 env['PLEXI_SOCKET'] = status['socket']
                 if manifest['channel'] != 'stable': env['PLEXI_CHANNEL'] = manifest['channel']
                 panes = json.loads(run([executable, 'pane', 'list']))
-                terminal = person_terminal(panes)
+                terminal = only_terminal(panes)
                 run([executable, 'pane', 'name', str(terminal), 'Distribution terminal'])
                 run([executable, 'pane', 'send', str(terminal), 'echo PLEXI_DISTRIBUTION_OK', '--submit'])
                 deadline = time.monotonic() + 15
@@ -197,18 +188,6 @@ def main(args):
                         if time.monotonic() > deadline: raise AssertionError('Tab did not complete the host subcommand; pane shows:\n' + capture[-2000:])
                         time.sleep(.2)
                     run([executable, 'pane', 'key', str(terminal), 'ctrl+u'])
-                run([executable, 'view', 'open', 'calc'])
-                deadline = time.monotonic() + 60
-                while True:
-                    panes = json.loads(run([executable, 'pane', 'list']))
-                    candidates = [p for p in panes if p['type'] == 'view']
-                    if candidates:
-                        app = candidates[-1]['id']
-                        state = run([executable, 'pane', 'state', str(app)])
-                        if 'Calculator' in state or 'button' in state.lower(): break
-                    if time.monotonic() > deadline: raise AssertionError('Calculator never produced a semantic frame')
-                    time.sleep(.2)
-                run([executable, 'pane', 'name', str(app), 'Packaged Calculator'])
                 run([executable, 'host', 'screenshot', '--output', args.output / 'installed-host.png'])
                 # Exercise the same helper used by the restart badge: schedule
                 # before shutdown, wait for that exact process, then launch the receipt.

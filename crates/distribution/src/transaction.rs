@@ -3170,7 +3170,6 @@ mod tests {
         /// host answers the runtime check; `bin/sleep` is a real program a
         /// test can run from the installed generation.
         fn package_in(&self, dir: &Path, build: &str, channel: &str) -> Package {
-            use crate::package::{STDLIB_FILE, WASI_FILE};
             use std::os::unix::fs::PermissionsExt;
             let root = dir.join(build);
             let contents = format!("{PRUNE_APP}/Contents");
@@ -3182,14 +3181,8 @@ mod tests {
                 ("plexi-installer".to_string(), script.clone()),
                 (host.clone(), script),
                 (format!("{contents}/Info.plist"), "<plist/>".into()),
-                (format!("{contents}/Resources/{WASI_FILE}"), build.into()),
-                (format!("{contents}/Resources/{STDLIB_FILE}"), build.into()),
                 (
-                    format!("{contents}/Resources/sdk/plexi_sdk/_v3_process.py"),
-                    build.into(),
-                ),
-                (
-                    format!("{contents}/Resources/smoke-app/manifest.toml"),
+                    format!("{contents}/Resources/default-config.toml"),
                     build.into(),
                 ),
             ] {
@@ -3401,13 +3394,13 @@ mod tests {
         let host = fixture.base.join("host-copy/plexi-pr-2048");
         fs::create_dir_all(host.parent().unwrap()).unwrap();
         fs::copy("/bin/sleep", &host).unwrap();
-        let sdk = a
+        let resources = a
             .active
             .path
-            .join(format!("{PRUNE_APP}/Contents/Resources/sdk"));
+            .join(format!("{PRUNE_APP}/Contents/Resources"));
         let mut process = Command::new("/bin/sh")
             .args(["-c", "exec 3< \"$1\"; exec \"$2\" 60", "sh"])
-            .arg(&sdk)
+            .arg(&resources)
             .arg(&host)
             .spawn()
             .unwrap();
@@ -3416,7 +3409,7 @@ mod tests {
             assert!(Instant::now() < deadline, "host never started");
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(paths_in_use().unwrap().contains(&sdk));
+        assert!(paths_in_use().unwrap().contains(&resources));
         fixture.install("b");
         let c = fixture.install("c");
         assert_eq!(c.previous.as_ref().unwrap().build_id, "b");
@@ -3512,7 +3505,7 @@ mod tests {
         let locked = stuck
             .active
             .path
-            .join(format!("{PRUNE_APP}/Contents/Resources/sdk/plexi_sdk"));
+            .join(format!("{PRUNE_APP}/Contents/Resources"));
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
         let receipt = fixture.install("three");
         let tombstones: Vec<PathBuf> = fs::read_dir(fixture.generations())
@@ -3532,7 +3525,7 @@ mod tests {
             receipt.active.path
         );
         fs::set_permissions(
-            tombstones[0].join(format!("{PRUNE_APP}/Contents/Resources/sdk/plexi_sdk")),
+            tombstones[0].join(format!("{PRUNE_APP}/Contents/Resources")),
             fs::Permissions::from_mode(0o755),
         )
         .unwrap();

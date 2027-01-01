@@ -51,6 +51,24 @@ pub struct PendingScreenshot {
 }
 
 impl PlexiApp {
+    /// Ask for a picture of a pane, or of the whole window.
+    pub(crate) fn queue_screenshot(
+        &mut self,
+        pane_id: Option<u64>,
+        output_path: String,
+        response_file: String,
+    ) {
+        self.pending_screenshots.push(PendingScreenshot {
+            pane_id,
+            output_path,
+            response_file,
+            capture_requested_at: None,
+            initial_ui_frame: self.frame_tick.load(std::sync::atomic::Ordering::Relaxed),
+            expires_at: std::time::Instant::now() + SCREENSHOT_DEADLINE,
+        });
+        self.ctx.request_repaint();
+    }
+
     /// Drive every outstanding screenshot request one step.
     ///
     /// Call this from `App::logic` only — see the module docs. Expiry runs
@@ -230,9 +248,12 @@ impl PlexiApp {
                 if self.find_pane_in_any_window(pane_id).is_none() {
                     return Err(format!("pane {pane_id} not found"));
                 };
-                let Some(rect) = self.visible_pane_rect(pane_id) else {
+                let Some(rect) = self
+                    .find_pane_in_any_window(pane_id)
+                    .filter(|(win, _)| *win == self.active_window)
+                    .and_then(|(win, tile)| self.windows[win].tree.tiles.rect(tile)) else {
                     return Err(format!(
-                        "pane {pane_id}: no known screen rect (pane has not rendered yet)"
+                        "pane {pane_id}: not on screen"
                     ));
                 };
                 Some(rect)

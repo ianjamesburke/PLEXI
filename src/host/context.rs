@@ -95,31 +95,6 @@ impl<'de> Deserialize<'de> for ContextName {
     }
 }
 
-/// The root a focused pane or view offers, captured when the action is
-/// taken. `scope` is the supplying terminal's incarnation; a view has none.
-#[derive(Debug, Clone)]
-pub(crate) struct PaneCwd {
-    pub(crate) target_context_id: u64,
-    pub(crate) scope: Option<crate::host::plugin_timeline::AdmittedScope>,
-    pub(crate) cwd: PathBuf,
-}
-
-impl PartialEq for PaneCwd {
-    fn eq(&self, other: &Self) -> bool {
-        self.target_context_id == other.target_context_id
-            && self.cwd == other.cwd
-            && match (&self.scope, &other.scope) {
-                (None, None) => true,
-                (Some(a), Some(b)) => {
-                    a.revision == b.revision && std::sync::Arc::ptr_eq(&a.authority, &b.authority)
-                }
-                _ => false,
-            }
-    }
-}
-
-impl Eq for PaneCwd {}
-
 pub(crate) enum WindowMenuAction {
     Rename,
     EditDescription,
@@ -128,7 +103,7 @@ pub(crate) enum WindowMenuAction {
     MoveDown,
     MoveToBottom,
     Delete,
-    SetRoot(PaneCwd),
+    SetRoot(PathBuf),
     /// Open the text-input overlay to set the root interactively.
     OpenRootOverlay(u64),
     Park,
@@ -155,14 +130,6 @@ pub struct Context {
     pub description: Option<String>,
     /// Stable unique ID, assigned at creation and never reused.
     pub context_id: u64,
-    /// Parent context_id for sub-contexts. None = top-level.
-    #[serde(default)]
-    pub parent_id: Option<u64>,
-    /// Nesting depth. 0 = root level. Capped at 3.
-    /// Kept for backward-compatible deserialization but should be derived
-    /// from `parent_id` chain at runtime.
-    #[serde(default)]
-    pub depth: u32,
     /// When true, this context is parked: hidden from the active sidebar list,
     /// collapsed into a "Parked (N)" divider at the bottom. All panes stay alive.
     #[serde(default)]
@@ -193,10 +160,6 @@ impl<'de> Deserialize<'de> for Context {
             description: Option<String>,
             context_id: u64,
             #[serde(default)]
-            parent_id: Option<u64>,
-            #[serde(default)]
-            depth: u32,
-            #[serde(default)]
             parked: bool,
         }
 
@@ -212,8 +175,6 @@ impl<'de> Deserialize<'de> for Context {
             root,
             description: raw.description,
             context_id: raw.context_id,
-            parent_id: raw.parent_id,
-            depth: raw.depth,
             parked: raw.parked,
         })
     }
@@ -237,17 +198,10 @@ pub struct Window {
     pub window_id: u64,
     /// The context this window belongs to.
     pub context_id: u64,
-    /// Rebuilds and departures since the window was created, which admitted
-    /// launches bind (stint 1632). Every in-place tree rebuild calls
-    /// [`Window::note_tree_rebuilt`] and every pane removal calls
-    /// [`Window::note_pane_departed`].
-    pub tree_history: TreeHistory,
 }
 
-/// A window's panes by id. Reads see a plain map. Membership changes go
-/// through [`Window`] so each one advances the window's [`TreeHistory`]
-/// (stint 1632): there is no way to overwrite an occupied slot, or to take a
-/// pane out and put another under its id, without recording it.
+/// A window's panes by id. An occupied slot is never overwritten: that would
+/// end the terminal in it.
 #[derive(Default)]
 pub(crate) struct PaneMap(HashMap<PaneId, Pane>);
 
@@ -284,7 +238,6 @@ impl PaneMap {
                 Err(OccupiedSlot(pane_id))
             }
             std::collections::hash_map::Entry::Vacant(slot) => {
-                mark_installed(&pane);
                 slot.insert(pane);
                 Ok(())
             }
@@ -292,17 +245,8 @@ impl PaneMap {
     }
 }
 
-/// A terminal's authority handle becomes `Live` when the pane is installed
-/// (stint 1632).
-fn mark_installed(pane: &Pane) {
-    if let Some(authority) = pane.terminal_incarnation().and_then(|t| t.authority()) {
-        authority.mark_live();
-    }
-}
-
 impl From<HashMap<PaneId, Pane>> for PaneMap {
     fn from(panes: HashMap<PaneId, Pane>) -> Self {
-        panes.values().for_each(mark_installed);
         Self(panes)
     }
 }
@@ -310,7 +254,6 @@ impl From<HashMap<PaneId, Pane>> for PaneMap {
 impl FromIterator<(PaneId, Pane)> for PaneMap {
     fn from_iter<I: IntoIterator<Item = (PaneId, Pane)>>(iter: I) -> Self {
         let panes: HashMap<PaneId, Pane> = iter.into_iter().collect();
-        panes.values().for_each(mark_installed);
         Self(panes)
     }
 }
@@ -323,70 +266,9 @@ impl IntoIterator for PaneMap {
     }
 }
 
-/// What happened to a window's tree, for launches admitted against it. Tile
-/// ids restart when a tree is rebuilt, so a `TileId` or an empty tree means
-/// the same node only while no rebuild happened; a pane anchor means the same
-/// placement only while that pane never left the window.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TreeHistory {
-    generation: u64,
-    rebuilt_at: u64,
-    /// Generation at which each pane last left. Bounded by the panes that
-    /// ever left this window during the host's lifetime.
-    departed_at: HashMap<PaneId, u64>,
-}
-
-impl TreeHistory {
-    /// Advances on every rebuild, every departure and every occupant swap.
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub(crate) fn rebuilt_since(&self, generation: u64) -> bool {
-        self.rebuilt_at > generation
-    }
-
-    pub(crate) fn departed_since(&self, pane_id: PaneId, generation: u64) -> bool {
-        self.departed_at
-            .get(&pane_id)
-            .is_some_and(|&at| at > generation)
-    }
-}
-
 impl Window {
-    /// Record that the tree was replaced in place: every earlier tile id and
-    /// pane membership is void.
-    pub(crate) fn note_tree_rebuilt(&mut self) {
-        let history = &mut self.tree_history;
-        history.generation += 1;
-        history.rebuilt_at = history.generation;
-    }
-
-    /// Record a structural edit that kept every pane in the window (a drag
-    /// and drop): container nodes admitted before it are stale even if a
-    /// later edit restores the same shape (stint 1632).
-    pub(crate) fn note_structural_edit(&mut self) {
-        self.tree_history.generation += 1;
-        log::info!(
-            "tree_history: window {} structural edit -> generation {}",
-            self.window_id,
-            self.tree_history.generation
-        );
-    }
-
-    /// Record that `pane_id` left this window.
-    pub(crate) fn note_pane_departed(&mut self, pane_id: PaneId) {
-        let history = &mut self.tree_history;
-        history.generation += 1;
-        history.departed_at.insert(pane_id, history.generation);
-    }
-
-    /// Exchange the panes occupying tiles `a` and `b`. Both panes stay in the
-    /// window, but every container above them changed what it holds, so the
-    /// edit advances the generation: a container anchor admitted before a
-    /// swap is stale even after a swap back (stint 1632). Returns the panes
-    /// now at `a` and `b`, or `None` (and changes nothing) unless both tiles
-    /// hold panes.
+    /// Exchange the panes in tiles `a` and `b`. Returns the panes now there, or
+    /// `None` (and changes nothing) unless both tiles hold panes.
     pub(crate) fn swap_tile_occupants(&mut self, a: TileId, b: TileId) -> Option<(PaneId, PaneId)> {
         let pane_at = |tile| match self.tree.tiles.get(tile) {
             Some(Tile::Pane(pane_id)) => Some(*pane_id),
@@ -398,17 +280,9 @@ impl Window {
                 *pane_id = occupant;
             }
         }
-        self.tree_history.generation += 1;
         Some((pane_b, pane_a))
     }
 
-    /// Move every pane of `other` into this window's vacant slots. A pane
-    /// whose id is already taken here is refused and dropped.
-    pub(crate) fn adopt_panes(&mut self, other: PaneMap) {
-        for (pane_id, pane) in other {
-            let _refused_and_logged = self.panes.insert(pane_id, pane);
-        }
-    }
 
     /// Replace whatever occupies `pane_id`'s slot with `pane` (test
     /// fixtures that swap a placeholder for a real terminal).
@@ -420,41 +294,9 @@ impl Window {
             .expect("the slot is vacant once its occupant is taken");
     }
 
-    /// Take `pane_id` out of this window, recording that it left.
+    /// Take `pane_id` out of this window.
     pub(crate) fn take_pane(&mut self, pane_id: PaneId) -> Option<Pane> {
-        let pane = self.panes.0.remove(&pane_id)?;
-        self.note_pane_departed(pane_id);
-        Some(pane)
-    }
-
-    /// Cover the occupant of `pane_id`'s slot with `build(occupant)`. The slot
-    /// keeps its pane and tile ids, but its occupant changed, so a launch
-    /// admitted against it is stale (stint 1632). `false` when the slot is
-    /// empty.
-    pub(crate) fn push_overlay(
-        &mut self,
-        pane_id: PaneId,
-        build: impl FnOnce(Pane) -> Pane,
-    ) -> bool {
-        let Some(occupant) = self.panes.0.remove(&pane_id) else {
-            return false;
-        };
-        self.panes.0.insert(pane_id, build(occupant));
-        self.note_pane_departed(pane_id);
-        true
-    }
-
-    /// Hand `pane_id`'s slot back to the pane its overlay covers and return
-    /// the overlay. Advances membership like [`Self::push_overlay`]; a probe
-    /// that finds no overlay changes nothing.
-    pub(crate) fn pop_overlay(&mut self, pane_id: PaneId) -> Option<Pane> {
-        let covered = match self.panes.get_mut(&pane_id) {
-            Some(Pane::View(view)) => view.overlay_replaced.take()?,
-            _ => return None,
-        };
-        let overlay = self.panes.0.insert(pane_id, *covered);
-        self.note_pane_departed(pane_id);
-        overlay
+        self.panes.0.remove(&pane_id)
     }
 
     pub(crate) fn find_ancestor_tabs(&self, tile_id: TileId) -> Option<(TileId, TileId)> {
@@ -681,31 +523,14 @@ impl Window {
         self.panes.get(&pane_id)
     }
 
-    pub(crate) fn focused_root_source(&self, target_context_id: u64) -> Option<PaneCwd> {
+    /// The directory the focused pane's shell is in right now.
+    pub(crate) fn focused_root_source(&self) -> Option<PathBuf> {
         let pane = self.visible_pane_in(self.focused_pane?)?;
-        let (scope, cwd) = match pane.as_terminal() {
-            Some(terminal) => (
-                terminal
-                    .authority()
-                    .map(crate::host::plugin_timeline::AdmittedScope::of),
-                shell::get_pid_cwd_fresh(terminal.backend.child_pid())?,
-            ),
-            None => (None, pane.as_view()?.workspace_root.clone()),
-        };
-        Some(PaneCwd {
-            target_context_id,
-            scope,
-            cwd,
-        })
+        shell::get_pid_cwd_fresh(pane.backend.child_pid())
     }
 
     pub(crate) fn get_focused_pane_cwd(&self, tile_id: TileId) -> Option<PathBuf> {
-        let pane = self.visible_pane_in(tile_id)?;
-        if let Some(terminal) = pane.as_terminal() {
-            shell::get_pid_cwd(terminal.backend.child_pid())
-        } else {
-            pane.as_view().map(|app| app.workspace_root.clone())
-        }
+        self.visible_pane_in(tile_id)?.cwd()
     }
 }
 

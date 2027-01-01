@@ -1,666 +1,20 @@
-//! Multi-context and workspace persistence: new context, reset, delete,
-//! and on-disk workspace save.
+//! Contexts, pages and the saved workspace: create, switch, park, delete, save.
 
 use crate::app::PlexiApp;
-use crate::broker::pane_authority::GrantSource;
-use crate::broker::permit::{ContextRootProof, SetContextRoot};
 use crate::host::context::{ContextName, Window};
-use crate::host::pane::TerminalPane;
-use crate::host::shell;
-use plexi_host_model::model::PaneId;
+use crate::host::pane::Pane;
 use crate::workspace::WorkspaceFile;
-use std::collections::{HashMap, HashSet};
+use plexi_host_model::model::PaneId;
 use std::path::{Path, PathBuf};
 
-/// Classification of how a new context was spawned (stint 1008).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NewContextKind {
-    Empty,
-    AtPath,
-}
-
-/// Recorded stage durations for a completed new context initialization (stint 1008).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NewContextTiming {
-    pub(crate) context_id: u64,
-    pub(crate) kind: NewContextKind,
-    pub(crate) id_resolve: std::time::Duration,
-    pub(crate) pane_spawn: std::time::Duration,
-    pub(crate) router_register: std::time::Duration,
-    pub(crate) total: std::time::Duration,
-}
-
-/// Auto-initialize a project workspace at `root` if one does not already exist.
-///
-/// Calls the shared `init_workspace` function which creates all workspace files
-/// (workspace.toml, secrets.toml, plugins.toml, commands.toml) under the channel dir.
-///
-/// Idempotent — skips if the channel dir already has workspace.toml.
-/// Non-fatal — logs warn on failure but never prevents the root from being set.
-/// Ensure `<root>/.plexi/.gitignore` covers `plugin_states/` so a user can never
-/// accidentally commit their plugin state with a project (standing ruling: plugin
-/// state is personal, single-user, local data). Idempotent; preserves any
-/// existing user rules. Every path that creates or rewrites a context root
-/// calls this.
-pub(super) fn ensure_context_state_ignore(root: &std::path::Path) {
-    if let Err(error) = crate::workspace::secrets::ensure_plugin_state_gitignore(root) {
-        log::warn!(
-            "could not ensure {}/.plexi/.gitignore covers plugin_states/: {error}",
-            root.display()
-        );
-    }
-}
-
-fn auto_init_workspace(root: &std::path::Path) {
-    if let Err(error) = crate::host::anchor::check_workspace_init_root(root) {
-        log::info!("auto_init_workspace: {error}");
-        return;
-    }
-
-    ensure_context_state_ignore(root);
-
-    let channel_dir = crate::config::workspace_channel_dir();
-    let channel_path = root.join(&channel_dir);
-    if channel_path.exists() {
-        log::info!(
-            "auto_init_workspace: already initialized at {}",
-            root.display()
-        );
-        return;
-    }
-    match crate::workspace::secrets::init_workspace(root, &channel_dir) {
-        Ok(cfg) => log::info!(
-            "auto_init_workspace: created {}/{channel_dir} workspace_id={}",
-            root.display(),
-            cfg.id
-        ),
-        Err(e) => log::warn!(
-            "auto_init_workspace: could not create {}/{channel_dir}: {e}",
-            root.display()
-        ),
-    }
-}
-
-fn persisted_next_pane_id(host_next: u64, windows: &[crate::workspace::SavedWindow]) -> u64 {
-    let next_from_saved = windows
-        .iter()
-        .flat_map(|win| win.panes.iter().map(|pane| pane.id))
-        .max()
-        .map(|id| id.saturating_add(1))
-        .unwrap_or(host_next);
-    host_next.max(next_from_saved)
-}
-
-fn two_windows_mut(
-    windows: &mut [Window],
-    first: usize,
-    second: usize,
-) -> (&mut Window, &mut Window) {
-    debug_assert_ne!(first, second, "cannot borrow the same window twice");
-    if first < second {
-        let (left, right) = windows.split_at_mut(second);
-        (&mut left[first], &mut right[0])
-    } else {
-        let (left, right) = windows.split_at_mut(first);
-        (&mut right[0], &mut left[second])
-    }
-}
-
-/// Revoke pane credentials and stop bound builtin children at logical removal.
-/// Background disposal of the window may run much later.
-fn revoke_window_pane_credentials(window: &mut Window) {
-    for pane in window.panes.values_mut() {
-        pane.revoke_credentials();
-    }
-}
-
-/// Dispose of logically removed windows off the UI thread after synchronous
-/// credential revocation and builtin child shutdown (stint 1632).
-fn dispose_removed_windows(mut windows: Vec<Window>, what: &'static str) {
-    for window in &mut windows {
-        revoke_window_pane_credentials(window);
-    }
-    log::info!(
-        "{what}: disposing {} window(s) off UI thread",
-        windows.len()
-    );
-    #[cfg(test)]
-    if disposal::held(&mut windows) {
-        return;
-    }
-    std::thread::spawn(move || {
-        let start = std::time::Instant::now();
-        drop(windows);
-        log::debug!(
-            "{what}: window disposal thread finished in {:?}",
-            start.elapsed()
-        );
-    });
-}
-
-/// Hold removed windows instead of disposing of them, so a test can observe
-/// a removed pane while its backend is still alive.
-#[cfg(test)]
-pub(crate) mod disposal {
-    use std::cell::RefCell;
-
-    thread_local! {
-        static HELD: RefCell<Option<Vec<super::Window>>> = const { RefCell::new(None) };
-    }
-
-    /// Hold every window this thread disposes of until the guard drops.
-    pub(crate) fn hold() -> Guard {
-        HELD.with(|held| *held.borrow_mut() = Some(Vec::new()));
-        Guard
-    }
-
-    pub(crate) struct Guard;
-
-    impl Guard {
-        /// How many removed windows are held, undisposed.
-        pub(crate) fn held_count(&self) -> usize {
-            HELD.with(|held| held.borrow().as_ref().map_or(0, Vec::len))
-        }
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            HELD.with(|held| held.borrow_mut().take());
-        }
-    }
-
-    pub(super) fn held(windows: &mut Vec<super::Window>) -> bool {
-        HELD.with(|held| match held.borrow_mut().as_mut() {
-            Some(slot) => {
-                slot.append(windows);
-                true
-            }
-            None => false,
-        })
-    }
-}
-
-fn clone_tile_subtree(
-    source_tiles: &egui_tiles::Tiles<PaneId>,
-    source_id: egui_tiles::TileId,
-    dest_tiles: &mut egui_tiles::Tiles<PaneId>,
-    tile_map: &mut HashMap<egui_tiles::TileId, egui_tiles::TileId>,
-) -> Option<egui_tiles::TileId> {
-    if let Some(mapped) = tile_map.get(&source_id) {
-        return Some(*mapped);
-    }
-
-    let tile = source_tiles.get(source_id)?;
-    let new_id = match tile {
-        egui_tiles::Tile::Pane(pane_id) => dest_tiles.insert_pane(*pane_id),
-        egui_tiles::Tile::Container(egui_tiles::Container::Linear(linear)) => {
-            let child_pairs: Option<Vec<_>> = linear
-                .children
-                .iter()
-                .map(|&child| {
-                    clone_tile_subtree(source_tiles, child, dest_tiles, tile_map)
-                        .map(|new_child| (child, new_child))
-                })
-                .collect();
-            let child_pairs = child_pairs?;
-            let new_children: Vec<_> = child_pairs
-                .iter()
-                .map(|(_, new_child)| *new_child)
-                .collect();
-            let mut new_linear = egui_tiles::Linear::new(linear.dir, new_children);
-            for (old_child, new_child) in child_pairs {
-                new_linear
-                    .shares
-                    .set_share(new_child, linear.shares[old_child]);
-            }
-            dest_tiles.insert_container(new_linear)
-        }
-        egui_tiles::Tile::Container(egui_tiles::Container::Tabs(tabs)) => {
-            let child_pairs: Option<Vec<_>> = tabs
-                .children
-                .iter()
-                .map(|&child| {
-                    clone_tile_subtree(source_tiles, child, dest_tiles, tile_map)
-                        .map(|new_child| (child, new_child))
-                })
-                .collect();
-            let child_pairs = child_pairs?;
-            let new_children: Vec<_> = child_pairs
-                .iter()
-                .map(|(_, new_child)| *new_child)
-                .collect();
-            let mut new_tabs = egui_tiles::Tabs::new(new_children);
-            new_tabs.active = tabs.active.and_then(|active| {
-                child_pairs
-                    .iter()
-                    .find_map(|(old_child, new_child)| (*old_child == active).then_some(*new_child))
-            });
-            dest_tiles.insert_container(new_tabs)
-        }
-        egui_tiles::Tile::Container(egui_tiles::Container::Grid(grid)) => {
-            let child_pairs: Option<Vec<_>> = grid
-                .children()
-                .copied()
-                .map(|child| {
-                    clone_tile_subtree(source_tiles, child, dest_tiles, tile_map)
-                        .map(|new_child| (child, new_child))
-                })
-                .collect();
-            let child_pairs = child_pairs?;
-            let new_children: Vec<_> = child_pairs
-                .iter()
-                .map(|(_, new_child)| *new_child)
-                .collect();
-            let mut new_grid = egui_tiles::Grid::new(new_children);
-            new_grid.layout = grid.layout;
-            new_grid.col_shares = grid.col_shares.clone();
-            new_grid.row_shares = grid.row_shares.clone();
-            dest_tiles.insert_container(new_grid)
-        }
-    };
-
-    tile_map.insert(source_id, new_id);
-    Some(new_id)
-}
-
-fn map_focus_tile(
-    tile_map: &HashMap<egui_tiles::TileId, egui_tiles::TileId>,
-    source_tile: Option<egui_tiles::TileId>,
-) -> Option<egui_tiles::TileId> {
-    source_tile.and_then(|tile| tile_map.get(&tile).copied())
-}
-
-fn reserve_grid_slot(
-    occupied: &mut HashSet<(u32, u32)>,
-    preferred_x: u32,
-    preferred_y: u32,
-) -> (u32, u32) {
-    if occupied.insert((preferred_x, preferred_y)) {
-        return (preferred_x, preferred_y);
-    }
-
-    let mut x = 0;
-    loop {
-        if occupied.insert((x, preferred_y)) {
-            return (x, preferred_y);
-        }
-        x += 1;
-    }
-}
-
-/// Where a new child context attaches, and what its window is seeded with.
-pub(crate) struct ChildContextSpec {
-    /// Parent context id — the caller's `PLEXI_CONTEXT_ID`. Authoritative when
-    /// present: two contexts can share a name, so resolving by name alone
-    /// silently nests under whichever was created first.
-    pub parent_id: Option<u64>,
-    /// Parent context name. Consulted only when `parent_id` is absent — a
-    /// present-but-unknown id is an error, never a reason to guess by name.
-    pub parent_name: String,
-    /// Explicit name for the child context. When `None` the name is derived
-    /// from the path (or the anchor's `[context]` defaults). Set it here rather
-    /// than renaming afterwards: the panes are spawned with this name in
-    /// `PLEXI_CONTEXT_NAME`, so a later rename would leave running agents
-    /// advertising a name the router no longer uses.
-    pub name: Option<String>,
-    /// Root path and working directory for the child context.
-    pub path: PathBuf,
-    /// Portal tile orientation in the parent window: `true` splits side-by-side.
-    pub portal_vertical: bool,
-    /// `true` places the portal before the anchor tile (left / up).
-    pub portal_first: bool,
-    /// Pane in the parent to anchor the portal split at; falls back to the
-    /// parent's focused pane when absent or unknown.
-    pub anchor_pane: Option<u64>,
-    /// One entry per pane to seed in the child window, in order; `None` launches
-    /// a plain shell. Never empty.
-    pub panes: Vec<Option<String>>,
-    /// How the seeded panes are arranged inside the child's single window.
-    pub layout: plexi_protocol::SubContextLayout,
-    /// The verified source the seeded panes are admitted from (stint 1632).
-    pub source: crate::broker::pane_authority::GrantSource,
-}
-
-impl ChildContextSpec {
-    /// The historical single-terminal child: one plain shell, tiled.
-    pub fn single_terminal(
-        parent_id: Option<u64>,
-        parent_name: String,
-        path: PathBuf,
-        portal_vertical: bool,
-        portal_first: bool,
-        anchor_pane: Option<u64>,
-        source: GrantSource,
-    ) -> Self {
-        Self {
-            parent_id,
-            parent_name,
-            name: None,
-            path,
-            portal_vertical,
-            portal_first,
-            anchor_pane,
-            panes: vec![None],
-            layout: plexi_protocol::SubContextLayout::default(),
-            source,
-        }
-    }
-}
-
-/// What a successful [`PlexiApp::new_child_context`] created.
-pub(crate) struct ChildContext {
-    pub context_id: u64,
-    /// Seeded pane ids, in the order their commands were given.
-    pub pane_ids: Vec<PaneId>,
-    /// The parent window the portal was inserted into, and its focused tile,
-    /// both captured *before* the insert. A caller that pushes a depth entry
-    /// must use these rather than the globally active window: a background pane
-    /// can create a sub-context while the user is looking at another context
-    /// entirely, and a depth entry pairing this parent with an unrelated window
-    /// cannot restore the caller's location on zoom-out.
-    pub parent_window_id: Option<u64>,
-    pub parent_focused_pane: Option<egui_tiles::TileId>,
+/// End the shells of removed windows off the UI thread: each waits for its
+/// process to go.
+fn dispose_removed_windows(windows: Vec<Window>, what: &'static str) {
+    log::info!("{what}: disposing {} window(s)", windows.len());
+    std::thread::spawn(move || drop(windows));
 }
 
 impl PlexiApp {
-    /// Resolve a parent context to a router index: by `id` when one is given,
-    /// otherwise by case-insensitive `name`.
-    ///
-    /// An `id` that names no live context resolves to `None` — it does **not**
-    /// fall back to the name. Names are not unique, so a stale
-    /// `PLEXI_CONTEXT_ID` (its context deleted) plus a name another context
-    /// happens to share would silently attach the child to a stranger. Failing
-    /// loudly is the only safe answer.
-    pub(crate) fn resolve_parent_context(&self, id: Option<u64>, name: &str) -> Option<usize> {
-        match id {
-            Some(want) => self.router.position(|c| c.context_id == want),
-            None => self
-                .router
-                .position(|c| c.name.displayed().eq_ignore_ascii_case(name)),
-        }
-    }
-
-    /// Create a child context nested under `spec`'s parent, seeded with exactly
-    /// `spec.panes.len()` terminals in one window (portal model — no pane
-    /// adoption). Inserts a Portal tile into the parent window as a sibling of
-    /// the anchor tile. No depth cap.
-    pub(crate) fn new_child_context(
-        &mut self,
-        spec: ChildContextSpec,
-    ) -> Result<ChildContext, String> {
-        let ChildContextSpec {
-            parent_id: want_parent_id,
-            parent_name,
-            name: explicit_name,
-            path,
-            portal_vertical: vertical,
-            portal_first: new_pane_first,
-            anchor_pane,
-            panes: pane_commands,
-            layout,
-            source,
-        } = spec;
-        if pane_commands.is_empty() {
-            return Err("child context requires at least one pane".to_string());
-        }
-        let parent_idx = self
-            .resolve_parent_context(want_parent_id, &parent_name)
-            .ok_or_else(|| match want_parent_id {
-                Some(id) => format!(
-                    "no context with id {id} — PLEXI_CONTEXT_ID is stale (its context was closed); \
-                     open a new pane or pass an explicit parent"
-                ),
-                None => format!("no context named '{parent_name}'"),
-            })?;
-        let parent_id = self.router.get(parent_idx).context_id;
-        let parent_depth = self.router.get(parent_idx).depth;
-        let child_depth = parent_depth + 1;
-
-        let ctx_id = self.next_window_id;
-        self.next_window_id += 1;
-        let win_id = self.next_window_id;
-        self.next_window_id += 1;
-
-        // Check for anchor defaults from .plexi/workspace.toml [context] section.
-        let anchor = crate::host::anchor::Anchor::detect(&path);
-        let (ctx_name, ctx_description) =
-            match anchor.as_ref().and_then(|a| a.context_defaults.as_ref()) {
-                Some(defaults) => {
-                    let name = defaults.name.clone().unwrap_or_else(|| {
-                        path.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| format!("Sub-context {}", self.router.len() + 1))
-                    });
-                    (name, defaults.description.clone())
-                }
-                None => {
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| format!("Sub-context {}", self.router.len() + 1));
-                    (name, None)
-                }
-            };
-        // An explicit name wins over the derived one, and must be settled here:
-        // the panes below are spawned with it in PLEXI_CONTEXT_NAME.
-        let ctx_name = explicit_name.unwrap_or(ctx_name);
-
-        log::info!(
-            "new_child_context: parent_id={parent_id} parent_depth={parent_depth} \
-             child_depth={child_depth} name={ctx_name} panes={} layout={layout:?} path={}",
-            pane_commands.len(),
-            path.display()
-        );
-
-        // 1. Build the child window's panes. Their PLEXI_CONTEXT_* env is
-        // stamped from the child's own identity, which is not in the router
-        // yet — hence the explicit PaneContextEnv rather than the active
-        // window's context.
-        let child_env = super::create::PaneContextEnv {
-            context_id: ctx_id,
-            name: ctx_name.clone(),
-            description: ctx_description.clone().unwrap_or_default(),
-            root: Some(path.clone()),
-            depth: child_depth,
-        };
-        // The seeded panes are admitted from the request's verified source;
-        // the anchor pane is placement only.
-        let Some((child_tree, child_panes, child_root_tile, child_pane_ids)) =
-            self.create_context_pane_set(&child_env, path.clone(), &pane_commands, layout, &source)
-        else {
-            log::error!("new_child_context: failed to create terminals for child context");
-            return Err("failed to create terminals for child context".to_string());
-        };
-
-        // 2. Insert Portal tile into the parent window via the standard split path.
-        // An explicit anchor pane (the CLI caller's pane, from --pane or
-        // PLEXI_PANE_ID) selects both the parent window and the split target;
-        // otherwise fall back to the parent's active window and its focused pane.
-        let portal_anchor = anchor_pane.and_then(|pid| {
-            self.windows
-                .iter()
-                .position(|w| w.context_id == parent_id && w.tree.tiles.find_pane(&pid).is_some())
-                .map(|idx| (idx, pid))
-        });
-        if anchor_pane.is_some() && portal_anchor.is_none() {
-            log::warn!(
-                "new_child_context: anchor pane {anchor_pane:?} not found in parent \
-                 ctx_id={parent_id} — falling back to focused pane"
-            );
-        }
-        let parent_win_idx = portal_anchor.map(|(idx, _)| idx).or_else(|| {
-            let preferred = self.context_active_window.get(&parent_id).copied();
-            preferred
-                .and_then(|wid| {
-                    self.windows
-                        .iter()
-                        .position(|w| w.window_id == wid && w.context_id == parent_id)
-                })
-                .or_else(|| self.windows.iter().position(|w| w.context_id == parent_id))
-        });
-        // The caller's window, from `parent_win_idx`. A depth entry built from
-        // `active_window` would be wrong whenever the request came from a pane
-        // the user is not currently looking at.
-        let parent_window_id = parent_win_idx.map(|idx| self.windows[idx].window_id);
-        let sub_ctx_pane_id = self.host.alloc_pane_id();
-        if let Some(parent_win_idx) = parent_win_idx {
-            let split_target = portal_anchor
-                .and_then(|(_, pid)| self.windows[parent_win_idx].tree.tiles.find_pane(&pid))
-                .or(self.windows[parent_win_idx].focused_pane);
-            crate::pane_ops::layout::insert_split_tile(
-                &mut self.windows[parent_win_idx].tree,
-                split_target,
-                sub_ctx_pane_id,
-                vertical,
-                crate::host::command::ShareRatio {
-                    numerator: 1.0,
-                    denominator: 1.0,
-                },
-                new_pane_first,
-            );
-            if self.windows[parent_win_idx]
-                .panes
-                .insert(
-                    sub_ctx_pane_id,
-                    crate::host::pane::Pane::Portal(Box::new(crate::host::pane::PortalPane {
-                        pane_id: sub_ctx_pane_id,
-                        target_context_id: ctx_id,
-                        context_state: None,
-                    })),
-                )
-                .is_err()
-            {
-                return Err(format!("portal pane {sub_ctx_pane_id} id is taken"));
-            }
-            // The parent window is saved settled (stint 1440).
-            self.windows[parent_win_idx].simplify_and_reconcile();
-        } else {
-            log::warn!(
-                "new_child_context: parent ctx_id={parent_id} has no window — child context has no Portal tile"
-            );
-        }
-        // Read after the settle: simplifying the parent window may re-id the
-        // focused tile, and the depth entry must point at the live one.
-        let parent_focused_pane = parent_win_idx.and_then(|idx| self.windows[idx].focused_pane);
-
-        // 3. Register the child context + window.
-        ensure_context_state_ignore(&path);
-        self.router.push(crate::host::context::Context {
-            name: ContextName::custom(ctx_name),
-            root: path.clone(),
-            description: ctx_description,
-            context_id: ctx_id,
-            parent_id: Some(parent_id),
-            depth: child_depth,
-            parked: false,
-        });
-        self.windows.push(crate::host::context::Window {
-            name: String::new(),
-            path,
-            tree: child_tree,
-            panes: (child_panes).into(),
-            focused_pane: Some(child_root_tile),
-            zoomed_pane: None,
-            grid_x: 0,
-            grid_y: 0,
-            window_id: win_id,
-            context_id: ctx_id,
-            tree_history: Default::default(),
-        });
-        self.context_active_window.insert(ctx_id, win_id);
-
-        self.mark_workspace_dirty();
-        Ok(ChildContext {
-            context_id: ctx_id,
-            pane_ids: child_pane_ids,
-            parent_window_id,
-            parent_focused_pane,
-        })
-    }
-
-    /// Create a new empty child context under the current context and auto-zoom
-    /// into it. Bound to Cmd+Shift+Option+N. Uses the current context's path as
-    /// the child's working directory and names the child "Sub-context N".
-    pub(crate) fn new_child_context_from_keyboard(&mut self, source: GrantSource) {
-        let parent_ctx_id = self.router.active().context_id;
-        let parent_name = self.router.active().name.to_string();
-        let parent_path = self.router.active().root.clone();
-        let current_win_id = self.windows[self.active_window].window_id;
-        let current_focused = self.windows[self.active_window].focused_pane;
-
-        log::info!(
-            "new_child_context_from_keyboard: parent_ctx_id={parent_ctx_id} parent_name={parent_name} path={}",
-            parent_path.display()
-        );
-
-        match self.new_child_context(ChildContextSpec::single_terminal(
-            Some(parent_ctx_id),
-            parent_name.clone(),
-            parent_path,
-            true,
-            false,
-            None,
-            source,
-        )) {
-            Ok(_) => {
-                let new_ctx_idx = self.router.len() - 1;
-                self.router
-                    .push_depth(parent_ctx_id, current_win_id, current_focused);
-                self.switch_workspace(new_ctx_idx);
-                log::info!(
-                    "new_child_context_from_keyboard: zoomed into child ctx_id={}",
-                    self.router.active().context_id
-                );
-            }
-            Err(e) => {
-                log::warn!("new_child_context_from_keyboard: failed to create child context: {e}");
-            }
-        }
-    }
-
-    pub(crate) fn push_pane_to_subcontext(
-        &mut self,
-        name: Option<String>,
-        target_pane: Option<u64>,
-    ) {
-        // An explicit pane (the caller's PLEXI_PANE_ID over IPC) selects both
-        // the window and the tile; otherwise the focused pane is pushed.
-        let target = target_pane.and_then(|pid| {
-            self.windows
-                .iter()
-                .enumerate()
-                .find_map(|(idx, w)| w.tree.tiles.find_pane(&pid).map(|tile| (idx, tile)))
-        });
-        if target_pane.is_some() && target.is_none() {
-            log::warn!(
-                "push_pane_to_subcontext: pane {target_pane:?} not found — falling back to focused pane"
-            );
-        }
-        let (parent_win_idx, target_tile) = match target {
-            Some(t) => t,
-            None => {
-                let win_idx = self.active_window;
-                let Some(focused_tile) = self.windows[win_idx].focused_pane else {
-                    log::warn!("push_pane_to_subcontext: no focused pane");
-                    return;
-                };
-                (win_idx, focused_tile)
-            }
-        };
-        let Some(egui_tiles::Tile::Pane(pane_id)) =
-            self.windows[parent_win_idx].tree.tiles.get(target_tile)
-        else {
-            return;
-        };
-        let pane_id = *pane_id;
-        self.wrap_panes_to_subcontext(&[pane_id], pane_id, name);
-    }
-
-    pub(crate) fn new_context(&mut self, source: crate::broker::pane_authority::GrantSource) {
-        log::info!("new_context: creating new top-level context");
-        self.new_context_empty(source);
-    }
-
     pub(crate) fn auto_context_name_for_path(
         &self,
         context_id: u64,
@@ -758,250 +112,99 @@ impl PlexiApp {
         let displayed = name.displayed().to_owned();
         self.router.get_mut(ctx_idx).name = name;
         log::info!("context_rename: context_id={context_id} name={displayed}");
-        let context_root = self.router.get(ctx_idx).root.clone();
-        crate::host::event_log::emit_scoped(
-            crate::host::event_log::HostEvent::ContextRenamed {
-                context_id,
-                name: displayed.clone(),
-                timestamp: crate::host::event_log::now_timestamp(),
-            },
-            Some(&context_root),
-        );
         self.mark_workspace_dirty();
         displayed
     }
 
-    /// Create a new standalone empty context at the home directory.
-    fn new_context_empty(&mut self, source: crate::broker::pane_authority::GrantSource) {
-        let total_start = std::time::Instant::now();
-        let cwd = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-        log::info!("new_context_empty: cwd={}", cwd.display());
+    /// Open a context at the home directory. It is named after the directory
+    /// its shell reports.
+    pub(crate) fn new_context(&mut self) {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        self.create_context(home, ContextName::auto(String::new()));
+    }
 
-        let id_start = std::time::Instant::now();
-        let ctx_id = self.next_window_id;
-        self.next_window_id += 1;
-        let win_id = self.next_window_id;
-        self.next_window_id += 1;
+    /// Open a context anchored at `path`, named after it.
+    pub(crate) fn new_context_at_path(&mut self, path: PathBuf) {
+        let name = self.auto_context_name_for_path(0, &path);
+        self.create_context(path, ContextName::auto(name));
+    }
 
-        let ctx_name = self.auto_context_name_for_path(ctx_id, &cwd);
-        let context_env = super::create::PaneContextEnv {
-            context_id: ctx_id,
-            name: ctx_name.clone(),
-            description: String::new(),
-            root: Some(cwd.clone()),
-            depth: 0,
-        };
-        let id_duration = id_start.elapsed();
-
-        // Push an empty window, then seed its base root pane with the new
-        // context's identity before it is registered in the router.
-        let spawn_start = std::time::Instant::now();
-        self.windows.push(Window {
-            name: String::new(),
-            path: cwd.clone(),
-            tree: egui_tiles::Tree::empty("plexi"),
-            panes: Default::default(),
-            focused_pane: None,
-            zoomed_pane: None,
-            grid_x: 0,
-            grid_y: 0,
-            window_id: win_id,
-            context_id: ctx_id,
-            tree_history: Default::default(),
-        });
-        let new_idx = self.windows.len() - 1;
-        let launch = self.terminal_launch(source, context_env.clone(), Some(cwd.clone()), None);
-        if self.seed_window_root_pane(new_idx, launch).is_none() {
-            log::error!("new_context_empty: failed to seed root pane — aborting new context");
-            self.windows.pop();
-            return;
-        }
-        let spawn_duration = spawn_start.elapsed();
-
-        let register_start = std::time::Instant::now();
-        ensure_context_state_ignore(&cwd);
-        self.router.push(crate::host::context::Context {
-            name: ContextName::auto(String::new()),
-            root: cwd,
-            description: None,
-            context_id: ctx_id,
-            parent_id: None,
-            depth: 0,
-            parked: false,
-        });
-        self.router.activate_last();
-        self.active_window = new_idx;
-        self.context_active_window.insert(ctx_id, win_id);
-        self.apply_context_transition_effects();
-
-        self.mark_workspace_dirty();
-        let register_duration = register_start.elapsed();
-        let total_duration = total_start.elapsed();
-
-        log::info!(
-            "new_context_stage_timing: context_id={ctx_id} kind=empty total={total_duration:?} id_resolve={id_duration:?} pane_spawn={spawn_duration:?} router_register={register_duration:?}"
-        );
-        self.last_new_context_timing = Some(NewContextTiming {
-            context_id: ctx_id,
-            kind: NewContextKind::Empty,
-            id_resolve: id_duration,
-            pane_spawn: spawn_duration,
-            router_register: register_duration,
-            total: total_duration,
-        });
-        log::info!(
-            "new_context_empty: emitting ContextCreated context_id={ctx_id} name={ctx_name}"
-        );
-        let context_root = self.router.active().root.clone();
-        crate::host::event_log::emit_scoped(
-            crate::host::event_log::HostEvent::ContextCreated {
-                context_id: ctx_id,
-                name: ctx_name,
-                timestamp: crate::host::event_log::now_timestamp(),
+    /// Create a context with one terminal in it and switch to it. Nothing
+    /// changes when the terminal does not start.
+    fn create_context(&mut self, root: PathBuf, name: ContextName) {
+        let context_id = self.next_window_id;
+        let window_id = context_id + 1;
+        let launch = self.terminal_launch(
+            super::create::PaneContextEnv {
+                context_id,
+                name: name.displayed().to_owned(),
+                description: String::new(),
+                root: Some(root.clone()),
             },
-            Some(&context_root),
+            Some(root.clone()),
+            None,
         );
-    }
-
-    /// Create a new context at a specific directory path. The terminal pane
-    /// opens at `path` and the context root is set to it. Named after the
-    /// directory basename, unless the path has a `.plexi/workspace.toml` with
-    /// `[context]` defaults. Callers must call `mark_workspace_dirty()` afterward.
-    pub(crate) fn new_context_at_path(
-        &mut self,
-        path: PathBuf,
-        source: crate::broker::pane_authority::GrantSource,
-    ) {
-        let total_start = std::time::Instant::now();
-        log::info!("new_context_at_path: path={}", path.display());
-
-        let config_and_id_start = std::time::Instant::now();
-        let ctx_id = self.next_window_id;
-        self.next_window_id += 1;
-        let win_id = self.next_window_id;
-        self.next_window_id += 1;
-
-        // Resolve the identity before spawning: the root pane starts before this
-        // context is registered in the router.
-        let anchor = crate::host::anchor::Anchor::detect(&path);
-        let (ctx_name, ctx_description, name_is_custom) =
-            match anchor.as_ref().and_then(|a| a.context_defaults.as_ref()) {
-                Some(defaults) => {
-                    let name = defaults.name.clone().unwrap_or_else(|| {
-                        path.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| format!("Context {}", self.router.len() + 1))
-                    });
-                    log::info!(
-                        "new_context_at_path: applying anchor defaults name={:?} description={:?}",
-                        name,
-                        defaults.description
-                    );
-                    (name, defaults.description.clone(), defaults.name.is_some())
-                }
-                None => {
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| format!("Context {}", self.router.len() + 1));
-                    (name, None, false)
-                }
-            };
-        let context_name = if name_is_custom {
-            ContextName::custom(ctx_name)
-        } else {
-            ContextName::auto(self.auto_context_name_for_path(ctx_id, &path))
+        let pane = match self.construct_terminal(launch) {
+            Ok(pane) => pane,
+            Err(error) => {
+                log::error!("create_context: {error}");
+                self.notice(&error.to_string());
+                return;
+            }
         };
-        let context_env = super::create::PaneContextEnv {
-            context_id: ctx_id,
-            name: context_name.displayed().to_owned(),
-            description: ctx_description.clone().unwrap_or_default(),
-            root: Some(path.clone()),
-            depth: 0,
-        };
-        let config_and_id_duration = config_and_id_start.elapsed();
-
-        // Push an empty window, then seed its base root pane in place with the
-        // context identity resolved above.
-        let spawn_start = std::time::Instant::now();
+        self.next_window_id += 2;
+        if let Some(old) = self.active_focused_pane_id() {
+            let old_context = self.router.active().context_id;
+            self.context_last_pane.insert(old_context, old);
+        }
         self.windows.push(Window {
             name: String::new(),
-            path: path.clone(),
+            path: root.clone(),
             tree: egui_tiles::Tree::empty("plexi"),
             panes: Default::default(),
             focused_pane: None,
             zoomed_pane: None,
             grid_x: 0,
             grid_y: 0,
-            window_id: win_id,
-            context_id: ctx_id,
-            tree_history: Default::default(),
+            window_id,
+            context_id,
         });
-        let new_idx = self.windows.len() - 1;
-        let launch = self.terminal_launch(source, context_env.clone(), Some(path.clone()), None);
-        if self.seed_window_root_pane(new_idx, launch).is_none() {
-            log::error!(
-                "new_context_at_path: failed to seed root pane for {} — aborting new context",
-                path.display()
-            );
-            self.windows.pop();
-            return;
-        }
-        let spawn_duration = spawn_start.elapsed();
-
-        let register_start = std::time::Instant::now();
-        ensure_context_state_ignore(&path);
+        let win_idx = self.windows.len() - 1;
+        self.install_window_root(win_idx, pane);
         self.router.push(crate::host::context::Context {
-            name: context_name,
-            root: path,
-            description: ctx_description,
-            context_id: ctx_id,
-            parent_id: None,
-            depth: 0,
+            name,
+            root,
+            description: None,
+            context_id,
             parked: false,
         });
         self.router.activate_last();
-        self.active_window = new_idx;
-        self.context_active_window.insert(ctx_id, win_id);
-        self.apply_context_transition_effects();
+        self.active_window = win_idx;
+        self.context_active_window.insert(context_id, window_id);
+        self.record_focused_pane_memory();
         self.mark_workspace_dirty();
-        let register_duration = register_start.elapsed();
-        let total_duration = total_start.elapsed();
-
-        log::info!(
-            "new_context_stage_timing: context_id={ctx_id} kind=at_path total={total_duration:?} config_and_id={config_and_id_duration:?} pane_spawn={spawn_duration:?} router_register={register_duration:?}"
-        );
-        self.last_new_context_timing = Some(NewContextTiming {
-            context_id: ctx_id,
-            kind: NewContextKind::AtPath,
-            id_resolve: config_and_id_duration,
-            pane_spawn: spawn_duration,
-            router_register: register_duration,
-            total: total_duration,
-        });
+        log::info!("context: created {context_id}");
     }
 
-    /// Create a new terminal page immediately to the right of the active page
-    /// on the same grid row, then switch to it.
-    ///
-    /// This is the established Cmd+N contract.
-    pub(crate) fn new_page_right(&mut self, source: GrantSource) {
-        let ws_id = self.router.active().context_id;
-        let active_y = self.windows[self.active_window].grid_y;
-        let max_x = self
-            .windows
+    /// The first free column to the right of `context_id`'s pages on `grid_y`.
+    pub(crate) fn next_page_x(&self, context_id: u64, grid_y: u32) -> u32 {
+        self.windows
             .iter()
-            .filter(|c| c.context_id == ws_id && c.grid_y == active_y)
-            .map(|c| c.grid_x)
-            .max();
-        let new_x = match max_x {
-            Some(x) => x + 1,
-            None => 1,
-        };
-        let context = self.pane_context_env_for_context(ws_id);
+            .filter(|w| w.context_id == context_id && w.grid_y == grid_y)
+            .map(|w| w.grid_x + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Open a terminal page to the right of the active one and switch to it.
+    pub(crate) fn new_page_right(&mut self) {
+        let context_id = self.router.active().context_id;
+        let grid_y = self.windows[self.active_window].grid_y;
+        let grid_x = self.next_page_x(context_id, grid_y);
+        let context = self.pane_context_env_for_context(context_id);
         let cwd = self.default_page_cwd();
-        let launch = self.terminal_launch(source, context, Some(cwd), None);
-        self.create_page_at(new_x, active_y, ws_id, launch);
+        let launch = self.terminal_launch(context, Some(cwd), None);
+        self.create_page_at(grid_x, grid_y, context_id, launch);
     }
 
     /// The directory a user-opened page starts in: the active context's
@@ -1022,9 +225,9 @@ impl PlexiApp {
         grid_x: u32,
         grid_y: u32,
         context_id: u64,
-        launch: super::construct::TerminalLaunch,
+        launch: super::create::TerminalLaunch,
     ) -> Option<PaneId> {
-        let pane_id = launch.pane_id();
+        let pane_id = launch.pane_id;
         let pane = match self.construct_terminal(launch) {
             Ok(pane) => pane,
             Err(error) => {
@@ -1043,7 +246,7 @@ impl PlexiApp {
         grid_x: u32,
         grid_y: u32,
         context_id: u64,
-        pane: TerminalPane,
+        pane: Pane,
     ) -> PaneId {
         let pane_id = pane.id;
         let path = pane
@@ -1059,10 +262,7 @@ impl PlexiApp {
         let old_focus = self.windows[self.active_window].focused_pane;
         let mut tiles = egui_tiles::Tiles::default();
         let root_tile = tiles.insert_pane(pane_id);
-        let panes: crate::host::context::PaneMap =
-            [(pane_id, crate::host::pane::Pane::Terminal(Box::new(pane)))]
-                .into_iter()
-                .collect();
+        let panes: crate::host::context::PaneMap = [(pane_id, pane)].into_iter().collect();
         let win_id = self.next_window_id;
         self.next_window_id += 1;
         self.push_focus_history(old_window_id, old_focus);
@@ -1077,7 +277,6 @@ impl PlexiApp {
             grid_y,
             window_id: win_id,
             context_id,
-            tree_history: Default::default(),
         });
         self.active_window = self.windows.len() - 1;
         self.context_active_window.insert(context_id, win_id);
@@ -1085,80 +284,48 @@ impl PlexiApp {
         pane_id
     }
 
-    /// The single install point for a context's base root terminal pane:
-    /// constructs `launch` and installs it as window `win_idx`'s only pane.
-    /// Every path that must leave a context with a live root terminal funnels
-    /// here: fresh-profile first boot,
-    /// [`new_context_empty`](Self::new_context_empty) and
-    /// [`new_context_at_path`](Self::new_context_at_path).
-    ///
-    /// Returns `(pane_id, root_tile)`, or `None` if the terminal failed to
-    /// construct — the caller decides how to degrade.
+    /// Construct `launch` and make it window `win_idx`'s only pane. `None`
+    /// when the terminal does not start.
     pub(crate) fn seed_window_root_pane(
         &mut self,
         win_idx: usize,
-        launch: super::construct::TerminalLaunch,
+        launch: super::create::TerminalLaunch,
     ) -> Option<(PaneId, egui_tiles::TileId)> {
-        let spawn_start = std::time::Instant::now();
-        let pane_id = launch.pane_id();
-        let pane = match self.construct_terminal(launch) {
-            Ok(pane) => pane,
+        let pane_id = launch.pane_id;
+        match self.construct_terminal(launch) {
+            Ok(pane) => Some((pane_id, self.install_window_root(win_idx, pane))),
             Err(error) => {
-                log::error!("seed_window_root_pane: pane {pane_id}: {error}");
-                return None;
+                log::error!("seed_window_root_pane: {error}");
+                self.notice(&error.to_string());
+                None
             }
-        };
-        let root_tile = self.install_window_root(win_idx, pane);
-        log::info!(
-            "seed_window_root_pane: spawned root pane {pane_id} in {:?} (win_idx={win_idx})",
-            spawn_start.elapsed()
-        );
-        Some((pane_id, root_tile))
+        }
     }
 
     /// Install a constructed terminal as window `win_idx`'s whole tree,
-    /// replacing its tree and panes, focusing it and clearing any zoom.
+    /// replacing what was there.
     pub(crate) fn install_window_root(
         &mut self,
         win_idx: usize,
-        pane: TerminalPane,
+        pane: Pane,
     ) -> egui_tiles::TileId {
-        let pane_id = pane.id;
         let mut tiles = egui_tiles::Tiles::default();
-        let root_tile = tiles.insert_pane(pane_id);
-        let panes: crate::host::context::PaneMap =
-            [(pane_id, crate::host::pane::Pane::Terminal(Box::new(pane)))]
-                .into_iter()
-                .collect();
+        let root_tile = tiles.insert_pane(pane.id);
         let win = &mut self.windows[win_idx];
         win.tree = egui_tiles::Tree::new("plexi", root_tile, tiles);
-        win.panes = panes;
+        win.panes = [(pane.id, pane)].into_iter().collect();
         win.focused_pane = Some(root_tile);
         win.zoomed_pane = None;
-        win.note_tree_rebuilt();
         root_tile
     }
 
-    pub(crate) fn reset_active_context(&mut self, source: GrantSource) {
+    /// Replace everything in the active window with one new terminal.
+    pub(crate) fn reset_active_context(&mut self) {
         let cwd = self.cwd_for_welcome_tab();
-        log::info!(
-            "reset_active_context: cwd={} context_root={:?}",
-            cwd.display(),
-            self.router.active().root
-        );
         let context = self.pane_context_env_for_window(self.active_window);
-        let launch = self.terminal_launch(source, context, Some(cwd), None);
-        let Some((tree, panes, root_tile)) = self.create_single_pane_tree(launch) else {
-            log::error!("Failed to create terminal for reset context");
-            return;
-        };
-
-        let ctx = &mut self.windows[self.active_window];
-        ctx.tree = tree;
-        ctx.panes = panes.into();
-        ctx.focused_pane = Some(root_tile);
-        ctx.zoomed_pane = None;
-        ctx.note_tree_rebuilt();
+        let launch = self.terminal_launch(context, Some(cwd), None);
+        self.seed_window_root_pane(self.active_window, launch);
+        self.mark_workspace_dirty();
     }
 
     pub(crate) fn delete_context(&mut self, ws_index: usize) {
@@ -1166,405 +333,18 @@ impl PlexiApp {
         if self.router.len() <= 1 {
             return;
         }
-        let target_ctx_id = self.router.get(ws_index).context_id;
-
-        // 1+2. Collect target + all descendants (BFS via parent_id).
-        let mut deleted: Vec<u64> = vec![target_ctx_id];
-        let mut frontier: Vec<u64> = vec![target_ctx_id];
-        while let Some(cur) = frontier.pop() {
-            for ctx in self.router.iter() {
-                if ctx.parent_id == Some(cur) && !deleted.contains(&ctx.context_id) {
-                    deleted.push(ctx.context_id);
-                    frontier.push(ctx.context_id);
-                }
-            }
-        }
-        // Refuse a cascade that would empty the router entirely — `remove_at`
-        // clamps `active` to 0 on an empty vec, and the next `router.active()`
-        // call panics with an out-of-bounds index. Same semantics as the
-        // single-context guard above, just discovered after the BFS instead
-        // of before it.
-        if deleted.len() >= self.router.len() {
-            log::warn!(
-                "delete_context: refusing cascade of ctx_id={target_ctx_id} + {} descendants — \
-                 would empty the router (no surviving contexts)",
-                deleted.len() - 1
-            );
-            return;
-        }
-
-        log::info!(
-            "delete_context: cascading delete of ctx_id={target_ctx_id} + {} descendants ({:?})",
-            deleted.len() - 1,
-            &deleted[1..]
-        );
-
-        // 3. Remove all windows belonging to any deleted context. Release
-        // their host MCP credentials before dropping the panes: a context
-        // delete bypasses close_tile and therefore has no terminal-exit
-        // cleanup.
-        for window in self
-            .windows
-            .iter()
-            .filter(|window| deleted.contains(&window.context_id))
-        {
-            for pane in window.panes.values() {
-                self.record_closed_agent_pane(window.context_id, &window.path, pane);
-            }
-        }
-        let doomed_pane_ids: Vec<plexi_host_model::model::PaneId> = self
-            .windows
-            .iter()
-            .filter(|window| deleted.contains(&window.context_id))
-            .flat_map(|window| window.panes.keys().copied().collect::<Vec<_>>())
-            .collect();
-        for context_id in &deleted {
-            let panes: Vec<_> = self
-                .windows
-                .iter()
-                .filter(|w| w.context_id == *context_id)
-                .flat_map(|w| w.panes.keys().copied())
-                .collect();
-            crate::app::attention_queue::retire_requester_approvals(
-                self,
-                &panes,
-                Some(*context_id),
-            );
-        }
-        self.mark_panes_closed(&doomed_pane_ids);
-        self.retire_directed_pipes_in_slots(
-            &doomed_pane_ids,
-            plexi_protocol::PipeCloseReason::PeerClosed,
-        );
-        for pane_id in doomed_pane_ids {
-            self.reclaim_pane_worktree(pane_id);
-        }
-        let doomed: Vec<Window> = {
-            let mut kept = Vec::new();
-            let mut doomed = Vec::new();
-            for w in std::mem::take(&mut self.windows) {
-                if deleted.contains(&w.context_id) {
-                    doomed.push(w);
-                } else {
-                    kept.push(w);
-                }
-            }
-            self.windows = kept;
-            doomed
-        };
-        log::info!("delete_context: removed ctx_id={target_ctx_id}");
+        let context_id = self.router.get(ws_index).context_id;
+        let (doomed, kept) = std::mem::take(&mut self.windows)
+            .into_iter()
+            .partition(|w| w.context_id == context_id);
+        self.windows = kept;
         dispose_removed_windows(doomed, "delete_context");
-
-        // 4. Remove Portal tiles in surviving windows that point to any deleted ctx.
-        for win in &mut self.windows {
-            let portal_pane_ids: Vec<plexi_host_model::model::PaneId> = win
-                .panes
-                .iter()
-                .filter(|(_, p)| {
-                    p.portal_target()
-                        .map(|cid| deleted.contains(&cid))
-                        .unwrap_or(false)
-                })
-                .map(|(id, _)| *id)
-                .collect();
-            for pane_id in portal_pane_ids {
-                win.take_pane(pane_id);
-                if let Some(tile_id) = win.tree.tiles.find_pane(&pane_id) {
-                    win.tree.remove_recursively(tile_id);
-                }
-            }
-        }
-
-        // 4b. Delete surviving windows that are now empty (portal was their only pane),
-        //     but only if a non-empty sibling window exists for the same context. This
-        //     preserves the invariant that every context retains at least one window.
-        {
-            let mut empty_indices: Vec<usize> = self
-                .windows
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| w.panes.is_empty())
-                .filter(|(_, w)| {
-                    self.windows
-                        .iter()
-                        .any(|o| o.context_id == w.context_id && !o.panes.is_empty())
-                })
-                .map(|(i, _)| i)
-                .collect();
-            empty_indices.sort_unstable_by(|a, b| b.cmp(a)); // reverse order
-            for idx in empty_indices {
-                log::info!(
-                    "delete_context: window idx={idx} is empty after portal removal — deleting it",
-                );
-                self.delete_window(idx);
-            }
-        }
-
-        // 4c. Reset any focused_pane that now points to a removed Portal tile.
-        for win in &mut self.windows {
-            if let Some(fp) = win.focused_pane {
-                if win.tree.tiles.get(fp).is_none() {
-                    win.focused_pane = win.tree.root.and_then(|root| win.find_first_pane_in(root));
-                    log::info!(
-                        "delete_context: stale focused_pane reset for window ctx_id={}",
-                        win.context_id
-                    );
-                }
-            }
-        }
-
-        // 5. Remove from router. Iterate until none remain (positions shift after each removal).
-        loop {
-            let next = self.router.position(|c| deleted.contains(&c.context_id));
-            match next {
-                Some(idx) => {
-                    self.router.remove_at(idx);
-                }
-                None => break,
-            }
-        }
-        self.context_active_window
-            .retain(|context_id, _| !deleted.contains(context_id));
-        for &ctx_id in &deleted {
-            self.remove_strip(ctx_id);
-            self.host.forget_minimap_choice(ctx_id);
-        }
-
-        // 5b. Emit ContextRemoved AFTER the router mutation above, not
-        // before: `RegistryViews::invalidate` (stint 0724 Phase B) decides
-        // whether a deleted context's root is now orphaned by sweeping the
-        // router for any surviving context that still anchors there. Emitting
-        // earlier — while the doomed contexts are still present — would make
-        // every root in a same-root cascade look "still referenced" by its
-        // own soon-to-be-removed sibling and never get dropped.
-        for &ctx_id in &deleted {
-            self.emit_scope_invalidation(crate::host::scope::ScopeInvalidation::ContextRemoved {
-                context_id: ctx_id,
-            });
-        }
-
-        // 6. Clean depth_stack: drop entries pointing to any deleted context.
-        let before = self.router.depth_stack.len();
-        self.router
-            .retain_depth_stack(|cid| !deleted.contains(&cid));
-        let cleaned = before - self.router.depth_stack.len();
-        if cleaned > 0 {
-            log::info!("delete_context: removed {cleaned} stale depth_stack entries");
-        }
-
-        // 7. Pick a valid active window in the new active context.
+        self.router.remove_at(ws_index);
+        self.context_active_window.remove(&context_id);
+        self.context_last_pane.remove(&context_id);
+        log::info!("delete_context: removed {context_id}");
         self.pick_active_context_from_workspace();
-
-        // 8. Notifications scoped to any deleted context are dropped.
-        self.pending_notifications.retain(|n| {
-            !(matches!(n.scope, plexi_protocol::NotifyScope::Context)
-                && deleted.contains(&n.source_context_id))
-        });
-        self.save_notifications();
-    }
-
-    /// A closing pane may leave a portal as the only remaining owned pane of
-    /// its parent. The parent then has nothing of its own left, so the child is
-    /// unpacked into it: its panes become the parent's, and no context boundary
-    /// or stand-in portal remains.
-    pub(crate) fn dissolve_sole_portal_after_close(&mut self, parent_id: u64) {
-        let mut pages = self.windows.iter().filter(|w| w.context_id == parent_id);
-        let Some(page) = pages.next() else { return };
-        if pages.next().is_some() || page.panes.len() != 1 {
-            return;
-        }
-        let Some((&pane_id, pane)) = page.panes.iter().next() else {
-            return;
-        };
-        let Some(target) = pane.portal_target() else {
-            return;
-        };
-        if page.tree.tiles.find_pane(&pane_id).is_none()
-            || !self
-                .router
-                .iter()
-                .any(|c| c.context_id == target && c.parent_id == Some(parent_id))
-            || !self.context_has_visible_pane(target)
-        {
-            return;
-        }
-        let previous = (
-            self.router.active().context_id,
-            self.windows[self.active_window].window_id,
-        );
-        log::info!("context_navigation: close unpacks sole child={target} parent={parent_id}");
-        self.dissolve_portal(target);
-        // `dissolve_portal` activates the parent; a close issued from an
-        // unrelated context must not move the user.
-        if previous.0 != parent_id && previous.0 != target {
-            if let (Some(window), Some(context)) = (
-                self.windows.iter().position(|w| w.window_id == previous.1),
-                self.router.position(|c| c.context_id == previous.0),
-            ) {
-                self.active_window = window;
-                self.router.set_active(context);
-            }
-        }
-    }
-
-    fn context_has_visible_pane(&self, context_id: u64) -> bool {
-        self.windows
-            .iter()
-            .filter(|w| w.context_id == context_id)
-            .any(|w| {
-                w.panes
-                    .iter()
-                    .any(|(id, _)| w.tree.tiles.find_pane(id).is_some())
-            })
-    }
-
-    /// Validate the complete target before mutating focus, sharing parent
-    /// history/window restoration with keyboard and CLI navigation.
-    pub(crate) fn navigate_context_ancestor(&mut self, source: u64, target: u64) -> bool {
-        let path = self.router.active_ancestry();
-        let position = path
-            .iter()
-            .position(|&i| self.router.get(i).context_id == target);
-        if self.router.active().context_id != source {
-            log::info!("breadcrumb_navigation: source={source} target={target} rejected=stale_source_or_nonancestor");
-            return false;
-        }
-        let Some(index) = position else {
-            log::info!(
-                "breadcrumb_navigation: source={source} target={target} rejected=nonancestor"
-            );
-            return false;
-        };
-        if let Some(&child_index) = path.get(index + 1) {
-            let child = self.router.get(child_index).context_id;
-            if !self.restore_context_parent(child, target) {
-                log::info!("breadcrumb_navigation: source={source} target={target} rejected=missing_parent");
-                return false;
-            }
-        }
-        // A direct entry may leave unrelated history with no entry for target.
-        // Keep only genuine ancestors of the chosen location.
-        let ancestors: std::collections::HashSet<_> = path[..index]
-            .iter()
-            .map(|&i| self.router.get(i).context_id)
-            .collect();
-        self.router
-            .depth_stack
-            .retain(|(id, _, _)| ancestors.contains(id));
-        log::info!("breadcrumb_navigation: source={source} target={target} accepted");
-        true
-    }
-
-    /// Return to the immediate parent, restoring its entry window and focus when available.
-    /// Ancestry is authoritative; navigation history is optional and may be stale after a switch.
-    pub(crate) fn zoom_out_of_context(&mut self) -> bool {
-        let child_id = self.router.active().context_id;
-        let Some(parent_id) = self.router.active().parent_id else {
-            log::info!("context_navigation: already at root context={child_id}");
-            return false;
-        };
-        self.restore_context_parent(child_id, parent_id)
-    }
-
-    /// Shared history, window and pane restoration for returning to a parent.
-    fn restore_context_parent(&mut self, child_id: u64, parent_id: u64) -> bool {
-        let Some(parent_idx) = self.router.position(|c| c.context_id == parent_id) else {
-            log::warn!("context_navigation: missing parent={parent_id} child={child_id}");
-            return false;
-        };
-        let entry = self
-            .router
-            .depth_stack
-            .iter()
-            .rposition(|(ctx, _, _)| *ctx == parent_id)
-            .map(|index| {
-                self.router.depth_stack.truncate(index + 1);
-                self.router.pop_depth().expect("matching entry retained")
-            });
-        self.switch_workspace(parent_idx);
-        if let Some((_, window_id, focus)) = entry {
-            if let Some(index) = self
-                .windows
-                .iter()
-                .position(|w| w.window_id == window_id && w.context_id == parent_id)
-            {
-                self.active_window = index;
-                self.context_active_window.insert(parent_id, window_id);
-                if let Some(tile) =
-                    focus.filter(|tile| self.windows[index].tree.tiles.get(*tile).is_some())
-                {
-                    self.windows[index].navigate_to(tile);
-                    log::info!("context_navigation: child={child_id} parent={parent_id} restored entry window={window_id}");
-                    return true;
-                }
-            }
-        }
-        // Direct switches and restored workspaces have no entry history. Prefer the portal
-        // back to the child, then retain the parent's remembered window and focus.
-        let portal = self
-            .windows
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| w.context_id == parent_id)
-            .find_map(|(index, w)| {
-                w.panes.iter().find_map(|(id, pane)| match pane {
-                    crate::host::pane::Pane::Portal(portal)
-                        if portal.target_context_id == child_id =>
-                    {
-                        w.tree.tiles.find_pane(id).map(|tile| (index, tile))
-                    }
-                    _ => None,
-                })
-            });
-        if let Some((index, tile)) = portal {
-            self.active_window = index;
-            self.windows[index].navigate_to(tile);
-            self.context_active_window
-                .insert(parent_id, self.windows[index].window_id);
-        }
-        log::info!(
-            "context_navigation: child={child_id} parent={parent_id} restored from ancestry"
-        );
-        true
-    }
-    /// If `ctx_id` names a subcontext whose windows are now all empty, delete
-    /// it. When it was the active context, first zoom back out to the parent
-    /// exactly as if Cmd+Escape had been pressed. Root contexts are never
-    /// collapsed — their sole window stays alive as the welcome screen.
-    pub(crate) fn collapse_subcontext_if_empty(&mut self, ctx_id: u64) {
-        if self.router.len() <= 1 {
-            return;
-        }
-        let Some(ctx_idx) = self.router.position(|c| c.context_id == ctx_id) else {
-            return;
-        };
-        let Some(parent_ctx_id) = self.router.get(ctx_idx).parent_id else {
-            return;
-        };
-        if self
-            .windows
-            .iter()
-            .any(|w| w.context_id == ctx_id && !w.panes.is_empty())
-        {
-            return;
-        }
-        let was_active = self.router.active().context_id == ctx_id;
-        log::info!(
-            "collapse_subcontext_if_empty: subcontext {ctx_id} emptied — deleting \
-             (was_active={was_active}, parent={parent_ctx_id})"
-        );
-        if was_active {
-            let zoomed_out = self.zoom_out_of_context();
-            if !zoomed_out || self.router.active().context_id == ctx_id {
-                // No usable depth-stack entry — land on the parent directly.
-                if let Some(parent_idx) = self.router.position(|c| c.context_id == parent_ctx_id) {
-                    self.switch_workspace(parent_idx);
-                }
-            }
-        }
-        if let Some(idx) = self.router.position(|c| c.context_id == ctx_id) {
-            self.delete_context(idx);
-        }
+        self.mark_workspace_dirty();
     }
 
     pub(crate) fn delete_window(&mut self, index: usize) {
@@ -1576,26 +356,6 @@ impl PlexiApp {
         let was_active = self.active_window == index;
         let removed_x = self.windows[index].grid_x;
         let removed_y = self.windows[index].grid_y;
-        let pane_ids: Vec<_> = self.windows[index].panes.keys().copied().collect();
-        let last_window = !self
-            .windows
-            .iter()
-            .enumerate()
-            .any(|(i, w)| i != index && w.context_id == removed_ws_id);
-        crate::app::attention_queue::retire_requester_approvals(
-            self,
-            &pane_ids,
-            last_window.then_some(removed_ws_id),
-        );
-
-        for pane in self.windows[index].panes.values() {
-            self.record_closed_agent_pane(removed_ws_id, &self.windows[index].path, pane);
-        }
-        self.mark_panes_closed(&pane_ids);
-        self.retire_directed_pipes_in_slots(
-            &pane_ids,
-            plexi_protocol::PipeCloseReason::PeerClosed,
-        );
         let removed_window = self.windows.remove(index);
         log::info!("delete_window: removed window_id={removed_win_id} ctx_id={removed_ws_id}");
         dispose_removed_windows(vec![removed_window], "delete_window");
@@ -1617,7 +377,6 @@ impl PlexiApp {
         if !ws_has_windows {
             if let Some(ws_idx) = self.router.position(|w| w.context_id == removed_ws_id) {
                 self.router.remove_at(ws_idx);
-                self.host.forget_minimap_choice(removed_ws_id);
             }
         }
 
@@ -1636,7 +395,7 @@ impl PlexiApp {
             self.active_window -= 1;
         }
 
-        self.sync_context_rename_focus();
+        self.sync_dialog_focus();
 
         // ── Compact the grid: shift columns left if a column becomes empty ──
         self.compact_workspace_grid(removed_ws_id);
@@ -1704,7 +463,7 @@ impl PlexiApp {
         // Save the current context's active window and last focused pane.
         let old_ctx_id = self.router.active().context_id;
         if let Some(old_pane_id) = self.active_focused_pane_id() {
-            self.zoom.context_last_pane.insert(old_ctx_id, old_pane_id);
+            self.context_last_pane.insert(old_ctx_id, old_pane_id);
         }
         self.context_active_window
             .insert(old_ctx_id, self.windows[self.active_window].window_id);
@@ -1712,36 +471,22 @@ impl PlexiApp {
         self.router.set_active(new_ctx_idx);
         self.pick_active_context_from_workspace();
 
-        // Restore the new context's last focused pane (R36).
+        // Restore the new context's last focused pane.
         let new_ctx_id = self.router.active().context_id;
-        if let Some(target_pid) = self.resolve_remembered_pane_for_context(new_ctx_id) {
-            if let Some((win_idx, tile_id)) = self.find_pane_in_any_window(target_pid) {
-                if self.windows[win_idx].context_id == new_ctx_id {
-                    self.active_window = win_idx;
-                    self.windows[win_idx].navigate_to(tile_id);
-                }
-            }
+        let remembered = self
+            .context_last_pane
+            .get(&new_ctx_id)
+            .and_then(|pane| self.find_pane_in_any_window(*pane))
+            .filter(|(win_idx, _)| self.windows[*win_idx].context_id == new_ctx_id);
+        if let Some((win_idx, tile_id)) = remembered {
+            self.active_window = win_idx;
+            self.windows[win_idx].navigate_to(tile_id);
         } else if let Some(win) = self.windows.get_mut(self.active_window) {
             if let Some(first_tile) = win.tree.root.and_then(|r| win.find_first_pane_in(r)) {
                 win.navigate_to(first_tile);
             }
         }
         self.record_focused_pane_memory();
-        if let Some(active_pane_id) = self.active_focused_pane_id() {
-            self.zoom
-                .context_last_pane
-                .insert(new_ctx_id, active_pane_id);
-            let vp = self.active_strip_viewport();
-            let (viewport_w, gap) = (vp.canvas_rect.width(), vp.gap);
-            let strip = self.ensure_authoritative_strip(new_ctx_id);
-            strip.focus_pane(active_pane_id);
-            if let Some(col_idx) = strip.find_column_for_pane(active_pane_id) {
-                strip.reveal_column_with_viewport(col_idx, viewport_w, gap);
-            }
-        }
-
-        self.apply_context_transition_effects();
-        self.sync_attention_queue();
     }
 
     pub(crate) fn pick_active_context_from_workspace(&mut self) {
@@ -1834,8 +579,7 @@ impl PlexiApp {
     /// Explicit folder navigation, independent of terminal cwd observations.
     pub(crate) fn open_context_root(
         &mut self,
-        root: &std::path::Path,
-        source: crate::broker::pane_authority::GrantSource,
+        root: &Path,
     ) -> Result<u64, String> {
         let root = root
             .canonicalize()
@@ -1853,7 +597,7 @@ impl PlexiApp {
             self.switch_workspace(index);
         } else {
             let count = self.router.len();
-            self.new_context_at_path(root.clone(), source);
+            self.new_context_at_path(root.clone());
             if self.router.len() == count {
                 return Err(format!("could not create context at {}", root.display()));
             }
@@ -1867,396 +611,24 @@ impl PlexiApp {
         Ok(id)
     }
 
-    /// Set the root of the context `context_id`, once `proof` holds. A broker
-    /// permit is committed under the admission lock before anything changes.
-    ///
-    /// This is the single invariant boundary for explicit root changes: every
-    /// caller (Cmd+Shift+I, sidebar Set Root, the context-root text overlay,
-    /// the `SetContextRoot` IPC command) routes through here, so an `Auto`
-    /// name is reconciled to the new root's basename exactly once, in one
-    /// place, rather than in each caller.
+    /// Anchor the context `context_id` at `root`. An automatic name follows it.
     pub(crate) fn commit_context_root(
         &mut self,
-        root: PathBuf,
         context_id: u64,
-        proof: ContextRootProof,
+        root: &Path,
     ) -> Result<(), String> {
         let idx = self.resolve_context_idx(Some(context_id), "set_context_root")?;
-        let old_root = self.router.get(idx).root.clone();
-        // One host-authorized scope change, published through each live
-        // terminal's handle: both of its credentials observe the new root at
-        // the same revision, and anything admitted under the old one is
-        // rechecked before it takes effect (stint 1632).
-        let (root, scoped_root, guard) = match &proof {
-            ContextRootProof::Permitted(permit) => {
-                let (canonical, target) = SetContextRoot::target(context_id, &root)?;
-                let guard = permit.commit(&target, &target).inspect_err(|error| {
-                    log::info!("set_context_root: refused context {context_id}: {error}");
-                })?;
-                (canonical.clone(), canonical, Some(guard))
-            }
-            ContextRootProof::HostUi(_) => {
-                let canonical = crate::platform::path::canonical_or_self(&root);
-                (root, canonical, None)
-            }
-        };
-        let revision = self.context_scope_revisions.entry(context_id).or_default();
-        *revision += 1;
-        log::info!("set_context_root: context {context_id} scope revision {revision}");
-        for pane in self.windows.iter()
-            .filter(|window| window.context_id == context_id)
-            .flat_map(|window| window.panes.values())
-        {
-            if let Some(authority) = pane.terminal_incarnation().and_then(|terminal| terminal.authority())
-                .or_else(|| pane.child_call_binding().map(|binding| binding.authority))
-            {
-                authority.publish_scope(scoped_root.clone());
-            }
+        if !root.is_dir() {
+            return Err(format!("{} is not a directory", root.display()));
         }
-        self.router.get_mut(idx).root = root.clone();
-        drop(guard);
-        // Trust was given to the old folder, not this one.
-        if old_root != root {
-            if let Some(mode) = self.assistant_tool_modes.remove(&context_id) {
-                log::info!(
-                    "assistant_mode: cleared context={context_id} mode={mode:?} on re-root"
-                );
-            }
+        self.router.get_mut(idx).root = root.to_path_buf();
+        if matches!(self.router.get(idx).name, ContextName::Auto(_)) {
+            let name = self.auto_context_name_for_path(context_id, root);
+            self.router.get_mut(idx).name = ContextName::auto(name);
         }
-        auto_init_workspace(&root);
-
-        let is_auto = matches!(self.router.get(idx).name, ContextName::Auto(_));
-        let name_changed = if is_auto {
-            let new_name = self.auto_context_name_for_path(context_id, &root);
-            let changed = self.router.get(idx).name.displayed() != new_name;
-            self.router.get_mut(idx).name = ContextName::auto(new_name);
-            changed
-        } else {
-            false
-        };
-        log::info!(
-            "set_context_root: ctx_id={context_id} root={} name_mode={} name_changed={name_changed}",
-            root.display(),
-            if is_auto { "auto" } else { "custom" }
-        );
+        log::info!("set_context_root: context={context_id} root={}", root.display());
         self.mark_workspace_dirty();
-        self.emit_scope_invalidation(crate::host::scope::ScopeInvalidation::ContextRootChanged {
-            context_id,
-            old_root,
-            new_root: root,
-        });
-
-        // Transition effects (registry rescan, watcher restart, agent reload)
-        // only apply when the *active* context's root changed.
-        if idx == self.router.active_idx() {
-            self.apply_context_transition_effects();
-        }
         Ok(())
-    }
-
-    /// Single choke point for all context-transition side effects.
-    ///
-    /// Must be called after every operation that changes the active context (either
-    /// which context is active or what root it points at). Owns, in order:
-    ///   1. Resolve (loading on first access) the `RegistryViews` entry for
-    ///      the new context root — a synchronous per-root cache (stint 0724
-    ///      Phase B), so a context visited before is a cache hit and any
-    ///      other context's view is unaffected.
-    ///   2. Reconcile registry watchers so the new root is watched too.
-    ///   3. Palette scope follows implicitly — the palette resolves its own
-    ///      view via `RegistryViews::view_for_root` at open-time.
-    ///   4. Reload workspace agents into the AgentHost — agents are
-    ///      workspace-scoped, so a workspace that becomes active after boot
-    ///      must still get its agents attached.
-    pub(crate) fn apply_context_transition_effects(&mut self) {
-        let root = self.router.active().root.clone();
-        let context_id = self.router.active().context_id;
-        log::info!(
-            "transition_context: ctx_id={context_id} root={} — resolving registry view + reloading config",
-            root.display()
-        );
-        // `RegistryViews` is a per-root cache keyed on the canonical root, not
-        // on "whichever context is active" (stint 0724 Phase B) — resolving
-        // it here is idempotent and does not race a later navigation the way
-        // the old background-thread load (guarded by `context_id`) could.
-        let _ = self.registries.view_for_context(context_id, &self.router);
-        self.reconcile_registry_watchers();
-        // Same workspace resolution `PluginRegistry::load` performs internally
-        // (cwd-walk to the channel dir) — agents live in that workspace's
-        // `agents/` dir.
-        self.agent_host.reload_workspace(
-            crate::app::registry::resolve_workspace_root(&root),
-            context_id,
-        );
-        // Reload config so workspace-scoped config.toml applies immediately —
-        // both on initial launch and on context switches.
-        self.reload_config_for_active_context();
-    }
-
-    /// True when the active window holds a Portal tile targeting `child_ctx_id`,
-    /// which is precisely what [`Self::dissolve_portal`] needs to do anything.
-    /// Offer Dissolve only when this holds — a top-level context has no parent
-    /// portal, so the action would early-return and visibly do nothing.
-    pub(crate) fn context_has_portal(&self, child_ctx_id: u64) -> bool {
-        self.windows[self.active_window]
-            .panes
-            .values()
-            .any(|pane| pane.portal_target() == Some(child_ctx_id))
-    }
-
-    /// The page of `context_id` that opens first: the remembered one, else the
-    /// first page with a layout (the remembered page may be empty), else the
-    /// first page, in grid order.
-    pub(crate) fn primary_window_id(&self, context_id: u64) -> Option<u64> {
-        let mut pages: Vec<_> = self
-            .windows
-            .iter()
-            .filter(|w| w.context_id == context_id)
-            .map(|w| (w.grid_y, w.grid_x, w.window_id))
-            .collect();
-        pages.sort_unstable();
-        let has_layout = |window_id: &u64| {
-            self.windows
-                .iter()
-                .any(|w| w.window_id == *window_id && w.tree.root.is_some() && !w.panes.is_empty())
-        };
-        self.context_active_window
-            .get(&context_id)
-            .copied()
-            .filter(|active| pages.iter().any(|(_, _, id)| id == active) && has_layout(active))
-            .or_else(|| pages.iter().map(|(_, _, id)| *id).find(has_layout))
-            .or_else(|| pages.first().map(|(_, _, id)| *id))
-    }
-
-    /// Dissolve a portal: remove the context boundary while preserving the child
-    /// layout. The active child window is grafted into the Portal tile's exact
-    /// position; any remaining child windows are promoted as parent-context windows.
-    pub(crate) fn dissolve_portal(&mut self, child_ctx_id: u64) {
-        use egui_tiles::Tile;
-
-        // Find the window holding the Portal tile that targets the child.
-        let Some((parent_idx, portal_pane_id)) =
-            self.windows.iter().enumerate().find_map(|(idx, win)| {
-                win.panes
-                    .iter()
-                    .find(|(_, p)| p.portal_target() == Some(child_ctx_id))
-                    .map(|(id, _)| (idx, *id))
-            })
-        else {
-            log::warn!("dissolve_portal: no Portal tile for ctx={child_ctx_id} in any window");
-            return;
-        };
-        let parent_ctx_id = self.windows[parent_idx].context_id;
-        let parent_window_id = self.windows[parent_idx].window_id;
-
-        let portal_tile_id = self.windows[parent_idx]
-            .tree
-            .tiles
-            .find_pane(&portal_pane_id);
-        let portal_tile_id = match portal_tile_id {
-            Some(id) => id,
-            None => {
-                log::warn!("dissolve_portal: Portal pane {portal_pane_id} has no tile");
-                return;
-            }
-        };
-
-        let mut child_windows: Vec<(u64, u32, u32)> = self
-            .windows
-            .iter()
-            .filter(|w| w.context_id == child_ctx_id)
-            .map(|w| (w.window_id, w.grid_y, w.grid_x))
-            .collect();
-        child_windows.sort_by_key(|(window_id, grid_y, grid_x)| (*grid_y, *grid_x, *window_id));
-
-        let Some(primary_child_window_id) = self.primary_window_id(child_ctx_id) else {
-            log::warn!(
-                "dissolve_portal: ctx={child_ctx_id} has no child windows; removing portal only"
-            );
-            self.windows[parent_idx].take_pane(portal_pane_id);
-            self.windows[parent_idx]
-                .tree
-                .remove_recursively(portal_tile_id);
-            if let Some(idx) = self.router.position(|c| c.context_id == child_ctx_id) {
-                self.router.remove_at(idx);
-            }
-            crate::app::attention_queue::retire_requester_approvals(self, &[], Some(child_ctx_id));
-            self.context_active_window.remove(&child_ctx_id);
-            self.remove_strip(child_ctx_id);
-            self.host.forget_minimap_choice(child_ctx_id);
-            self.router.retain_depth_stack(|cid| cid != child_ctx_id);
-            return;
-        };
-        let promoted_child_window_count = child_windows.len().saturating_sub(1);
-
-        let Some(primary_idx) = self
-            .windows
-            .iter()
-            .position(|w| w.window_id == primary_child_window_id && w.context_id == child_ctx_id)
-        else {
-            log::warn!(
-                "dissolve_portal: primary child window {primary_child_window_id} missing for ctx={child_ctx_id}"
-            );
-            return;
-        };
-        if primary_idx == parent_idx {
-            log::warn!(
-                "dissolve_portal: primary child window matches parent window idx={parent_idx}"
-            );
-            return;
-        }
-
-        log::info!(
-            "dissolve_portal: ctx={child_ctx_id} parent_ctx={parent_ctx_id} graft_primary_window={primary_child_window_id} promote_windows={}",
-            promoted_child_window_count
-        );
-
-        {
-            let (parent_win, primary_child_win) =
-                two_windows_mut(&mut self.windows, parent_idx, primary_idx);
-            let Some(child_root) = primary_child_win.tree.root else {
-                log::warn!(
-                    "dissolve_portal: primary child window {primary_child_window_id} has no root"
-                );
-                return;
-            };
-
-            let child_focus = primary_child_win.focused_pane;
-            let child_zoom = primary_child_win.zoomed_pane;
-            let mut tile_map = HashMap::new();
-            let Some(grafted_root) = clone_tile_subtree(
-                &primary_child_win.tree.tiles,
-                child_root,
-                &mut parent_win.tree.tiles,
-                &mut tile_map,
-            ) else {
-                log::warn!("dissolve_portal: failed to clone child tree for ctx={child_ctx_id}");
-                return;
-            };
-
-            parent_win.take_pane(portal_pane_id);
-            parent_win.adopt_panes(std::mem::take(&mut primary_child_win.panes));
-            primary_child_win.note_tree_rebuilt();
-            if let Some(parent_tile) = parent_win.tree.tiles.parent_of(portal_tile_id) {
-                if let Some(Tile::Container(parent_container)) =
-                    parent_win.tree.tiles.get_mut(parent_tile)
-                {
-                    crate::host::context::replace_child(
-                        parent_container,
-                        portal_tile_id,
-                        grafted_root,
-                    );
-                }
-            } else {
-                parent_win.tree.root = Some(grafted_root);
-            }
-            parent_win.tree.tiles.remove(portal_tile_id);
-
-            parent_win.focused_pane = map_focus_tile(&tile_map, child_focus)
-                .or_else(|| parent_win.find_first_pane_in(grafted_root));
-            parent_win.zoomed_pane = map_focus_tile(&tile_map, child_zoom);
-            parent_win.reconcile_stale_tiles();
-        }
-
-        let mut occupied: HashSet<(u32, u32)> = self
-            .windows
-            .iter()
-            .filter(|w| w.context_id == parent_ctx_id)
-            .map(|w| (w.grid_x, w.grid_y))
-            .collect();
-        for (window_id, _grid_y, _grid_x) in child_windows
-            .iter()
-            .filter(|(window_id, _, _)| *window_id != primary_child_window_id)
-        {
-            let Some(win) = self
-                .windows
-                .iter_mut()
-                .find(|w| w.window_id == *window_id && w.context_id == child_ctx_id)
-            else {
-                continue;
-            };
-            let (grid_x, grid_y) = reserve_grid_slot(&mut occupied, win.grid_x, win.grid_y);
-            win.context_id = parent_ctx_id;
-            win.grid_x = grid_x;
-            win.grid_y = grid_y;
-            log::info!(
-                "dissolve_portal: promoted child window {} to parent ctx={} grid=({}, {})",
-                win.window_id,
-                parent_ctx_id,
-                grid_x,
-                grid_y
-            );
-        }
-
-        for window in self.windows.iter_mut().filter(|window| {
-            window.window_id == primary_child_window_id || window.context_id == child_ctx_id
-        }) {
-            // The primary window's panes were grafted into the parent above,
-            // and promoted windows were rebound to the parent context. Revoke
-            // only credentials for panes still present in windows that this
-            // retain is about to destroy.
-            revoke_window_pane_credentials(window);
-        }
-        self.windows.retain(|window| {
-            window.window_id != primary_child_window_id && window.context_id != child_ctx_id
-        });
-        if let Some(idx) = self.router.position(|c| c.context_id == child_ctx_id) {
-            self.router.remove_at(idx);
-        }
-        crate::app::attention_queue::retire_requester_approvals(self, &[], Some(child_ctx_id));
-
-        self.context_active_window.remove(&child_ctx_id);
-        self.context_active_window
-            .insert(parent_ctx_id, parent_window_id);
-        self.remove_strip(child_ctx_id);
-        self.host.forget_minimap_choice(child_ctx_id);
-
-        let before_depth = self.router.depth_stack.len();
-        self.router.retain_depth_stack(|cid| cid != child_ctx_id);
-        let cleaned_depth = before_depth - self.router.depth_stack.len();
-        if cleaned_depth > 0 {
-            log::info!(
-                "dissolve_portal: removed {cleaned_depth} stale depth_stack entries for ctx={child_ctx_id}"
-            );
-        }
-
-        for win in &mut self.windows {
-            let stale_portal_ids: Vec<_> = win
-                .panes
-                .iter()
-                .filter(|(_, pane)| pane.portal_target() == Some(child_ctx_id))
-                .map(|(pane_id, _)| *pane_id)
-                .collect();
-            for pane_id in stale_portal_ids {
-                win.take_pane(pane_id);
-                if let Some(tile_id) = win.tree.tiles.find_pane(&pane_id) {
-                    win.tree.remove_recursively(tile_id);
-                }
-                log::warn!(
-                    "dissolve_portal: removed stale PortalPane {pane_id} targeting dissolved ctx={child_ctx_id}"
-                );
-            }
-            win.reconcile_stale_tiles();
-        }
-
-        self.active_window = self
-            .windows
-            .iter()
-            .position(|w| w.window_id == parent_window_id && w.context_id == parent_ctx_id)
-            .unwrap_or(0);
-        if let Some(parent_ctx_idx) = self.router.position(|c| c.context_id == parent_ctx_id) {
-            self.router.set_active(parent_ctx_idx);
-            self.reload_config_for_active_context();
-        }
-
-        // The grafted and promoted panes now live in the parent context.
-        self.rescope_moved_panes();
-        self.retire_directed_pipes_moved();
-        self.pending_notifications.retain(|n| {
-            !(matches!(n.scope, plexi_protocol::NotifyScope::Context)
-                && n.source_context_id == child_ctx_id)
-        });
-        self.save_notifications();
     }
 
     /// Mark the workspace dirty so the debounce flush in `update_preamble`
@@ -2289,40 +661,6 @@ impl PlexiApp {
             std::thread::sleep(delay);
             wake.wake("workspace_dirty_flush");
         });
-    }
-
-    pub(crate) fn record_closed_agent_pane(
-        &self,
-        context_id: u64,
-        win_path: &Path,
-        pane: &crate::host::pane::Pane,
-    ) {
-        let Some(t) = pane.as_terminal() else {
-            return;
-        };
-        if !t.is_agent_pane() {
-            return;
-        }
-        let context_name = self
-            .router
-            .iter()
-            .find(|c| c.context_id == context_id)
-            .map(|c| c.name.displayed().to_string())
-            .unwrap_or_default();
-        let cwd = t
-            .standby_cwd
-            .clone()
-            .or_else(|| shell::get_pid_cwd(t.backend.child_pid()))
-            .unwrap_or_else(|| win_path.to_path_buf());
-        if let Some(record) = t.build_history_record(context_id, &context_name, cwd) {
-            self.fleet_history.borrow_mut().push(record.clone());
-            if let Err(e) = crate::workspace::append_agent_history(&record) {
-                log::warn!(
-                    "agent_history: failed to append closed run for pane {}: {e}",
-                    t.id
-                );
-            }
-        }
     }
 
     pub(crate) fn save_workspace_now(&mut self) -> bool {
@@ -2374,131 +712,17 @@ impl PlexiApp {
         }
 
         for win in &self.windows {
-            let mut saved_panes = Vec::new();
-            for (&id, pane) in win.panes.iter() {
-                debug_assert_eq!(pane.id(), id);
-                if let Some(t) = pane.as_terminal() {
-                    let cwd = t
-                        .standby_cwd
-                        .clone()
-                        .or_else(|| shell::get_pid_cwd(t.backend.child_pid()))
-                        .unwrap_or_else(|| win.path.clone());
-                    saved_panes.push(crate::workspace::SavedPane {
-                        id,
-                        kind: crate::workspace::SavedPaneKind::Terminal,
-                        cwd,
-                        name: t.name.clone(),
-                        plugin_id: None,
-                        plugin_state: None,
-                        heartbeat: self.pane_heartbeats.get(&id).map(|heartbeat| {
-                            crate::workspace::SavedPaneHeartbeat {
-                                every_ms: heartbeat
-                                    .every
-                                    .as_millis()
-                                    .try_into()
-                                    .unwrap_or(u64::MAX),
-                                text: heartbeat.text.clone(),
-                                while_idle_only: heartbeat.while_idle_only,
-                            }
-                        }),
-                        runtime_kind: None,
-                        launch: None,
-                        slots: t.slots.clone(),
-                        agent_session: t.build_saved_agent_session_with_scrollback(
-                            self.config.standby_scrollback_lines(),
-                        ),
-                        // The whole grant and its effective scope, from one
-                        // revision, for every terminal (stint 1632).
-                        authority: t.authority().and_then(|authority| {
-                            serde_json::to_value(
-                                crate::broker::pane_authority::SavedPaneAuthority::of(authority),
-                            )
-                            .inspect_err(|error| {
-                                log::error!(
-                                    "workspace_save: pane {id} grant not serialized: {error}"
-                                )
-                            })
-                            .ok()
-                        }),
-                    });
-                } else if let Some(a) = pane.as_view() {
-                    if let crate::host::pane::ViewRuntime::Builtin(view) = &a.runtime {
-                        if let Some(original) = view.disabled_plugin_record() {
-                            let mut saved = original.clone();
-                            saved.id = id;
-                            saved.slots = a.slots.clone();
-                            saved_panes.push(saved);
-                            continue;
-                        }
-                    }
-                    // A headless Assistant is absent from the tile tree; that
-                    // absence is what makes it headless. Saving it would
-                    // restore a layout-less pane on the next launch.
-                    // Conversation state is already per context.
-                    if a.manifest_id == "assistant"
-                        && !win.tree.tiles.iter().any(
-                            |(_, tile)| matches!(tile, egui_tiles::Tile::Pane(pid) if *pid == id),
-                        )
-                    {
-                        log::info!("assistant: skipping headless pane {id} in workspace save");
-                        continue;
-                    }
-                    saved_panes.push(crate::workspace::SavedPane {
-                        authority: None,
-                        id,
-                        kind: crate::workspace::SavedPaneKind::View,
-                        cwd: a.workspace_root.clone(),
-                        name: Some(a.name.clone()),
-                        // The plugin's real manifest identity (stint 0680) — the
-                        // runtime kind alone (`ViewRuntime::type_id()`) cannot
-                        // be looked up in `builtin_factory` or relaunched.
-                        plugin_id: Some(a.manifest_id.clone()),
-                        plugin_state: a.runtime.serialize_state(),
-                        heartbeat: self.pane_heartbeats.get(&id).map(|heartbeat| {
-                            crate::workspace::SavedPaneHeartbeat {
-                                every_ms: heartbeat
-                                    .every
-                                    .as_millis()
-                                    .try_into()
-                                    .unwrap_or(u64::MAX),
-                                text: heartbeat.text.clone(),
-                                while_idle_only: heartbeat.while_idle_only,
-                            }
-                        }),
-                        runtime_kind: Some(a.runtime.type_id().to_string()),
-                        launch: a.runtime.launch_spec(),
-                        slots: a.slots.clone(),
-                        agent_session: None,
-                    });
-                } else if let Some(child_ctx_id) = pane.portal_target() {
-                    saved_panes.push(crate::workspace::SavedPane {
-                        authority: None,
-                        id,
-                        kind: crate::workspace::SavedPaneKind::Portal {
-                            context_id: child_ctx_id,
-                        },
-                        cwd: std::path::PathBuf::new(),
-                        name: None,
-                        plugin_id: None,
-                        plugin_state: None,
-                        heartbeat: self.pane_heartbeats.get(&id).map(|heartbeat| {
-                            crate::workspace::SavedPaneHeartbeat {
-                                every_ms: heartbeat
-                                    .every
-                                    .as_millis()
-                                    .try_into()
-                                    .unwrap_or(u64::MAX),
-                                text: heartbeat.text.clone(),
-                                while_idle_only: heartbeat.while_idle_only,
-                            }
-                        }),
-                        runtime_kind: None,
-                        launch: None,
-                        slots: std::collections::HashMap::new(),
-                        agent_session: None,
-                    });
-                }
-            }
+            let saved_panes = win
+                .panes
+                .iter()
+                .map(|(&id, pane)| crate::workspace::SavedPane {
+                    id,
+                    kind: crate::workspace::SavedPaneKind::Terminal,
+                    cwd: pane.cwd().unwrap_or_else(|| win.path.clone()),
+                    name: pane.name.clone(),
+                    name_locked: pane.name_locked,
+                })
+                .collect();
             saved_windows.push(crate::workspace::SavedWindow {
                 name: win.name.clone(),
                 path: win.path.clone(),
@@ -2512,21 +736,16 @@ impl PlexiApp {
             });
         }
 
-        let ws = WorkspaceFile {
-            version: 3,
-            strips: self
-                .router
-                .iter()
-                .map(|ctx| (ctx.context_id, self.strip_for_context(ctx.context_id)))
-                .collect(),
+        let mut ws = WorkspaceFile {
+            version: crate::workspace::CURRENT_VERSION,
             active_context: self.router.active_idx(),
             sidebar_visible: self.sidebar_visible,
-            next_pane_id: persisted_next_pane_id(self.host.next_pane_id(), &saved_windows),
+            next_pane_id: self.host.next_pane_id(),
             contexts: saved_contexts,
             windows: saved_windows,
             context_active_window: self.context_active_window.clone(),
-            assistant_tool_modes: self.assistant_tool_modes.clone(),
         };
+        ws.repair();
 
         ws.save()
             .inspect_err(|e| log::error!("Failed to save workspace: {e}"))?;
@@ -2536,69 +755,3 @@ impl PlexiApp {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn saved_window_with_panes(ids: &[u64]) -> crate::workspace::SavedWindow {
-        crate::workspace::SavedWindow {
-            name: "test".to_string(),
-            path: std::env::temp_dir(),
-            tree: egui_tiles::Tree::empty("test_tree"),
-            panes: ids
-                .iter()
-                .map(|id| crate::workspace::SavedPane {
-                    authority: None,
-                    id: *id,
-                    kind: crate::workspace::SavedPaneKind::View,
-                    cwd: std::env::temp_dir(),
-                    name: None,
-                    plugin_id: Some("test".to_string()),
-                    plugin_state: None,
-                    heartbeat: None,
-                    runtime_kind: None,
-                    launch: None,
-                    slots: std::collections::HashMap::new(),
-                    agent_session: None,
-                })
-                .collect(),
-            focused_pane: None,
-            grid_x: 0,
-            grid_y: 0,
-            window_id: 1,
-            context_id: 1,
-        }
-    }
-
-    #[test]
-    fn persisted_next_pane_id_cannot_collide_with_saved_panes() {
-        let windows = vec![
-            saved_window_with_panes(&[1, 4]),
-            saved_window_with_panes(&[9, 12]),
-        ];
-
-        assert_eq!(persisted_next_pane_id(3, &windows), 13);
-        assert_eq!(persisted_next_pane_id(20, &windows), 20);
-        assert_eq!(persisted_next_pane_id(7, &[]), 7);
-    }
-
-    #[test]
-    fn auto_init_existing_channel_workspace_ensures_neutral_plugin_state_ignore() {
-        let root = tempfile::tempdir().expect("root");
-        let channel_dir = crate::config::workspace_channel_dir();
-        let channel_path = root.path().join(channel_dir);
-        std::fs::create_dir_all(&channel_path).expect("channel workspace");
-        std::fs::write(channel_path.join("workspace.toml"), "id = \"existing\"\n")
-            .expect("workspace");
-        let neutral_dir = root.path().join(".plexi");
-        std::fs::create_dir_all(&neutral_dir).expect("neutral dir");
-        std::fs::write(neutral_dir.join(".gitignore"), "# user rule\nbuild/\n").expect("gitignore");
-
-        auto_init_workspace(root.path());
-
-        assert_eq!(
-            std::fs::read_to_string(neutral_dir.join(".gitignore")).expect("read gitignore"),
-            "# user rule\nbuild/\nplugin_states/\n"
-        );
-    }
-}

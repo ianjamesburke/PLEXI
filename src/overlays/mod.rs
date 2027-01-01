@@ -1,35 +1,45 @@
 use plexi_host_model::model::PaneId;
 use crate::ui::style;
 use crate::ui::theme::Colors;
-use egui::{Align, Layout, RichText, Stroke};
+use egui::{Align, Layout, RichText};
 
-pub(crate) mod command_palette;
 pub(crate) mod confirmations;
 pub(crate) mod misc;
-pub(crate) mod notes_picker;
-pub(crate) mod quick_note;
-pub(crate) mod setup;
+pub(crate) mod palette;
 pub(crate) mod toolbar;
-pub(crate) mod ui_gallery;
-pub(crate) mod user_command_run;
 
 use crate::app::PlexiApp;
 
 pub(crate) const MODAL_WIDTH: f32 = 400.0;
 
-/// Show a native folder picker through the shared `PickerService` seam.
-/// Blocks the calling (background) thread; must NOT be called on the main thread.
+/// Ask for a folder with the system's own picker. Blocks, so call it from a
+/// background thread. `None` when it was cancelled or could not open.
 pub(crate) fn pick_folder() -> Option<std::path::PathBuf> {
-    use crate::host::services::{default_picker_service, FilePickOutcome, FilePickRequest};
-    let outcome = default_picker_service().pick(&FilePickRequest {
-        filter: Vec::new(),
-        multiple: false,
-        mode: plexi_protocol::FilePickerMode::Folder,
-    });
-    match outcome {
-        FilePickOutcome::Picked(paths) => paths.into_iter().next(),
-        FilePickOutcome::Cancelled => None,
+    let mut command;
+    if cfg!(target_os = "macos") {
+        command = crate::host::env::command("osascript");
+        command.args(["-e", "POSIX path of (choose folder)"]);
+    } else if cfg!(windows) {
+        command = crate::host::env::command("powershell");
+        command.args([
+            "-NoProfile",
+            "-STA",
+            "-Command",
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+             if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }",
+        ]);
+    } else {
+        command = crate::host::env::command("zenity");
+        command.args(["--file-selection", "--directory"]);
     }
+    let output = command
+        .output()
+        .inspect_err(|error| log::error!("pick_folder: {error}"))
+        .ok()?;
+    let path = String::from_utf8_lossy(&output.stdout);
+    let path = path.trim_end_matches(['\n', '\r']);
+    (!path.is_empty()).then(|| path.into())
 }
 
 // layout-gap: no layout-report matrix yet
