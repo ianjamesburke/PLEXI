@@ -346,10 +346,57 @@ pub fn pid_child_count(pid: u32) -> std::io::Result<usize> {
         std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
             .map(|s| s.split_whitespace().count())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        windows_child_count(pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = pid;
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
+/// Children from one snapshot of every process. A console's own helper,
+/// `conhost.exe`, is not something the user started.
+#[cfg(windows)]
+fn windows_child_count(pid: u32) -> std::io::Result<usize> {
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    if pid == 0 {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    }
+    // SAFETY: plain flags; the handle is checked and owned below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the handle is live and owned nowhere else.
+    let _owned = unsafe { OwnedHandle::from_raw_handle(snapshot.cast()) };
+    // SAFETY: an all-zero entry is valid; the size field is what Windows reads.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: the snapshot is live and `entry` is writable, here and below.
+    if unsafe { Process32FirstW(snapshot, &mut entry) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut count = 0;
+    loop {
+        if entry.th32ParentProcessID == pid {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if !name.eq_ignore_ascii_case("conhost.exe") {
+                count += 1;
+            }
+        }
+        if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+            return Ok(count);
+        }
     }
 }
 
@@ -902,6 +949,19 @@ mod tests {
         let _ = leaf.kill();
         let _ = parent.wait();
         let _ = leaf.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pid_child_count_sees_real_children() {
+        let mut leaf = std::process::Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .spawn()
+            .expect("spawn cmd");
+        assert!(pid_child_count(std::process::id()).expect("count children") > 0);
+        let _ = leaf.kill();
+        let _ = leaf.wait();
+        assert!(pid_child_count(0).is_err(), "an unknown shell is not idle");
     }
 
     /// Stint 1396: Apple's wrapper reports a failed listing as `0`, the same

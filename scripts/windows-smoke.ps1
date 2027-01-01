@@ -402,8 +402,13 @@ function Step-Keys {
     Wait-Line $one "$tag-42" 'typed keys ran a command'
 
     $tag = New-Marker
-    [Windows.Forms.SendKeys]::SendWait("Start-Sleep 300{ENTER}")
-    Start-Sleep -Seconds 2
+    [Windows.Forms.SendKeys]::SendWait("ping -n 300 127.0.0.1{ENTER}")
+    $deadline = (Get-Date).AddSeconds(15)
+    do {
+        Start-Sleep -Milliseconds 500
+        $busy = (@(Get-Panes) | Where-Object { "$($_.id)" -eq $one }).running
+    } while (-not $busy -and (Get-Date) -lt $deadline)
+    Assert $busy 'Plexi sees that the pane is running something'
     [Windows.Forms.SendKeys]::SendWait('^c')
     Start-Sleep -Seconds 1
     [Windows.Forms.SendKeys]::SendWait("'$tag-' {+} {(}6*7{)}{ENTER}")

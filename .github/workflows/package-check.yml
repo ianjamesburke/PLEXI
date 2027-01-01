@@ -1,0 +1,66 @@
+# Builds the release package and installs, runs, updates and removes it on a
+# throwaway machine. Publishes nothing: the package is a run artifact, unsigned.
+name: Package check
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'feature/windows-**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, platform: windows-x64, suffix: .exe, backend: dx12}
+          - {os: macos-15, platform: macos-arm64, suffix: '', backend: metal}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Hosted Windows runners have no GPU; DX12 falls back to software.
+      WGPU_BACKEND: ${{ matrix.backend }}
+      PLEXI_SIGN_IDENTITY: '-'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/plexi-ci-env
+        with:
+          cache-key: package-${{ matrix.platform }}
+          cache-on-failure: 'true'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.11"
+      - name: Build
+        run: cargo build --release --bin plexi -p plexi && cargo build --release -p plexi-distribution --bin plexi-installer
+      - name: Assemble
+        run: uv run --no-project python scripts/package.py --binary "target/release/plexi${{ matrix.suffix }}" --installer "target/release/plexi-installer${{ matrix.suffix }}" --platform '${{ matrix.platform }}' --channel alpha --output dist
+      - name: Installer transactions
+        if: ${{ !cancelled() }}
+        run: uv run --no-project python scripts/test-distribution.py --installer "target/release/plexi-installer${{ matrix.suffix }}" --platform '${{ matrix.platform }}'
+      - name: Install, run, update and remove
+        if: ${{ !cancelled() }}
+        run: uv run --no-project python scripts/test-package.py --package 'dist/package-${{ matrix.platform }}-alpha' --output evidence/alpha --gui
+      - name: Installer unit tests
+        if: ${{ !cancelled() }}
+        run: cargo test -p plexi-distribution --no-fail-fast
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: package-${{ matrix.platform }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+            evidence

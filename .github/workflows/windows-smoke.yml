@@ -48,10 +48,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: windows-smoke-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}-${{ github.run_id }}
-          restore-keys: |
-            windows-smoke-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}-
-            windows-smoke-
+          key: windows-smoke-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
+          restore-keys: windows-smoke-
 
       - name: 1. plexi.exe builds
         id: build
@@ -60,15 +58,16 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-Item target\debug\plexi.exe | Format-List Name, Length, LastWriteTime
 
+      # One entry per set of dependencies: the repository shares 10 GB.
       - name: Save cargo cache
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v5
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: windows-smoke-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}-${{ github.run_id }}
+          key: windows-smoke-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
 
       - name: 2. Host starts and reports ready
         id: host
@@ -146,10 +145,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: windows-smoke-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}-${{ github.run_id }}
-          restore-keys: |
-            windows-smoke-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}-
-            windows-smoke-
+          key: windows-smoke-${{ hashFiles('**/Cargo.lock', 'Cargo.toml') }}
+          restore-keys: windows-smoke-
 
       - name: The whole test suite
         run: cargo test --no-fail-fast

@@ -27,6 +27,11 @@ impl PlexiApp {
                     Err(_) => pane.activity,
                 }
             };
+            if !pane.exited {
+                if let Some(cwd) = pane.cwd() {
+                    pane.placeholder_title = Some(crate::pane_ops::create::folder_title(Some(&cwd)));
+                }
+            }
             if now != pane.activity {
                 log::debug!("terminal activity: pane {} {now:?}", pane.id);
                 pane.activity = now;
