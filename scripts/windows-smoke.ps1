@@ -5,8 +5,8 @@
 # Each step leaves what the next one needs in <Evidence>/state.json. Every step
 # prints the real CLI output and exits 1 on the first claim it cannot prove.
 #
-# It uses the machine's real default profile, so it refuses to start when a host
-# is already running. Run it on a throwaway machine or account.
+# A cargo-built binary refuses to run without a throwaway profile, so everything
+# goes through `--profile winsmoke`; the account's real profile is never touched.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
@@ -22,6 +22,8 @@ if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'Run this script with PowerSh
 $Binary = (Resolve-Path -LiteralPath $Binary).Path
 New-Item -ItemType Directory -Force $Evidence | Out-Null
 $statePath = Join-Path $Evidence 'state.json'
+$profileArgs = @('--profile', 'winsmoke')
+$profileDir = Join-Path $HOME '.plexi-winsmoke'
 $workRoot = Join-Path $Evidence 'work'
 # Names of anything a pane may start. conhost/OpenConsole serve the ConPTY.
 $shellNames = @('pwsh.exe', 'powershell.exe', 'cmd.exe', 'conhost.exe', 'OpenConsole.exe')
@@ -47,7 +49,7 @@ function Assert([bool]$Condition, [string]$Claim) {
 # pipes would hold them open, and that must fail here, not hang the run.
 function Invoke-Plexi([string[]]$Arguments, [int]$TimeoutSecs = 40, [switch]$AllowFailure, [switch]$Quiet) {
     $info = [Diagnostics.ProcessStartInfo]::new($Binary)
-    foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
+    foreach ($argument in $profileArgs + $Arguments) { $info.ArgumentList.Add($argument) }
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
@@ -55,10 +57,6 @@ function Invoke-Plexi([string[]]$Arguments, [int]$TimeoutSecs = 40, [switch]$All
     $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
     foreach ($key in @($info.Environment.Keys)) {
         if ($key -like 'PLEXI_*') { $null = $info.Environment.Remove($key) }
-    }
-    # The bare `plexi` binary takes its command endpoint from PLEXI_SOCKET.
-    if ($Arguments[0] -ne '--version' -and $state['socket']) {
-        $info.Environment['PLEXI_SOCKET'] = $state['socket']
     }
     $process = [Diagnostics.Process]::Start($info)
     $out = $process.StandardOutput.ReadToEndAsync()
@@ -194,7 +192,6 @@ function Start-PlexiHost {
     Assert ($status.ready -eq $true) "host reports ready=true after $([int]((Get-Date) - $started).TotalSeconds)s"
     $running = Get-Process -Id $status.pid
     Assert ($running.Path -eq $Binary) "ready pid $($status.pid) is a live process of the binary under test"
-    $state['socket'] = $status.socket
     $state['hostPid'] = [int]$status.pid
     Save-State
 }
@@ -229,6 +226,7 @@ function Save-Screenshots([string]$Name) {
 
 # --- steps -------------------------------------------------------------------
 function Step-Host {
+    Assert (-not (Test-Path -LiteralPath $profileDir)) 'the test profile starts empty'
     Assert (-not (Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($Binary)) -ErrorAction Ignore)) 'no Plexi was running before the test'
     foreach ($adapter in Get-CimInstance Win32_VideoController) { Log "display adapter: $($adapter.Name) driver=$($adapter.DriverVersion)" }
     Log "WGPU_BACKEND=$env:WGPU_BACKEND"
@@ -342,7 +340,6 @@ function Step-Screenshot {
     Save-Screenshots 'window'
 }
 function Step-Cleanup {
-    $profileDir = Split-Path -Parent (Join-Path $HOME '.plexi/plexi.log')
     foreach ($name in 'plexi.log', 'workspace.json') {
         $file = Join-Path $profileDir $name
         if (Test-Path -LiteralPath $file) { Copy-Item -LiteralPath $file -Destination $Evidence }
@@ -357,7 +354,7 @@ try {
 } catch {
     Log "STEP FAILED: $Step`: $($_.Exception.Message)"
     Log $_.ScriptStackTrace
-    $log = Join-Path $HOME '.plexi/plexi.log'
+    $log = Join-Path $profileDir 'plexi.log'
     if ($Step -ne 'cleanup' -and (Test-Path -LiteralPath $log)) {
         Log 'last lines of plexi.log:'
         Get-Content -LiteralPath $log -Tail 60 | ForEach-Object { Write-Host "    $_" }
