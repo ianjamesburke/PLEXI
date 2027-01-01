@@ -8,8 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-const TERMINAL_ENV_NAMES_VAR: &str = "PLEXI_TERMINAL_ENV_NAMES";
-const TERMINAL_ENV_VALUE_PREFIX: &str = "PLEXI_TERMINAL_ENV_VALUE_";
 
 #[cfg(test)]
 thread_local! {
@@ -144,15 +142,10 @@ fn is_plexi_zsh_integration_dir(candidate: &str) -> bool {
     })
 }
 
-/// A terminal's complete environment: the host env (`crate::host::env`)
-/// plus the terminal settings below, with workspace values only for a
-/// terminal eligible to receive them. The pane starts from exactly this map.
+/// A terminal's complete environment: the host env (`crate::host::env`) plus
+/// the terminal settings below. The pane starts from exactly this map.
 #[track_caller]
-pub(crate) fn build_env_with_secrets(
-    workspace_root: Option<&Path>,
-    inject_workspace_secrets: bool,
-    context_id: Option<u64>,
-) -> HashMap<String, String> {
+pub(crate) fn build_env() -> HashMap<String, String> {
     let mut env: HashMap<String, String> = crate::host::env::vars().into_iter().collect();
 
     env.insert("TERM".into(), "xterm-256color".into());
@@ -163,21 +156,10 @@ pub(crate) fn build_env_with_secrets(
         log::info!("shell::build_env: PLEXI_CHANNEL={channel}");
         env.insert("PLEXI_CHANNEL".into(), channel);
     }
-    // The same profile directory `plexi run` gives its commands, so a saved
-    // command typed into a pane reads `$PLEXI_CONFIG_DIR` either way. Agent
-    // panes drop it in `scrub_pane_env`.
     env.insert(
         "PLEXI_CONFIG_DIR".into(),
         crate::config::config_dir().display().to_string(),
     );
-    // The global Pi loader (`agent hook install --pi`) loads this channel's package.
-    env.insert(
-        "PLEXI_PI_PACKAGE".into(),
-        crate::cli::agent::pi_package_dir(&crate::config::config_dir())
-            .display()
-            .to_string(),
-    );
-
     env.entry("LANG".into())
         .or_insert_with(|| "en_US.UTF-8".into());
     env.entry("LC_ALL".into())
@@ -188,75 +170,6 @@ pub(crate) fn build_env_with_secrets(
     // every Plexi pane, even when user dotfiles (.zshrc/.bashrc) were not edited.
     if let Some(pane_path) = augmented_pane_path_from(env.get("PATH").map(String::as_str)) {
         env.insert("PATH".into(), pane_path);
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    let terminal_root = workspace_root.filter(|_| inject_workspace_secrets);
-
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    let host = terminal_root.and_then(|_| match crate::broker::custody::host_process() {
-        Ok(host) => Some(host),
-        Err(error) => {
-            log::warn!("shell::build_env: secret injection withheld: {error}");
-            None
-        }
-    });
-
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    {
-        let mut names = Vec::new();
-        let status = match (terminal_root, host.as_ref()) {
-            (Some(root), Some(host)) if crate::app::registry::is_workspace_root_candidate(root) => {
-                #[cfg(test)]
-                secret_reads::record("terminal", root);
-                let store = crate::workspace::secrets::system_store(host);
-                let resolved =
-                    crate::broker::gate::PermissionMonitor::for_profile(&crate::config::config_dir())
-                        .map_err(|error| error.to_string())
-                        .and_then(|monitor| {
-                            let resolved = crate::workspace::secrets::resolve_terminal_env(
-                                &monitor, root, store,
-                            )?;
-                            if let crate::workspace::secrets::TerminalEnv::Held(held) = &resolved {
-                                held.ask_in_passing(&monitor);
-                            }
-                            Ok(resolved)
-                        });
-                match resolved {
-                    Ok(crate::workspace::secrets::TerminalEnv::Held(_)) => {
-                        "withheld_unapproved_root"
-                    }
-                    Ok(crate::workspace::secrets::TerminalEnv::Resolved(resolved)) => {
-                        for (key, value) in resolved {
-                            if !is_shell_env_name(&key) {
-                                log::warn!(
-                                    "shell::build_env: skipped invalid terminal env secret name {key}"
-                                );
-                                continue;
-                            }
-                            names.push(key.clone());
-                            env.insert(preserved_terminal_env_name(&key), value.to_string());
-                            env.insert(key, value.to_string());
-                        }
-                        "resolved"
-                    }
-                    // TOML parse errors can include source text from the file.
-                    Err(_) => "invalid_or_unreadable_config",
-                }
-            }
-            (Some(_), _) => "refused",
-            (None, _) if inject_workspace_secrets => "no_context_root",
-            (None, _) => "withheld",
-        };
-        if let Some(context_id) = context_id {
-            log::info!(
-                "shell::build_env: terminal secrets context_id={context_id} count={} status={status}",
-                names.len()
-            );
-        }
-        if !names.is_empty() {
-            env.insert(TERMINAL_ENV_NAMES_VAR.into(), names.join(":"));
-        }
     }
 
     // ZDOTDIR injection for zsh shell integration
@@ -280,42 +193,6 @@ pub(crate) fn build_env_with_secrets(
     }
 
     env
-}
-
-/// Every secret-value resolution this thread performed, as `(class, path)`,
-/// so tests can assert which directory each resolver was given (stint 1632).
-#[cfg(test)]
-pub(crate) mod secret_reads {
-    use std::cell::RefCell;
-    use std::path::{Path, PathBuf};
-
-    thread_local! {
-        static READS: RefCell<Vec<(&'static str, PathBuf)>> = const { RefCell::new(Vec::new()) };
-    }
-
-    pub(crate) fn record(class: &'static str, path: &Path) {
-        READS.with(|r| r.borrow_mut().push((class, path.to_path_buf())));
-    }
-
-    /// The reads recorded since the last call.
-    pub(crate) fn take() -> Vec<(&'static str, PathBuf)> {
-        READS.with(|r| std::mem::take(&mut *r.borrow_mut()))
-    }
-}
-
-fn preserved_terminal_env_name(name: &str) -> String {
-    format!("{TERMINAL_ENV_VALUE_PREFIX}{name}")
-}
-
-fn is_shell_env_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first == '_' || first.is_ascii_alphabetic()) {
-        return false;
-    }
-    chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
 static CWD_CACHE: LazyLock<Mutex<HashMap<u32, (PathBuf, Instant)>>> =
@@ -441,147 +318,6 @@ fn invoked_exec_basename(pid: u32) -> Option<String> {
     (!base.is_empty()).then(|| base.to_string())
 }
 
-/// Map a foreground process name to the canonical agent name the lifecycle
-/// hooks report (`PLEXI_AGENT_NAME`). This is the identity half of the shared
-/// agent detector: hooks are authoritative once they fire, but not every
-/// agent CLI emits a hook at boot (Codex defers `session_start` to the first
-/// prompt submission), so the host also recognizes the agent by its process
-/// name. Interpreter-launched agents are resolved by [`get_pid_agent_probe`],
-/// which applies this same table to their script argv.
-pub fn known_agent_process(name: &str) -> Option<&'static str> {
-    match name {
-        "claude" => Some("claude-code"),
-        "codex" => Some("codex"),
-        "pi" => Some("pi"),
-        "agy" | "antigravity" => Some("agy"),
-        _ => None,
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum AgentProcessProbe {
-    Known(&'static str),
-    UnsupportedInterpreter {
-        interpreter: String,
-        script: Option<String>,
-    },
-    Unknown,
-}
-
-pub fn get_pid_agent_probe(pid: u32) -> AgentProcessProbe {
-    let Some(process_name) = get_pid_name(pid) else {
-        return AgentProcessProbe::Unknown;
-    };
-    if let Some(agent) = known_agent_process(&process_name) {
-        return AgentProcessProbe::Known(agent);
-    }
-    if !known_agent_interpreter(&process_name) {
-        return AgentProcessProbe::Unknown;
-    }
-    let args = get_pid_argv(pid).unwrap_or_default();
-    let script = args
-        .iter()
-        .find(|arg| {
-            let base = std::path::Path::new(arg)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(arg);
-            !arg.starts_with('-')
-                && base != process_name
-                && !known_agent_interpreter(base)
-                && base != "env"
-        })
-        .cloned();
-    if let Some(agent) = script.as_deref().and_then(known_agent_script) {
-        return AgentProcessProbe::Known(agent);
-    }
-    AgentProcessProbe::UnsupportedInterpreter {
-        interpreter: process_name,
-        script,
-    }
-}
-
-fn known_agent_interpreter(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    matches!(name.as_str(), "node" | "nodejs" | "python" | "python3")
-        || name
-            .strip_prefix("python")
-            .is_some_and(|suffix| suffix.starts_with(|c: char| c.is_ascii_digit()))
-}
-
-fn known_agent_script(script: &str) -> Option<&'static str> {
-    let path = std::path::Path::new(script);
-    let base = path.file_stem()?.to_str()?;
-    if let Some(agent) = known_agent_process(base) {
-        return Some(agent);
-    }
-    let normalized = script.replace('\\', "/");
-    if normalized.contains("/pi-coding-agent/") {
-        Some("pi")
-    } else if normalized.contains("/claude-code/") || normalized.contains("/@anthropic-ai/") {
-        Some("claude-code")
-    } else if normalized.contains("/@openai/codex/") {
-        Some("codex")
-    } else {
-        None
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn get_pid_argv(pid: u32) -> Option<Vec<String>> {
-    let mut argmax: libc::c_int = 0;
-    let mut size = std::mem::size_of::<libc::c_int>();
-    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
-    if unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            2,
-            &mut argmax as *mut _ as *mut libc::c_void,
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-        || argmax <= 0
-    {
-        return None;
-    }
-    let mut buf = vec![0u8; argmax as usize];
-    let mut len = buf.len();
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
-    if unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            buf.as_mut_ptr() as *mut libc::c_void,
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-        || len <= std::mem::size_of::<libc::c_int>()
-    {
-        return None;
-    }
-    let argc =
-        libc::c_int::from_ne_bytes(buf[..std::mem::size_of::<libc::c_int>()].try_into().ok()?);
-    if argc <= 0 {
-        return None;
-    }
-    let bytes = &buf[std::mem::size_of::<libc::c_int>()..len];
-    let exec_end = bytes.iter().position(|byte| *byte == 0)?;
-    let mut cursor = exec_end + 1;
-    while cursor < bytes.len() && bytes[cursor] == 0 {
-        cursor += 1;
-    }
-    let mut args = Vec::with_capacity(argc as usize);
-    while args.len() < argc as usize && cursor < bytes.len() {
-        let end = bytes[cursor..].iter().position(|byte| *byte == 0)? + cursor;
-        args.push(String::from_utf8_lossy(&bytes[cursor..end]).into_owned());
-        cursor = end + 1;
-    }
-    Some(args)
-}
 
 #[cfg(target_os = "linux")]
 pub(crate) fn get_pid_argv(pid: u32) -> Option<Vec<String>> {
@@ -718,16 +454,9 @@ fn pid_cwd_backend_name() -> &'static str {
     "libproc"
 }
 
-/// The host env's PATH with the Plexi CLI bin directories prepended.
-#[track_caller]
-pub(crate) fn augmented_pane_path() -> Option<String> {
-    augmented_pane_path_from(crate::host::env::var("PATH").as_deref())
-}
 
 fn augmented_pane_path_from(current: Option<&str>) -> Option<String> {
-    let existing: Vec<PathBuf> = std::env::split_paths(current.unwrap_or_default())
-        .filter(|dir| !is_open_shim_dir(dir))
-        .collect();
+    let existing: Vec<PathBuf> = std::env::split_paths(current.unwrap_or_default()).collect();
     let mut prepend: Vec<PathBuf> = Vec::new();
     let mut push_unique = |dir: PathBuf| {
         if !dir.as_os_str().is_empty()
@@ -762,122 +491,6 @@ fn augmented_pane_path_from(current: Option<&str>) -> Option<String> {
         .map(|s| s.to_string_lossy().into_owned())
 }
 
-/// The directory holding the pane `open` shim ([`ensure_open_shim`]).
-pub(crate) fn open_shim_dir() -> PathBuf {
-    crate::config::config_dir()
-        .join("shell-integration")
-        .join("bin")
-}
-
-/// The pane `open`: one existing path with no flags goes to
-/// `<cli> open --pane-only`; anything else, and a path Plexi has no pane for
-/// or cannot reach, goes to `/usr/bin/open` with the original arguments.
-pub(crate) fn open_shim_script(cli: &str) -> String {
-    use crate::cli::file_open::{EXIT_NOT_PANE_HANDLED, EXIT_UNREACHABLE, SHIM_ENV};
-    let cli = shell_quote(cli);
-    format!(
-        r#"#!/bin/sh
-# Plexi pane `open` - automatically managed, do not edit.
-# Plain `open PATH` shows PATH in a Plexi pane when Plexi has a view for it.
-# Everything else is macOS open with the same arguments.
-# An inherited errexit or nounset (SHELLOPTS) must not stop it before the fallback.
-set +eu
-if [ "$#" -eq 1 ] && [ -n "${{PLEXI_SOCKET:-}}" ] && [ -n "${{PLEXI_PANE_ID:-}}" ] && [ -e "$1" ]; then
-    case "$1" in
-        -* | *://*) ;;
-        *)
-            if err=$({SHIM_ENV}=1 {cli} open --pane-only -- "$1" 2>&1 >/dev/null); then
-                status=0
-            else
-                status=$?
-            fi
-            # {EXIT_UNREACHABLE}: never reached Plexi. {EXIT_NOT_PANE_HANDLED}: no Plexi pane for it.
-            # 2: an operand the CLI cannot carry (not UTF-8). 127: no CLI.
-            case "$status" in
-                2 | {EXIT_UNREACHABLE} | {EXIT_NOT_PANE_HANDLED} | 127) ;;
-                *)
-                    [ -n "$err" ] && printf '%s\n' "$err" >&2
-                    exit "$status"
-                    ;;
-            esac
-            ;;
-    esac
-fi
-exec /usr/bin/open "$@"
-"#
-    )
-}
-
-/// Write the pane `open` shim for this channel's CLI, replacing it only
-/// when its content changed. A pane may run it while it is replaced, so the
-/// new file is staged and renamed into place.
-pub(crate) fn ensure_open_shim() -> io::Result<PathBuf> {
-    use std::io::Write as _;
-    let dir = open_shim_dir();
-    let path = dir.join("open");
-    let script = open_shim_script(&crate::cli::setup::cli_name());
-    if std::fs::read(&path).is_ok_and(|current| current == script.as_bytes()) {
-        return Ok(path);
-    }
-    std::fs::create_dir_all(&dir)?;
-    let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
-    staged.write_all(script.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        staged
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o755))?;
-    }
-    staged.persist(&path).map_err(|error| error.error)?;
-    log::info!("open_shim: wrote {}", path.display());
-    Ok(path)
-}
-
-/// Whether `dir` is a Plexi `open` shim directory: this profile's, or any
-/// channel's `.plexi*/shell-integration/bin` inherited from another pane.
-fn is_open_shim_dir(dir: &Path) -> bool {
-    if dir == open_shim_dir() {
-        return true;
-    }
-    let mut parts = dir.components().rev().map(|c| c.as_os_str());
-    parts.next() == Some("bin".as_ref())
-        && parts.next() == Some("shell-integration".as_ref())
-        && parts
-            .next()
-            .and_then(|profile| profile.to_str())
-            .is_some_and(crate::config::is_profile_dir_name)
-}
-
-/// `path` without any Plexi `open` shim directory. A host started from an
-/// enabled pane inherits one; whether a pane gets the shim is decided per
-/// pane ([`prepend_open_shim`]), never inherited.
-pub(crate) fn without_open_shim_dirs(path: &str) -> String {
-    let kept = std::env::split_paths(path).filter(|dir| !is_open_shim_dir(dir));
-    std::env::join_paths(kept)
-        .map(|joined| joined.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| path.to_string())
-}
-
-/// Put the `open` shim directory first on a pane's PATH.
-pub(crate) fn prepend_open_shim(env: &mut HashMap<String, String>) {
-    let dir = open_shim_dir();
-    let rest: Vec<PathBuf> = env
-        .get("PATH")
-        .map(|path| {
-            std::env::split_paths(path)
-                .filter(|entry| !is_open_shim_dir(entry))
-                .collect()
-        })
-        .unwrap_or_default();
-    match std::env::join_paths(std::iter::once(dir).chain(rest)) {
-        Ok(path) => {
-            env.insert("PATH".into(), path.to_string_lossy().into_owned());
-        }
-        Err(error) => log::warn!("open_shim: PATH left unchanged: {error}"),
-    }
-}
-
 pub(crate) fn ensure_shell_integration() -> io::Result<PathBuf> {
     let zsh_dir = crate::config::config_dir()
         .join("shell-integration")
@@ -905,30 +518,15 @@ pub(crate) fn ensure_shell_integration() -> io::Result<PathBuf> {
         let _ = std::fs::write(&stamp_path, current_build);
     }
 
-    // macOS path_helper (/etc/zprofile) and user startup files can move
-    // /usr/bin ahead of the `open` shim; put it back first when the pane has it.
-    let open_shim_first = format!(
-        r#"
-__plexi_open_dir={}
-if (( ${{path[(Ie)$__plexi_open_dir]}} )); then
-    path=("$__plexi_open_dir" ${{path:#$__plexi_open_dir}})
-fi
-unset __plexi_open_dir
-"#,
-        shell_quote(&open_shim_dir().to_string_lossy())
-    );
-
-    let zprofile = format!(
-        r#"# Plexi shell integration — automatically managed, do not edit
-fpath=("${{ZDOTDIR}}/completions" $fpath)
-__plexi_orig="${{PLEXI_ORIG_ZDOTDIR:-$HOME}}"
-__plexi_orig_trimmed="${{__plexi_orig%/}}"
-if [[ "$__plexi_orig_trimmed" != "${{ZDOTDIR%/}}" && "$__plexi_orig_trimmed" != */shell-integration/zsh ]]; then
+    let zprofile = r#"# Plexi shell integration — automatically managed, do not edit
+fpath=("${ZDOTDIR}/completions" $fpath)
+__plexi_orig="${PLEXI_ORIG_ZDOTDIR:-$HOME}"
+__plexi_orig_trimmed="${__plexi_orig%/}"
+if [[ "$__plexi_orig_trimmed" != "${ZDOTDIR%/}" && "$__plexi_orig_trimmed" != */shell-integration/zsh ]]; then
     [[ -f "$__plexi_orig_trimmed/.zprofile" ]] && source "$__plexi_orig_trimmed/.zprofile"
 fi
 unset __plexi_orig __plexi_orig_trimmed
-{open_shim_first}"#
-    );
+"#;
 
     let zshrc = format!(
         r#"# Plexi shell integration — automatically managed, do not edit
@@ -956,25 +554,12 @@ if (( $+functions[compdef] )); then
     [[ -r "${{ZDOTDIR}}/completions/_plexi" ]] && source "${{ZDOTDIR}}/completions/_plexi"
 fi
 
-# Re-apply workspace terminal env after user startup files so workspace-scoped
-# secrets win over global exports in .zshrc/.zprofile.
-if [[ -n "${{PLEXI_TERMINAL_ENV_NAMES:-}}" ]]; then
-    for __plexi_env_name in ${{(s.:.)PLEXI_TERMINAL_ENV_NAMES}}; do
-        __plexi_value_var="PLEXI_TERMINAL_ENV_VALUE_${{__plexi_env_name}}"
-        if [[ -n "${{(P)__plexi_value_var+x}}" ]]; then
-            export "${{__plexi_env_name}}=${{(P)__plexi_value_var}}"
-            unset "$__plexi_value_var"
-        fi
-    done
-    unset PLEXI_TERMINAL_ENV_NAMES __plexi_env_name __plexi_value_var
-fi
-
 # Emit OSC 7 after each prompt so Plexi can track cwd for split inheritance
 __plexi_precmd() {{
     printf '\e]7;file://%s%s\a' "$HOST" "$PWD"
 }}
 precmd_functions+=(__plexi_precmd)
-{open_shim_first}"#
+"#
     );
 
     std::fs::write(zsh_dir.join(".zprofile"), zprofile)?;
@@ -1042,8 +627,8 @@ fi
     Ok(bashrc_path)
 }
 
-pub(crate) fn default_shell_args(shell: &str, agent_pane: bool) -> Vec<String> {
-    if !agent_pane && (shell.ends_with("/bash") || shell == "bash") {
+pub(crate) fn default_shell_args(shell: &str) -> Vec<String> {
+    if shell.ends_with("/bash") || shell == "bash" {
         if let Ok(bashrc) = ensure_bash_shell_integration() {
             return vec![
                 "--rcfile".to_string(),
@@ -1177,73 +762,7 @@ mod tests {
         assert_eq!(shell_join(&args), "echo '$HOME'");
     }
 
-    #[test]
-    fn shell_env_name_validation_accepts_posix_names() {
-        assert!(is_shell_env_name("OPENROUTER_API_KEY"));
-        assert!(is_shell_env_name("_PLEXI_TEST"));
-        assert!(is_shell_env_name("A1"));
-    }
 
-    #[test]
-    fn shell_env_name_validation_rejects_unsafe_names() {
-        assert!(!is_shell_env_name(""));
-        assert!(!is_shell_env_name("1PASSWORD"));
-        assert!(!is_shell_env_name("BAD-NAME"));
-        assert!(!is_shell_env_name("BAD:NAME"));
-        assert!(!is_shell_env_name("BAD NAME"));
-    }
-
-    #[test]
-    fn known_agent_process_maps_canonical_names() {
-        assert_eq!(known_agent_process("codex"), Some("codex"));
-        assert_eq!(known_agent_process("claude"), Some("claude-code"));
-        assert_eq!(known_agent_process("pi"), Some("pi"));
-        assert_eq!(known_agent_process("zsh"), None);
-        assert_eq!(known_agent_process("vim"), None);
-        // Exact match on the INVOKED name only — `get_pid_name` owns
-        // normalizing a symlinked install back to its invoked basename, so
-        // a resolved payload name must never reach (or match) this table.
-        assert_eq!(known_agent_process("codex-aarch64-apple-darwin"), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn interpreter_script_argv_identifies_agent_through_shebang_symlink() {
-        let dir = std::env::temp_dir().join(format!(
-            "plexi-interpreter-agent-{}-{}",
-            std::process::id(),
-            crate::platform::clock::now_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let script = dir.join("cli.py");
-        std::fs::write(
-            &script,
-            "#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n",
-        )
-        .expect("write script");
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
-        let alias = dir.join("pi");
-        std::os::unix::fs::symlink(&script, &alias).expect("symlink");
-
-        let mut child = std::process::Command::new(&alias)
-            .spawn()
-            .expect("spawn interpreter-shaped agent");
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let probe = get_pid_agent_probe(child.id());
-        let process_name = get_pid_name(child.id());
-        let argv = get_pid_argv(child.id());
-        let _ = child.kill();
-        let _ = child.wait();
-
-        assert_eq!(
-            probe,
-            AgentProcessProbe::Known("pi"),
-            "process_name={process_name:?} argv={argv:?}"
-        );
-    }
 
     /// A fork keeps the parent's `comm` until `execve`. On a busy runner that
     /// window is visible: Linux then reports the test thread's name, truncated
@@ -1398,212 +917,4 @@ mod tests {
         assert_eq!(error.raw_os_error(), Some(libc::EFAULT), "{error}");
     }
 
-    /// One run of the generated `open` shim: a stub CLI that records its
-    /// arguments and exits `cli_exit`, and a stub in place of `/usr/bin/open`.
-    struct ShimRun {
-        cli: Option<String>,
-        os: Option<String>,
-        status: i32,
-        stderr: String,
-    }
-
-    fn run_open_shim(args: &[&str], cli_exit: i32, in_pane: bool) -> ShimRun {
-        let dir = tempfile::tempdir().unwrap();
-        let work = dir.path().join("work");
-        std::fs::create_dir_all(work.join("Foo.app")).unwrap();
-        for name in ["file.md", "paper.pdf", "run.command"] {
-            std::fs::write(work.join(name), "x").unwrap();
-        }
-        let cli_log = dir.path().join("cli.log");
-        let os_log = dir.path().join("os.log");
-        let stub = |name: &str, log: &Path, exit: i32| {
-            let path = dir.path().join(name);
-            std::fs::write(
-                &path,
-                format!(
-                    "#!/bin/sh\nprintf '%s|' \"${{PLEXI_OPEN_SHIM:-}}\" \"$@\" > '{}'\n\
-                     [ {exit} -eq 0 ] || echo 'error: refused' >&2\nexit {exit}\n",
-                    log.display()
-                ),
-            )
-            .unwrap();
-            path
-        };
-        let cli = stub("plexi-stub", &cli_log, cli_exit);
-        let os = stub("os-open", &os_log, 0);
-        let script = open_shim_script(&cli.to_string_lossy());
-        assert_eq!(script.matches("/usr/bin/open").count(), 1, "{script}");
-        let shim = dir.path().join("open");
-        std::fs::write(
-            &shim,
-            script.replace("/usr/bin/open", &os.to_string_lossy()),
-        )
-        .unwrap();
-        for path in [&shim, &cli, &os] {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let mut command = std::process::Command::new(&shim);
-        command
-            .args(args)
-            .current_dir(&work)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            // Every run inherits errexit and nounset: the shim must still decide.
-            .env("SHELLOPTS", "errexit:nounset");
-        if in_pane {
-            command
-                .env("PLEXI_SOCKET", "/tmp/x.sock")
-                .env("PLEXI_PANE_ID", "7");
-        }
-        let output = command.output().unwrap();
-        ShimRun {
-            cli: std::fs::read_to_string(&cli_log).ok(),
-            os: std::fs::read_to_string(&os_log).ok(),
-            status: output.status.code().unwrap(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        }
-    }
-
-    #[test]
-    fn open_shim_sends_one_existing_path_to_plexi_open() {
-        let run = run_open_shim(&["file.md"], 0, true);
-        assert_eq!(run.cli.as_deref(), Some("1|open|--pane-only|--|file.md|"));
-        assert_eq!((run.os, run.status), (None, 0));
-    }
-
-    #[test]
-    fn open_shim_passes_flags_urls_and_several_paths_to_the_os_unchanged() {
-        for args in [
-            &["-a", "Safari", "file.md"][..],
-            &["-R", "file.md"],
-            &["https://example.com"],
-            &["file.md", "paper.pdf"],
-            &["missing.md"],
-            &[],
-        ] {
-            let run = run_open_shim(args, 0, true);
-            assert_eq!(run.cli, None, "{args:?} must not reach plexi");
-            let expected: String = args.iter().map(|a| format!("{a}|")).collect();
-            assert_eq!(
-                run.os.as_deref(),
-                Some(format!("|{expected}").as_str()),
-                "{args:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn open_shim_falls_back_to_the_os_only_for_no_pane_or_unreachable() {
-        use crate::cli::file_open::{EXIT_NOT_PANE_HANDLED, EXIT_UNREACHABLE};
-        // An app, a PDF and a Terminal script have no Plexi pane.
-        for target in ["Foo.app", "paper.pdf", "run.command"] {
-            let run = run_open_shim(&[target], EXIT_NOT_PANE_HANDLED, true);
-            assert!(run.cli.is_some(), "{target}");
-            assert_eq!(run.os, Some(format!("|{target}|")), "{target}");
-            assert_eq!(run.stderr, "", "the decline is not an error: {target}");
-        }
-        let run = run_open_shim(&["file.md"], EXIT_UNREACHABLE, true);
-        assert_eq!(run.os.as_deref(), Some("|file.md|"));
-        let run = run_open_shim(&["file.md"], 0, false);
-        assert_eq!(run.cli, None, "outside a pane plexi is never asked");
-        assert_eq!(run.os.as_deref(), Some("|file.md|"));
-    }
-
-    #[test]
-    fn open_shim_reports_a_refusal_and_never_calls_the_os() {
-        use crate::cli::file_open::EXIT_NO_REPLY;
-        // A refusal, and a request Plexi got but did not answer (it may still
-        // open it): reported, never opened a second time by the OS.
-        for code in [1, EXIT_NO_REPLY] {
-            let run = run_open_shim(&["file.md"], code, true);
-            assert!(run.cli.is_some());
-            assert_eq!(run.os, None, "exit {code}");
-            assert_eq!(run.status, code);
-            assert_eq!(run.stderr, "error: refused\n");
-        }
-    }
-
-    /// The CLI rejects an operand it cannot carry (a non-UTF-8 name) as a
-    /// usage error before any request: macOS opens it instead.
-    #[test]
-    fn open_shim_hands_an_operand_the_cli_rejects_to_the_os() {
-        let run = run_open_shim(&["file.md"], 2, true);
-        assert!(run.cli.is_some());
-        assert_eq!(run.os.as_deref(), Some("|file.md|"));
-    }
-
-    #[test]
-    fn open_shim_dir_is_first_on_the_pane_path_once() {
-        let profile = tempfile::tempdir().unwrap();
-        let _guard = crate::config::set_test_profile_dir(profile.path().to_path_buf());
-        let dir = open_shim_dir().display().to_string();
-        let mut env = HashMap::from([("PATH".to_string(), format!("/usr/bin:{dir}:/bin"))]);
-        prepend_open_shim(&mut env);
-        assert_eq!(env["PATH"], format!("{dir}:/usr/bin:/bin"));
-        let beta = "/Users/x/.plexi-beta/shell-integration/bin";
-        assert_eq!(
-            without_open_shim_dirs(&format!("{beta}:{dir}:/usr/bin:/x/shell-integration/bin")),
-            "/usr/bin:/x/shell-integration/bin",
-            "every channel's shim dir goes; a look-alike outside a profile stays"
-        );
-        assert_eq!(
-            without_open_shim_dirs(
-                "/p/.plexiglass/shell-integration/bin:/p/.plexi/shell-integration/bin"
-            ),
-            "/p/.plexiglass/shell-integration/bin"
-        );
-        let written = ensure_open_shim().unwrap();
-        assert_eq!(written, open_shim_dir().join("open"));
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(
-            std::fs::metadata(&written).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
-    }
-
-    /// path_helper in /etc/zprofile and user dotfiles put /usr/bin first; the
-    /// zsh integration moves the shim back to the front, only when present.
-    #[test]
-    fn zsh_integration_moves_the_open_shim_back_to_the_front() {
-        let profile = tempfile::tempdir().unwrap();
-        let _guard = crate::config::set_test_profile_dir(profile.path().to_path_buf());
-        let zdotdir = ensure_shell_integration().unwrap();
-        let user = tempfile::tempdir().unwrap();
-        let shim = open_shim_dir().display().to_string();
-        for (file, start, expected) in [
-            (
-                ".zprofile",
-                format!("/usr/bin:/bin:{shim}"),
-                format!("{shim}:/usr/bin:/bin"),
-            ),
-            (
-                ".zshrc",
-                format!("/usr/bin:{shim}:/bin"),
-                format!("{shim}:/usr/bin:/bin"),
-            ),
-            (
-                ".zprofile",
-                "/usr/bin:/bin".to_string(),
-                "/usr/bin:/bin".to_string(),
-            ),
-        ] {
-            let output = std::process::Command::new("/bin/zsh")
-                .args(["-f", "-c", &format!("source {file:?}; print -r -- $PATH")])
-                .current_dir(&zdotdir)
-                .env_clear()
-                .env("PATH", &start)
-                .env("HOME", user.path())
-                .env("ZDOTDIR", &zdotdir)
-                .env("PLEXI_ORIG_ZDOTDIR", user.path())
-                .output()
-                .unwrap();
-            assert_eq!(
-                String::from_utf8_lossy(&output.stdout).trim(),
-                expected,
-                "{file} {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    }
 }

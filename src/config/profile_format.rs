@@ -2,12 +2,12 @@
 //! profile data (stint 2204). A breaking change appends an entry to
 //! [`FORMATS`] instead of adding migration or compatibility code. A profile
 //! stamped older than [`PROFILE_FORMAT`] refuses to start and names
-//! `profile reset --data`; nothing is migrated and nothing is partly loaded.
+//! moving the old files aside; nothing is migrated and nothing is partly loaded.
 //! Config (`config_version`) and secrets are versioned elsewhere and never reset.
 use std::path::Path;
 
 /// One saved-data format: the version, what changed, and the profile-relative
-/// paths `profile reset --data` clears to reach it.
+/// paths a clean start moves aside.
 pub(crate) struct ProfileFormat {
     pub(crate) version: u32,
     pub(crate) changed: &'static str,
@@ -33,13 +33,13 @@ const FORMATS: &[ProfileFormat] = &[
 pub const PROFILE_FORMAT: u32 = FORMATS[FORMATS.len() - 1].version;
 
 /// The stamp file in the channel profile, written only by the host and by
-/// `profile reset --data`.
+/// the clean start.
 const STAMP_FILE: &str = "profile-format";
 
 /// Why a profile cannot start under this binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormatRefusal {
-    /// Saved data from an older format; the reset command starts it clean.
+    /// Saved data from an older format; moving it aside starts clean.
     Older {
         found: u32,
         needed: u32,
@@ -69,7 +69,7 @@ impl std::fmt::Display for FormatRefusal {
                 reset,
             } => write!(
                 f,
-                "This profile's saved data is format {found}; Plexi {version} needs format {needed} ({needed}: {changed}). Run `{reset}` to start clean; config and secrets are kept."
+                "This profile's saved data is format {found}; Plexi {version} needs format {needed} ({needed}: {changed}). {reset}"
             ),
             Self::Newer {
                 found,
@@ -77,12 +77,12 @@ impl std::fmt::Display for FormatRefusal {
                 reset,
             } => write!(
                 f,
-                "This profile's saved data is format {found}, newer than Plexi {version} reads (format {needed}). Open it with a newer Plexi to keep your data. To downgrade, run `{reset}`. This discards the newer saved data but keeps config and secrets."
+                "This profile's saved data is format {found}, newer than Plexi {version} reads (format {needed}). Open it with a newer Plexi to keep your data. {reset}"
             ),
             Self::Unreadable { path, reason } => write!(
                 f,
-                "The profile format stamp {path} cannot be read ({reason}). Run `{}` to discard saved data and start clean. Config and secrets are kept.",
-                reset_command()
+                "The profile format stamp {path} cannot be read ({reason}). {}",
+                start_clean(Path::new(path).parent().unwrap_or(Path::new("")))
             ),
             Self::Inaccessible { path, reason } => write!(
                 f,
@@ -92,14 +92,12 @@ impl std::fmt::Display for FormatRefusal {
     }
 }
 
-/// The reset command for the profile this process addresses.
-fn reset_command() -> String {
-    let profile = super::explicit_profile()
-        .map(|name| format!(" --profile {name}"))
-        .unwrap_or_default();
+/// How to start with an empty workspace. The old one is moved, never deleted.
+fn start_clean(dir: &Path) -> String {
     format!(
-        "{}{profile} profile reset --data",
-        crate::cli::setup::cli_name()
+        "To start with an empty workspace, move {} and {} somewhere else. Your settings stay.",
+        dir.join("workspaces").display(),
+        dir.join(STAMP_FILE).display()
     )
 }
 
@@ -157,12 +155,12 @@ fn check_against(dir: &Path, formats: &[ProfileFormat]) -> Result<bool, FormatRe
             found,
             needed,
             changed: formats[formats.len() - 1].changed,
-            reset: reset_command(),
+            reset: start_clean(dir),
         },
         Some(found) => FormatRefusal::Newer {
             found,
             needed,
-            reset: reset_command(),
+            reset: start_clean(dir),
         },
     };
     log::info!(
@@ -193,65 +191,6 @@ fn write_stamp(dir: &Path, version: u32) -> Result<(), String> {
         .map_err(|error| format!("write profile format stamp {}: {error}", path.display()))?;
     log::info!("profile_format: stamped {} format={version}", dir.display());
     Ok(())
-}
-
-/// What `profile reset --data` removed.
-#[derive(Debug, PartialEq, Eq)]
-pub struct ResetReport {
-    pub format: u32,
-    pub removed: Vec<String>,
-}
-
-/// `profile reset --data`: refuse while a host may be running on the
-/// profile, then clear every path a format lists and stamp the current format.
-pub fn reset_data() -> Result<ResetReport, String> {
-    let dir = super::config_dir();
-    let _lock = super::open_initialization_lock(&dir, super::PROFILE_INITIALIZATION_LOCK_TIMEOUT)
-        .map_err(|error| error.to_string())?;
-    if let Some(host) = super::foreign_host(&dir) {
-        log::info!(
-            "profile_format: refused reset on {} ({host})",
-            dir.display()
-        );
-        let details = match host {
-            super::ForeignHost::Running {
-                pid, profile_build, ..
-            } => {
-                let pid = pid.map_or_else(|| "unknown".to_string(), |pid| pid.to_string());
-                let build = profile_build.as_deref().unwrap_or("unknown");
-                format!(" (pid {pid}, build {build})")
-            }
-            super::ForeignHost::Unknown(reason) => format!(" (could not check: {reason})"),
-        };
-        return Err(format!(
-            "a Plexi host may be running on {}{details}. Quit Plexi, then run the reset again",
-            dir.display()
-        ));
-    }
-    reset_against(&dir, FORMATS)
-}
-
-fn reset_against(dir: &Path, formats: &[ProfileFormat]) -> Result<ResetReport, String> {
-    let mut removed = Vec::new();
-    for relative in formats.iter().flat_map(|format| format.resets) {
-        let path = dir.join(relative);
-        // symlink_metadata: a link is removed itself, never followed.
-        let result = match path.symlink_metadata() {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => Err(error),
-            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
-            Ok(_) => std::fs::remove_file(&path),
-        };
-        result.map_err(|error| format!("remove {}: {error}", path.display()))?;
-        removed.push((*relative).to_string());
-    }
-    let format = formats[formats.len() - 1].version;
-    write_stamp(dir, format)?;
-    log::info!(
-        "profile_format: reset {} removed={removed:?} format={format}",
-        dir.display()
-    );
-    Ok(ResetReport { format, removed })
 }
 
 #[cfg(test)]
@@ -287,31 +226,6 @@ mod tests {
         assert_eq!(PROFILE_FORMAT, FORMATS.last().unwrap().version);
     }
 
-    #[test]
-    fn an_older_profile_refuses_naming_both_versions_and_the_reset_then_starts_after_it() {
-        let dir = profile_with_layout();
-        std::fs::write(dir.path().join(STAMP_FILE), "0\n").unwrap();
-        let refusal = gate_against(dir.path(), TWO).unwrap_err().to_string();
-        assert!(!refusal.contains("Some("), "{refusal}");
-        for expected in [
-            "format 0",
-            "needs format 1",
-            "(1: children as tabs)",
-            "profile reset --data",
-            "config and secrets are kept",
-        ] {
-            assert!(refusal.contains(expected), "{expected}: {refusal}");
-        }
-        assert!(
-            dir.path().join("workspaces/default.json").exists(),
-            "refusal touches nothing"
-        );
-
-        let report = reset_against(dir.path(), TWO).unwrap();
-        assert_eq!(report.format, 1);
-        assert!(!dir.path().join("workspaces").exists());
-        gate_against(dir.path(), TWO).expect("starts after the reset");
-    }
 
     #[test]
     fn an_unstamped_profile_with_saved_data_is_format_zero() {
@@ -338,7 +252,7 @@ mod tests {
             "saved data is format 0",
             "needs format 1",
             "agent children are tabs",
-            "profile reset --data",
+            "workspaces",
         ] {
             assert!(refusal.contains(expected), "{expected}: {refusal}");
         }
@@ -356,43 +270,26 @@ mod tests {
     }
 
     #[test]
-    fn newer_stamp_warns_that_reset_discards_newer_saved_data() {
+    fn a_newer_stamp_points_at_a_newer_plexi() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(STAMP_FILE), "2\n").unwrap();
         let refusal = gate_against(dir.path(), TWO).unwrap_err().to_string();
         assert!(refusal.contains("format 2, newer than"), "{refusal}");
-        assert!(refusal.contains("profile reset --data"), "{refusal}");
+        assert!(refusal.contains("workspaces"), "{refusal}");
         assert!(
-            refusal.contains("discards the newer saved data"),
+            refusal.contains("Open it with a newer Plexi"),
             "{refusal}"
         );
         assert!(!refusal.contains("Some("), "{refusal}");
     }
 
-    #[test]
-    fn unreadable_stamp_names_the_reset_that_restores_startup() {
-        let dir = profile_with_layout();
-        let _profile = crate::config::set_test_profile_dir(dir.path().to_owned());
-        std::fs::write(dir.path().join(STAMP_FILE), "two\n").unwrap();
-        let refusal = gate_host_start(dir.path()).unwrap_err().to_string();
-        assert!(refusal.contains("cannot be read"), "{refusal}");
-        assert!(refusal.contains("profile reset --data"), "{refusal}");
-        assert!(!refusal.contains("Some("), "{refusal}");
-
-        reset_data().unwrap();
-        assert_eq!(
-            stamped_format(dir.path(), FORMATS).unwrap(),
-            Some(PROFILE_FORMAT)
-        );
-        gate_host_start(dir.path()).unwrap();
-    }
 
     #[test]
     fn a_non_utf8_stamp_names_the_reset() {
         let dir = profile_with_layout();
         std::fs::write(dir.path().join(STAMP_FILE), [0xff, 0xfe]).unwrap();
         let refusal = gate_against(dir.path(), TWO).unwrap_err().to_string();
-        assert!(refusal.contains("profile reset --data"), "{refusal}");
+        assert!(refusal.contains("workspaces"), "{refusal}");
     }
 
     #[test]
@@ -405,60 +302,6 @@ mod tests {
         assert!(!refusal.contains("reset"), "{refusal}");
     }
 
-    #[test]
-    fn reset_refusal_names_host_pid_and_build_without_debug_fields() {
-        let dir = profile_with_layout();
-        let _profile = crate::config::set_test_profile_dir(dir.path().to_owned());
-        std::fs::create_dir(dir.path().join("sdk")).unwrap();
-        std::fs::write(dir.path().join("sdk/.sdk_version"), "test-build").unwrap();
-        let path = dir
-            .path()
-            .join(plexi_distribution::host_presence::LOCK_FILE);
-        std::fs::write(&path, "4312").unwrap();
-        let host = std::fs::File::open(path).unwrap();
-        host.lock().unwrap();
 
-        let refusal = reset_data().unwrap_err();
-        for expected in ["pid 4312", "build test-build", "run the reset again"] {
-            assert!(refusal.contains(expected), "{refusal}");
-        }
-        for raw in ["Some(", "profile_build=", "evidence="] {
-            assert!(!refusal.contains(raw), "{refusal}");
-        }
-        assert!(dir.path().join("workspaces/default.json").exists());
-    }
 
-    #[test]
-    fn config_and_secrets_survive_the_reset() {
-        let dir = profile_with_layout();
-        let kept = [
-            "config.toml",
-            "secrets-index.json",
-            "mcp_servers.toml",
-            "grants.toml",
-        ];
-        for file in kept {
-            std::fs::write(dir.path().join(file), file).unwrap();
-        }
-        let report = reset_against(dir.path(), TWO).unwrap();
-        assert_eq!(report.removed, vec!["workspaces".to_string()]);
-        for file in kept {
-            assert_eq!(
-                std::fs::read_to_string(dir.path().join(file)).unwrap(),
-                file
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn the_reset_removes_a_symlink_without_following_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::write(outside.path().join("keep"), "x").unwrap();
-        std::os::unix::fs::symlink(outside.path(), dir.path().join("workspaces")).unwrap();
-        reset_against(dir.path(), TWO).unwrap();
-        assert!(outside.path().join("keep").exists());
-        assert!(dir.path().join("workspaces").symlink_metadata().is_err());
-    }
 }

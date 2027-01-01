@@ -13,7 +13,7 @@ fn failed_split_logs_its_cause_at_error_on_the_test_thread() {
 
     assert!(h
         .app
-        .split_focused(true, None, false, false, None)
+        .split_focused(true)
         .is_none());
 
     let errors: Vec<String> = logs
@@ -24,7 +24,7 @@ fn failed_split_logs_its_cause_at_error_on_the_test_thread() {
         .collect();
     assert!(
         errors.iter().any(|line| line.contains(MISSING_SHELL)
-            && line.contains("PTY spawn")
+            && line.contains("could not start")
             && line.contains("No such file")),
         "the spawn failure must be logged at error, naming the program and the OS cause, \
              on the test's own thread (where libtest captures the logger's println!): {errors:?}"
@@ -45,7 +45,7 @@ fn harness_terminal_helper_points_at_the_logged_cause() {
         .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
         .unwrap_or_default();
     assert!(
-        message.contains("PTY spawn ... failed"),
-        "the helper's panic must point at the logged cause: {message}"
+        message.contains(MISSING_SHELL),
+        "the helper's panic names the cause: {message}"
     );
 }

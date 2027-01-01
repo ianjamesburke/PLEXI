@@ -28,29 +28,7 @@ const FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
 /// the next host, while the old process still holds the lock.
 const EXIT_GRACE: Duration = Duration::from_secs(3);
 
-/// What a launch is, decided before anything claims the profile.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum HostLaunch {
-    /// A CLI command: never a host, never claims.
-    Cli,
-    /// A bare launch typed inside a Plexi pane (`PLEXI_RUNNING=1`): prints
-    /// help instead of starting a second window, and never claims.
-    InsidePlexi,
-    /// A host launch: claims the profile.
-    Host,
-}
 
-/// Classify a launch from whether argv starts a host and the value of
-/// `PLEXI_RUNNING`.
-pub(crate) fn host_launch(cli_mode: bool, plexi_running: Option<&str>) -> HostLaunch {
-    if cli_mode {
-        HostLaunch::Cli
-    } else if plexi_running == Some("1") {
-        HostLaunch::InsidePlexi
-    } else {
-        HostLaunch::Host
-    }
-}
 
 /// Proof that this process is the profile's host. Dropping it (or exiting)
 /// releases the lock.
@@ -374,15 +352,6 @@ mod tests {
         assert_eq!(*events.borrow(), [("yield", 4242), ("show", 4242)]);
     }
 
-    /// Critic on PR #3133: a bare launch typed inside a Plexi pane prints
-    /// help as before; it never claims, waits or reports "already running".
-    #[test]
-    fn a_launch_inside_a_plexi_pane_never_claims_the_profile() {
-        assert_eq!(host_launch(false, Some("1")), HostLaunch::InsidePlexi);
-        assert_eq!(host_launch(true, Some("1")), HostLaunch::Cli);
-        assert_eq!(host_launch(false, None), HostLaunch::Host);
-        assert_eq!(host_launch(false, Some("0")), HostLaunch::Host);
-    }
 
     /// A lock that cannot be taken at all is a startup error, not a second
     /// host.

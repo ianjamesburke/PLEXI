@@ -1,15 +1,6 @@
 // layout-gap: no layout-report matrix yet
 use crate::ui::theme::Colors;
 
-pub(crate) fn styled_text_input(
-    ui: &mut egui::Ui,
-    buf: &mut String,
-    hint: impl Into<egui::WidgetText>,
-    id: egui::Id,
-    colors: &Colors,
-) -> egui::Response {
-    styled_text_input_inner(ui, buf, hint, id, colors, FieldOptions::default())
-}
 
 struct FieldOptions {
     password: bool,
@@ -31,18 +22,7 @@ impl Default for FieldOptions {
 pub(super) const FIELD_MARGIN_X: i8 = 8;
 pub(crate) const FIELD_MARGIN_Y: i8 = 5;
 
-/// Height of a single-line field at the global UI size.
-pub(crate) fn field_height(ui: &egui::Ui) -> f32 {
-    let font_id = egui::TextStyle::Body.resolve(ui.style());
-    ui.fonts_mut(|f| f.row_height(&font_id)) + f32::from(FIELD_MARGIN_Y) * 2.0
-}
 
-/// Height of a single-line field whose text is `size` points, the owner's own
-/// font size (see [`TextField::font_size`]).
-pub(crate) fn field_height_at(ui: &egui::Ui, size: f32) -> f32 {
-    let font_id = egui::FontId::proportional(size);
-    ui.fonts_mut(|f| f.row_height(&font_id)) + f32::from(FIELD_MARGIN_Y) * 2.0
-}
 
 fn styled_text_input_inner(
     ui: &mut egui::Ui,
@@ -303,12 +283,6 @@ impl<'a> TextField<'a> {
         }
     }
 
-    /// Keep text, hint and caret at least `inset` from the field's right
-    /// edge, for a control the owner paints inside the field's end.
-    pub(crate) fn end_inset(mut self, inset: f32) -> Self {
-        self.end_inset = inset.max(f32::from(FIELD_MARGIN_X));
-        self
-    }
 
     /// Register this field as its owner's default text surface (stint 0429):
     /// it is granted egui focus while `key` is the input owner (as it
@@ -326,17 +300,7 @@ impl<'a> TextField<'a> {
         self
     }
 
-    pub(crate) fn password(mut self, password: bool) -> Self {
-        self.password = password;
-        self
-    }
 
-    /// Render the text at `size` instead of the global UI body size, for an
-    /// owner whose content follows its own font size (stint 1110 PR 1).
-    pub(crate) fn font_size(mut self, size: f32) -> Self {
-        self.font_size = Some(size);
-        self
-    }
 
     pub(crate) fn log_name(mut self, log_name: &'a str) -> Self {
         self.log_name = log_name;
@@ -381,25 +345,6 @@ impl<'a> TextField<'a> {
     }
 }
 
-/// Consume this frame's unmodified Enter presses when `id` holds focus, so an
-/// [`TextArea::enter_submits`] editor can submit on them. Shift+Enter and other
-/// chords stay queued for the editor. Call before showing the editor.
-pub(crate) fn take_plain_enter(ctx: &egui::Context, id: egui::Id) -> bool {
-    if !ctx.memory(|m| m.has_focus(id)) {
-        return false;
-    }
-    ctx.input_mut(|input| {
-        let before = input.events.len();
-        input.events.retain(|event| {
-            !matches!(
-                event,
-                egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
-                    if modifiers.is_none()
-            )
-        });
-        input.events.len() != before
-    })
-}
 
 pub(crate) struct TextArea<'a> {
     id: egui::Id,
@@ -447,24 +392,6 @@ impl<'a> TextArea<'a> {
         }
     }
 
-    /// A one-row composer that grows with wrapped content and keeps Tab in
-    /// the editor. Plain Enter is reserved for the owning surface's submit
-    /// handler; Shift+Enter is the editor's newline shortcut.
-    pub(crate) fn composer(id: egui::Id, hint: impl Into<egui::WidgetText>) -> Self {
-        Self::multiline(id, hint)
-            .rows(1)
-            .frame(false)
-            .margin(egui::Margin {
-                left: 6,
-                right: 4,
-                top: 2,
-                bottom: 2,
-            })
-            .vertical_align(egui::Align::Center)
-            .lock_focus(true)
-            .enter_submits()
-            .log_name("composer")
-    }
 
     /// See [`TextField::surface`].
     pub(crate) fn surface(mut self, key: crate::ui::focus::SurfaceKey) -> Self {
@@ -489,55 +416,18 @@ impl<'a> TextArea<'a> {
         self
     }
 
-    pub(crate) fn max_height(mut self, max_height: f32) -> Self {
-        self.max_height = Some(max_height);
-        self
-    }
 
     pub(crate) fn font(mut self, font_id: egui::FontId) -> Self {
         self.font_id = font_id;
         self
     }
 
-    pub(crate) fn text_color(mut self, text_color: egui::Color32) -> Self {
-        self.text_color = Some(text_color);
-        self
-    }
 
-    pub(crate) fn hint_color(mut self, hint_color: egui::Color32) -> Self {
-        self.hint_color = Some(hint_color);
-        self
-    }
 
-    pub(crate) fn margin(mut self, margin: egui::Margin) -> Self {
-        self.margin = margin;
-        self
-    }
 
-    pub(crate) fn frame(mut self, frame: bool) -> Self {
-        self.frame = frame;
-        self
-    }
 
-    fn vertical_align(mut self, vertical_align: egui::Align) -> Self {
-        self.vertical_align = vertical_align;
-        self
-    }
 
-    fn lock_focus(mut self, lock_focus: bool) -> Self {
-        self.lock_focus = lock_focus;
-        self
-    }
 
-    /// Plain Enter belongs to the owner's submit handler; Shift+Enter is the
-    /// editor's newline. The owner reads plain Enter with [`take_plain_enter`].
-    pub(crate) fn enter_submits(mut self) -> Self {
-        self.return_key = Some(egui::KeyboardShortcut::new(
-            egui::Modifiers::SHIFT,
-            egui::Key::Enter,
-        ));
-        self
-    }
 
     pub(crate) fn log_name(mut self, log_name: &'a str) -> Self {
         self.log_name = log_name;
@@ -621,20 +511,6 @@ impl<'a> TextArea<'a> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn composer_reserves_plain_enter_and_uses_shift_enter_for_newlines() {
-        let area = TextArea::composer(egui::Id::new("composer"), "hint");
-
-        assert_eq!(area.rows, 1);
-        assert!(area.lock_focus);
-        assert_eq!(
-            area.return_key,
-            Some(egui::KeyboardShortcut::new(
-                egui::Modifiers::SHIFT,
-                egui::Key::Enter,
-            ))
-        );
-    }
 
     #[test]
     fn ordinary_text_area_keeps_plain_enter_newlines() {

@@ -1,62 +1,55 @@
 //! Shared desktop and CLI handlers for host actions.
 use super::{EdgePulse, PaneSwapAnim, PlexiApp};
 use crate::host::keys::Direction;
+use crate::pane_ops::SwapResult;
 
 impl PlexiApp {
-    pub(crate) fn toggle_pane_zoom(&mut self) {
-        self.toggle_columns_pane_zoom();
-    }
-
+    /// Swap the focused pane with its neighbour in `dir`; at the edge, move it
+    /// to the next page.
     pub(crate) fn swap_pane_action(&mut self, dir: Direction) {
         log::info!("pane_swap: direction={dir:?}");
-        match self.swap_pane(dir) {
-            crate::pane_ops::SwapResult::Swapped { rect_a, rect_b, .. } => {
-                let now = std::time::Instant::now();
-                self.pane_anims = vec![
-                    PaneSwapAnim {
-                        from: rect_a,
-                        to: rect_b,
-                        started_at: now,
-                    },
-                    PaneSwapAnim {
-                        from: rect_b,
-                        to: rect_a,
-                        started_at: now,
-                    },
-                ];
-                self.ctx.request_repaint();
+        let result = self.swap_pane(dir);
+        self.finish_pane_move(result, dir, |app| match dir {
+            Direction::Down => app.move_focused_pane_to_row_boundary(true),
+            Direction::Up => app.move_focused_pane_to_row_boundary(false),
+            _ => app.move_focused_pane_to_adjacent_window(dir),
+        });
+    }
+
+    /// Send the focused pane in `dir` and keep focus where it was.
+    pub(crate) fn send_pane_action(&mut self, dir: Direction) {
+        log::info!("pane_send: direction={dir:?}");
+        let result = self.send_pane(dir);
+        self.finish_pane_move(result, dir, |app| {
+            matches!(dir, Direction::Left | Direction::Right)
+                && app.send_pane_to_adjacent_window(dir)
+        });
+    }
+
+    fn finish_pane_move(
+        &mut self,
+        result: SwapResult,
+        dir: Direction,
+        at_boundary: impl FnOnce(&mut Self) -> bool,
+    ) {
+        let started_at = std::time::Instant::now();
+        match result {
+            SwapResult::Swapped { rect_a, rect_b } => {
+                self.pane_anims = [(rect_a, rect_b), (rect_b, rect_a)]
+                    .map(|(from, to)| PaneSwapAnim { from, to, started_at })
+                    .into();
+                self.mark_workspace_dirty();
             }
-            crate::pane_ops::SwapResult::AtBoundary => {
-                let ctx_id = self.windows[self.active_window].context_id;
-                let in_strip = self.active_focused_pane_id().is_some_and(|pane| {
-                    self.host.strip(ctx_id).is_some_and(|strip| strip.contains_pane(pane))
-                });
-                let moved = match dir {
-                    crate::host::keys::Direction::Down => {
-                        self.move_focused_pane_to_row_boundary(true)
-                    }
-                    crate::host::keys::Direction::Up => {
-                        self.move_focused_pane_to_row_boundary(false)
-                    }
-                    _ if !in_strip => self.move_focused_pane_to_adjacent_window(dir),
-                    _ => {
-                        log::info!("pane_swap: horizontal strip boundary direction={dir:?}");
-                        false
-                    }
-                };
-                if moved {
-                    self.ctx.request_repaint();
-                } else if let Some(focused) = self.windows[self.active_window].focused_pane {
-                    self.edge_pulse = Some(EdgePulse {
-                        tile: focused,
-                        dir,
-                        started_at: std::time::Instant::now(),
-                    });
-                    self.ctx.request_repaint();
+            SwapResult::AtBoundary => {
+                if at_boundary(self) {
+                    self.mark_workspace_dirty();
+                } else if let Some(tile) = self.windows[self.active_window].focused_pane {
+                    self.edge_pulse = Some(EdgePulse { tile, dir, started_at });
                 }
             }
-            crate::pane_ops::SwapResult::NoFocus => {}
+            SwapResult::NoFocus => return,
         }
+        self.ctx.request_repaint();
     }
 
     /// The Close context shortcut: closes an empty context at once, and asks

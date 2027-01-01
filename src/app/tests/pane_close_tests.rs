@@ -232,32 +232,3 @@ fn host_stop_right_after_a_close_reaps_the_shell_once() {
     assert!(gone(shell));
 }
 
-/// Host stop while a closing pane still holds its masters: the owner
-/// signals nothing yet, the stop counts the pane unresolved (so no clean
-/// stamp), and the owner still finishes the close once the masters go.
-#[test]
-#[ignore = "requires-pty"]
-fn host_stop_during_a_close_withholds_the_clean_stamp() {
-    if !isolated("host_stop_during_a_close_withholds_the_clean_stamp") {
-        return;
-    }
-    let _shell = crate::host::shell::set_test_shell_override("/bin/sh");
-    let mut h = crate::testing::HostHarness::new();
-    let (terminal, shell, key) = hangup_ignoring_pane(&mut h);
-    let reader = egui_term::pane_close_testing::READER_HOLD
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    h.app.close_pane_by_id(terminal);
-    let report = crate::host::process_cleanup::stop_pane_processes(Duration::from_millis(200));
-    assert!(
-        report.remaining > 0,
-        "unresolved close counted clean: {report:?}"
-    );
-    let dir = tempfile::tempdir().unwrap();
-    assert!(!crate::app::quit::record_quit_integrity(
-        report.remaining,
-        dir.path()
-    ));
-    drop(reader);
-    assert_one_owned_reap(key, shell);
-}

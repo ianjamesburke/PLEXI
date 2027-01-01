@@ -31,7 +31,6 @@ use egui::CornerRadius;
 pub const SPACE_XS: f32 = 4.0;
 pub const SPACE_SM: f32 = 8.0;
 pub const SPACE_MD: f32 = 12.0;
-pub const SPACE_XL: f32 = 24.0;
 
 // ── Typography scale ───────────────────────────────────────────────────────
 // Point sizes for `RichText::new(...).size(...)`.
@@ -42,8 +41,7 @@ pub const TEXT_SIDEBAR_TITLE: f32 = 14.0; // Sidebar context row titles.
 pub const TEXT_BODY: f32 = 14.0; // Default body text.
 pub const TEXT_CONTROL: f32 = 13.0; // Default control labels.
 pub const TEXT_TITLE: f32 = 16.0; // Modal/section titles — pair with
-                                  // `theme::font_medium` for weight contrast.
-pub const TEXT_TITLE_XL: f32 = 28.0; // Primary modal title — the thing the
+                                   // Primary modal title — the thing the
                                      // user reads first.
 
 // ── Corner radii ───────────────────────────────────────────────────────────
@@ -55,14 +53,10 @@ pub const RADIUS_SMALL: CornerRadius = CornerRadius::same(6);
 pub const RADIUS_MEDIUM: CornerRadius = CornerRadius::same(10);
 /// Pane frames, cards, atlas nodes, modals, overlays.
 pub const RADIUS_LARGE: CornerRadius = CornerRadius::same(14);
-/// Capsules and pills.
-pub const RADIUS_PILL: CornerRadius = CornerRadius::same(99);
 // Aliases kept for existing call sites; each maps onto one of the four steps.
 pub const RADIUS_SM: CornerRadius = RADIUS_SMALL;
 pub const RADIUS_MD: CornerRadius = RADIUS_MEDIUM;
 pub const RADIUS_LG: CornerRadius = RADIUS_LARGE;
-pub const RADIUS_MOTORWAYS: CornerRadius = RADIUS_LARGE;
-pub const RADIUS_BAR: CornerRadius = RADIUS_MEDIUM;
 /// Shared silhouette for pane content and focus outlines.
 pub const RADIUS_PANE: CornerRadius = RADIUS_SMALL;
 /// Focus is independent of the inter-pane gap, including when the gap is zero.
@@ -174,11 +168,6 @@ pub fn mask_pane_corners(
 /// Keep in sync with RADIUS_BADGE in plexi_sdk/ui.py.
 pub const RADIUS_BADGE: f32 = 6.0;
 
-/// Radius that is a fraction of a shape's own size (glyph-like geometry such
-/// as icons and logos, where a fixed step would overwhelm the shape).
-pub fn radius_frac(size: f32, frac: f32) -> CornerRadius {
-    CornerRadius::same((size * frac).round().clamp(0.0, 255.0) as u8)
-}
 
 /// The small step, capped to a quarter of the rect's shorter side so tiny
 /// shapes (icon bands, minimap items) stay proportionate.
@@ -193,74 +182,39 @@ pub const PROVENANCE_ICON_SIZE: f32 = 14.0;
 pub const PANE_RING_WIDTH: f32 = PANE_FOCUS_WIDTH + PANE_STATE_WIDTH;
 /// Header glyphs (state pip, provenance icon) sit in square slots of this edge.
 pub const PANE_HEADER_GLYPH: f32 = PROVENANCE_ICON_SIZE;
-/// One header-right child pip (stint 2199) is a dot of this radius centred
-/// in a `PANE_HEADER_GLYPH` square.
-pub const PANE_HEADER_PIP_RADIUS: f32 = 4.0;
 /// Header height. Glyphs and chips center in the whole bar, so the gap from the pane's outer
 /// top edge to the ink equals the gap from the ink to the bar's bottom edge; the side inset
 /// (ring + gap) is at least that vertical gap.
 pub const PANE_HEADER_HEIGHT: f32 = PANE_RING_WIDTH + 2.0 * PANE_CONTENT_GAP + PANE_HEADER_GLYPH;
-/// Shortest legible Portal minimap. A tile body shorter than this shows the
-/// pane header alone instead of a squashed or overflowing map.
-pub const PORTAL_MINIMAP_MIN_H: f32 = 24.0;
 
-/// Header chips (outside workspace, state, waiting) are as tall as a glyph slot, so they sit
-/// centered in the band with `PANE_CONTENT_GAP` above and below.
-pub const PANE_HEADER_CHIP_HEIGHT: f32 = PANE_HEADER_GLYPH;
-/// Outside-workspace chip: equal side padding, a fixed arrow-to-text gap, and an arrow whose
-/// ink is as tall as the 10pt label's cap height.
-pub const CHIP_PAD_H: f32 = 6.0;
-pub const CHIP_ICON_GAP: f32 = 3.0;
-pub const CHIP_ARROW: f32 = 6.0;
 
 // ── Zoom / Niri Column / Atlas geometry tokens ─────────────────────────────
 pub const TOOLBAR_H: f32 = 28.0;
-pub const STRIP_PEEK_W: f32 = 28.0;
-pub const ATLAS_NODE_W: f32 = 216.0;
-pub const ATLAS_NODE_H: f32 = 84.0;
-pub const EDGE_ROAD_W: f32 = 2.5;
-pub const EDGE_NEEDS_W: f32 = 3.0;
-pub const DECISION_MODAL_W: f32 = 580.0;
-pub const QUEUE_PANEL_W: f32 = 640.0;
-pub const PEEK_CARD_W: f32 = 380.0;
-pub const ZOOM_DURATION_MS: u64 = 160;
 
-// ── Modal widths ───────────────────────────────────────────────────────────
-// Pick the smallest width that fits the content without crowding. Bigger is
-// NOT better — oversized modals feel empty and force eye travel.
-pub const GALLERY_NARROW_W: f32 = 320.0;
 
-pub const MODAL_WIDTH_SM: f32 = 440.0; // Confirm dialogs: one question, one button row.
+ // Confirm dialogs: one question, one button row.
 pub const MODAL_WIDTH_MD: f32 = 640.0; // Compact modals.
 /// A text-entry dialog hangs this far below the top of the window, scrim-less,
 /// so the workspace it edits stays in view.
 pub const FIELD_MODAL_TOP: f32 = 80.0;
 pub const TOAST_MAX_WIDTH: f32 = 480.0;
-pub const TOAST_BAR_MAX_WIDTH: f32 = 680.0; // A one-line toast bar: room for its reason beside its actions.
+ // A one-line toast bar: room for its reason beside its actions.
 pub const PANE_HEADER_TITLE_MIN: f32 = 72.0;
 pub const MODAL_WIDTH_PALETTE: f32 = 576.0; // Command palette — a launcher, not a document.
-pub const MODAL_WIDTH_NOTES_PICKER: f32 = 1040.0; // Notes picker — list left, wrapped preview right.
-pub const MODAL_WIDTH_PALETTE_PREVIEW: f32 = 1040.0; // Palette stop with a preview — results left, preview right.
-pub const NOTES_PICKER_LIST_FRACTION: f32 = 0.5; // Share of the notes picker given to the list half.
-/// The Notes picker uses most of a host canvas without becoming a full-screen
-/// workspace. Its list and preview fill the remainder after search, status,
-/// and shortcut chrome.
-pub const NOTES_PICKER_MODAL_HEIGHT_FRACTION: f32 = 0.8;
-pub const NOTES_PICKER_BODY_CHROME_HEIGHT: f32 = 140.0;
-/// Fixed two-line caption slot between the notes picker's body and its hint bar
-/// so confirm prompts and errors never resize or shift the modal.
-pub const NOTES_PICKER_STATUS_HEIGHT: f32 = (TEXT_CAPTION + SPACE_XS) * 2.0;
-pub const MODAL_WIDTH_NOTIFY: f32 = 760.0; // Notification modal — wider for breathing room.
+ // Notes picker — list left, wrapped preview right.
+ // Palette stop with a preview — results left, preview right.
+ // Share of the notes picker given to the list half.
+ // Notification modal — wider for breathing room.
 
 // ── Button heights ─────────────────────────────────────────────────────────
 pub const BUTTON_H_SM: f32 = 28.0; // Compact actions and menus.
 pub const BUTTON_H_MD: f32 = 32.0; // Standard form buttons.
-pub const MENU_MIN_W: f32 = 200.0; // Readable popup options.
-pub const ACTIONS_MENU_W: f32 = 300.0; // Actions menu: a title plus its chord.
-pub const ACTIONS_SUBMENU_W: f32 = 232.0; // A group's submenu: its row titles plus a check mark and direction.
-pub const ACTIONS_MENU_MIN_ROOM: f32 = 240.0; // Less room below its anchor: the menu moves up.
+ // Readable popup options.
+ // Actions menu: a title plus its chord.
+ // A group's submenu: its row titles plus a check mark and direction.
+ // Less room below its anchor: the menu moves up.
 pub const BUTTON_H_LG: f32 = 40.0; // Prominent actions.
-pub const BUTTON_H_CHOICE: f32 = 52.0; // Choice rows.
+ // Choice rows.
 pub const BUTTON_PAD_X_SM: f32 = 10.0;
 pub const BUTTON_PAD_X_MD: f32 = 12.0;
 pub const BUTTON_PAD_X_LG: f32 = 16.0;
@@ -279,18 +233,6 @@ pub const LIST_ROW_GAP: f32 = 8.0;
 /// Monospace line boxes sit optically low inside compact row chips.
 pub const LIST_CHIP_TEXT_OFFSET_Y: f32 = -1.0;
 pub const LIST_DROPDOWN_HEADER_H: f32 = 28.0;
-/// Width of an outline row's fold mark slot, and of one level of indent, so a
-/// child's mark sits under its parent's status mark.
-pub const LIST_FOLD_MARK_W: f32 = 16.0;
-/// Content width at which a plugin ViewRoot draws its detail region beside the
-/// body. Below it the detail stacks under the body in the one scrolling column.
-/// At this width the body keeps `VIEW_SPLIT_MIN_W - SPACE_XL - VIEW_DETAIL_MIN_W`.
-pub const VIEW_SPLIT_MIN_W: f32 = 640.0;
-/// Share of the content width a side-by-side detail region takes, before the
-/// clamp to [`VIEW_DETAIL_MIN_W`] and [`VIEW_DETAIL_MAX_W`].
-pub const VIEW_DETAIL_SHARE: f32 = 0.42;
-pub const VIEW_DETAIL_MIN_W: f32 = 280.0;
-pub const VIEW_DETAIL_MAX_W: f32 = 520.0;
 /// Minimum sidebar width: fits the context row's index gutter, elided title,
 /// close action, and pane-state pips without clipping their fixed chrome.
 pub const SIDEBAR_MIN_W: f32 = 140.0;
@@ -304,7 +246,6 @@ pub const SIDEBAR_MAX_W: f32 = 400.0;
 /// below 260 points.
 pub const SIDEBAR_CONTENT_MIN_W: f32 = 260.0;
 pub const LIST_DROPDOWN_CHEVRON_W: f32 = 24.0;
-pub const TABLE_HEADER_H: f32 = 28.0;
 
 // ── Overlay / modal chrome ─────────────────────────────────────────────────
 /// Alpha (0-255) of the black scrim drawn behind modals. Higher = more of the
@@ -332,10 +273,6 @@ pub const PANE_ID_GHOST_ALPHA: u8 = 55;
 // them into a rect — go through it rather than reading them directly.
 pub const BADGE_PAD_H: f32 = 8.0; // horizontal padding (text-to-edge each side)
 pub const BADGE_PAD_V: f32 = 3.0; // vertical padding (text-to-edge each side)
-/// Floor width for a badge in the PGAP flex-layout path, where the label font
-/// size is the plugin's choice rather than TEXT_META. Keeps a short status pill
-/// from shrink-wrapping tighter than its neighbours in a row.
-pub const BADGE_MIN_W: f32 = 32.0;
 
 // ── App protocol — KeyChip geometry ──────────────────────────────────────
 // Padding tokens for the host-rendered KeyChip / KeyChipRow DrawCommands.
@@ -353,15 +290,6 @@ pub const PRESS_SCALE: f32 = 0.97;
 const _: () =
     assert!(DURATION_PRESS_MS <= 300 && DURATION_MICRO_MS <= 300 && DURATION_TOAST_MS <= 300);
 
-// How long a transient toast stays on screen (its motion is `DURATION_TOAST_MS`).
-// An undo toast covers noticing a slip; a plain notice only confirms; a
-// failure is read once more and copied, and its attention entry keeps it.
-pub const TOAST_DWELL_UNDO: std::time::Duration = std::time::Duration::from_secs(4);
-pub const TOAST_DWELL_NOTICE: std::time::Duration = std::time::Duration::from_secs(3);
-pub const TOAST_DWELL_FAILURE: std::time::Duration = std::time::Duration::from_secs(5);
-// The countdown ring a timed toast shows its dwell with (`toast::ToastRing`).
-pub const TOAST_RING_RADIUS: f32 = 9.0;
-pub const TOAST_RING_STROKE: f32 = 2.0;
 
 /// CSS cubic-bezier(0.23, 1, 0.32, 1), evaluated by inverting its x curve.
 pub fn ease_out_cubic(t: f32) -> f32 {
@@ -427,15 +355,6 @@ pub fn elevation_shadow() -> egui::Shadow {
     }
 }
 
-/// Motorways flat offset shadow (`2px 2px 0px #0c0e14`, zero blur).
-pub fn motorways_shadow(shadow_color: egui::Color32) -> egui::Shadow {
-    egui::Shadow {
-        offset: [2, 2],
-        blur: 0,
-        spread: 0,
-        color: shadow_color,
-    }
-}
 
 pub fn hairline_border(color: egui::Color32) -> egui::Stroke {
     egui::Stroke::new(1.0_f32, color.gamma_multiply(0.65))

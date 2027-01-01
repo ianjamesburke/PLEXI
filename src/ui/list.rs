@@ -3,10 +3,6 @@ use egui::{Align2, Color32, Pos2, Response, Stroke, StrokeKind, Vec2};
 use crate::ui::style;
 use crate::ui::theme::Colors;
 
-/// Codicon chevron-down: the fold mark of an open outline parent or group.
-pub(crate) const FOLD_OPEN_GLYPH: &str = "\u{eab4}";
-/// Codicon chevron-right: the fold mark of a folded outline parent or group.
-pub(crate) const FOLD_CLOSED_GLYPH: &str = "\u{eab6}";
 
 pub struct ListDropdownHeader<'a> {
     label: &'a str,
@@ -89,71 +85,6 @@ impl<'a> ListDropdownHeader<'a> {
     }
 }
 
-/// A non-selectable outline group header: a fold mark, the group's label
-/// and how many items it holds. A click anywhere on it folds or unfolds.
-pub(crate) struct ListGroupHeader<'a> {
-    pub label: &'a str,
-    pub count: usize,
-    pub folded: bool,
-}
-
-impl ListGroupHeader<'_> {
-    pub(crate) fn show(self, ui: &mut egui::Ui, id: egui::Id, colors: &Colors) -> Response {
-        let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), style::LIST_DROPDOWN_HEADER_H));
-        // layout-raw: src/ui/list.rs: Keyed outlines (stint 1994): a group header is one full-width click target laid out by ListGroupHeader, and a row's fold mark is a fixed slot ListRow reserves in its leading width before the status mark; the outline harness tests and the list-outline-folding scene assert both hit targets and layout_valid at 320x240 and 800x600.
-        let response = ui.interact(rect, id, egui::Sense::click());
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), self.label)
-        });
-        if !ui.is_rect_visible(rect) {
-            return response;
-        }
-        let background = if response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            ui.painter().rect_filled(selection_inset(rect), style::RADIUS_SM, colors.bg_hover);
-            colors.bg_hover
-        } else {
-            colors.bg_sidebar
-        };
-        let surface = super::foreground::Surface::over(colors.bg_sidebar, background);
-        let section = surface.foreground(colors.text_section, super::foreground::Role::SmallText);
-        let muted = surface.foreground(colors.text_dim, super::foreground::Role::SmallText);
-        let mark_left = rect.left() + style::LIST_ROW_PAD_H;
-        paint_text_centered(
-            ui,
-            if self.folded { FOLD_CLOSED_GLYPH } else { FOLD_OPEN_GLYPH },
-            egui::FontId::proportional(style::TEXT_CAPTION),
-            surface.foreground(colors.text_dim, super::foreground::Role::ControlMark),
-            Pos2::new(mark_left + style::LIST_FOLD_MARK_W / 2.0, rect.center().y),
-        );
-        let font = crate::ui::theme::font_medium(style::TEXT_CAPTION);
-        let label_left = mark_left + style::LIST_FOLD_MARK_W + style::SPACE_XS;
-        let count = crate::ui::text::elided_galley(
-            ui,
-            &self.count.to_string(),
-            font.clone(),
-            f32::INFINITY,
-            crate::ui::text::Side::Trailing,
-        );
-        let label = crate::ui::text::elided_galley(
-            ui,
-            self.label,
-            font,
-            (rect.right() - TRAILING_PAD_H - count.size().x - style::SPACE_SM - label_left).max(0.0),
-            crate::ui::text::Side::Trailing,
-        );
-        let label_w = label.size().x;
-        crate::ui::snap::galley_snapped(
-            ui.painter(),
-            Pos2::new(label_left, rect.center().y - label.size().y / 2.0),
-            label,
-            section,
-        );
-        let count_pos = Pos2::new(label_left + label_w + style::SPACE_SM, rect.center().y - count.size().y / 2.0);
-        crate::ui::snap::galley_snapped(ui.painter(), count_pos, count, muted);
-        response
-    }
-}
 
 pub(crate) fn paint_text_left_center(
     ui: &egui::Ui,
@@ -191,161 +122,17 @@ pub(crate) fn paint_text_centered(
     );
 }
 
-pub(crate) fn paint_table_header_background(ui: &egui::Ui, rect: egui::Rect, colors: &Colors) {
-    ui.painter()
-        .rect_filled(rect, style::RADIUS_MD, colors.bg_sidebar);
-    ui.painter().rect_stroke(
-        rect,
-        style::RADIUS_MD,
-        Stroke::new(1.0_f32, colors.border),
-        StrokeKind::Inside,
-    );
-}
 
-pub(crate) fn paint_table_header_label(
-    ui: &egui::Ui,
-    cell: egui::Rect,
-    label: impl Into<String>,
-    font_id: egui::FontId,
-    colors: &Colors,
-) {
-    let label = label.into();
-    let max_width = (cell.width() - style::SPACE_SM * 2.0).max(0.0);
-    let elided = crate::ui::text::elide(
-        ui,
-        &label,
-        font_id.clone(),
-        max_width,
-        crate::ui::text::Side::Trailing,
-    );
-    paint_text_left_center(
-        ui,
-        elided,
-        font_id,
-        colors.text_dim,
-        cell.left() + style::SPACE_SM,
-        cell.center().y,
-    );
-}
 
-pub(crate) fn paint_table_cell_text(
-    ui: &egui::Ui,
-    cell: egui::Rect,
-    text: impl Into<String>,
-    font_id: egui::FontId,
-    color: Color32,
-) {
-    paint_table_cell_text_elided(
-        ui,
-        cell,
-        text,
-        font_id,
-        color,
-        crate::ui::text::Side::Trailing,
-    );
-}
 
-pub(crate) fn paint_table_cell_text_elided(
-    ui: &egui::Ui,
-    cell: egui::Rect,
-    text: impl Into<String>,
-    font_id: egui::FontId,
-    color: Color32,
-    side: crate::ui::text::Side,
-) {
-    let text = text.into();
-    let max_width = (cell.width() - style::SPACE_SM * 2.0).max(0.0);
-    let elided = crate::ui::text::elide(ui, &text, font_id.clone(), max_width, side);
-    paint_text_left_center(
-        ui,
-        elided,
-        font_id,
-        color,
-        cell.left() + style::SPACE_SM,
-        cell.center().y,
-    );
-}
 
-pub(crate) fn paint_table_row_background(
-    ui: &egui::Ui,
-    rect: egui::Rect,
-    selected: bool,
-    hovered: bool,
-    colors: &Colors,
-) {
-    let fill = if selected {
-        colors.bg_active
-    } else if hovered {
-        colors.bg_hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(rect, style::RADIUS_MD, fill);
-}
 
-/// The width a vertical scroll area placed here gives its content once its
-/// scrollbar gutter is taken. egui reserves the gutter only after a frame
-/// has measured the content as overflowing, so content laid out at
-/// `available_width` inside the area changes width, and rewraps, the frame
-/// the list first overflows. Every vertical scroll list lays its content out
-/// at this width from the first frame (`ui.set_width` inside the area),
-/// whether or not the bar ever shows.
-pub(crate) fn scroll_content_width(ui: &egui::Ui) -> f32 {
-    ui.available_width() - ui.spacing().scroll.allocated_width()
-}
 
-/// `count` equal rows laid out as one allocation, so a list costs in
-/// proportion to the rows on screen however long it is. Rows sit where
-/// consecutive `allocate_exact_size` calls would put them: one row height
-/// apart plus the ui's item spacing.
-pub(crate) struct VirtualRows {
-    top: f32,
-    left: f32,
-    width: f32,
-    row_h: f32,
-    pitch: f32,
-    /// The rows that intersect the clip rect.
-    pub(crate) visible: std::ops::Range<usize>,
-}
-
-impl VirtualRows {
-    pub(crate) fn allocate(ui: &mut egui::Ui, row_h: f32, count: usize) -> Self {
-        let pitch = row_h + ui.spacing().item_spacing.y;
-        let width = ui.available_width();
-        let height = if count == 0 {
-            0.0
-        } else {
-            pitch * (count - 1) as f32 + row_h
-        };
-        let (_, block) = ui.allocate_space(egui::vec2(width, height));
-        let clip = ui.clip_rect();
-        let first = ((clip.top() - block.top()) / pitch).floor().max(0.0) as usize;
-        let end = ((clip.bottom() - block.top()) / pitch).ceil().max(0.0) as usize;
-        Self {
-            top: block.top(),
-            left: block.left(),
-            width,
-            row_h,
-            pitch,
-            visible: first.min(count)..end.min(count),
-        }
-    }
-
-    pub(crate) fn row_rect(&self, index: usize) -> egui::Rect {
-        egui::Rect::from_min_size(
-            egui::pos2(self.left, self.top + self.pitch * index as f32),
-            egui::vec2(self.width, self.row_h),
-        )
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ListRowPips {
     pub count: usize,
     pub focused_idx: Option<usize>,
-    /// Per-pip agent state (parallel to pip index). `None` = no agent.
-    pub activities: Vec<Option<plexi_protocol::AgentState>>,
-    pub static_health_pips: Vec<usize>,
 }
 
 /// One trailing pill on a row: a short label over a theme-role fill.
@@ -375,17 +162,6 @@ pub struct ListRow<'a> {
     body_color: Option<Color32>,
     status: Option<Color32>,
     badges: &'a [RowBadge<'a>],
-    depth: usize,
-    fold: Option<RowFold>,
-}
-
-/// The fold slot in front of an outline row's status mark. A leaf in an
-/// outline keeps the slot empty so labels at one depth share a left edge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RowFold {
-    Leaf,
-    Open(egui::Id),
-    Folded(egui::Id),
 }
 
 impl<'a> ListRow<'a> {
@@ -410,58 +186,15 @@ impl<'a> ListRow<'a> {
             body_color: None,
             status: None,
             badges: &[],
-            depth: 0,
-            fold: None,
         }
     }
 
-    /// An outline row: indented `depth` levels, with a fold slot before the
-    /// status mark. A click on an open or folded mark answers on
-    /// [`ListRowResponse::fold_response`], never on the row.
-    pub(crate) fn outline(mut self, depth: usize, fold: RowFold) -> Self {
-        self.depth = depth;
-        self.fold = Some(fold);
-        self
-    }
 
-    /// A mark before the label, in a theme-role colour. It is a control mark:
-    /// its colour is corrected against the painted row surface.
-    pub(crate) fn status(mut self, color: Color32) -> Self {
-        self.status = Some(color);
-        self
-    }
 
-    /// Pills after the label, in order. The label elides first; then badges
-    /// drop from the right, so the last one declared is the first to go.
-    pub(crate) fn badges(mut self, badges: &'a [RowBadge<'a>]) -> Self {
-        self.badges = badges;
-        self
-    }
 
-    pub(crate) fn id(mut self, id: egui::Id) -> Self {
-        self.id = Some(id);
-        self
-    }
 
-    pub(crate) fn selectable_option(mut self, description: &'a str, tab_stop: bool) -> Self {
-        self.option_description = Some(description);
-        if !tab_stop {
-            self.sense = egui::Sense::CLICK;
-        }
-        self
-    }
 
-    pub(crate) fn trailing_id(mut self, id: egui::Id) -> Self {
-        self.trailing_id = Some(id);
-        self
-    }
 
-    /// Preferred colour for the primary line (a state colour). It is still
-    /// contrast-corrected against the painted row surface.
-    pub fn body_color(mut self, color: Color32) -> Self {
-        self.body_color = Some(color);
-        self
-    }
 
     /// Single-line row at `LIST_ROW_DENSE_H` for data-dense listings.
     /// Dense rows carry no secondary line — callers wanting two lines
@@ -472,38 +205,11 @@ impl<'a> ListRow<'a> {
         self
     }
 
-    pub fn secondary(mut self, secondary: &'a str) -> Self {
-        self.secondary = (!secondary.is_empty()).then_some(secondary);
-        self
-    }
 
-    pub fn chip(mut self, label: &'a str) -> Self {
-        self.chip = Some(label);
-        self
-    }
 
-    pub fn metadata_chips(mut self, labels: &'a [&'a str]) -> Self {
-        self.metadata_chips = labels;
-        self
-    }
 
-    /// Reserve the chip lane at least as wide as the widest single chip in
-    /// `labels` (pass each distinct chip label of the list once), so the meta
-    /// text to its left keeps one right edge down the list.
-    pub fn metadata_reserve(mut self, labels: &'a [&'a str]) -> Self {
-        self.metadata_reserve = labels;
-        self
-    }
 
-    pub fn pane_pips(mut self, pips: ListRowPips) -> Self {
-        self.pane_pips = Some(pips);
-        self
-    }
 
-    pub fn trailing_action(mut self, label: &'a str) -> Self {
-        self.trailing = Some(label);
-        self
-    }
 
     /// Short muted text right-aligned just left of the metadata chips (at the
     /// row's right edge when there are none), such as a relative time. Its
@@ -513,17 +219,7 @@ impl<'a> ListRow<'a> {
         self
     }
 
-    /// Reserve the meta slot at least as wide as `sample`, so a list whose
-    /// meta labels vary in width keeps its title column one width.
-    pub fn meta_reserve(mut self, sample: &'a str) -> Self {
-        self.meta_reserve = sample;
-        self
-    }
 
-    pub fn danger_trailing(mut self, danger: bool) -> Self {
-        self.danger_trailing = danger;
-        self
-    }
 
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
@@ -606,14 +302,10 @@ impl<'a> ListRow<'a> {
                 egui::Sense::click(),
             )
         });
-        let fold = self.fold_mark(primary_rect).map(|(rect, id, folded)| {
-            // layout-raw: src/ui/list.rs: Keyed outlines (stint 1994): a group header is one full-width click target laid out by ListGroupHeader, and a row's fold mark is a fixed slot ListRow reserves in its leading width before the status mark; the outline harness tests and the list-outline-folding scene assert both hit targets and layout_valid at 320x240 and 800x600.
-            (ui.interact(rect, id, egui::Sense::click()), folded)
-        });
         if self.id.is_some() && !ui.is_rect_visible(rect) {
             // The response still exists for a press on a row that moved out
             // of the viewport and for scrolling a keyboard target into view.
-            return ListRowResponse { row: response, trailing, fold: fold.map(|(fold, _)| fold) };
+            return ListRowResponse { row: response, trailing };
         }
         let mut capture = super::layout_report::Capture::begin(ui.painter(), "list");
         capture.scrolling();
@@ -752,27 +444,10 @@ impl<'a> ListRow<'a> {
                     metrics.primary_center_y,
                 );
             }
-            if let Some((fold, folded)) = &fold {
-                fold.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
-                        ui.is_enabled(),
-                        if *folded { "Unfold" } else { "Fold" },
-                    )
-                });
-                let preferred = if fold.hovered() { colors.text_primary } else { colors.text_dim };
-                paint_text_centered(
-                    ui,
-                    if *folded { FOLD_CLOSED_GLYPH } else { FOLD_OPEN_GLYPH },
-                    egui::FontId::proportional(style::TEXT_CAPTION),
-                    surface.foreground(preferred, super::foreground::Role::ControlMark),
-                    fold.rect.center(),
-                );
-            }
             if let Some(color) = self.status {
                 let mark = surface.foreground(color, super::foreground::Role::ControlMark);
                 let center = Pos2::new(
-                    self.lane_bounds(primary_rect).left() + self.outline_width() + STATUS_MARK_RADIUS,
+                    self.lane_bounds(primary_rect).left() + STATUS_MARK_RADIUS,
                     primary_rect.center().y,
                 );
                 ui.painter().circle_filled(center, STATUS_MARK_RADIUS, mark);
@@ -830,34 +505,7 @@ impl<'a> ListRow<'a> {
         ListRowResponse {
             row: response,
             trailing,
-            fold: fold.map(|(fold, _)| fold),
         }
-    }
-
-    /// Indent plus the fold slot, in front of the status mark.
-    fn outline_width(&self) -> f32 {
-        match self.fold {
-            Some(_) => (self.depth + 1) as f32 * style::LIST_FOLD_MARK_W,
-            None => 0.0,
-        }
-    }
-
-    /// The fold mark's hit rect, id and folded state; `None` for a leaf.
-    fn fold_mark(&self, rect: egui::Rect) -> Option<(egui::Rect, egui::Id, bool)> {
-        let (id, folded) = match self.fold? {
-            RowFold::Leaf => return None,
-            RowFold::Open(id) => (id, false),
-            RowFold::Folded(id) => (id, true),
-        };
-        let left = self.lane_bounds(rect).left() + self.depth as f32 * style::LIST_FOLD_MARK_W;
-        Some((
-            egui::Rect::from_min_size(
-                Pos2::new(left, rect.top()),
-                Vec2::new(style::LIST_FOLD_MARK_W, rect.height()),
-            ),
-            id,
-            folded,
-        ))
     }
 
     /// The row's content box, before anything is reserved inside it.
@@ -874,11 +522,8 @@ impl<'a> ListRow<'a> {
     /// Width reserved before the label, in front of the text lane: outline
     /// indent and fold slot, then the status mark and its gap.
     fn leading_width(&self) -> f32 {
-        self.outline_width()
-            + if self.status.is_some() {
+        if self.status.is_some() {
                 STATUS_MARK_RADIUS * 2.0 + style::LIST_ROW_GAP
-            } else if self.fold.is_some() {
-                style::SPACE_XS
             } else {
                 0.0
             }
@@ -1069,8 +714,7 @@ impl<'a> ListRow<'a> {
             let center_y = text_metrics
                 .secondary_center_y
                 .unwrap_or(text_metrics.primary_center_y + COMPACT_METADATA_PIP_OFFSET_Y);
-            let t = ui.input(|i| i.time);
-            draw_pips(ui, pips, colors, lane_left, lane_right, center_y, t);
+            draw_pips(ui, pips, colors, lane_left, lane_right, center_y);
         }
     }
 }
@@ -1078,33 +722,17 @@ impl<'a> ListRow<'a> {
 pub struct ListRowResponse {
     row: Response,
     trailing: Option<Response>,
-    fold: Option<Response>,
 }
 
 impl ListRowResponse {
-    pub(crate) fn fold_response(&self) -> Option<&Response> {
-        self.fold.as_ref()
-    }
 
-    pub(crate) fn response(&self) -> egui::Response {
-        self.row.clone()
-    }
 
-    pub(crate) fn trailing_response(&self) -> Option<&Response> {
-        self.trailing.as_ref()
-    }
 
-    pub(crate) fn rect(&self) -> egui::Rect {
-        self.row.rect
-    }
 
     pub fn row_clicked(&self) -> bool {
         self.row.clicked() || self.trailing.as_ref().is_some_and(Response::clicked)
     }
 
-    pub fn row_hovered(&self) -> bool {
-        self.row.hovered()
-    }
 
     /// See [`scroll_row_into_view`].
     pub fn scroll_into_view(&self, ui: &egui::Ui, selection_changed: bool) {
@@ -1401,7 +1029,6 @@ fn draw_pips(
     lane_left: f32,
     lane_right: f32,
     center_y: f32,
-    time: f64,
 ) {
     if pips.count == 0 {
         return;
@@ -1442,16 +1069,12 @@ fn draw_pips(
             start_x + PANE_PIP_RADIUS + dot_i as f32 * PANE_PIP_SPACING,
             center_y,
         );
-        let agent_state = pips.activities.get(dot_i).and_then(|s| s.as_ref());
-        let color = crate::ui::activity::pip_color(
-            agent_state,
-            pips.focused_idx == Some(dot_i),
-            colors,
-            time,
-            dot_i,
-        );
-        let glyph_state = agent_state.filter(|_| !pips.static_health_pips.contains(&dot_i));
-        crate::ui::activity::paint_pip(ui.painter(), center, PANE_PIP_RADIUS, glyph_state, color);
+        let color = if pips.focused_idx == Some(dot_i) {
+            colors.accent
+        } else {
+            colors.text_dim
+        };
+        ui.painter().circle_filled(center, PANE_PIP_RADIUS, color);
     }
     if pips.count > capped {
         let overflow_x = start_x + dots_width(capped) + style::SPACE_XS;
@@ -1478,51 +1101,6 @@ fn draw_pips(
 mod tests {
     use super::*;
 
-    #[test]
-    fn body_color_paints_the_primary_line_in_the_requested_state_colour() {
-        let host = crate::testing::HostHarness::new();
-        let colors = host.app.colors;
-        let paint = |body: Option<Color32>| {
-            let mut output = None;
-            for frame in 0..2 {
-                output = Some(host.app.ctx.run_ui(
-                    egui::RawInput {
-                        time: Some(frame as f64),
-                        ..Default::default()
-                    },
-                    |ui| {
-                        egui::CentralPanel::default().show_inside(ui, |ui| {
-                            let mut row = ListRow::new("Planner state").dense();
-                            if let Some(color) = body {
-                                row = row.body_color(color);
-                            }
-                            row.show(ui, &colors);
-                        });
-                    },
-                ));
-            }
-            output
-                .unwrap()
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.job.text == "Planner state" => {
-                        Some(t.override_text_color.unwrap_or(t.fallback_color))
-                    }
-                    _ => None,
-                })
-                .expect("row body")
-        };
-        let plain = paint(None);
-        let stated = paint(Some(colors.danger));
-        assert_ne!(plain, stated, "state colour must reach the painted body");
-        let surface = crate::ui::foreground::Surface::over(colors.bg_sidebar, colors.bg_sidebar);
-        assert_eq!(
-            stated,
-            surface.foreground(colors.danger, crate::ui::foreground::Role::SmallText),
-            "state colour is contrast-corrected against the row surface"
-        );
-    }
 
     fn collect_chip_shapes(
         shape: &egui::Shape,
@@ -1542,75 +1120,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn adoption_reflowed_action_activates_row_through_pointer() {
-        let ctx = egui::Context::default();
-        crate::ui::theme::setup_fonts(&ctx);
-        let colors = Colors::from_config(&crate::ui::theme::preset_colors("plexi-dusk").unwrap());
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
-        let mut hit = egui::Rect::NOTHING;
-        let mut clicked = false;
-        for stage in 0..3 {
-            let mut input = egui::RawInput::default();
-            if stage > 0 {
-                input.events.push(egui::Event::PointerMoved(hit.center()));
-                input.events.push(egui::Event::PointerButton {
-                    pos: hit.center(),
-                    button: egui::PointerButton::Primary,
-                    pressed: stage == 1,
-                    modifiers: egui::Modifiers::NONE,
-                });
-            }
-            let _ = ctx.run_ui(input, |ui| {
-                ui.set_width(160.0);
-                clicked |= ListRow::new("Release evidence")
-                    .trailing_action("Restore and open in a new window")
-                    .show(ui, &colors)
-                    .row_clicked();
-            });
-            let reports = super::super::layout_report::snapshot(&ctx);
-            hit = reports
-                .iter()
-                .find(|r| r.surface == "list")
-                .unwrap()
-                .actions[0]
-                .hit;
-        }
-        assert!(
-            clicked,
-            "the reflowed trailing action must activate its row"
-        );
-    }
 
-    #[test]
-    fn adoption_long_list_action_and_chip_fit() {
-        let ctx = egui::Context::default();
-        crate::ui::theme::setup_fonts(&ctx);
-        let colors = crate::ui::theme::Colors::from_config(
-            &crate::ui::theme::preset_colors("plexi-dusk").unwrap(),
-        );
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            ui.set_width(160.0);
-            ui.set_clip_rect(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(180.0, 800.0),
-            ));
-            let capture =
-                crate::ui::layout_report::Capture::begin(ui.painter(), "adoption-fixture");
-            let result = ListRow::new("A long identifier with distinguishing suffix")
-                .secondary("/an/unbroken/path/with/a/long/detail")
-                .chip("an exceptionally long annotation that must collapse")
-                .trailing_action("Wiederherstellen und in einem neuen Fenster öffnen")
-                .show(ui, &colors);
-            let rect = result.row.rect;
-            capture.finish(ui.painter(), rect, colors.bg_sidebar, vec![], vec![]);
-        });
-        let reports = crate::ui::layout_report::snapshot(&ctx);
-        assert!(!reports.is_empty());
-        let errors: Vec<_> = reports.iter().flat_map(|r| r.violations()).collect();
-        assert!(errors.is_empty(), "{errors:?}");
-    }
     #[test]
     fn list_chip_text_has_optical_vertical_centering() {
         for ppp in [1.0_f32, 2.0] {
@@ -1649,55 +1159,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn list_row_builder_keeps_optional_secondary_empty_by_default() {
-        let row = ListRow::new("note").secondary("").chip("view");
-        assert_eq!(row.body, "note");
-        assert!(row.secondary.is_none());
-        assert_eq!(row.chip, Some("view"));
-        assert!(row.metadata_chips.is_empty());
-        assert!(!row.selected);
-    }
 
-    #[test]
-    fn trailing_metadata_reserves_text_width() {
-        let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let row_rect =
-                egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, style::LIST_ROW_H));
-            let plain = ListRow::new("Assistant").secondary("Long plugin description");
-            let metadata = ListRow::new("Assistant")
-                .secondary("Long plugin description")
-                .metadata_chips(&["view", "ws"]);
 
-            assert!(
-                metadata.lanes(ui, row_rect, true).0.text.right()
-                    < plain.lanes(ui, row_rect, true).0.text.right(),
-                "metadata lane must reduce the text area so secondary text truncates before chips"
-            );
-        });
-    }
-
-    #[test]
-    fn pane_pips_reserve_the_metadata_lane() {
-        let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let row_rect =
-                egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, style::LIST_ROW_H));
-            let row = ListRow::new("Workspace").pane_pips(ListRowPips {
-                count: 3,
-                focused_idx: Some(1),
-                activities: vec![None, None, None],
-                static_health_pips: vec![],
-            });
-
-            assert!(row.metadata_lane_width(ui) > 0.0);
-            assert!(
-                row.lanes(ui, row_rect, true).0.text.right()
-                    < row_rect.right() - style::LIST_ROW_PAD_H
-            );
-        });
-    }
 
     #[test]
     fn compact_metadata_keeps_pips_padded_below_chip() {
@@ -1748,56 +1211,6 @@ mod tests {
         visible
     }
 
-    /// `VirtualRows` puts every row where one allocation per row would, and
-    /// reports only the rows inside the scroll viewport as visible.
-    #[test]
-    fn virtual_rows_match_per_row_allocation_and_report_the_viewport() {
-        let ctx = egui::Context::default();
-        let row_h = 24.0;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let mut per_row = Vec::new();
-            ui.scope(|ui| {
-                for _ in 0..50 {
-                    per_row.push(
-                        ui.allocate_exact_size(egui::vec2(100.0, row_h), egui::Sense::hover())
-                            .0,
-                    );
-                }
-            });
-            let after_per_row = ui.cursor().top();
-            let virtual_block = ui.scope(|ui| {
-                ui.set_width(100.0);
-                let top = ui.cursor().top();
-                let rows = VirtualRows::allocate(ui, row_h, 50);
-                (top, rows.row_rect(0), rows.row_rect(49), ui.cursor().top())
-            });
-            let (top, first, last, end) = virtual_block.inner;
-            let offset = top - per_row[0].top();
-            assert_eq!(
-                first.translate(egui::vec2(0.0, -offset)).top(),
-                per_row[0].top()
-            );
-            assert_eq!(
-                last.translate(egui::vec2(0.0, -offset)).top(),
-                per_row[49].top()
-            );
-            assert_eq!(first.height(), row_h);
-            assert_eq!(end - top, after_per_row - per_row[0].top());
-
-            egui::ScrollArea::vertical()
-                .id_salt("virtual_rows")
-                .max_height(10.0 * row_h)
-                .vertical_scroll_offset(1_000.0 * (row_h + ui.spacing().item_spacing.y))
-                .show(ui, |ui| {
-                    let rows = VirtualRows::allocate(ui, row_h, 100_000);
-                    assert!(rows.visible.start <= 1_000 && rows.visible.end > 1_000);
-                    assert!(rows.visible.len() <= 12, "visible {:?}", rows.visible);
-                    for index in [rows.visible.start, rows.visible.end - 1] {
-                        assert!(rows.row_rect(index).intersects(ui.clip_rect()));
-                    }
-                });
-        });
-    }
 
     #[test]
     fn scroll_row_into_view_keeps_selection_visible_past_fold() {

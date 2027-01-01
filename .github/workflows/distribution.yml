@@ -34,9 +34,6 @@ jobs:
     continue-on-error: ${{ matrix.optional }}
     env:
       PLEXI_BUILD_TAG: ${{ inputs.tag }}
-      PLEXI_CPYTHON_BUNDLE_DIR: ${{ github.workspace }}/target/distribution-runtime
-      PLEXI_SDK_PATH: ${{ github.workspace }}/sdk/python
-      PLEXI_SCENE_TIMEOUT_SCALE: '4'
       CARGO_BUILD_JOBS: '3'
     steps:
       - uses: actions/checkout@v6
@@ -52,9 +49,6 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.11"
-      - name: Test the SDK and every bundled plugin (pytest)
-        shell: bash
-        run: bash scripts/test-python-suites.sh
       - name: Import the persistent public macOS signing identity
         if: runner.os == 'macOS' && inputs.tag != ''
         timeout-minutes: 2
@@ -64,9 +58,6 @@ jobs:
           PLEXI_RELEASE_SIGNING_CERT_SHA1: ${{ secrets.PLEXI_RELEASE_SIGNING_CERT_SHA1 }}
         shell: bash
         run: bash scripts/setup-release-signing.sh
-      - name: Fetch the verified package runtime
-        shell: bash
-        run: uv run --no-project python -c 'from pathlib import Path; from scripts.package import runtime; runtime(Path("target/distribution-runtime"))'
       - name: Test and build the native installer
         shell: bash
         run: |
@@ -121,18 +112,6 @@ jobs:
               uv run --no-project python scripts/test-macos-signing.py --archive "dist/plexi-${{ matrix.platform }}${archive_suffix}.tar.gz" --expected-authority 'Plexi Dev' --expected-certificate-sha1 "$PLEXI_SIGNING_CERT_SHA1"
             fi
           done
-          if [[ '${{ runner.os }}' == macOS && '${{ inputs.tag }}' == *-alpha.* ]]; then
-            # Release channels compile the test keychain override out, so the
-            # isolated-keychain continuity check runs on two signed builds of
-            # one PR test channel. B changes the compiled build identity so it
-            # has a different code hash; identical bytes would not test an upgrade.
-            continuity_channel="pr-${GITHUB_RUN_NUMBER}"
-            for side in a b; do
-              PLEXI_BUILD_TEST_CHANNEL="$continuity_channel" PLEXI_BUILD_TAG="${PLEXI_BUILD_TAG}-continuity-$side" RUSTFLAGS="-D warnings" cargo build --release --bin plexi
-              uv run --no-project python scripts/package.py --binary "target/release/plexi" --installer "target/release/plexi-installer" --platform '${{ matrix.platform }}' --channel "$continuity_channel" --output "continuity-$side" ${signing_args[@]+"${signing_args[@]}"}
-            done
-            uv run --no-project python scripts/test-macos-keychain-continuity.py --package-a "continuity-a/package-${{ matrix.platform }}-$continuity_channel" --package-b "continuity-b/package-${{ matrix.platform }}-$continuity_channel"
-          fi
           cp "target/release/plexi-installer$suffix" "dist/plexi-installer-${{ matrix.platform }}$suffix"
           uv run --no-project python -c 'from pathlib import Path; from scripts.package import digest; [p.with_name(p.name+".sha256").write_text(digest(p)+"  "+p.name+"\n") for p in Path("dist").glob("plexi-installer-*") if not p.name.endswith(".sha256")]'
       - name: Remove the temporary signing keychain

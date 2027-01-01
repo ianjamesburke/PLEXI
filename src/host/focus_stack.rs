@@ -48,9 +48,6 @@ impl<K: Copy + Eq> FocusStack<K> {
         self.entries.last().map(|entry| entry.kind)
     }
 
-    pub(crate) fn top_opening(&self) -> Option<&Opening<K>> {
-        self.entries.last()
-    }
 
     pub(crate) fn contains(&self, kind: &K) -> bool {
         self.entries.iter().any(|entry| entry.kind == *kind)
@@ -67,10 +64,6 @@ impl<K: Copy + Eq> FocusStack<K> {
         self.entries.iter().map(|entry| entry.kind)
     }
 
-    /// The opening of `kind`, if it is open.
-    pub(crate) fn opening(&self, kind: K) -> Option<&Opening<K>> {
-        self.entries.iter().find(|entry| entry.kind == kind)
-    }
 
     /// Open `kind` on top, covering what is below. Already on top: the same
     /// opening stands. Open further down: that opening ends and a new one
@@ -87,16 +80,6 @@ impl<K: Copy + Eq> FocusStack<K> {
         id
     }
 
-    /// Bring an open `kind` back to the top, keeping its opening. Returns
-    /// whether it was open.
-    pub(crate) fn promote(&mut self, kind: K) -> bool {
-        let Some(at) = self.entries.iter().position(|entry| entry.kind == kind) else {
-            return false;
-        };
-        let entry = self.entries.remove(at);
-        self.entries.push(entry);
-        true
-    }
 
     /// `kind` owns the pointer press now under way, until every button is up.
     pub(crate) fn own_press(&mut self, kind: K) {
@@ -117,11 +100,6 @@ impl<K: Copy + Eq> FocusStack<K> {
         self.drawn = Some((kind, pass));
     }
 
-    /// Whether `kind` was drawn in `pass`: egui hit tests a pass's pointer
-    /// input against the layout of the pass before it.
-    pub(crate) fn drawn_in(&self, kind: K, pass: u64) -> bool {
-        self.drawn == Some((kind, pass))
-    }
 
     /// End the opening of `kind`, wherever it is.
     pub(crate) fn dismiss(&mut self, kind: K) -> Option<Opening<K>> {
@@ -142,15 +120,15 @@ mod tests {
     }
 
     #[test]
-    fn openings_cover_promote_and_dismiss() {
+    fn openings_cover_reopen_and_dismiss() {
         let mut stack = FocusStack::default();
         let queue = stack.open(K::Queue, None);
         let palette = stack.open(K::Palette, None);
         assert_eq!(stack.top(), Some(K::Palette));
         assert_eq!(stack.open(K::Palette, None), palette, "already on top");
-        assert!(stack.promote(K::Queue));
+        assert_ne!(queue, palette);
+        stack.open(K::Queue, None);
         assert_eq!(stack.top(), Some(K::Queue));
-        assert_eq!(stack.opening(K::Queue).map(|o| o.id), Some(queue));
         let reopened = stack.open(K::Palette, None);
         assert_ne!(
             reopened, palette,
@@ -158,10 +136,7 @@ mod tests {
         );
         assert_eq!(stack.kinds().collect::<Vec<_>>(), [K::Queue, K::Palette]);
         stack.open(K::Banner, Some("req-1".into()));
-        assert_eq!(
-            stack.top_opening().and_then(|o| o.request.as_deref()),
-            Some("req-1")
-        );
+        assert_eq!(stack.top(), Some(K::Banner));
         assert_eq!(stack.dismiss(K::Palette).map(|o| o.id), Some(reopened));
         assert_eq!(stack.kinds().collect::<Vec<_>>(), [K::Queue, K::Banner]);
         assert!(stack.dismiss(K::Palette).is_none());

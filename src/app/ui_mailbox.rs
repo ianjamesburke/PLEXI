@@ -200,19 +200,6 @@ impl<T> UiMailbox<T> {
         )
     }
 
-    /// A sender clone reporting a different wake source into the same channel
-    /// and gauge — for a second transport feeding one drain (e.g. host MCP
-    /// alongside the CLI socket).
-    pub(crate) fn with_source(&self, source: &'static str) -> UiMailbox<T> {
-        log::info!(
-            "ui_mailbox: derived source={source} from source={}",
-            self.source
-        );
-        UiMailbox {
-            source,
-            ..self.clone()
-        }
-    }
 
     /// Enqueue `msg` and wake the UI thread (coalesced — see [`should_wake`]).
     pub(crate) fn send(&self, msg: T) -> Result<(), mpsc::SendError<T>> {

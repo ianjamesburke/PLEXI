@@ -173,15 +173,6 @@ impl<'a> KitButton<'a> {
         self.min_size.x = self.min_size.x.max(width);
         self
     }
-    /// Mark this button as the active member of a group.
-    pub(crate) fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-    pub(crate) fn wrap_mode(mut self, wrap: egui::TextWrapMode) -> Self {
-        self.wrap = wrap;
-        self
-    }
     /// Label font size; the default is `TEXT_CAPTION`.
     pub(crate) fn text_size(mut self, size: f32) -> Self {
         self.text.size = Some(size);
@@ -191,10 +182,6 @@ impl<'a> KitButton<'a> {
     /// correction against the painted fill.
     pub(crate) fn text_color(mut self, color: Color32) -> Self {
         self.text.color = Some(color);
-        self
-    }
-    pub(crate) fn monospace(mut self) -> Self {
-        self.text.monospace = true;
         self
     }
     /// Titlebar and glyph geometry: no padding, the parent row's interact
@@ -461,27 +448,6 @@ pub(crate) fn menu_item(ui: &mut egui::Ui, label: &str, colors: &Colors) -> egui
     )
 }
 
-/// A popup menu behind a compact glyph trigger. Popup behavior stays with
-/// egui. The caller names the trigger for accessibility and tooltips.
-pub(crate) fn overflow_menu<R>(
-    ui: &mut egui::Ui,
-    label: &str,
-    colors: &Colors,
-    contents: impl FnOnce(&mut egui::Ui) -> R,
-) -> (egui::Response, Option<egui::InnerResponse<R>>) {
-    // Titlebar rows can be shorter than the Sm height at large UI scales, so
-    // the trigger uses the compact geometry; menu items keep their Sm targets.
-    let response = ui.add(
-        KitButton::new(label, colors)
-            .kind(ButtonKind::Ghost)
-            .compact()
-            .min_width_at_least(GLYPH_MIN_W)
-            .surface(colors.bg_toolbar)
-            .text_color(colors.text_dim),
-    );
-    let inner = egui::Popup::menu(&response).show(contents);
-    (response, inner)
-}
 
 #[derive(Clone, Copy)]
 struct ChromeButtonVisuals {
@@ -633,88 +599,6 @@ pub(crate) fn icon_button(
     )
 }
 
-/// Full-width option button for `NotifyKind::Choice` lists.
-///
-/// Paints a fixed-height rect with a centered label and an optional
-/// right-gutter shortcut hint. The focused option receives an accent fill;
-/// non-focused options lift slightly on hover.
-pub(crate) fn choice_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    shortcut_hint: &str,
-    focused: bool,
-    colors: &Colors,
-) -> egui::Response {
-    let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(width, style::BUTTON_H_CHOICE),
-        egui::Sense::click(),
-    );
-
-    let (bg, fg, hint_color) = if focused {
-        (
-            colors.accent,
-            colors.text_on(colors.accent),
-            colors.text_on(colors.accent),
-        )
-    } else {
-        (colors.bg_hover, colors.text_primary, colors.text_dim)
-    };
-    let actual_bg = if resp.hovered() && !focused {
-        colors.bg_active
-    } else {
-        bg
-    };
-
-    let amount = style::press_amount(&resp);
-    let rect = egui::Rect::from_center_size(
-        rect.center(),
-        rect.size() * (1.0 - (1.0 - style::PRESS_SCALE) * amount),
-    );
-    let actual_bg = actual_bg.lerp_to_gamma(actual_bg.gamma_multiply(0.85), amount);
-    let padding = style::SPACE_MD;
-    let hint = crate::ui::text::elided_galley(
-        ui,
-        shortcut_hint,
-        egui::FontId::proportional(style::TEXT_CAPTION),
-        (rect.width() - padding * 2.0).max(0.0) / 3.0,
-        crate::ui::text::Side::Trailing,
-    );
-    let hint_reserved = if shortcut_hint.is_empty() {
-        0.0
-    } else {
-        hint.size().x + style::SPACE_SM
-    };
-    // Symmetric reservation retains the centered label without colliding with the hint.
-    let label = crate::ui::text::elided_galley(
-        ui,
-        label,
-        egui::FontId::proportional(style::TEXT_BODY),
-        (rect.width() - (padding + hint_reserved) * 2.0).max(0.0),
-        crate::ui::text::Side::Trailing,
-    );
-    let painter = ui.painter();
-    let surface = crate::ui::foreground::Surface::over(colors.bg_sidebar, actual_bg);
-    let fg = surface.foreground(fg, crate::ui::foreground::Role::SmallText);
-    let hint_color = surface.foreground(hint_color, crate::ui::foreground::Role::SmallText);
-    painter.rect_filled(rect, style::RADIUS_MD, actual_bg);
-    crate::ui::snap::galley_snapped(painter, rect.center() - label.size() / 2.0, label, fg);
-    if !shortcut_hint.is_empty() {
-        crate::ui::snap::galley_snapped(
-            painter,
-            egui::pos2(
-                rect.right() - padding - hint.size().x,
-                rect.center().y - hint.size().y / 2.0,
-            ),
-            hint,
-            hint_color,
-        );
-    }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
 
 const CODICON_COPY: &str = "\u{ebcc}";
 const CODICON_CHECK: &str = "\u{eab2}";
@@ -748,14 +632,6 @@ impl CopyButtonLabel {
             .min_size(egui::Vec2::splat(style::BUTTON_H_MD))
     }
 
-    /// The width of the wider of its two states, so a row that reserves it
-    /// never shifts when the label turns to the confirmation.
-    pub(crate) fn natural_width(&self, ui: &egui::Ui, colors: &Colors) -> f32 {
-        let copied = format!("{CODICON_CHECK} Copied");
-        self.button(self.contents(), colors)
-            .natural_width(ui)
-            .max(self.button(&copied, colors).natural_width(ui))
-    }
 }
 
 pub(crate) fn copy_button(
@@ -1155,59 +1031,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn selected_paint_is_order_independent() {
-        let colors = crate::testing::HostHarness::new().app.colors;
-        let fill_of = |first_selected: bool| {
-            let (output, rect) = render(2, None, |ui| {
-                let base = KitButton::new("Tab", &colors);
-                let button = if first_selected {
-                    base.selected(true).kind(ButtonKind::Ghost)
-                } else {
-                    base.kind(ButtonKind::Ghost).selected(true)
-                };
-                ui.add(button)
-            });
-            fills_at(&output, rect.center())
-        };
-        assert_eq!(
-            fill_of(true),
-            fill_of(false),
-            "builder order must not matter"
-        );
-        assert!(
-            fill_of(true).contains(&colors.bg_active),
-            "selected Ghost paints the active fill"
-        );
-        assert!(
-            !fill_of(true).contains(&colors.accent),
-            "selected must not paint the Primary accent fill"
-        );
-    }
 
-    #[test]
-    fn selection_repaints_quiet_kinds_and_keeps_strong_kinds() {
-        let colors = crate::testing::HostHarness::new().app.colors;
-        for kind in [
-            ButtonKind::Primary,
-            ButtonKind::Secondary,
-            ButtonKind::Ghost,
-            ButtonKind::Danger,
-        ] {
-            let (output, rect) = render(3, None, |ui| {
-                ui.add(KitButton::new("Tab", &colors).kind(kind).selected(true))
-            });
-            let expected = match kind {
-                ButtonKind::Danger => colors.danger,
-                _ => colors.bg_active,
-            };
-            assert_eq!(
-                fills_at(&output, rect.center()).last(),
-                Some(&expected),
-                "selected {kind:?}"
-            );
-        }
-    }
 
     /// Ian's ruling (stint 1216 round 2): Primary is the strongest button in
     /// every theme, light included, and a selected item is distinguishable
@@ -1342,30 +1166,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn label_style_is_preserved_not_flattened() {
-        let colors = crate::testing::HostHarness::new().app.colors;
-        let (plain, _) = render(2, None, |ui| ui.add(KitButton::new("Label", &colors)));
-        let (styled, _) = render(2, None, |ui| {
-            ui.add(
-                KitButton::new("Label", &colors)
-                    .kind(ButtonKind::Ghost)
-                    .text_size(17.0)
-                    .monospace()
-                    .text_color(colors.accent),
-            )
-        });
-        let (plain_font, plain_color) = label_shape(&plain, "Label");
-        let (font, color) = label_shape(&styled, "Label");
-        assert_eq!(plain_font.size, style::TEXT_CONTROL);
-        assert_eq!(font.size, 17.0, "text_size is honoured");
-        assert_eq!(
-            font.family,
-            egui::FontFamily::Monospace,
-            "monospace is honoured"
-        );
-        assert_ne!(color, plain_color, "text_color is honoured");
-    }
 
     #[test]
     fn stretched_button_uses_resulting_height_class_font() {

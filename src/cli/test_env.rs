@@ -71,10 +71,6 @@ impl SocketEnvGuard {
         std::env::set_var("PLEXI_SOCKET", path.as_ref().as_os_str());
     }
 
-    /// Remove `PLEXI_SOCKET`, simulating a CLI invoked outside a Plexi pane.
-    pub fn unset(&self) {
-        std::env::remove_var("PLEXI_SOCKET");
-    }
 
     /// Set `PLEXI_PANE_ID`, simulating a CLI invoked inside that pane.
     pub fn set_pane_id(&self, pane_id: &str) {
@@ -89,7 +85,7 @@ impl SocketEnvGuard {
 
 impl Drop for SocketEnvGuard {
     fn drop(&mut self) {
-        super::clear_command_socket_override();
+        super::transport::clear_command_socket_override();
     }
 }
 

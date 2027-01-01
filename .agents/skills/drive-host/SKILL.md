@@ -16,8 +16,7 @@ Three testing layers exist. Pick the cheapest one that can observe the behavior 
 
 | Layer | What it exercises | Use when | Reference |
 |---|---|---|---|
-| HostHarness / TOML scenes | HostModel logic + egui render, fully headless | return values, effects, overlay/widget layout, canvas clicks (`HostHarness::inject_click`, stint 0398), anything a scene can assert | `src/testing/TESTING.md` |
-| AppHarness | one PGAP app subprocess over the protocol, headless PNG | Python app layout, key handling, pixel/no-overlap assertions | `src/testing/TESTING.md` |
+| HostHarness / PlexiUiHarness | HostModel logic + egui render, fully headless | return values, effects, overlay/widget layout, canvas clicks (`HostHarness::inject_click`, stint 0398), anything a scene can assert | `src/testing/TESTING.md` |
 | **drive-host (this skill)** | the installed `.app` binary, headed, real IPC | PTY/terminal interaction, keyboard-capture flows, menus/dock/file-associations, real multi-pane orchestration — behavior only observable in the running bundle | here |
 
 If a HostHarness test or committed scene can reproduce it, write that instead — it is deterministic and runs in CI. This skill is the escape hatch for the rest.

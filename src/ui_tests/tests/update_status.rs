@@ -31,40 +31,6 @@ fn set_update_ready(app: &mut crate::app::PlexiApp, version: &str) {
         });
 }
 
-#[test]
-fn screenshot_command_palette_update_ready_row() {
-    let mut h = PlexiUiHarness::new_sized(1168.0, 800.0);
-    add_focused_pane(&mut h);
-    h.step();
-    h.with_app_mut(|app| {
-        set_update_ready(app, "0.5.1");
-        app.open_command_palette("");
-    });
-    h.run_steps(3);
-    let row = h.harness().get_by_label("Update ready: v0.5.1").rect();
-    let first_context = h.harness().get_by_label("CONTEXTS").rect();
-    assert!(
-        row.top() < first_context.top(),
-        "the update row sits above every other result"
-    );
-    assert_eq!(
-        h.with_app(|app| app.palette_selected_key()),
-        Some("commands:update/0.5.1".to_string()),
-        "Enter on a fresh palette lands on the update row"
-    );
-    h.save_screenshot(&evidence_png!()).expect("render failed");
-    println!("Screenshot saved to {}", evidence_png!());
-
-    h.with_app_mut(|app| {
-        app.update_status = crate::host::update_status::UpdateStatus::default();
-        app.open_command_palette("");
-    });
-    h.run_steps(2);
-    assert!(
-        h.harness().query_by_label("Update ready: v0.5.1").is_none(),
-        "no ready build, no update row"
-    );
-}
 
 #[test]
 fn screenshot_changelog_update_status_line() {

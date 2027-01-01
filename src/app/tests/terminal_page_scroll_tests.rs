@@ -5,7 +5,6 @@
 
 use std::time::{Duration, Instant};
 
-use crate::host::pane::Pane;
 use plexi_host_model::model::PaneId;
 use crate::testing::HostHarness;
 
@@ -31,7 +30,7 @@ time.sleep(120)
 
 pub(super) fn terminal_with_fixture(h: &mut HostHarness, mode: &str) -> PaneId {
     let id = h.add_focused_terminal();
-    let terminal = crate::host::pane::TerminalPane::fixture(
+    let terminal = crate::host::pane::Pane::fixture(
         id,
         h.app.ctx.clone(),
         h.app.pty_event_tx.clone(),
@@ -50,7 +49,7 @@ pub(super) fn terminal_with_fixture(h: &mut HostHarness, mode: &str) -> PaneId {
         .expect("the split installed a terminal");
     h.app.windows[0]
         .panes
-        .insert(id, Pane::Terminal(Box::new(terminal)))
+        .insert(id, terminal)
         .unwrap();
     let deadline = Instant::now() + crate::testing::load_aware_timeout(Duration::from_secs(10));
     loop {

@@ -48,12 +48,6 @@ impl InputOwner {
 pub(crate) enum OverlaySurface {
     /// The top of the modal focus stack.
     Layer(FocusKind),
-    /// Decision overlay (`What would you do here?`).
-    DecisionOverlay,
-    /// Attention queue list (`Cmd+I`).
-    AttentionQueue,
-    /// Tree atlas level (`ZoomLevel::TreeAtlas`).
-    TreeAtlas,
 }
 
 /// Memory slot for the trap member that held focus at the end of last frame.
@@ -91,20 +85,7 @@ impl PlexiApp {
     /// [`Self::input_owner`] — never re-derive it elsewhere.
     pub(crate) fn overlay_surface(&self) -> Option<OverlaySurface> {
         // The focus stack's top is the one answer (stint 1391).
-        match self.focus_stack.top() {
-            Some(FocusKind::AttentionQueue) => {
-                Some(if self.attention_queue.decision_overlay.is_some() {
-                    OverlaySurface::DecisionOverlay
-                } else {
-                    OverlaySurface::AttentionQueue
-                })
-            }
-            Some(kind) => Some(OverlaySurface::Layer(kind)),
-            None => match self.zoom.level {
-                crate::app::zoom::ZoomLevel::Columns => None,
-                crate::app::zoom::ZoomLevel::TreeAtlas => Some(OverlaySurface::TreeAtlas),
-            },
-        }
+        self.focus_stack.top().map(OverlaySurface::Layer)
     }
 
     /// A press in this pass's remaining input belongs to the surface on top
@@ -123,15 +104,6 @@ impl PlexiApp {
         }
     }
 
-    /// Whether egui's hit test for this pass could already see the surface
-    /// that owns the press: it uses the layout of the pass before. When it
-    /// could not, pane widgets may have been hit and must not act.
-    pub(crate) fn press_owner_was_drawn(&self, ctx: &egui::Context) -> bool {
-        let pass = ctx.cumulative_pass_nr();
-        self.focus_stack
-            .press_owner()
-            .is_none_or(|owner| pass > 0 && self.focus_stack.drawn_in(owner, pass - 1))
-    }
 
     /// Derive this frame's input owner from host state. Precedence:
     /// OS window focus > overlay surfaces > the focused pane.
@@ -306,12 +278,7 @@ impl PlexiApp {
         // every unfocused terminal.
         let mut locked_terminal = None;
         if let InputOwner::Pane(pane_id) = owner {
-            if self
-                .windows
-                .iter()
-                .find_map(|w| w.panes.get(&pane_id))
-                .is_some_and(|pane| pane.as_terminal().is_some())
-            {
+            if self.find_pane_in_any_window(pane_id).is_some() {
                 let terminal_id = egui_term::terminal_widget_id(pane_id);
                 if ctx.memory(|m| m.focused()) == Some(terminal_id) {
                     ctx.memory_mut(|m| {
@@ -341,99 +308,6 @@ impl PlexiApp {
         store_previous_surfaces(ctx, registry);
         store_previous_owner(ctx, owner);
     }
-}
-
-/// True when egui's focused widget is a text surface registered for
-/// `pane_id` on the previous frame. Key dispatch runs before the render
-/// pass, so the current frame's registry is still empty — the previous
-/// frame's registrations are the freshest complete picture. Used by
-/// `dispatch_plugin_key_events` to keep keystrokes with a focused declarative
-/// `TextInput` instead of forwarding them to the plugin as raw key events
-/// (stint 0456).
-pub(crate) fn focused_pane_text_surface(ctx: &egui::Context, pane_id: PaneId) -> bool {
-    let id = Id::new(PREVIOUS_SURFACES_ID);
-    ctx.memory_mut(|memory| {
-        let Some(focused) = memory.focused() else {
-            return false;
-        };
-        memory
-            .data
-            .get_temp::<SurfaceRegistry>(id)
-            .is_some_and(|registry| registry.is_text_surface_of(SurfaceKey::Pane(pane_id), focused))
-    })
-}
-
-/// Memory slot for the pass in which a bare Escape left a pane's focused
-/// declarative `TextInput` (stint 2033).
-const TEXT_INPUT_ESCAPE_ID: &str = "plexi_text_input_escape";
-
-/// Record that this pass's bare Escape left `pane_id`'s focused `TextInput`.
-/// Key dispatch knows the pane but not the field; the field's render pass
-/// pairs this with egui's `lost_focus` to find the field that was left.
-pub(crate) fn note_text_input_escape(ctx: &egui::Context, pane_id: PaneId) {
-    let pass = ctx.cumulative_pass_nr();
-    ctx.data_mut(|d| d.insert_temp(Id::new((TEXT_INPUT_ESCAPE_ID, pane_id)), pass));
-}
-
-/// True when [`note_text_input_escape`] ran for `pane_id` in this pass.
-pub(crate) fn text_input_escaped_this_pass(ctx: &egui::Context, pane_id: PaneId) -> bool {
-    let pass = ctx.cumulative_pass_nr();
-    ctx.data(|d| d.get_temp::<u64>(Id::new((TEXT_INPUT_ESCAPE_ID, pane_id)))) == Some(pass)
-}
-
-/// True when the production pass can deliver queued IPC text to `pane_id`
-/// (stint 0537). egui delivers `Event::Text` to the focused widget, so text is
-/// deliverable when that widget is either a text surface registered for the
-/// pane on the previous frame, or an id no registration knows about — a widget
-/// managing its own raw egui focus, which the reconciler deliberately leaves
-/// alone. An unknown id can only be attributed to the pane by history: it
-/// counts only when the pane already owned input on the last reconciled
-/// frame, otherwise a raw widget belonging to the previously focused pane
-/// would swallow text meant for a target the host focused this frame. With no
-/// focused widget at all (a pane created during hidden passes that has not
-/// rendered its text surface yet), the text must keep waiting.
-pub(crate) fn pane_receives_ipc_text(ctx: &egui::Context, pane_id: PaneId) -> bool {
-    let surfaces_id = Id::new(PREVIOUS_SURFACES_ID);
-    ctx.memory_mut(|memory| {
-        let Some(focused) = memory.focused() else {
-            return false;
-        };
-        let registry = memory.data.get_temp::<SurfaceRegistry>(surfaces_id);
-        let registered = registry
-            .as_ref()
-            .is_some_and(|r| r.is_text_surface_of(SurfaceKey::Pane(pane_id), focused));
-        let unknown = registry.as_ref().is_none_or(|r| !r.contains(focused));
-        let owned_last_frame = memory
-            .data
-            .get_temp::<InputOwner>(Id::new(PREVIOUS_OWNER_ID))
-            == Some(InputOwner::Pane(pane_id));
-        registered || (unknown && owned_last_frame)
-    })
-}
-
-pub(crate) fn focused_pane_action(ctx: &egui::Context, pane_id: PaneId) -> bool {
-    let Some(focused) = ctx.memory(|memory| memory.focused()) else {
-        return false;
-    };
-    take_previous_surfaces(ctx).actions.contains(&(SurfaceKey::Pane(pane_id), focused))
-}
-
-pub(crate) fn focused_pane_list_row(ctx: &egui::Context, pane_id: PaneId) -> bool {
-    let Some(focused) = ctx.memory(|memory| memory.focused()) else {
-        return false;
-    };
-    take_previous_surfaces(ctx).list_rows.contains(&(SurfaceKey::Pane(pane_id), focused))
-}
-
-pub(crate) fn previous_list_item_action_matches(
-    ctx: &egui::Context,
-    list: Id,
-    mut matches: impl FnMut(Id) -> bool,
-) -> bool {
-    take_previous_surfaces(ctx)
-        .list_item_actions
-        .iter()
-        .any(|&(owner, action)| owner == list && matches(action))
 }
 
 const PREVIOUS_SURFACES_ID: &str = "plexi_text_surfaces_previous_frame";
@@ -557,12 +431,6 @@ pub(crate) fn grant_on_register(ctx: &egui::Context, key: SurfaceKey, id: Id) {
     });
 }
 
-/// `Some(true)` when this frame's published owner is `pane_id`, `Some(false)`
-/// when another owner was published, `None` when nothing was published
-/// (isolated widget renders that are not a host frame).
-pub(crate) fn published_frame_owner_is_pane(ctx: &egui::Context, pane_id: PaneId) -> Option<bool> {
-    published_frame_owner_holds(ctx, SurfaceKey::Pane(pane_id))
-}
 
 /// [`published_frame_owner_is_pane`] for any surface key: whether this
 /// frame's published owner holds `key`'s surfaces.
@@ -588,81 +456,4 @@ fn take_previous_surfaces(ctx: &egui::Context) -> SurfaceRegistry {
 fn store_previous_surfaces(ctx: &egui::Context, registry: SurfaceRegistry) {
     let id = Id::new(PREVIOUS_SURFACES_ID);
     ctx.memory_mut(|memory| memory.data.insert_temp(id, registry));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Stint 0456: the dispatch gate reads the previous frame's surface
-    /// registrations (dispatch runs before render, when the current frame's
-    /// registry is still empty) and answers true only for a focused id
-    /// registered to that exact pane.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // this module owns egui focus
-    fn focused_pane_text_surface_matches_previous_frame_registrations() {
-        let ctx = egui::Context::default();
-        let field = Id::new("l1_field");
-        let mut registry = SurfaceRegistry::default();
-        registry.surfaces.push((SurfaceKey::Pane(7), field, false));
-        store_previous_surfaces(&ctx, registry);
-
-        // Nothing focused → gate off.
-        assert!(!focused_pane_text_surface(&ctx, 7));
-
-        ctx.memory_mut(|m| m.request_focus(field));
-        assert!(
-            focused_pane_text_surface(&ctx, 7),
-            "focused id registered for pane 7 flips the gate on"
-        );
-        assert!(
-            !focused_pane_text_surface(&ctx, 8),
-            "another pane's lookup must not match pane 7's surface"
-        );
-
-        // A focused id no registration knows about (transient widget) → off.
-        ctx.memory_mut(|m| m.request_focus(Id::new("unrelated")));
-        assert!(!focused_pane_text_surface(&ctx, 7));
-    }
-
-    /// Stint 0537: IPC text is deliverable when the focused widget is the
-    /// pane's registered surface OR an id the registry has never seen (a
-    /// widget holding raw egui focus, which the reconciler leaves alone) —
-    /// but a raw-focus id only counts for the pane that already owned input
-    /// on the last reconciled frame. It must keep waiting when nothing is
-    /// focused or when the focused id belongs to some other surface.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // this module owns egui focus
-    fn pane_receives_ipc_text_accepts_registered_and_raw_focus() {
-        let ctx = egui::Context::default();
-        let field = Id::new("pane_field");
-        let mut registry = SurfaceRegistry::default();
-        registry.surfaces.push((SurfaceKey::Pane(7), field, false));
-        store_previous_surfaces(&ctx, registry);
-        store_previous_owner(&ctx, InputOwner::Pane(7));
-
-        // Nothing focused → the queued text must wait.
-        assert!(!pane_receives_ipc_text(&ctx, 7));
-
-        // Focused id registered for the pane → deliverable.
-        ctx.memory_mut(|m| m.request_focus(field));
-        assert!(pane_receives_ipc_text(&ctx, 7));
-
-        // Same focused id, different pane → that pane must keep waiting.
-        assert!(!pane_receives_ipc_text(&ctx, 8));
-
-        // A raw-focus widget the registry has never seen → deliverable for
-        // the pane that owned input last frame: the reconciler leaves
-        // unknown ids alone, so this is that pane's own misbehaving widget
-        // and egui will hand it the text.
-        ctx.memory_mut(|m| m.request_focus(Id::new("raw_focus_widget")));
-        assert!(pane_receives_ipc_text(&ctx, 7));
-
-        // The same raw-focus id must NOT deliver text queued for a pane that
-        // was host-focused only this frame — the widget belongs to the
-        // previous owner and would swallow the other pane's text.
-        assert!(!pane_receives_ipc_text(&ctx, 8));
-        store_previous_owner(&ctx, InputOwner::Pane(8));
-        assert!(pane_receives_ipc_text(&ctx, 8));
-    }
 }

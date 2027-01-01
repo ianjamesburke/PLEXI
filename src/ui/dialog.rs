@@ -71,7 +71,7 @@ pub(crate) struct DialogAction<'a> {
 }
 
 impl<'a> DialogAction<'a> {
-    /// Mark this action as a refusal; see [`ActionModal::consent_input`].
+    /// Mark this action as a refusal; keyboard focus enters there.
     pub(crate) fn refuses(mut self) -> Self {
         self.refuses = true;
         self
@@ -100,10 +100,6 @@ impl<'a> DialogAction<'a> {
         self
     }
 
-    fn alternate(mut self, shortcut: Option<DialogShortcut<'a>>) -> Self {
-        self.alternate = shortcut;
-        self
-    }
 }
 
 /// A text field body for [`ActionModal::show_field`] (stint 1559). The kit
@@ -186,8 +182,6 @@ pub(crate) struct ActionModal<'a> {
     actions: &'a [DialogAction<'a>],
     default_action: Option<&'a str>,
     focus_surface: Option<crate::ui::focus::SurfaceKey>,
-    /// Set for a consent dialog (stint 1498); see [`Self::consent_input`].
-    consent_input: Option<crate::broker::consent::ConsentInput>,
     /// Whether this frame is synthetic, for a dialog with destructive
     /// actions (stints 1513, 1978); see [`Self::destructive_input`].
     destructive_synthetic: Option<bool>,
@@ -227,7 +221,6 @@ impl<'a> ActionModal<'a> {
             actions,
             default_action: None,
             focus_surface: None,
-            consent_input: None,
             destructive_synthetic: None,
             banner: false,
             footer: None,
@@ -235,27 +228,8 @@ impl<'a> ActionModal<'a> {
         }
     }
 
-    /// Content pinned above the button row: the row and it stay on screen
-    /// while a long body scrolls.
-    pub(crate) fn footer(mut self, footer: &'a mut dyn FnMut(&mut egui::Ui)) -> Self {
-        self.footer = Some(footer);
-        self
-    }
 
-    /// A control at the start of the button row; it moves above the buttons
-    /// when the row is too narrow for both.
-    pub(crate) fn leading(mut self, leading: Leading<'a>) -> Self {
-        self.leading = Some(leading);
-        self
-    }
 
-    /// A non-blocking dialog (stint 1560): it sits at the bottom of the
-    /// window with no scrim, so the workspace stays usable and a click
-    /// outside never dismisses it.
-    pub(crate) fn banner(mut self) -> Self {
-        self.banner = true;
-        self
-    }
 
     /// Keep Tab inside this modal's actions while `key` owns input (stint
     /// 1493), and let Enter or Space activate the Tab-focused action.
@@ -264,20 +238,6 @@ impl<'a> ActionModal<'a> {
         self
     }
 
-    /// Whether this modal traps Tab and routes Enter to a focused action.
-    #[cfg(test)]
-    pub(crate) fn traps_focus(&self) -> bool {
-        self.focus_surface.is_some()
-    }
-
-    /// Require a fresh desktop gesture after presentation, for every action.
-    pub(crate) fn consent_input(
-        mut self,
-        input: crate::broker::consent::ConsentInput,
-    ) -> Self {
-        self.consent_input = Some(input);
-        self
-    }
 
     /// Guard this dialog's destructive actions (stints 1513, 1978): each acts
     /// on the first press, but only a fresh, real press with exact modifiers;
@@ -336,7 +296,7 @@ impl<'a> ActionModal<'a> {
             |action: &DialogAction<'_>| action.destructive && self.destructive_synthetic.is_some();
         let action_shortcut = |action: &DialogAction<'a>, shortcut: DialogShortcut<'a>| {
             // A modified shortcut can have a different lifetime (X vs Shift+X).
-            if guarded_destructive(action) || self.consent_input.is_some() {
+            if guarded_destructive(action) {
                 shortcut.exact()
             } else {
                 shortcut
@@ -414,7 +374,7 @@ impl<'a> ActionModal<'a> {
         // Only a modal that traps focus explicitly routes Enter or Space to
         // the focused action.
         let mut selected = focused_action
-            .filter(|_| trap_key.is_some() && owns_keys && self.consent_input.is_none())
+            .filter(|_| trap_key.is_some() && owns_keys)
             .filter(|action| {
                 if guarded_destructive(action) {
                     take_fresh_activation(ctx)
@@ -435,17 +395,7 @@ impl<'a> ActionModal<'a> {
             });
         let mut pressed_keys = None;
         if selected.is_none() && owns_keys {
-            // A consent shortcut may grant only the action it names. Tab
-            // moves focus at frame end, so a simultaneous grant is ambiguous.
-            let trapped_consent = trap_key.is_some() && self.consent_input.is_some();
-            let tabbing = trapped_consent && ctx.input(|input| input.key_pressed(egui::Key::Tab));
             selected = self.actions.iter().find_map(|action| {
-                if trapped_consent
-                    && !action.refuses
-                    && (tabbing || focused_action.is_some_and(|focused| focused.id != action.id))
-                {
-                    return None;
-                }
                 action
                     .shortcut
                     .iter()
@@ -464,22 +414,6 @@ impl<'a> ActionModal<'a> {
             && default_shortcut.pressed(ctx)
         {
             selected = self.default_action;
-        }
-
-        if trap_key.is_some() && owns_keys && self.consent_input.is_some() {
-            // Consent buttons participate in Tab navigation, but only the
-            // dialog's declared shortcuts can make a keyboard decision.
-            ctx.input_mut(|input| {
-                input.events.retain(|event| {
-                    !matches!(
-                        event,
-                        egui::Event::Key {
-                            key: egui::Key::Enter | egui::Key::Space,
-                            ..
-                        }
-                    )
-                });
-            });
         }
 
         let mut shell = ModalShell::centered(self.id)
@@ -528,7 +462,7 @@ impl<'a> ActionModal<'a> {
                     // take egui's Space/Enter click, which no guard sees (stints
                     // 1498, 1513).
                     focusable: trap_key.is_some()
-                        || (self.consent_input.is_none() && self.destructive_synthetic.is_none()),
+                        || self.destructive_synthetic.is_none(),
                     surface: None,
                     leading,
                 };
@@ -565,14 +499,7 @@ impl<'a> ActionModal<'a> {
         }
         ctx.data_mut(|d| d.insert_temp(action_ids_slot(self.id), action_ids));
 
-        let mut dismissed = response.dismissed;
-        if self.consent_input.is_some_and(|input| !input.admits()) {
-            if selected.is_some() || dismissed {
-                log::info!("consent_guard: ignored opening or synthetic input on {}", self.id);
-            }
-            selected = None;
-            dismissed = false;
-        }
+        let dismissed = response.dismissed;
         // An injected key or click never runs a destructive action (stint 1513).
         if self.destructive_synthetic == Some(true) {
             let destructive = |id: &str| self.actions.iter().any(|a| a.id == id && a.destructive);
@@ -798,166 +725,10 @@ impl<'a> ButtonRow<'a, '_> {
     }
 }
 
-/// A pane's pending file-loss decision, rendered by the host focus owner.
-#[derive(Clone, Debug)]
-pub struct UnsavedChangesDialog {
-    pub path: String,
-    pub conflicted: bool,
-    pub reload: bool,
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnsavedChangesChoice {
-    Save,
-    Overwrite,
-    Discard,
-    Reload,
-    Cancel,
-}
-
-impl UnsavedChangesDialog {
-    pub(crate) fn show(
-        &self,
-        ctx: &egui::Context,
-        colors: &Colors,
-        synthetic_frame: bool,
-    ) -> Option<UnsavedChangesChoice> {
-        use egui::{Key, Modifiers};
-        let discard_label = if self.reload {
-            "Reload from disk"
-        } else {
-            "Discard"
-        };
-        // Tab order Save (the default), Cancel, then Discard (stint 1505);
-        // the row reads Discard, Cancel, Save left to right.
-        let actions = [
-            {
-                let save = DialogAction::new(
-                    "save",
-                    if self.conflicted {
-                        "Overwrite disk"
-                    } else {
-                        "Save"
-                    },
-                    ButtonKind::Primary,
-                )
-                .shortcut(DialogShortcut::new(&["cmd", "S"], Modifiers::COMMAND, Key::S).exact());
-                // "Overwrite disk" replaces changes made outside: destructive.
-                if self.conflicted {
-                    save.destructive()
-                } else {
-                    save
-                }
-            },
-            DialogAction::new("cancel", "Cancel", ButtonKind::Secondary)
-                .shortcut(DialogShortcut::new(&["Esc"], Modifiers::NONE, Key::Escape).exact()),
-            DialogAction::new("discard", discard_label, ButtonKind::Danger)
-                .destructive()
-                .shortcut(if self.reload {
-                    DialogShortcut::new(&["R"], Modifiers::NONE, Key::R).exact()
-                } else {
-                    DialogShortcut::new(&["D"], Modifiers::NONE, Key::D).exact()
-                })
-                .alternate((!self.reload).then(|| {
-                    DialogShortcut::new(&["cmd", "D"], Modifiers::COMMAND, Key::D).exact()
-                })),
-        ];
-        let name = std::path::Path::new(&self.path)
-            .file_name()
-            .map_or_else(|| self.path.clone(), |n| n.to_string_lossy().into_owned());
-        let question = if self.conflicted {
-            format!("{name} changed on disk. Overwriting replaces those changes.")
-        } else {
-            format!("Save changes to {name}?")
-        };
-        let response = ActionModal::new("unsaved_changes", "Unsaved changes", &actions)
-            .focus_surface(crate::ui::focus::SurfaceKey::Overlay(
-                crate::app::input_owner::OverlaySurface::Layer(
-                    crate::app::FocusKind::UnsavedChanges,
-                ),
-            ))
-            .width(style::MODAL_WIDTH_SM)
-            .default_action("save")
-            .destructive_input(synthetic_frame)
-            .show(ctx, colors, |ui| {
-                super::typography::modal_body(ui, &question, colors);
-                let path = super::text::elide(
-                    ui,
-                    &self.path,
-                    egui::FontId::proportional(style::TEXT_HINT),
-                    ui.available_width(),
-                    super::text::Side::Middle,
-                );
-                super::typography::caption(ui, path, colors);
-                if let Some(error) = &self.error {
-                    super::typography::caption(ui, error, colors);
-                }
-            });
-        match response.selected {
-            Some("save") => Some(if self.conflicted {
-                UnsavedChangesChoice::Overwrite
-            } else {
-                UnsavedChangesChoice::Save
-            }),
-            Some("discard") => Some(if self.reload {
-                UnsavedChangesChoice::Reload
-            } else {
-                UnsavedChangesChoice::Discard
-            }),
-            Some("cancel") => Some(UnsavedChangesChoice::Cancel),
-            _ if response.dismissed => Some(UnsavedChangesChoice::Cancel),
-            _ => None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod adoption_tests {
     use super::*;
 
-    fn key(key: egui::Key, modifiers: egui::Modifiers, pressed: bool) -> egui::Event {
-        egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed,
-            repeat: false,
-            modifiers,
-        }
-    }
-
-    /// One frame of the dialog with `events`; `shown` false runs the frame
-    /// without it (a key held before the dialog appeared).
-    fn frame(
-        ctx: &egui::Context,
-        dialog: &UnsavedChangesDialog,
-        synthetic: bool,
-        shown: bool,
-        events: Vec<egui::Event>,
-    ) -> Option<UnsavedChangesChoice> {
-        let colors = Colors::from_config(&crate::ui::theme::preset_colors("plexi-dusk").unwrap());
-        let modifiers = events
-            .iter()
-            .find_map(|event| match event {
-                egui::Event::Key { modifiers, .. } => Some(*modifiers),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let mut choice = None;
-        let _ = ctx.run_ui(
-            egui::RawInput {
-                events,
-                modifiers,
-                ..Default::default()
-            },
-            |_| {
-                if shown {
-                    choice = dialog.show(ctx, &colors, synthetic);
-                }
-            },
-        );
-        choice
-    }
 
     #[test]
     fn refocus_modal_held_repeat_cannot_decide() {
@@ -1053,122 +824,6 @@ mod adoption_tests {
         assert!(
             held_decisions.iter().all(|(_, _, decision)| *decision == (None, false)),
             "held keys decided the modal after refocus (key, raw repeat, decision): {held_decisions:?}"
-        );
-    }
-
-    /// Stint 1513: every destructive action in "Unsaved changes" (Discard by
-    /// D and Cmd+D, Reload by R, Overwrite by Enter) takes only a fresh, real
-    /// press with exact modifiers; Save stays instant.
-    #[test]
-    fn unsaved_changes_destructive_actions_take_only_a_fresh_real_press() {
-        use egui::{Key, Modifiers};
-        let cases = [
-            (
-                false,
-                false,
-                Key::D,
-                Modifiers::NONE,
-                UnsavedChangesChoice::Discard,
-            ),
-            (
-                false,
-                false,
-                Key::D,
-                Modifiers::COMMAND,
-                UnsavedChangesChoice::Discard,
-            ),
-            (
-                false,
-                true,
-                Key::R,
-                Modifiers::NONE,
-                UnsavedChangesChoice::Reload,
-            ),
-            (
-                true,
-                false,
-                Key::Enter,
-                Modifiers::NONE,
-                UnsavedChangesChoice::Overwrite,
-            ),
-        ];
-        for (conflicted, reload, k, mods, expect) in cases {
-            let what = format!("{k:?} {mods:?} conflicted={conflicted} reload={reload}");
-            let ctx = egui::Context::default();
-            crate::ui::theme::setup_fonts(&ctx);
-            let dialog = UnsavedChangesDialog {
-                path: "/tmp/draft.txt".to_string(),
-                conflicted,
-                reload,
-                error: None,
-            };
-            for _ in 0..2 {
-                frame(&ctx, &dialog, false, true, vec![]);
-            }
-            let tap = |mods| vec![key(k, mods, true), key(k, mods, false)];
-            assert_eq!(
-                frame(&ctx, &dialog, true, true, tap(mods)),
-                None,
-                "injected {what}"
-            );
-            let extra = mods | Modifiers::SHIFT;
-            assert_eq!(
-                frame(&ctx, &dialog, false, true, tap(extra)),
-                None,
-                "extra Shift {what}"
-            );
-            // Held from before the dialog: the press it sees is a key repeat.
-            frame(&ctx, &dialog, false, false, vec![key(k, mods, true)]);
-            assert_eq!(
-                frame(&ctx, &dialog, false, true, vec![key(k, mods, true)]),
-                None,
-                "held {what}"
-            );
-            frame(&ctx, &dialog, false, true, vec![key(k, mods, false)]);
-            assert_eq!(
-                frame(&ctx, &dialog, false, true, tap(mods)),
-                Some(expect),
-                "fresh {what}"
-            );
-        }
-
-        let ctx = egui::Context::default();
-        crate::ui::theme::setup_fonts(&ctx);
-        let dialog = UnsavedChangesDialog {
-            path: "/tmp/draft.txt".to_string(),
-            conflicted: false,
-            reload: false,
-            error: None,
-        };
-        frame(&ctx, &dialog, false, true, vec![]);
-        let save = vec![
-            key(Key::S, Modifiers::COMMAND, true),
-            key(Key::S, Modifiers::COMMAND, false),
-        ];
-        assert_eq!(
-            frame(&ctx, &dialog, true, true, save),
-            Some(UnsavedChangesChoice::Save),
-            "Save stays instant"
-        );
-
-        // Cmd+S is Overwrite disk when conflicted: injected, it is refused.
-        let ctx = egui::Context::default();
-        crate::ui::theme::setup_fonts(&ctx);
-        let conflicted = UnsavedChangesDialog {
-            path: "/tmp/draft.txt".to_string(),
-            conflicted: true,
-            reload: false,
-            error: None,
-        };
-        frame(&ctx, &conflicted, false, true, vec![]);
-        let overwrite = vec![
-            key(Key::S, Modifiers::COMMAND, true),
-            key(Key::S, Modifiers::COMMAND, false),
-        ];
-        assert_eq!(
-            frame(&ctx, &conflicted, true, true, overwrite),
-            None,
-            "an injected Cmd+S overwrote the disk"
         );
     }
     #[test]

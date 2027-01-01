@@ -26,11 +26,7 @@ const NOT_CRATE: &[&str] = &["host/cli_ops/fixture_cli.rs"];
 /// matching only `PLEXI_*` names.
 const RAW_READS: &[(&str, &str)] = &[
     // The IDENTITY list, cleared before a CLI command runs; no probe exists.
-    ("cli/mod.rs", "settle_caller_identity"),
-    // Test-only hook overrides (`TEST_HOOKS`), all `PLEXI_TEST_*`; the
-    // report only checks whether one is set.
-    ("config/test_hooks.rs", "value"),
-    ("config/test_hooks.rs", "report_ignored"),
+    ("cli/transport.rs", "settle_caller_identity"),
 ];
 
 /// `#[test]`, `#[cfg(test)]` or `#[cfg(all(test, ..))]`.

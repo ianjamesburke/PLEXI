@@ -12,7 +12,6 @@ use std::sync::Arc;
 use egui::{Color32, Galley, Pos2, Rect, Vec2};
 
 use crate::ui::style;
-use crate::ui::theme::Colors;
 
 /// Font every badge label is laid out with.
 pub(crate) fn badge_font() -> egui::FontId {
@@ -55,18 +54,3 @@ pub(crate) fn paint_badge(
     );
 }
 
-/// Allocate and paint a badge inline in the current layout. The label color
-/// is whichever of the theme's foregrounds reads legibly on `fill`.
-pub(crate) fn badge(
-    ui: &mut egui::Ui,
-    text: &str,
-    fill: Color32,
-    colors: &Colors,
-) -> egui::Response {
-    let fg = colors.text_on(fill);
-    let galley = badge_galley(ui, text, fg);
-    let size = badge_size(galley.size());
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-    paint_badge(ui.painter(), rect, galley, fill, fg, colors.bg_sidebar);
-    response
-}

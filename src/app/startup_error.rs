@@ -42,14 +42,6 @@ impl StartupErrorView {
     pub(crate) fn from_error(error: &ProfileInitError, log_path: &Path) -> Self {
         let log_path = log_path.display().to_string();
         match error {
-            ProfileInitError::RetiredLayout(error) => Self {
-                title: "Plexi cannot read your old plugins".into(),
-                file: Some(error.path.display().to_string()),
-                reason: error.reason.clone(),
-                fix: Some(error.fix.clone()),
-                reassurance: Some("Nothing was moved or changed.".into()),
-                log_path,
-            },
             ProfileInitError::Format(refusal) => Self {
                 title: "Plexi cannot open this profile's saved data".into(),
                 file: None,
@@ -188,7 +180,7 @@ impl eframe::App for StartupErrorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.frame(ui) == Some(StartupAction::Quit) {
             log::info!("startup_error: window dismissed, exiting with status 1");
-            crate::cli::trace::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -286,7 +278,7 @@ fn report_profile_init_failure(error: &ProfileInitError, show_window: bool) -> !
             eprintln!("cannot open the error window: {window_error}");
         }
     }
-    crate::cli::trace::exit(1)
+    crate::cli::exit(1)
 }
 
 /// Report a startup failure once logging is running: log at error, flush,
@@ -307,7 +299,7 @@ pub(crate) fn exit_with_startup_error(view: StartupErrorView, show_window: bool)
             eprintln!("cannot open the error window: {window_error}");
         }
     }
-    crate::cli::trace::exit(1)
+    crate::cli::exit(1)
 }
 
 #[cfg(test)]
@@ -365,13 +357,6 @@ mod tests {
         assert_eq!(view.log_path, "/tmp/plexi.log");
     }
 
-    fn retired_layout_error() -> ProfileInitError {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("apps/notes")).unwrap();
-        ProfileInitError::RetiredLayout(
-            crate::app::retired_layout::check(root.path()).expect_err("apps/ is retired"),
-        )
-    }
 
     #[test]
     fn window_opens_only_for_a_foreground_host_launch() {
@@ -381,23 +366,6 @@ mod tests {
         assert!(!shows_window(false, true));
     }
 
-    /// The window draws plain text, so it carries no Markdown code marks.
-    #[test]
-    fn view_names_the_path_reason_and_fix_and_reassures() {
-        let view = StartupErrorView::from_error(&retired_layout_error(), Path::new("/p/plexi.log"));
-        let details = view.details();
-        let file = view.file.expect("file");
-        assert!(file.ends_with("/apps"), "{file}");
-        assert!(view.reason.contains("before Plexi 0.5"), "{}", view.reason);
-        let fix = view.fix.expect("fix");
-        assert!(fix.contains("Plexi 0.5.2") && fix.contains(&file), "{fix}");
-        assert_eq!(
-            view.reassurance.as_deref(),
-            Some("Nothing was moved or changed.")
-        );
-        assert_eq!(view.log_path, "/p/plexi.log");
-        assert!(!details.contains('`'), "{details}");
-    }
 
     #[test]
     fn an_older_profile_format_names_the_reset_and_reassures() {
@@ -408,7 +376,7 @@ mod tests {
             &ProfileInitError::Format(refusal),
             Path::new("/p/plexi.log"),
         );
-        assert!(view.reason.contains("profile reset --data"), "{}", view.reason);
+        assert!(view.reason.contains("workspaces"), "{}", view.reason);
         assert!(!view.reason.contains('`'), "{}", view.reason);
         assert_eq!(view.reassurance.as_deref(), Some("Nothing was moved or changed."));
     }
@@ -424,130 +392,12 @@ mod tests {
         assert_eq!(view.reason, "create /x: denied");
     }
 
-    #[test]
-    fn copy_details_carries_every_line_shown() {
-        let view = StartupErrorView::from_error(&retired_layout_error(), Path::new("/p/plexi.log"));
-        let details = view.details();
-        for expected in [
-            "Reason: This is the plugin folder from before Plexi 0.5",
-            "Fix: Open this profile or workspace once with Plexi 0.5.2",
-            "Nothing was moved or changed.",
-            "Log: /p/plexi.log",
-        ] {
-            assert!(details.contains(expected), "{expected}\n{details}");
-        }
-        assert!(details.contains("File: "), "{details}");
-    }
 
-    fn harness(
-        size: egui::Vec2,
-        view: StartupErrorView,
-    ) -> egui_kittest::Harness<'static, StartupErrorApp> {
-        let colors = crate::ui::theme::colors_from_config(&crate::config::PlexiConfig::default());
-        let mut initialized = false;
-        let mut harness = egui_kittest::Harness::builder()
-            .with_size(size)
-            .build_ui_state(
-                move |ui, app: &mut StartupErrorApp| {
-                    if !initialized {
-                        // `ui-medium` binds on the frame after the fonts are set.
-                        crate::ui::theme::setup_fonts(ui.ctx());
-                        crate::ui::theme::setup_style(ui.ctx(), &app.colors);
-                        initialized = true;
-                        return;
-                    }
-                    app.frame(ui);
-                },
-                StartupErrorApp::new(view, colors),
-            );
-        harness.run();
-        harness.run();
-        harness
-    }
 
-    #[test]
-    fn modal_shows_every_field_and_both_actions() {
-        use egui_kittest::kittest::Queryable;
-        let view = StartupErrorView::from_error(&retired_layout_error(), Path::new("/p/plexi.log"));
-        let h = harness(egui::vec2(720.0, 520.0), view);
-        h.get_by_label("Plexi cannot read your old plugins");
-        h.get_by_label_contains("before Plexi 0.5");
-        h.get_by_label_contains("Plexi 0.5.2");
-        h.get_by_label("Nothing was moved or changed.");
-        h.get_by_label_contains("Copy details");
-        h.get_by_label_contains("Quit");
-    }
 
-    /// Run the window under a harness, apply one interaction, and return what
-    /// the app asked the process to do.
-    fn drive(interact: impl FnOnce(&mut egui_kittest::Harness<'_>)) -> Option<StartupAction> {
-        let view = StartupErrorView::from_error(&retired_layout_error(), Path::new("/p/plexi.log"));
-        let colors = crate::ui::theme::colors_from_config(&crate::config::PlexiConfig::default());
-        let mut app = StartupErrorApp::new(view, colors);
-        let seen = std::cell::RefCell::new(None);
-        let mut initialized = false;
-        {
-            let mut h = egui_kittest::Harness::builder()
-                .with_size(egui::vec2(720.0, 560.0))
-                .build_ui(|ui| {
-                    if !initialized {
-                        crate::ui::theme::setup_fonts(ui.ctx());
-                        crate::ui::theme::setup_style(ui.ctx(), &app.colors);
-                        initialized = true;
-                        return;
-                    }
-                    if let Some(action) = app.frame(ui) {
-                        *seen.borrow_mut() = Some(action);
-                    }
-                });
-            h.run();
-            h.run();
-            assert!(seen.borrow().is_none(), "no action before any interaction");
-            interact(&mut h);
-            h.run();
-        }
-        seen.into_inner()
-    }
 
-    #[test]
-    fn quit_button_requests_exit() {
-        use egui_kittest::kittest::Queryable;
-        let action = drive(|h| h.get_by_label_contains("Quit").click());
-        assert_eq!(action, Some(StartupAction::Quit));
-    }
 
-    #[test]
-    fn escape_requests_exit() {
-        let action = drive(|h| h.key_press(egui::Key::Escape));
-        assert_eq!(action, Some(StartupAction::Quit));
-    }
 
-    fn shot(size: egui::Vec2, test_name: &str) {
-        let view = StartupErrorView::from_error(
-            &retired_layout_error(),
-            Path::new("/Users/someone/.plexi-beta/plexi.log"),
-        );
-        let mut h = harness(size, view);
-        h.render()
-            .expect("render")
-            .save(crate::ui_tests::evidence_png_path(test_name, ""))
-            .expect("save screenshot");
-    }
 
-    #[test]
-    fn screenshot_startup_error_normal_width() {
-        shot(
-            egui::vec2(720.0, 520.0),
-            "screenshot_startup_error_normal_width",
-        );
-    }
 
-    #[test]
-    fn screenshot_startup_error_narrow_width() {
-        // The window's minimum size: the narrowest and shortest a user can make it.
-        shot(
-            egui::vec2(WINDOW_MIN_SIZE[0], WINDOW_MIN_SIZE[1]),
-            "screenshot_startup_error_narrow_width",
-        );
-    }
 }

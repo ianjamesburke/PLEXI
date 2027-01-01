@@ -16,14 +16,6 @@ pub(crate) fn modal_title(ui: &mut Ui, text: &str, colors: &Colors) -> Response 
     ))
 }
 
-/// Primary modal copy with the modal shell's default start alignment.
-pub(crate) fn modal_body(ui: &mut Ui, text: &str, colors: &Colors) -> Response {
-    ui.add(wrapped_label(
-        RichText::new(text)
-            .size(style::TEXT_BODY)
-            .color(colors.text_primary),
-    ))
-}
 
 pub(crate) fn body(ui: &mut Ui, text: impl Into<String>, colors: &Colors) -> Response {
     ui.add(wrapped_label(

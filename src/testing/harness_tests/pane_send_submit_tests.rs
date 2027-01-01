@@ -12,7 +12,6 @@ fn last_pty_output_at(h: &HostHarness, pane: PaneId) -> Option<Instant> {
     h.app.windows[0]
         .panes
         .get(&pane)
-        .and_then(Pane::as_terminal)
         .and_then(|term| term.last_pty_output_at)
 }
 
@@ -77,25 +76,19 @@ fn resolve(h: &mut HostHarness, path: &str, hidden: bool) -> serde_json::Value {
 
 pub(super) fn submit(h: &HostHarness, pane: PaneId, text: &str, response_file: Option<String>) {
     h.inject_ipc(HostRequest::SendToPane {
-        generated_operation_id: false,
-        paste: false,
         pane_id: pane,
         text: text.to_string(),
         submit: true,
         response_file,
-        operation_id: None,
     });
 }
 
 fn type_only(h: &HostHarness, pane: PaneId, text: &str, response_file: Option<String>) {
     h.inject_ipc(HostRequest::SendToPane {
-        generated_operation_id: false,
-        paste: false,
         pane_id: pane,
         text: text.to_string(),
         submit: false,
         response_file,
-        operation_id: None,
     });
 }
 
@@ -209,92 +202,8 @@ fn pane_send_submit_retries_exactly_once_on_collapsed_paste_hint() {
     assert_eq!(written, b"echo second\r\r");
 }
 
-/// A pane that shows nothing at all after Enter is the unconfirmed case,
-/// and the caller is told what the input line actually held. `stty -echo`
-/// plus a foreground `cat` gives a pane that swallows both the text and the
-/// Enter without redrawing, which is precisely "typed but not submitted".
-#[test]
-fn pane_send_submit_unconfirmed_reports_observed_input_line() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let mut h = HostHarness::new();
-    let term = consumer_terminal(&mut h, tmp.path(), false);
-    // The same read the host confirms against, so the assertion below is
-    // about the host's own view rather than a parallel reimplementation.
-    let before = h.app.pane_tail(term);
 
-    let response = crate::testing::reply::expect("submit-unconfirmed");
-    submit(&h, term, "never-submitted", Some(response.clone()));
 
-    let reply = resolve(&mut h, &response, false);
-    assert!(
-        reply["ok"].as_bool().is_none(),
-        "an unchanged tail must not confirm: {reply}"
-    );
-    assert_eq!(
-        reply["retried"].as_bool(),
-        Some(false),
-        "the retry is scoped to the collapsed-paste hint, which never appeared: {reply}"
-    );
-    let observed: Vec<String> = reply["input_line"]
-        .as_array()
-        .expect("unconfirmed reply must carry input_line")
-        .iter()
-        .map(|line| {
-            line.as_str()
-                .expect("input_line entries are strings")
-                .to_string()
-        })
-        .collect();
-    assert!(
-        !observed.is_empty() && before.ends_with(observed.as_slice()),
-        "input_line must be the pane's own observed tail; observed={observed:?} tail={before:?}"
-    );
-}
-
-/// `--submit` is a terminal-pane verb. An view pane has no input line to
-/// confirm, so it is refused with a typed error rather than silently
-/// degrading to a plain text injection.
-#[test]
-fn pane_send_submit_rejects_view_pane() {
-    let mut h = HostHarness::new();
-    let pane = h.add_test_pane();
-
-    let response = crate::testing::reply::expect("submit-app-pane");
-    submit(&h, pane, "hello", Some(response.clone()));
-    h.run_frames(1);
-
-    assert_eq!(
-        crate::testing::reply::json(&response)["error"].as_str(),
-        Some(
-            format!("pane {pane} is a view pane; --submit only applies to terminal panes").as_str()
-        )
-    );
-    assert!(h.app.pending_submits.is_empty());
-}
-
-/// Two submits racing on one input line interleave their enters, so the
-/// second is refused before it types anything.
-#[test]
-fn pane_send_submit_rejects_second_inflight_submit() {
-    let mut h = HostHarness::new();
-    let term = h.add_focused_terminal();
-    settle_terminal(&mut h, term);
-
-    let first = crate::testing::reply::expect("submit-first");
-    let second = crate::testing::reply::expect("submit-second");
-    // Injected back to back so both drain in one pass, with the first still
-    // parked when the second is handled.
-    submit(&h, term, "echo first", Some(first));
-    submit(&h, term, "echo second", Some(second.clone()));
-    h.run_frames(1);
-
-    assert_eq!(
-        crate::testing::reply::json(&second)["error"].as_str(),
-        Some(format!("pane {term} already has a `pane send --submit` in flight").as_str()),
-        "a second submit must be refused, not queued"
-    );
-    assert_eq!(h.app.pending_submits.len(), 1);
-}
 
 /// The occluded-host guard. `App::ui` never runs while the window is hidden,
 /// so a submit serviced from there would type the text and then never press
@@ -402,71 +311,7 @@ fn pane_send_submit_does_not_confirm_on_the_echo_of_its_own_text() {
     );
 }
 
-/// Submitted is not working, and working is not done. When the target is
-/// an agent pane the ack carries the agent's own reported state at the
-/// moment of confirmation, so a caller can tell "the Enter was accepted"
-/// from "the agent has started a turn" without reading the screen.
-#[test]
-fn pane_send_submit_ack_reports_agent_state_separately_from_submission() {
-    let mut h = HostHarness::new();
-    let term = h.add_focused_terminal();
-    settle_terminal(&mut h, term);
-    h.app.windows[0]
-        .panes
-        .get_mut(&term)
-        .expect("terminal pane")
-        .set_agent(Some(plexi_protocol::PaneAgentState {
-            pane_id: term,
-            state: plexi_protocol::AgentState::Idle,
-            agent: "codex".to_string(),
-            detail: None,
-            session_id: None,
-        }));
 
-    let response = crate::testing::reply::expect("submit-agent-state");
-    submit(&h, term, "echo agent-ack-proof", Some(response.clone()));
-
-    let reply = resolve(&mut h, &response, false);
-    assert_eq!(reply["ok"].as_bool(), Some(true), "reply was {reply}");
-    assert_eq!(
-        reply["evidence"].as_str(),
-        Some("screen_changed"),
-        "an agent that never reported a new turn was confirmed by the screen only: {reply}"
-    );
-    assert_eq!(
-        reply["agent_state"].as_str(),
-        Some("idle"),
-        "the ack must not imply the agent started working: {reply}"
-    );
-}
-
-/// The default verb is unchanged: no Enter, no waiting, an answer on the
-/// same pass.
-#[test]
-fn pane_send_without_submit_unchanged() {
-    let mut h = HostHarness::new();
-    let term = h.add_focused_terminal();
-    settle_terminal(&mut h, term);
-
-    h.terminal_backend(term).enable_input_tap();
-    let response = crate::testing::reply::expect("send-plain");
-    type_only(&h, term, "echo plain", Some(response.clone()));
-    h.run_frames(1);
-
-    assert_eq!(
-        crate::testing::reply::json(&response)["ok"].as_bool(),
-        Some(true)
-    );
-    assert!(
-        h.app.pending_submits.is_empty(),
-        "a plain send must never park a reply"
-    );
-    assert_eq!(
-        h.terminal_backend(term).take_input_tap(),
-        b"echo plain",
-        "a plain send must type the text and nothing else"
-    );
-}
 
 /// Regression for stint 0654: `pane command <id> "<cmd>" --enter` used to
 /// write `<cmd>\n` as one raw blob with `submit=false`, so it raced the

@@ -95,24 +95,6 @@ fn rust_files(root: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// Every `.rs` file of the other workspace members, plus the root build
-/// script, as `(path relative to the repository root, source)`.
-pub(crate) fn member_sources() -> Vec<(String, String)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let manifest: toml::Table =
-        toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml")).unwrap()).unwrap();
-    let mut paths = vec![root.join("build.rs")];
-    for member in manifest["workspace"]["members"].as_array().unwrap() {
-        paths.extend(rust_files(&root.join(member.as_str().unwrap())));
-    }
-    paths
-        .into_iter()
-        .map(|path| {
-            let rel = path.strip_prefix(root).unwrap().display().to_string();
-            (rel, std::fs::read_to_string(&path).unwrap())
-        })
-        .collect()
-}
 
 /// Every `.rs` file under `src/` as `(path relative to src, source,
 /// whole-file-is-test)`. A file is test-only when a `#[cfg(test)] mod`

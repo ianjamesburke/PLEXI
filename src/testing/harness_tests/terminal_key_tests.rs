@@ -78,9 +78,7 @@ fn key_pane_terminal_bytes(
 ) -> (serde_json::Value, Vec<u8>) {
     h.terminal_backend(term).enable_input_tap();
     let response = crate::testing::reply::expect("terminal-key");
-    h.app.handle_pane_ipc_request(
-        crate::broker::caller::RequestOrigin::HostSystem,
-        HostRequest::KeyPane {
+    h.app.handle_request(HostRequest::KeyPane {
             pane_id: term,
             key: key.to_string(),
             response_file: Some(response.clone()),

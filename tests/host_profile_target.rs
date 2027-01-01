@@ -419,25 +419,6 @@ fn ambiguous_or_invalid_profiles_reach_no_host() {
         &["host", "stop", "--profile"],
         // Round 3: a later duplicate after an incomplete command.
         &["--profile", "one", "host", "--profile", "two"],
-        // Round 4: the experiment diagnostic never replaces the rejection.
-        &[
-            "--profile",
-            "one",
-            "assistant",
-            "permission",
-            "list",
-            "--profile",
-            "two",
-        ],
-        &[
-            "--profile",
-            "one",
-            "assistant",
-            "permission",
-            "list",
-            "--profile",
-            "one",
-        ],
     ];
     for args in cases {
         let output = run_raw(&fixture, args);
@@ -511,12 +492,9 @@ fn a_foreign_pane_identity_never_reaches_the_named_host() {
         .args([
             "--profile",
             PROFILE,
-            "events",
-            "emit",
-            "probe",
-            "probe.tick",
+            "pane",
+            "new",
         ])
-        .args(["--summary", "s", "--resource", "r", "--revision-after", "1"])
         .current_dir(&fixture.home)
         .env("HOME", &fixture.home)
         .env("PLEXI_SOCKET", &socket)
@@ -526,7 +504,7 @@ fn a_foreign_pane_identity_never_reaches_the_named_host() {
         .output()
         .unwrap();
     eprintln!(
-        "emit exited {}: {}",
+        "pane new exited {}: {}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
@@ -534,7 +512,7 @@ fn a_foreign_pane_identity_never_reaches_the_named_host() {
         .named_host
         .frames()
         .into_iter()
-        .filter(|frame| frame["type"] == "events_emit")
+        .filter(|frame| frame["type"] == "spawn_pane")
         .collect();
     assert_eq!(
         emits.len(),
@@ -548,8 +526,8 @@ fn a_foreign_pane_identity_never_reaches_the_named_host() {
         emits[0]
     );
     assert!(
-        !foreign.requests().iter().any(|kind| kind == "events_emit"),
-        "the emit went to the caller's host: {:?}",
+        !foreign.requests().iter().any(|kind| kind == "spawn_pane"),
+        "the request went to the caller's host: {:?}",
         foreign.requests()
     );
 }
@@ -567,16 +545,8 @@ fn an_explicit_socket_to_another_host_gets_no_pane_identity() {
         &[
             "--socket",
             other_socket.to_str().unwrap(),
-            "events",
-            "emit",
-            "probe",
-            "probe.tick",
-            "--summary",
-            "s",
-            "--resource",
-            "r",
-            "--revision-after",
-            "1",
+            "pane",
+            "new",
         ],
         &[
             ("PLEXI_SOCKET", own_socket.as_path()),
@@ -586,7 +556,7 @@ fn an_explicit_socket_to_another_host_gets_no_pane_identity() {
     .wait_with_output()
     .unwrap();
     eprintln!(
-        "emit exited {}: {}",
+        "pane new exited {}: {}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
@@ -594,7 +564,7 @@ fn an_explicit_socket_to_another_host_gets_no_pane_identity() {
         .named_host
         .frames()
         .into_iter()
-        .filter(|frame| frame["type"] == "events_emit")
+        .filter(|frame| frame["type"] == "spawn_pane")
         .collect();
     assert_eq!(emits.len(), 1, "{:?}", fixture.named_host.frames());
     assert!(
@@ -602,5 +572,5 @@ fn an_explicit_socket_to_another_host_gets_no_pane_identity() {
         "the caller's pane id reached another host: {}",
         emits[0]
     );
-    assert!(own.requests().iter().all(|kind| kind != "events_emit"));
+    assert!(own.requests().iter().all(|kind| kind != "spawn_pane"));
 }

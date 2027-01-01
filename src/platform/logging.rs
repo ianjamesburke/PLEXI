@@ -349,27 +349,14 @@ pub(crate) enum UiPhase {
     // Preamble-level phases (`update_preamble`), in call order.
     PreambleAdoptedContext = 8,
     PreambleFinderService = 9,
-    PreambleSpawnQueue = 10,
     PreambleTerminalActivity = 11,
-    PreambleScheduler = 12,
-    PreambleNotifyTimeouts = 13,
     PreambleUpdateCheck = 14,
-    PreambleRuntimePoll = 15,
-    PreamblePaneCmds = 16,
+    PreambleRequests = 16,
     PreamblePtyEvents = 17,
-    PreambleSnapshot = 18,
     PreambleFocusSync = 19,
     // Logic-level phases (`PlexiApp::logic`), in call order.
     Screenshots = 20,
-    SlotWaits = 21,
-    AgentBoots = 22,
     Submits = 23,
-    PaneHeartbeats = 24,
-    SubscriptionReplies = 25,
-    EventDeliveries = 26,
-    PythonRuntimes = 27,
-    AgentTick = 28,
-    ViewCommands = 29,
     ShutdownCleanup = 30,
 }
 
@@ -386,26 +373,13 @@ impl UiPhase {
             Self::Exit => "exit",
             Self::PreambleAdoptedContext => "preamble_adopted_context",
             Self::PreambleFinderService => "preamble_finder_service",
-            Self::PreambleSpawnQueue => "preamble_spawn_queue",
             Self::PreambleTerminalActivity => "preamble_terminal_activity",
-            Self::PreambleScheduler => "preamble_scheduler",
-            Self::PreambleNotifyTimeouts => "preamble_notify_timeouts",
             Self::PreambleUpdateCheck => "preamble_update_check",
-            Self::PreambleRuntimePoll => "preamble_runtime_poll",
-            Self::PreamblePaneCmds => "preamble_pane_cmds",
+            Self::PreambleRequests => "preamble_requests",
             Self::PreamblePtyEvents => "preamble_pty_events",
-            Self::PreambleSnapshot => "preamble_snapshot",
             Self::PreambleFocusSync => "preamble_focus_sync",
             Self::Screenshots => "screenshots",
-            Self::SlotWaits => "slot_waits",
-            Self::AgentBoots => "agent_boots",
             Self::Submits => "submits",
-            Self::PaneHeartbeats => "pane_heartbeats",
-            Self::SubscriptionReplies => "subscription_replies",
-            Self::EventDeliveries => "event_deliveries",
-            Self::PythonRuntimes => "python_runtimes",
-            Self::AgentTick => "agent_tick",
-            Self::ViewCommands => "view_commands",
             Self::ShutdownCleanup => "shutdown_cleanup",
         }
     }
@@ -421,26 +395,13 @@ impl UiPhase {
             7 => Self::Exit,
             8 => Self::PreambleAdoptedContext,
             9 => Self::PreambleFinderService,
-            10 => Self::PreambleSpawnQueue,
             11 => Self::PreambleTerminalActivity,
-            12 => Self::PreambleScheduler,
-            13 => Self::PreambleNotifyTimeouts,
             14 => Self::PreambleUpdateCheck,
-            15 => Self::PreambleRuntimePoll,
-            16 => Self::PreamblePaneCmds,
+            16 => Self::PreambleRequests,
             17 => Self::PreamblePtyEvents,
-            18 => Self::PreambleSnapshot,
             19 => Self::PreambleFocusSync,
             20 => Self::Screenshots,
-            21 => Self::SlotWaits,
-            22 => Self::AgentBoots,
             23 => Self::Submits,
-            24 => Self::PaneHeartbeats,
-            25 => Self::SubscriptionReplies,
-            26 => Self::EventDeliveries,
-            27 => Self::PythonRuntimes,
-            28 => Self::AgentTick,
-            29 => Self::ViewCommands,
             30 => Self::ShutdownCleanup,
             _ => Self::Startup,
         }
@@ -753,56 +714,6 @@ mod tests {
         assert_eq!(snapshot.age, Duration::from_millis(58));
     }
 
-    /// Every `UiPhase` variant must round-trip through `from_byte`, including
-    /// the preamble- and logic-level phases added in stint 0716. A gap here
-    /// means a variant silently decodes back to `Startup`.
-    #[test]
-    fn every_ui_phase_variant_round_trips_through_from_byte() {
-        let variants = [
-            UiPhase::Startup,
-            UiPhase::Logic,
-            UiPhase::LogicComplete,
-            UiPhase::UiRender,
-            UiPhase::RendererPresent,
-            UiPhase::CloseRequest,
-            UiPhase::WorkspaceSave,
-            UiPhase::Exit,
-            UiPhase::PreambleAdoptedContext,
-            UiPhase::PreambleFinderService,
-            UiPhase::PreambleSpawnQueue,
-            UiPhase::PreambleTerminalActivity,
-            UiPhase::PreambleScheduler,
-            UiPhase::PreambleNotifyTimeouts,
-            UiPhase::PreambleUpdateCheck,
-            UiPhase::PreambleRuntimePoll,
-            UiPhase::PreamblePaneCmds,
-            UiPhase::PreamblePtyEvents,
-            UiPhase::PreambleSnapshot,
-            UiPhase::PreambleFocusSync,
-            UiPhase::Screenshots,
-            UiPhase::SlotWaits,
-            UiPhase::AgentBoots,
-            UiPhase::Submits,
-            UiPhase::PaneHeartbeats,
-            UiPhase::SubscriptionReplies,
-            UiPhase::EventDeliveries,
-            UiPhase::PythonRuntimes,
-            UiPhase::AgentTick,
-            UiPhase::ViewCommands,
-            UiPhase::ShutdownCleanup,
-        ];
-        for variant in variants {
-            let round_tripped = UiPhase::from_byte(variant as u8);
-            assert_eq!(
-                round_tripped,
-                variant,
-                "variant {} (byte {}) did not round-trip; from_byte returned {}",
-                variant.name(),
-                variant as u8,
-                round_tripped.name()
-            );
-        }
-    }
 
     #[test]
     fn should_log_slow_drain_below_threshold_is_false() {

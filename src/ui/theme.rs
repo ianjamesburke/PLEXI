@@ -80,12 +80,6 @@ pub struct Colors {
     pub danger: Color32,
     pub success: Color32,
     pub warning: Color32,
-    pub state_working: Color32,
-    pub state_waiting: Color32,
-    pub state_blocked: Color32,
-    pub state_needs_you: Color32,
-    pub state_interrupted: Color32,
-    pub state_error: Color32,
     // Motorways / Zoom / Attention Queue tokens
     pub zoom_needs: Color32,
     pub zoom_failed: Color32,
@@ -99,8 +93,6 @@ pub struct Colors {
     pub failed_fill: Color32,
     pub focus_fill: Color32,
     pub focus_glow: Color32,
-    // Opacity multiplier for unfocused pips (default 0.72)
-    pub pip_dim: f32,
     // Terminal fg/bg as bytes for dynamic colors
     pub terminal_fg_bytes: [u8; 3],
     pub terminal_bg_bytes: [u8; 3],
@@ -165,17 +157,6 @@ impl Colors {
         result
     }
 
-    /// Legible status-badge text over the tinted pane header.
-    pub fn status_badge_color(&self, color: Color32) -> Color32 {
-        let header = self.pane_header_bg();
-        (0..=32)
-            .map(|step| lerp_color(color, self.text_primary, step as f32 / 32.0))
-            .find(|candidate| {
-                let fill = lerp_color(header, *candidate, 36.0 / 255.0);
-                contrast(luminance(*candidate), luminance(fill)) >= 4.5
-            })
-            .unwrap_or(self.text_primary)
-    }
 
     /// Keep pane headers between the work surface and the host toolbar
     /// so a light theme doesn't acquire a dark strip above each pane.
@@ -183,14 +164,9 @@ impl Colors {
         lerp_color(self.terminal_bg, self.bg_toolbar, 0.65)
     }
 
-    /// Surface depth tint for tree depth 0..4 (clamped at 4).
-    pub fn depth_tint(&self, depth: usize) -> Color32 {
-        self.depth_tints[depth.min(4)]
-    }
 
     pub fn from_config(cfg: &ThemeConfig) -> Self {
         let bg_hover = parse_hex_or(&cfg.bg_hover, Color32::from_rgb(0x20, 0x23, 0x32));
-        let states = state_palette(cfg);
         let warning = parse_hex_or(&cfg.yellow, Color32::from_rgb(0xe0, 0xaf, 0x68));
         let danger = parse_hex_or(&cfg.red, Color32::from_rgb(0xf7, 0x76, 0x8e));
         let primary = parse_hex_or(&cfg.text_primary, Color32::from_rgb(0xc0, 0xca, 0xf5));
@@ -218,25 +194,6 @@ impl Colors {
         let shadow = parse_hex_or(&cfg.bg_darkest, Color32::from_rgb(0x0c, 0x0e, 0x14));
         let terminal_bg = parse_hex_or(&cfg.terminal_bg, Color32::from_rgb(0x1a, 0x1b, 0x26));
         Self {
-            state_working: parse_hex_or(
-                &cfg.state_working
-                    .clone()
-                    .or_else(|| cfg.pip_working.clone()),
-                states[0],
-            ),
-            state_waiting: parse_hex_or(
-                &cfg.state_waiting.clone().or_else(|| cfg.pip_idle.clone()),
-                states[1],
-            ),
-            state_blocked: parse_hex_or(
-                &cfg.state_blocked
-                    .clone()
-                    .or_else(|| cfg.pip_blocked.clone()),
-                states[2],
-            ),
-            state_needs_you: parse_hex_or(&cfg.state_needs_you, states[3]),
-            state_interrupted: parse_hex_or(&cfg.state_interrupted, states[4]),
-            state_error: parse_hex_or(&cfg.state_error, states[5]),
             bg_darkest: parse_hex_or(&cfg.bg_darkest, Color32::from_rgb(0x16, 0x16, 0x1e)),
             bg_sidebar: parse_hex_or(&cfg.bg_sidebar, Color32::from_rgb(0x16, 0x16, 0x1e)),
             bg_toolbar: parse_hex_or(&cfg.bg_toolbar, Color32::from_rgb(0x16, 0x16, 0x1e)),
@@ -277,111 +234,11 @@ impl Colors {
             failed_fill: tint(zoom_failed, 26),
             focus_fill: tint(accent, 36),
             focus_glow: tint(accent, 38),
-            pip_dim: cfg.pip_dim.unwrap_or(0.72),
             terminal_fg_bytes: hex_to_bytes(cfg.foreground.as_deref(), [0xc0, 0xca, 0xf5]),
             terminal_bg_bytes: hex_to_bytes(cfg.background.as_deref(), [0x1a, 0x1b, 0x26]),
         }
     }
 
-    /// Serialize the semantic color roles to a `role -> #rrggbb` map for the
-    /// SDK `Init` payload. Plugins read these via `ctx.theme.<role>` so plugin-drawn
-    /// chrome tracks the host theme (light/dark + user `[theme]` overrides).
-    /// Both the SDK-semantic names (bg/surface/muted/...) and ANSI aliases
-    /// (red/green/yellow) are emitted so plugins can pull whichever they need.
-    pub fn to_theme_map(self) -> std::collections::HashMap<String, String> {
-        fn hex(c: Color32) -> String {
-            format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
-        }
-        // `bg` is the color the host paints behind the view pane (terminal_bg),
-        // so a plugin that clears to theme.bg matches its container in any theme.
-        [
-            ("bg", self.terminal_bg),
-            ("bg_darkest", self.bg_darkest),
-            ("surface", self.bg_active),
-            ("highlight", self.bg_hover),
-            ("border", self.border),
-            ("fg", self.text_primary),
-            ("muted", self.text_dim),
-            ("text_section", self.text_section),
-            ("accent", self.accent),
-            ("state_working", self.state_working),
-            ("state_waiting", self.state_waiting),
-            ("state_blocked", self.state_blocked),
-            ("state_needs_you", self.state_needs_you),
-            ("state_interrupted", self.state_interrupted),
-            ("state_error", self.state_error),
-            ("danger", self.danger),
-            ("red", self.danger),
-            ("success", self.success),
-            ("green", self.success),
-            ("warning", self.warning),
-            ("yellow", self.warning),
-        ]
-        .into_iter()
-        .map(|(k, c)| (k.to_string(), hex(c)))
-        .collect()
-    }
-}
-
-/// State presets retain a separate shape channel; mono intentionally shares a color.
-pub const STATE_PRESETS: &[&str] = &["default", "okabe-ito", "high-contrast", "mono"];
-
-fn state_palette(cfg: &ThemeConfig) -> [Color32; 6] {
-    let sidebar = parse_hex_or(&cfg.bg_sidebar, Color32::from_rgb(24, 24, 37));
-    let terminal = parse_hex_or(&cfg.terminal_bg, Color32::from_rgb(41, 42, 68));
-    let light = luminance(sidebar) > 0.4;
-    let mono = if light {
-        Color32::BLACK
-    } else {
-        Color32::WHITE
-    };
-    let preset = cfg.state_preset.as_deref().unwrap_or("okabe-ito");
-    // Light themes need separated lightness levels, not uniform darkening:
-    // otherwise orange, vermillion and yellow converge under red/green CVD.
-    if light && preset != "mono" {
-        return [
-            [26, 54, 70],
-            [104, 72, 0],
-            [158, 88, 128],
-            [64, 28, 0],
-            [0, 95, 69],
-            [116, 109, 26],
-        ]
-        .map(|[r, g, b]| Color32::from_rgb(r, g, b));
-    }
-    let rgb = match preset {
-        "mono" => return [mono; 6],
-        "high-contrast" => [
-            [0, 114, 178],
-            [240, 228, 66],
-            [204, 121, 167],
-            [213, 94, 0],
-            [0, 158, 115],
-            [230, 159, 0],
-        ],
-        _ => [
-            [0, 114, 178],
-            [230, 159, 0],
-            [204, 121, 167],
-            [213, 94, 0],
-            [0, 158, 115],
-            [240, 228, 66],
-        ],
-    };
-    rgb.map(|[r, g, b]| {
-        let c = Color32::from_rgb(r, g, b);
-        // Preserve hue while adapting the Okabe-Ito swatch to both adjacent surfaces.
-        for step in 0..=100 {
-            let candidate = lerp_color(c, mono, step as f32 / 100.0);
-            if [sidebar, terminal]
-                .iter()
-                .all(|bg| contrast(luminance(candidate), luminance(*bg)) >= 3.1)
-            {
-                return candidate;
-            }
-        }
-        mono
-    })
 }
 
 /// The preset a fresh profile starts in and the base used when a config names
@@ -531,7 +388,6 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
             bright_cyan: s("#94e2d5"),
             bright_white: s("#cdd6f4"),
             bright_foreground: s("#cdd6f4"),
-            ..ThemeConfig::default()
         }),
         "dracula" => Some(ThemeConfig {
             preset: None,
@@ -567,7 +423,6 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
             bright_cyan: s("#a4ffff"),
             bright_white: s("#ffffff"),
             bright_foreground: s("#ffffff"),
-            ..ThemeConfig::default()
         }),
         "tokyo-night" => Some(ThemeConfig {
             preset: None,
@@ -603,7 +458,6 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
             bright_cyan: s("#90d8ff"),
             bright_white: s("#c0caf5"),
             bright_foreground: s("#c0caf5"),
-            ..ThemeConfig::default()
         }),
         "tokyo-day" => Some(ThemeConfig {
             preset: None,
@@ -639,7 +493,6 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
             bright_cyan: s("#007197"),
             bright_white: s("#3760bf"),
             bright_foreground: s("#3760bf"),
-            ..ThemeConfig::default()
         }),
         "gruvbox-dark" => Some(ThemeConfig {
             preset: None,
@@ -675,7 +528,6 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
             bright_cyan: s("#8ec07c"),
             bright_white: s("#fbf1c7"),
             bright_foreground: s("#fbf1c7"),
-            ..ThemeConfig::default()
         }),
         "gruvbox-light" => Some(ThemeConfig {
             preset: None,
@@ -711,7 +563,6 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
             bright_cyan: s("#427b58"),
             bright_white: s("#3c3836"),
             bright_foreground: s("#3c3836"),
-            ..ThemeConfig::default()
         }),
         "nord" => Some(ThemeConfig {
             preset: None,
@@ -747,7 +598,6 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
             bright_cyan: s("#8fbcbb"),
             bright_white: s("#e5e9f0"),
             bright_foreground: s("#e5e9f0"),
-            ..ThemeConfig::default()
         }),
         "solarized-dark" => Some(ThemeConfig {
             preset: None,
@@ -783,7 +633,6 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
             bright_cyan: s("#2aa198"),
             bright_white: s("#fdf6e3"),
             bright_foreground: s("#fdf6e3"),
-            ..ThemeConfig::default()
         }),
         "catppuccin-latte" => Some(ThemeConfig {
             preset: None,
@@ -819,7 +668,6 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
             bright_cyan: s("#04a5e5"),
             bright_white: s("#bcc0cc"),
             bright_foreground: s("#4c4f69"),
-            ..ThemeConfig::default()
         }),
         "solarized-light" => Some(ThemeConfig {
             preset: None,
@@ -855,7 +703,6 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
             bright_cyan: s("#2aa198"),
             bright_white: s("#fdf6e3"),
             bright_foreground: s("#fdf6e3"),
-            ..ThemeConfig::default()
         }),
         "matrix" => Some(ThemeConfig {
             preset: None,
@@ -891,7 +738,6 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
             bright_cyan: s("#33ffcc"),
             bright_white: s("#ccffcc"),
             bright_foreground: s("#ccffcc"),
-            ..ThemeConfig::default()
         }),
         "bios" => Some(ThemeConfig {
             preset: None,
@@ -927,7 +773,6 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
             bright_cyan: s("#55ffff"),
             bright_white: s("#ffffff"),
             bright_foreground: s("#ffffff"),
-            ..ThemeConfig::default()
         }),
         "plexi-night" => Some(ThemeConfig {
             preset: None,
@@ -963,7 +808,6 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
             bright_cyan: s("#67e8f9"),
             bright_white: s("#f0f0f8"),
             bright_foreground: s("#f0f0f8"),
-            ..ThemeConfig::default()
         }),
         "plexi-dusk" => Some(ThemeConfig {
             preset: None,
@@ -999,7 +843,6 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
             bright_cyan: s("#67e8f9"),
             bright_white: s("#f0f0f8"),
             bright_foreground: s("#f0f0f8"),
-            ..ThemeConfig::default()
         }),
         "plexi-dawn" => Some(ThemeConfig {
             preset: None,
@@ -1035,7 +878,6 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
             bright_cyan: s("#084f63"),
             bright_white: s("#d7d6e4"),
             bright_foreground: s("#08080f"),
-            ..ThemeConfig::default()
         }),
         "plexi-day" => Some(ThemeConfig {
             preset: None,
@@ -1071,7 +913,6 @@ pub fn preset_colors(name: &str) -> Option<ThemeConfig> {
             bright_cyan: s("#06b6d4"),
             bright_white: s("#f5f5fb"),
             bright_foreground: s("#0a0a1a"),
-            ..ThemeConfig::default()
         }),
         _ => None,
     }
@@ -1082,13 +923,6 @@ pub fn apply_preset(preset: &ThemeConfig, user: &ThemeConfig) -> ThemeConfig {
     let m = |u: &Option<String>, p: &Option<String>| u.clone().or_else(|| p.clone());
     ThemeConfig {
         preset: None,
-        state_preset: m(&user.state_preset, &preset.state_preset),
-        state_working: m(&user.state_working, &preset.state_working),
-        state_waiting: m(&user.state_waiting, &preset.state_waiting),
-        state_blocked: m(&user.state_blocked, &preset.state_blocked),
-        state_needs_you: m(&user.state_needs_you, &preset.state_needs_you),
-        state_interrupted: m(&user.state_interrupted, &preset.state_interrupted),
-        state_error: m(&user.state_error, &preset.state_error),
         bg_darkest: m(&user.bg_darkest, &preset.bg_darkest),
         bg_sidebar: m(&user.bg_sidebar, &preset.bg_sidebar),
         bg_toolbar: m(&user.bg_toolbar, &preset.bg_toolbar),
@@ -1120,10 +954,6 @@ pub fn apply_preset(preset: &ThemeConfig, user: &ThemeConfig) -> ThemeConfig {
         bright_cyan: m(&user.bright_cyan, &preset.bright_cyan),
         bright_white: m(&user.bright_white, &preset.bright_white),
         bright_foreground: m(&user.bright_foreground, &preset.bright_foreground),
-        pip_working: m(&user.pip_working, &preset.pip_working),
-        pip_idle: m(&user.pip_idle, &preset.pip_idle),
-        pip_blocked: m(&user.pip_blocked, &preset.pip_blocked),
-        pip_dim: user.pip_dim.or(preset.pip_dim),
     }
 }
 
@@ -1452,27 +1282,6 @@ mod tests {
         });
     }
 
-    /// Legacy pip color overrides remain aliases for the new semantic tokens.
-    #[test]
-    fn pip_colors_fall_back_to_semantic_and_accept_overrides() {
-        let default_cfg = ThemeConfig::default();
-        let colors = Colors::from_config(&default_cfg);
-        assert_ne!(colors.state_working, colors.state_waiting);
-        assert!((colors.pip_dim - 0.72).abs() < f32::EPSILON);
-
-        let override_cfg = ThemeConfig {
-            pip_working: Some("#ff0000".to_string()),
-            pip_idle: Some("#00ff00".to_string()),
-            pip_blocked: Some("#0000ff".to_string()),
-            pip_dim: Some(0.7),
-            ..ThemeConfig::default()
-        };
-        let oc = Colors::from_config(&override_cfg);
-        assert_eq!(oc.state_working, Color32::from_rgb(0xff, 0x00, 0x00));
-        assert_eq!(oc.state_waiting, Color32::from_rgb(0x00, 0xff, 0x00));
-        assert_eq!(oc.state_blocked, Color32::from_rgb(0x00, 0x00, 0xff));
-        assert!((oc.pip_dim - 0.7).abs() < f32::EPSILON);
-    }
 
     /// Every preset's accent button must render legible text: text_on must
     /// clear the 4.5:1 small-text floor against the accent and danger fills.
@@ -1630,321 +1439,3 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn simulate_cvd(c: Color32, kind: usize) -> Color32 {
-    // Machado et al. (2009), severity 1.0, linear RGB matrices.
-    let matrices = [
-        [
-            [0.152286, 1.052583, -0.204868],
-            [0.114503, 0.786281, 0.099216],
-            [-0.003882, -0.048116, 1.051998],
-        ],
-        [
-            [0.367322, 0.860646, -0.227968],
-            [0.280085, 0.672501, 0.047413],
-            [-0.011820, 0.042940, 0.968881],
-        ],
-        [
-            [1.255528, -0.076749, -0.178779],
-            [-0.078411, 0.930809, 0.147602],
-            [0.004733, 0.691367, 0.303900],
-        ],
-    ];
-    let rgba = egui::Rgba::from(c);
-    let input = [rgba.r(), rgba.g(), rgba.b()];
-    let result = matrices[kind].map(|row| {
-        row.iter()
-            .zip(input)
-            .map(|(a, b)| a * b)
-            .sum::<f32>()
-            .clamp(0.0, 1.0)
-    });
-    egui::Rgba::from_rgb(result[0], result[1], result[2]).into()
-}
-
-#[cfg(test)]
-mod state_palette_tests {
-    use super::*;
-    fn tokens(c: Colors) -> [Color32; 6] {
-        [
-            c.state_working,
-            c.state_waiting,
-            c.state_blocked,
-            c.state_needs_you,
-            c.state_interrupted,
-            c.state_error,
-        ]
-    }
-    fn lab(c: Color32) -> [f32; 3] {
-        let rgb = egui::Rgba::from(c);
-        let [r, g, b] = [rgb.r(), rgb.g(), rgb.b()];
-        let f = |v: f32| {
-            if v > 0.008856 {
-                v.cbrt()
-            } else {
-                7.787 * v + 16.0 / 116.0
-            }
-        };
-        let x = f((0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047);
-        let y = f(0.2126729 * r + 0.7151522 * g + 0.0721750 * b);
-        let z = f((0.0193339 * r + 0.119192 * g + 0.9503041 * b) / 1.08883);
-        [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
-    }
-    #[test]
-    fn state_presets_contrast_and_cvd() {
-        for theme in PLEXI_PRESETS {
-            for preset in STATE_PRESETS {
-                let mut cfg = preset_colors(theme).unwrap();
-                cfg.state_preset = Some((*preset).into());
-                let colors = Colors::from_config(&cfg);
-                let states = tokens(colors);
-                for color in states {
-                    for bg in [colors.bg_sidebar, colors.terminal_bg] {
-                        assert!(
-                            contrast(luminance(color), luminance(bg)) >= 3.0,
-                            "{theme}/{preset}: {color:?} against {bg:?}"
-                        );
-                    }
-                }
-                if *preset != "mono" {
-                    assert!(
-                        (lab(states[0])[0] - lab(states[1])[0]).abs() >= 8.0,
-                        "{theme}/{preset}: working/waiting lightness separation"
-                    );
-                }
-                if *preset == "mono" {
-                    assert!(states.iter().all(|c| *c == states[0]));
-                    continue; // Mono uses distinct glyphs, never color separation.
-                }
-                for kind in 0..3 {
-                    let simulated = states.map(|c| lab(simulate_cvd(c, kind)));
-                    for i in 0..6 {
-                        for j in i + 1..6 {
-                            let delta = simulated[i]
-                                .iter()
-                                .zip(simulated[j])
-                                .map(|(a, b)| (a - b).powi(2))
-                                .sum::<f32>()
-                                .sqrt();
-                            assert!(
-                                delta >= 10.0,
-                                "{theme}/{preset}, CVD={kind}, pair={i}/{j}, deltaE={delta}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-    #[test]
-    fn state_override_wins_over_legacy_and_preset() {
-        let cfg = ThemeConfig {
-            state_working: Some("#abcdef".into()),
-            pip_working: Some("#123456".into()),
-            state_preset: Some("mono".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            Colors::from_config(&cfg).state_working,
-            Color32::from_rgb(0xab, 0xcd, 0xef)
-        );
-    }
-    #[test]
-    fn luminance_uses_srgb_once() {
-        assert!((luminance(Color32::from_rgb(128, 128, 128)) - 0.21586).abs() < 0.001);
-    }
-}
-
-/// The Plexi theme family, dark first. `is_light_preset` must agree with the
-/// light/dark column.
-#[cfg(test)]
-const PLEXI_PRESETS: [&str; 4] = ["plexi-night", "plexi-dusk", "plexi-dawn", "plexi-day"];
-
-#[cfg(test)]
-mod plexi_family_tests {
-    use super::*;
-
-    fn tok(name: &str, field: &str, v: &Option<String>) -> Color32 {
-        let hex = v
-            .as_deref()
-            .unwrap_or_else(|| panic!("{name}: {field} unset"));
-        let [r, g, b] = hex_to_bytes(Some(hex), [0, 0, 0]);
-        Color32::from_rgb(r, g, b)
-    }
-
-    /// Every contrast pair the family must satisfy. Targets: text 4.5:1
-    /// (WCAG 1.4.3), accent 3:1 (1.4.11), structural edges 1.5:1 (`border`,
-    /// `bg_active`), hover fills 1.2:1 against the sidebar they sit on, and the
-    /// gap background `bg_darkest` 1.1:1 against the terminal surface. Hover
-    /// and gap fills carry no information alone, so they sit below the edge
-    /// target; Night stays near-black, which caps its gap ratio.
-    fn failures(name: &str) -> Vec<String> {
-        let cfg = preset_colors(name).unwrap_or_else(|| panic!("missing preset {name}"));
-        let t = |f: &str, v: &Option<String>| tok(name, f, v);
-        let c = |f: &str, v: &Option<String>| (f.to_string(), t(f, v));
-        let fills = [
-            c("terminal_bg", &cfg.terminal_bg),
-            c("bg_sidebar", &cfg.bg_sidebar),
-            c("bg_hover", &cfg.bg_hover),
-            c("bg_sidebar_hover", &cfg.bg_sidebar_hover),
-            c("bg_active", &cfg.bg_active),
-        ];
-        let mut pairs: Vec<(String, Color32, String, Color32, f32)> = Vec::new();
-        let mut add = |fg: (String, Color32), bg: &(String, Color32), need: f32| {
-            pairs.push((fg.0, fg.1, bg.0.clone(), bg.1, need));
-        };
-        for bg in &fills {
-            add(c("text_primary", &cfg.text_primary), bg, 4.5);
-            add(c("text_dim", &cfg.text_dim), bg, 4.5);
-        }
-        for bg in &fills[..2] {
-            add(c("text_section", &cfg.text_section), bg, 4.5);
-            add(c("accent", &cfg.accent), bg, 3.0);
-        }
-        let term = &fills[0];
-        for (f, v) in [
-            ("bright_black", &cfg.bright_black),
-            ("white", &cfg.white),
-            ("red", &cfg.red),
-            ("green", &cfg.green),
-            ("yellow", &cfg.yellow),
-            ("blue", &cfg.blue),
-            ("magenta", &cfg.magenta),
-            ("cyan", &cfg.cyan),
-        ] {
-            add(c(f, v), term, 4.5);
-        }
-        let side = &fills[1];
-        add(c("border", &cfg.border), term, 1.5);
-        add(c("border", &cfg.border), side, 1.5);
-        add(c("bg_active", &cfg.bg_active), term, 1.5);
-        add(c("bg_active", &cfg.bg_active), side, 1.5);
-        add(c("bg_hover", &cfg.bg_hover), side, 1.2);
-        add(c("bg_sidebar_hover", &cfg.bg_sidebar_hover), side, 1.2);
-        add(c("bg_darkest", &cfg.bg_darkest), term, 1.1);
-        pairs
-            .into_iter()
-            .filter_map(|(fg, fc, bg, bc, need)| {
-                let ratio = contrast(luminance(fc), luminance(bc));
-                (ratio < need).then(|| format!("{name}: {fg} on {bg} = {ratio:.2}, need {need}"))
-            })
-            .collect()
-    }
-
-    #[test]
-    fn plexi_family_meets_contrast_targets() {
-        let all: Vec<String> = PLEXI_PRESETS.iter().flat_map(|n| failures(n)).collect();
-        assert!(all.is_empty(), "contrast failures:\n{}", all.join("\n"));
-    }
-
-    #[test]
-    fn attention_chrome_contrast_on_plexi_themes() {
-        let mut failures = Vec::new();
-        for name in PLEXI_PRESETS {
-            let colors = Colors::from_config(&preset_colors(name).unwrap());
-            for (label, fg) in [
-                ("asks", colors.zoom_needs),
-                ("failed", colors.zoom_failed),
-                ("notice", colors.zoom_notice),
-            ] {
-                for (surface, bg) in [
-                    ("toolbar", colors.bg_toolbar),
-                    ("hover", colors.bg_hover),
-                    ("active", colors.bg_active),
-                ] {
-                    let ratio = contrast(luminance(fg), luminance(bg));
-                    if ratio < 4.5 {
-                        failures.push(format!("{name} {label} on {surface}: {ratio:.2}"));
-                    }
-                }
-            }
-            let header = colors.pane_header_bg();
-            for (label, fg, alpha, target) in [
-                ("outside workspace", colors.zoom_needs, 28.0 / 255.0, 4.5),
-                ("needs badge", colors.zoom_needs, 36.0 / 255.0, 3.0),
-                ("failed badge", colors.zoom_failed, 26.0 / 255.0, 3.0),
-            ] {
-                let bg = lerp_color(header, fg, alpha);
-                let ratio = contrast(luminance(fg), luminance(bg));
-                if ratio < target {
-                    failures.push(format!("{name} {label} on header: {ratio:.2}"));
-                }
-            }
-            for (label, state, is_error) in [
-                (
-                    "needs status",
-                    Some(plexi_protocol::AgentState::NeedsYou),
-                    false,
-                ),
-                (
-                    "failed status",
-                    Some(plexi_protocol::AgentState::Failed),
-                    false,
-                ),
-                ("error status", None, true),
-            ] {
-                let fg = colors.status_badge_color(
-                    crate::ui::activity::escalation_color(state.as_ref(), is_error, &colors)
-                        .unwrap(),
-                );
-                let bg = lerp_color(header, fg, 36.0 / 255.0);
-                let ratio = contrast(luminance(fg), luminance(bg));
-                if ratio < 3.0 {
-                    failures.push(format!("{name} {label} on header: {ratio:.2}"));
-                }
-            }
-            let provenance = colors.text_secondary(header);
-            let ratio = contrast(luminance(provenance), luminance(header));
-            if ratio < 3.0 {
-                failures.push(format!("{name} provenance on header: {ratio:.2}"));
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-
-    #[test]
-    fn plexi_family_light_dark_classification() {
-        for (name, light) in [
-            ("plexi-night", false),
-            ("plexi-dusk", false),
-            ("plexi-dawn", true),
-            ("plexi-day", true),
-        ] {
-            assert_eq!(is_light_preset(name), light, "{name}");
-            let bg = Colors::from_config(&preset_colors(name).unwrap()).terminal_bg;
-            assert_eq!(luminance(bg) > 0.4, light, "{name} terminal_bg luminance");
-        }
-    }
-
-    #[test]
-    fn plexi_family_names_are_registered() {
-        for name in PLEXI_PRESETS {
-            assert!(
-                preset_names().contains(&name),
-                "{name} missing from preset_names"
-            );
-            assert_eq!(canonical_preset_name(name), Some(name));
-        }
-    }
-
-    #[test]
-    fn unknown_legacy_preset_falls_back_to_the_default_preset() {
-        let config = crate::config::PlexiConfig {
-            theme_preset: Some("plexi-bogus".into()),
-            ..Default::default()
-        };
-        let expected = Colors::from_config(&preset_colors(DEFAULT_PRESET).unwrap());
-        assert!(colors_from_config(&config) == expected);
-    }
-
-    #[test]
-    fn default_preset_is_plexi_dusk() {
-        assert_eq!(DEFAULT_PRESET, "plexi-dusk");
-        let expected = Colors::from_config(&preset_colors("plexi-dusk").unwrap());
-        let fallback = colors_from_config(&crate::config::PlexiConfig::default());
-        assert!(
-            fallback == expected,
-            "config naming no preset must resolve to the default preset"
-        );
-    }
-}

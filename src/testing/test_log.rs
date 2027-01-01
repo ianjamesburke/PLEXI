@@ -79,12 +79,6 @@ pub(crate) fn capture() -> LogCapture {
     LogCapture(())
 }
 
-/// Like [`capture`], but debug records are collected too.
-pub(crate) fn capture_with_debug() -> LogCapture {
-    let capture = capture();
-    DEBUG.with(|d| d.set(true));
-    capture
-}
 
 impl LogCapture {
     /// The records collected so far, oldest first.

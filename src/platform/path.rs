@@ -10,7 +10,20 @@ use std::path::{Path, PathBuf};
 /// that has since been deleted must still compare equal to its stored key
 /// rather than collapsing to an error.
 pub fn canonical_or_self(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// [`Path::canonicalize`] without Windows' `\\?\` prefix, which shells and
+/// many programs do not accept as a working folder.
+pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    let path = path.canonicalize()?;
+    #[cfg(windows)]
+    if let Some(plain) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        if plain.as_bytes().get(1) == Some(&b':') {
+            return Ok(PathBuf::from(plain));
+        }
+    }
+    Ok(path)
 }
 
 #[cfg(test)]

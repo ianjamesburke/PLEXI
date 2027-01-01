@@ -11,18 +11,10 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import tempfile
-import time
 import tomllib
-import urllib.error
-import urllib.request
 import zipfile
 
 REPO = Path(__file__).resolve().parent.parent
-WASI_VERSION = "3.12.12"
-WASI_SHA = "e40dac3ae68c988b9dcbf2ff6a1fb1b84435aa05b20defcd155801339f35feb2"
-STDLIB_SHA = "487c908ddf4097a1b9ba859f25fe46d22ccaabfb335880faac305ac62bffb79b"
-MODULE_SHA = "62392f07fee032c22e3aa84be033c07105cd42424e5149058b9f5449a8deb272"
 
 
 def macos_deployment_target():
@@ -32,63 +24,6 @@ def macos_deployment_target():
 def digest(path):
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
-
-
-def download(url, target, expected):
-    # GitHub-hosted macOS runners sometimes fail the first lookup of
-    # www.python.org with a transient DNS error. One miss used to fail the
-    # whole package job.
-    delay = 2
-    for attempt in range(5):
-        try:
-            with urllib.request.urlopen(url, timeout=120) as response, target.open("wb") as output:
-                shutil.copyfileobj(response, output)
-            break
-        except (urllib.error.URLError, TimeoutError) as error:
-            if target.exists():
-                target.unlink()
-            if attempt == 4:
-                raise
-            print(
-                f"package: download attempt {attempt + 1} failed for {url}: {error}",
-                file=sys.stderr,
-            )
-            time.sleep(delay)
-            delay *= 2
-    if digest(target) != expected:
-        raise ValueError(f"SHA-256 mismatch: {url}")
-
-
-def runtime(cache):
-    target = cache / f"cpython-{WASI_VERSION}"
-    if (target / "python.wasm").is_file() and digest(target / "python.wasm") == MODULE_SHA and (target / "Lib/encodings/__init__.py").is_file():
-        return target
-    cache.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=cache) as temporary:
-        stage = Path(temporary)
-        download(f"https://github.com/brettcannon/cpython-wasi-build/releases/download/v{WASI_VERSION}/python-{WASI_VERSION}-wasi_sdk-20.zip", stage / "wasi.zip", WASI_SHA)
-        download(f"https://www.python.org/ftp/python/{WASI_VERSION}/Python-{WASI_VERSION}.tgz", stage / "stdlib.tgz", STDLIB_SHA)
-        payload = stage / "payload"
-        payload.mkdir()
-        with zipfile.ZipFile(stage / "wasi.zip") as archive:
-            (payload / "python.wasm").write_bytes(archive.read("python.wasm"))
-        if digest(payload / "python.wasm") != MODULE_SHA:
-            raise ValueError("WASI interpreter checksum mismatch")
-        with tarfile.open(stage / "stdlib.tgz") as archive:
-            prefix = f"Python-{WASI_VERSION}/Lib/"
-            for member in archive:
-                if member.isfile() and member.name.startswith(prefix):
-                    name = Path(member.name.removeprefix(prefix))
-                    if ".." in name.parts or name.is_absolute():
-                        raise ValueError("unsafe stdlib member")
-                    destination = payload / "Lib" / name
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    with archive.extractfile(member) as source, destination.open("wb") as output:
-                        shutil.copyfileobj(source, output)
-        if target.exists():
-            shutil.rmtree(target)
-        payload.rename(target)
-    return target
 
 
 def display_name(channel):
@@ -151,7 +86,6 @@ def assemble(args):
             "CFBundleExecutable": name, "CFBundlePackageType": "APPL", "CFBundleInfoDictionaryVersion": "6.0",
             "CFBundleShortVersionString": identity["version"], "CFBundleVersion": identity["version"],
             "CFBundleIconFile": "app-icon.icns", "LSMinimumSystemVersion": macos_deployment_target(), "NSHighResolutionCapable": True,
-            "NSMicrophoneUsageDescription": "Plexi uses the microphone for audio input.",
         }
         fragment = (REPO / "assets/Info.plist.fragment").read_text()
         info.update(plistlib.loads(("<?xml version='1.0' encoding='UTF-8'?><plist version='1.0'><dict>" + fragment + "</dict></plist>").encode()))
@@ -166,21 +100,8 @@ def assemble(args):
     installer_name = "plexi-installer.exe" if args.platform.startswith("windows-") else "plexi-installer"
     shutil.copy2(args.installer, root / installer_name)
     (root / installer_name).chmod(0o755)
-    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".venv", ".DS_Store")
-    shutil.copytree(REPO / "sdk/python/plexi_sdk", resources / "sdk/plexi_sdk", ignore=ignore)
-    shutil.copy2(REPO / "sdk/python/pyproject.toml", resources / "sdk/pyproject.toml")
-    shutil.copytree(runtime(args.runtime_cache), resources / "wasm-bundles" / f"cpython-{WASI_VERSION}", ignore=ignore)
-    shutil.copytree(REPO / "plugins/calc", resources / "smoke-app", ignore=ignore)
     shutil.copy2(REPO / "assets/app-icon.png", resources)
     shutil.copy2(REPO / "scripts/default-config.toml", resources / "default-config.toml")
-    agents = REPO / "agents"
-    if agents.is_dir():
-        shutil.copytree(agents, resources / "agents", ignore=ignore)
-    for source, destination in [("skills", "skills"), ("scripts/default-scripts", "scripts")]:
-        shutil.copytree(REPO / source, resources / destination, ignore=ignore)
-    if channel == "alpha" or channel.startswith("pr-"):
-        for manifest in (REPO / "plugins").glob("*/manifest.toml"):
-            shutil.copytree(manifest.parent, resources / "maintained-plugins" / manifest.parent.name, ignore=ignore)
 
     signing = None
     if args.platform.startswith("macos-"):
@@ -239,7 +160,6 @@ if __name__ == "__main__":
     parser.add_argument("--channel", default="stable")
     parser.add_argument("--tag")
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--runtime-cache", type=Path, default=REPO / "target/distribution-runtime")
     parser.add_argument("--require-macos-signing", action="store_true",
                         help="refuse ad-hoc macOS signing (required for public macOS packages)")
     parser.add_argument("--macos-signing-authority",

@@ -4,8 +4,6 @@
 //! `hidden_frame`: a widget-driven surface must still take the input.
 
 use super::*;
-use crate::broker::caller::RequestOrigin;
-use crate::host::pane::ViewRuntime;
 
 const MAX_PASSES: u32 = 8;
 
@@ -22,101 +20,11 @@ fn hidden_frames_until(
     false
 }
 
-fn editor_pane(h: &HostHarness) -> PaneId {
-    h.app
-        .windows
-        .iter()
-        .flat_map(|w| w.panes.iter())
-        .find_map(|(id, pane)| match &pane.as_view()?.runtime {
-            ViewRuntime::Builtin(app) if app.type_id() == "text-editor" => Some(*id),
-            _ => None,
-        })
-        .expect("a text editor pane is open")
-}
 
-#[test]
-fn an_occluded_text_editor_takes_pane_send_and_pane_key() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("note.md");
-    std::fs::write(&file, "").unwrap();
-    let mut h = HostHarness::new();
-    h.app.open_builtin_view_pane(
-        Box::new(crate::app::text_editor_view::TextEditorView::new(file)),
-        crate::app::permissions::PluginPermissions::builtin(),
-        dir.path().to_path_buf(),
-        None,
-        Some("split_h"),
-        None,
-    );
-    let pane_id = editor_pane(&h);
-    h.run_hidden_frames(2);
-
-    h.app.handle_pane_ipc_request(
-        RequestOrigin::HostSystem,
-        HostRequest::SendToPane {
-            generated_operation_id: false,
-            paste: false,
-            pane_id,
-            text: "agent typed".to_string(),
-            submit: false,
-            response_file: None,
-            operation_id: None,
-        },
-    );
-    assert!(
-        hidden_frames_until(&mut h, |h| h.text_editor_mut(pane_id).composed_for_test()
-            == "agent typed"),
-        "pane send to an occluded editor left source {:?}",
-        h.text_editor_mut(pane_id).composed_for_test()
-    );
-
-    h.app.handle_pane_ipc_request(
-        RequestOrigin::HostSystem,
-        HostRequest::KeyPane {
-            pane_id,
-            key: "h".to_string(),
-            response_file: None,
-        },
-    );
-    assert!(
-        hidden_frames_until(&mut h, |h| h.text_editor_mut(pane_id).composed_for_test()
-            == "agent typedh"),
-        "pane key to an occluded editor left source {:?}",
-        h.text_editor_mut(pane_id).composed_for_test()
-    );
-    assert!(
-        !eframe::App::wants_hidden_ui_pass(&h.app),
-        "with the queue drained, hidden passes are logic-only again"
-    );
-}
-
-#[test]
-fn an_occluded_host_runs_host_key_scratchpad() {
-    let mut h = HostHarness::new();
-    let origin = h.add_test_pane();
-    h.focus_pane(origin);
-    h.run_hidden_frames(2);
-    let before = h.app.windows[h.app.active_window].panes.len();
-
-    h.app.handle_pane_ipc_request(
-        RequestOrigin::HostSystem,
-        HostRequest::HostKey {
-            key: "cmd+shift+space".to_string(),
-            response_file: String::new(),
-        },
-    );
-    assert!(
-        hidden_frames_until(&mut h, |h| h.app.windows[h.app.active_window].panes.len()
-            > before),
-        "host key cmd+shift+space on an occluded host opened no scratchpad"
-    );
-}
 
 fn host_key(h: &mut HostHarness, key: &str) -> String {
     let token = crate::testing::reply::expect(&format!("host-key-{key}"));
-    h.app.handle_pane_ipc_request(
-        RequestOrigin::HostSystem,
-        HostRequest::HostKey {
+    h.app.handle_request(HostRequest::HostKey {
             key: key.to_string(),
             response_file: token.clone(),
         },
@@ -207,31 +115,6 @@ fn an_expired_host_key_replies_an_error_and_never_runs_on_a_later_pass() {
     );
 }
 
-#[test]
-fn queued_input_for_a_closed_pane_stops_forcing_hidden_ui_passes() {
-    let mut h = HostHarness::new();
-    let (keep, gone) = split_pair(&mut h);
-    h.app
-        .pending_pane_inputs
-        .entry(gone)
-        .or_default()
-        .push(Default::default());
-    h.app.pending_pane_clicks.insert(
-        gone,
-        crate::host::pane::PendingPaneClick {
-            pos: egui::Pos2::ZERO,
-            button: "left",
-            phase: crate::host::pane::PointerPhase::Click,
-        },
-    );
-    h.app.close_pane_by_id(gone);
-    assert!(h.app.find_pane_in_any_window(keep).is_some());
-    h.run_hidden_frames(2);
-    assert!(
-        !eframe::App::wants_hidden_ui_pass(&h.app),
-        "input queued for a closed pane keeps a hidden host running UI passes"
-    );
-}
 
 /// The deadline runs from socket receipt, not from when `logic` drained the
 /// request: a host stalled past it never runs a key its caller gave up on.
@@ -250,9 +133,7 @@ fn a_host_key_received_before_a_stall_past_its_deadline_never_runs() {
         server,
         crate::app::pending_input::HOST_KEY_DEADLINE,
     );
-    h.app.handle_pane_ipc_request(
-        RequestOrigin::HostSystem,
-        HostRequest::HostKey {
+    h.app.handle_request(HostRequest::HostKey {
             key: "cmd+w".to_string(),
             response_file: token,
         },
@@ -269,33 +150,3 @@ fn a_host_key_received_before_a_stall_past_its_deadline_never_runs() {
     assert!(reply.contains("not delivered"), "reply: {reply:?}");
 }
 
-/// Input already acknowledged for a live pane waits for that pane's focus, as
-/// before stint 1573; only a closed pane's input is dropped.
-#[test]
-fn queued_input_for_a_live_unfocused_pane_is_kept_until_it_is_focused() {
-    let mut h = HostHarness::new();
-    let (first, second) = split_pair(&mut h);
-    h.app
-        .pending_pane_inputs
-        .entry(first)
-        .or_default()
-        .push(Default::default());
-    h.app
-        .pending_pane_pointer_frames
-        .entry(first)
-        .or_default()
-        .push_back(Default::default());
-    h.run_hidden_frames(2);
-    assert!(
-        h.app.pending_pane_inputs.contains_key(&first),
-        "acked pane input dropped"
-    );
-    assert!(
-        h.app.pending_pane_pointer_frames.contains_key(&first),
-        "a drag schedule was dropped mid-gesture"
-    );
-    h.focus_pane(first);
-    h.run_hidden_frames(2);
-    assert!(!h.app.pending_pane_inputs.contains_key(&first));
-    let _ = second;
-}

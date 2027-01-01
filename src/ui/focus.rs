@@ -32,8 +32,6 @@ pub(crate) struct SurfaceRegistry {
     /// Declarative action buttons share pane focus ownership with text fields.
     pub(crate) actions: Vec<(SurfaceKey, Id)>,
     pub(crate) list_rows: Vec<(SurfaceKey, Id)>,
-    /// (List widget, action widget) pairs for actions that also select a row.
-    pub(crate) list_item_actions: Vec<(Id, Id)>,
     pub(crate) list_defaults: Vec<(SurfaceKey, Id)>,
     /// Explicit focus claims; the last claim whose key matches the frame's
     /// input owner wins.
@@ -95,13 +93,6 @@ fn with_registry(ctx: &egui::Context, f: impl FnOnce(&mut SurfaceRegistry)) {
     ctx.memory_mut(|memory| f(memory.data.get_temp_mut_or_default(registry_id)));
 }
 
-/// Register a text surface for this frame. The reconciler surrenders it when
-/// its key is not the frame's input owner. A registered surface is never
-/// auto-granted focus — use [`register_default_text_surface`] or
-/// [`claim_text_surface`] for that.
-pub(crate) fn register_text_surface(ctx: &egui::Context, key: SurfaceKey, id: Id) {
-    register(ctx, key, id, false);
-}
 
 /// Register a text surface as its owner's default: when the owner holds no
 /// focused surface, focus is granted here at once (so a widget registered
@@ -111,31 +102,8 @@ pub(crate) fn register_default_text_surface(ctx: &egui::Context, key: SurfaceKey
     register(ctx, key, id, true);
 }
 
-pub(crate) fn register_action_surface(ctx: &egui::Context, key: SurfaceKey, id: Id) {
-    with_registry(ctx, |registry| registry.actions.push((key, id)));
-}
 
-pub(crate) fn register_list_item_action(ctx: &egui::Context, list: Id, action: Id) {
-    with_registry(ctx, |registry| registry.list_item_actions.push((list, action)));
-}
 
-pub(crate) fn register_list_surfaces(
-    ctx: &egui::Context,
-    key: SurfaceKey,
-    rows: impl IntoIterator<Item = Id>,
-    actions: impl IntoIterator<Item = Id>,
-    default: Id,
-    claim: Option<Id>,
-) {
-    with_registry(ctx, |registry| {
-        registry.list_rows.extend(rows.into_iter().map(|id| (key, id)));
-        registry.actions.extend(actions.into_iter().map(|id| (key, id)));
-        registry.list_defaults.push((key, default));
-        if let Some(id) = claim {
-            registry.claims.push((key, id));
-        }
-    });
-}
 
 fn register(ctx: &egui::Context, key: SurfaceKey, id: Id, is_default: bool) {
     with_registry(ctx, |registry| {
@@ -153,22 +121,6 @@ fn register(ctx: &egui::Context, key: SurfaceKey, id: Id, is_default: bool) {
     }
 }
 
-/// Claim focus for a surface this frame. Also registers it. Granted at once
-/// and by the reconciler only when `key` is the frame's input owner; a claim
-/// from a non-owner is dropped.
-pub(crate) fn claim_text_surface(ctx: &egui::Context, key: SurfaceKey, id: Id) {
-    with_registry(ctx, |registry| {
-        if !registry
-            .surfaces
-            .iter()
-            .any(|(skey, sid, _)| *skey == key && *sid == id)
-        {
-            registry.surfaces.push((key, id, false));
-        }
-        registry.claims.push((key, id));
-    });
-    crate::app::input_owner::grant_on_register(ctx, key, id);
-}
 
 /// Trap keyboard focus inside a modal's controls this frame (stint 1493):
 /// while `key` owns input, Tab and Shift+Tab cycle `ids` in order and focus
@@ -219,42 +171,10 @@ pub(crate) fn drain_text_surfaces(ctx: &egui::Context) -> SurfaceRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::input_owner::OverlaySurface;
-    use crate::app::FocusKind;
+    
+    
 
-    #[test]
-    fn registry_dedupes_and_keeps_first_default() {
-        let ctx = egui::Context::default();
-        let key = SurfaceKey::Pane(7);
-        let editor = Id::new("editor");
-        let find = Id::new("find");
 
-        register_default_text_surface(&ctx, key, editor);
-        register_default_text_surface(&ctx, key, editor);
-        register_text_surface(&ctx, key, find);
-
-        let registry = drain_text_surfaces(&ctx);
-        assert_eq!(registry.surfaces.len(), 2);
-        assert_eq!(registry.default_for(key), Some(editor));
-        assert!(registry.is_surface_of(key, find));
-        assert!(drain_text_surfaces(&ctx).surfaces.is_empty());
-    }
-
-    #[test]
-    fn claim_registers_and_last_claim_wins() {
-        let ctx = egui::Context::default();
-        let key = SurfaceKey::Overlay(OverlaySurface::Layer(FocusKind::CommandPalette));
-        let first = Id::new("first");
-        let second = Id::new("second");
-
-        claim_text_surface(&ctx, key, first);
-        claim_text_surface(&ctx, key, second);
-
-        let registry = drain_text_surfaces(&ctx);
-        assert_eq!(registry.claim_for(key), Some(second));
-        assert!(registry.contains(first));
-        assert_eq!(registry.claim_for(SurfaceKey::Pane(1)), None);
-    }
 
     /// Stint 1493: Tab and Shift+Tab step through a trap and wrap.
     #[test]
@@ -273,17 +193,4 @@ mod tests {
         assert_eq!(trap_step(&[], None, false), None);
     }
 
-    #[test]
-    fn register_then_default_upgrades_in_place() {
-        let ctx = egui::Context::default();
-        let key = SurfaceKey::Pane(3);
-        let id = Id::new("field");
-
-        register_text_surface(&ctx, key, id);
-        register_default_text_surface(&ctx, key, id);
-
-        let registry = drain_text_surfaces(&ctx);
-        assert_eq!(registry.surfaces.len(), 1);
-        assert_eq!(registry.default_for(key), Some(id));
-    }
 }

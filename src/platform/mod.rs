@@ -4,9 +4,7 @@ pub mod attention;
 pub mod clock;
 #[cfg(target_os = "macos")]
 pub mod finder_service;
-pub mod format;
 pub mod frame_diag;
-pub mod fs;
 pub mod ipc;
 pub mod logging;
 #[cfg(target_os = "macos")]
@@ -15,7 +13,5 @@ pub mod path;
 pub mod process;
 pub mod rolling;
 pub mod system_quit;
-pub mod text;
 pub mod titlebar;
-pub mod toml_store;
 pub mod ui_profile;

@@ -1,7 +1,7 @@
 use std::{path::Path, time::Duration};
 
 use crate::app::ui_mailbox::UiMailbox;
-use crate::cli::release_resolver::{self, ReleaseTag, UpdateChannel};
+use crate::cli::release_resolver::{ReleaseTag, UpdateChannel};
 use crate::host::update_status::{CheckMode, UpdateEvent};
 
 pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(86_400);
@@ -12,6 +12,7 @@ pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(86_400);
 /// `UpToDate`, `Failed` or `Unavailable`); "ready" means "restart to apply".
 /// A manual check skips the update cache. The mailbox wakes the UI thread so
 /// the status reaches an idle host.
+#[cfg(not(test))]
 pub(crate) fn spawn_update_check(
     cache_dir: std::path::PathBuf,
     mailbox: UiMailbox<UpdateEvent>,
@@ -37,6 +38,7 @@ fn send_event(mailbox: &UiMailbox<UpdateEvent>, event: UpdateEvent) {
     }
 }
 
+#[cfg(not(test))]
 fn run_check(cache_dir: &Path, mode: CheckMode, mailbox: &UiMailbox<UpdateEvent>) -> UpdateEvent {
     if let Ok(Some(receipt)) = crate::distribution::installed() {
         if receipt.active.build_id != env!("PLEXI_BUILD_ID") {
@@ -63,7 +65,7 @@ fn run_check(cache_dir: &Path, mode: CheckMode, mailbox: &UiMailbox<UpdateEvent>
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(5))
             .build();
-        release_resolver::resolve_latest(&agent, check.channel, current)
+        crate::cli::release_resolver::resolve_latest(&agent, check.channel, current)
     };
     check_and_install(
         &check,
@@ -160,6 +162,7 @@ pub(crate) fn update_cache_fresh(cache_dir: &Path) -> bool {
     )
 }
 
+#[cfg(not(test))]
 fn installed_version() -> String {
     match crate::distribution::installed() {
         Ok(Some(receipt)) => receipt.active.tag,
@@ -472,6 +475,7 @@ fn resolve_and_cache(
 }
 
 /// Foreground and background updates run the same native transaction.
+#[cfg(not(test))]
 fn background_build(tag: &str, profile_dir: &Path) -> Result<(), String> {
     let channel = crate::config::build_channel().unwrap_or_else(|| "stable".into());
     let result = super::install::run_binary_asset_install(&channel, tag);

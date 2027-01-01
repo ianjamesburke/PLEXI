@@ -1,6 +1,6 @@
 `CLAUDE.md` is a symlink to this AGENTS.md.
 
-Plexi is an ai-agent native work environment. An agent inside a pane reaches for the Plexi surface first and treats the OS as the fallback.
+Plexi is a terminal that keeps your work where you left it: splits, tabs, contexts that come back after a restart, a command palette, one settings file, and a CLI that can drive every pane. This branch holds that core only; `alpha` holds everything that was cut from it.
 
 Before editing any file, read the `AGENTS.md` in its directory if one exists. Child rules add to this file; they never override it.
 
@@ -8,7 +8,6 @@ Before editing any file, read the `AGENTS.md` in its directory if one exists. Ch
 
 - **What shipped** → `git log --oneline -20`
 - **Product direction** → `NORTH_STAR.md`
-- **Feature specs** → `docs/*.md` (active PRMs; see `docs/AGENTS.md` for lifecycle rules)
 - **Task graph** → `.stint/` (`stint next`, `stint status`). Flat list, no sprints — ordering is `priority` plus `blocked_by`.
 - **Implementation tickets** → `.stint/` tasks (GitHub issues are optional; stint outranks issues)
 
@@ -26,19 +25,8 @@ When work begins: `stint claim <task-id>`. When done: `stint done <task-id>`. Us
 
 | Directory | Owns |
 |---|---|
-| `src/host/` | The three scope models, user-data tiers, env-vs-current-scope rule |
-| `src/agent/` | Agent vocabulary: harness vs agent, identity vs authority, lifetimes, team meanings |
-| `src/cli/` | CLI rules, channel-agnostic enforcement, namespace design, pane naming |
-| `src/ui/` | Host UI kit primitives, design tokens, overlay layout widgets |
-| `src/config/` | Config loading/validation; reference is `docs/CONFIG.md` |
-| `src/testing/` | Test infrastructure, TESTING.md reference, scene format |
-| `src/render/` | CLI renderer app contract |
-| `src/workspace/` | Workspace state, environment secrets resolver |
-| `sdk/python/` | SDK traps; AUTHORING.md canonical app guide; SDK_V3.md design spec |
-| `plugins/` | App rules, maintained-set policy (`packs/core.toml`), design philosophy |
+| `src/` | Saving, command routing, settings, focus and test rules |
 | `scripts/` | Build channels, branch workflow, releases, install, RELEASE_CHANNELS.md |
-| `registry/` | CLI descriptor guide, embedded descriptor registry |
-| `docs/` | Active PRMs; lifecycle rules in `docs/AGENTS.md` |
 
 ## Releases and CHANGELOG
 
@@ -80,11 +68,10 @@ Every new feature must be instrumented: no new capability, command, or user-visi
 
 ## Testing
 
-**Testing rules: [`src/testing/TESTING.md`](src/testing/TESTING.md).** Run the tests for what you changed; the beta release is the full gate.
+Run the tests for what you changed; the beta release is the full gate. The harnesses are described in [`src/AGENTS.md`](src/AGENTS.md).
 - Test-first for host logic. Define done by the test, not the code. No partial merges.
-- Observable state belongs in TOML scenes; return values and invariants belong in Rust tests.
 - Hosted CI is Apple Silicon only and runs no PR builds; the beta release build and main release builds run the host tests. The manual `Rust host` workflow runs the full suite with the PTY tests.
-- Mac only until after v1. Never build, test or mention Windows or Linux.
+- Mac and Windows. A change must build and pass on both; use only GitHub's standard Windows runners, which are free for public repositories.
 - Host UI changes: visual review via harness screenshot test is mandatory before shipping.
 
 ## Panic Discipline
@@ -101,7 +88,7 @@ Reproduce the bug before fixing it. Preferred: a failing `HostHarness` test. Acc
 
 ## Python Tooling
 
-`uv` for all Python. `pyproject.toml` with `requires-python = ">=3.11"`, `uv sync`, `uv run`.
+The scripts need Python 3.11 or later; run them with `uv run --no-project python`.
 
 ## Session Velocity
 
@@ -115,7 +102,7 @@ Reproduce the bug before fixing it. Preferred: a failing `HostHarness` test. Acc
 ## Documentation Rule
 
 Every fact lives in exactly one place. Other files reference it; they never restate it.
-- **No volatile numbers in docs:** Never cite line numbers, file offsets, or item counts. Reference code by symbol name (`builtin_factory`); describe sets by defining source (`packs/core.toml`).
+- **No volatile numbers in docs:** Never cite line numbers, file offsets, or item counts. Reference code by symbol name; describe sets by where they are defined.
 - **One progress tracker per unit of work:** Work lives in a stint task — never in a GitHub issue or spec doc. No checklists or status tables in PRMs.
 
 ## Traps
@@ -127,14 +114,14 @@ Use `pgrep -P <pid>` instead of proc_listchildpids
 
 ## Architecture
 
-**HostModel** is a pure state machine with zero egui dependency. Commands in, effects out. All business logic lives here. The renderer reads state and paints — never owns logic.
+`src/app` owns the window and its requests, `src/pane_ops` the layout, `src/workspace` saving, `deps/egui_term` the terminal itself. `crates/plexi-protocol` is what the CLI and host say to each other.
 
 ## Capturing Host State
 
-Use `plexi host screenshot [--pane <id>] [--output <path>]` to capture real host pixels. Never use macOS `screencapture`. For semantic state, use `plexi pane state <id>`. For headless app preview, use `plexi view render . --png`.
+Use `plexi host screenshot [--pane <id>] [--output <path>]` to capture real host pixels. Never use macOS `screencapture`. For what a pane holds, use `plexi pane capture <id>` and `plexi pane state <id>`.
 
 ## General Rules
 
-- App/host state is reached through SDK tools or CLI, never a `~/.plexi*` path.
+- Host state is reached through the CLI, never a `~/.plexi*` path.
 - avoid `#[allow(dead_code)]` or `#[allow(unused)]`. Delete or wire up.
 - **Failed PR reset:** close the PR, revert worktree, comment on the issue, re-label `ready`, start fresh.

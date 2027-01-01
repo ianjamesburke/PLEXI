@@ -141,25 +141,6 @@ impl LayoutReport {
             .collect()
     }
 
-    #[cfg(test)]
-    pub fn json(&self) -> serde_json::Value {
-        let rect = |r: Rect| [r.left(), r.top(), r.right(), r.bottom()];
-        serde_json::json!({
-            "surface": self.surface, "layer": self.layer, "parent": rect(self.parent), "scroll": self.scroll,
-            "texts": self.texts.iter().map(|t| serde_json::json!({
-                "slot": t.id, "text": t.text, "allocated": rect(t.allocated), "paint": rect(t.paint),
-                "clip": rect(t.clip), "foreground": t.foreground.to_array(),
-                "background": t.background.to_array(), "fit": t.fit, "inactive": t.inactive,
-            })).collect::<Vec<_>>(),
-            "actions": self.actions.iter().map(|a| serde_json::json!({
-                "slot": a.id, "name": a.name, "painted_label": a.painted_label,
-                "hit": rect(a.hit), "minimum": [a.minimum.x, a.minimum.y],
-            })).collect::<Vec<_>>(),
-            "slots": self.slots.iter().map(|s| serde_json::json!({"slot": s.id, "allocated": rect(s.allocated), "fit": s.outcome})).collect::<Vec<_>>(),
-            "exclusions": self.exclusions.iter().map(|r| rect(*r)).collect::<Vec<_>>(),
-            "violations": self.violations(),
-        })
-    }
 }
 
 #[derive(Clone, Default)]
