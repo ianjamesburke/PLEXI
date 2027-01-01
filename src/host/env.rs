@@ -162,6 +162,9 @@ fn launcher_vars(
             (Ok(name), Ok(value)) => {
                 if LAUNCHER_COLOR_OVERRIDES.contains(&name.as_str()) {
                     scrubbed.push(format!("{name}={value}"));
+                } else if cfg!(windows) && name.eq_ignore_ascii_case("PATH") {
+                    // Windows spells it `Path`; every reader here asks for `PATH`.
+                    vars.insert("PATH".into(), value);
                 } else {
                     vars.insert(name, value);
                 }
@@ -275,6 +278,16 @@ pub(crate) fn start_login_probe(cwd: Option<PathBuf>) {
     };
     if PROBE.set(probe).is_err() {
         log::warn!("host_env: login-shell probe already started; ignoring a second start");
+        return;
+    }
+    // A Windows program inherits the user's whole environment however it is
+    // started, and no Windows shell answers `-l -c env`: cmd opens a prompt and
+    // holds startup until the probe limit, then its banner becomes the PATH.
+    if cfg!(windows) {
+        log::info!("host_env: no login shell on Windows; using the launcher env");
+        if let Some(probe) = PROBE.get() {
+            probe.finish(Arc::clone(&probe.fallback));
+        }
         return;
     }
     log::info!("host_env: login-shell probe started");

@@ -180,6 +180,53 @@ const LAUNCH_ENV: &[&str] = &[
     "PLEXI_VIDEO_DURATION_MS",
 ];
 
+/// What a Windows process needs from its launcher besides [`LAUNCH_ENV`]:
+/// system folders, the account's folders and the command interpreter. No login
+/// shell can supply them later. Secrets and Plexi identity stay off this list
+/// for the same reason as above.
+const WINDOWS_LAUNCH_ENV: &[&str] = &[
+    "ALLUSERSPROFILE",
+    "APPDATA",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "COMPUTERNAME",
+    "ComSpec",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "PUBLIC",
+    "SystemDrive",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "USERDOMAIN",
+    "USERNAME",
+    "USERPROFILE",
+    "windir",
+];
+
+/// Whether a launched host takes `name`. Windows names are case-insensitive:
+/// the same variable arrives as `Path` or `PATH`.
+fn is_launch_env(name: &str) -> bool {
+    if cfg!(windows) {
+        LAUNCH_ENV
+            .iter()
+            .chain(WINDOWS_LAUNCH_ENV)
+            .any(|kept| kept.eq_ignore_ascii_case(name))
+    } else {
+        LAUNCH_ENV.contains(&name)
+    }
+}
+
 type HostEnv = Vec<(OsString, OsString)>;
 
 /// Pure env-filter used to build the launched child's environment. Takes the
@@ -192,7 +239,7 @@ pub(crate) fn filter_child_env(parent_env: HostEnv, channel: Option<&str>) -> Ho
         .into_iter()
         .filter(|(key, _)| {
             key.to_str().is_some_and(|name| {
-                LAUNCH_ENV.contains(&name)
+                is_launch_env(name)
                     || (test_channel
                         && (name == crate::plexi_ai::broker::TEST_CHANNEL_API_KEY_ENV
                             || crate::config::test_hooks::is_hook(name)))
