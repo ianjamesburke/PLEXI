@@ -104,7 +104,7 @@ function New-Pane([string[]]$Arguments) {
 # Type a command, press Enter, and wait for a whole output line that matches.
 # Every caller's command computes its answer, so the pattern can never match the
 # echoed input: `"v:" + 6*7` is typed, `v:42` is what the shell must print.
-function Ask-Pane([string]$Pane, [string]$Command, [string]$Pattern, [int]$TimeoutSecs = 60) {
+function Ask-Pane([string]$Pane, [string]$Command, [string]$Pattern, [int]$TimeoutSecs = 20) {
     if ($Command -match $Pattern) { throw "bad probe: $Pattern matches its own input" }
     $null = Invoke-Plexi @('pane', 'send', $Pane, "$Command`r")
     $deadline = (Get-Date).AddSeconds($TimeoutSecs)
@@ -122,7 +122,7 @@ function Ask-Pane([string]$Pane, [string]$Command, [string]$Pattern, [int]$Timeo
 }
 # PowerShell takes seconds to start on a busy runner; typing before it owns the
 # console would test the race, not the terminal. Wait for a prompt.
-function Wait-Prompt([string]$Pane, [int]$TimeoutSecs = 90) {
+function Wait-Prompt([string]$Pane, [int]$TimeoutSecs = 30) {
     $deadline = (Get-Date).AddSeconds($TimeoutSecs)
     do {
         $lines = Read-Pane $Pane
@@ -187,7 +187,7 @@ function Wait-Gone($Tracked, [int]$TimeoutSecs = 15) {
 
 function Start-PlexiHost {
     $started = Get-Date
-    $reply = Invoke-Plexi @('host', 'start', '--timeout-secs', '60') -TimeoutSecs 90 -AllowFailure
+    $reply = Invoke-Plexi @('host', 'start', '--timeout-secs', '30') -TimeoutSecs 45 -AllowFailure
     $status = Get-HostStatus
     Log "host status: $($status | ConvertTo-Json -Compress -Depth 6)"
     Assert ($reply.Code -eq 0) 'host start exited 0'

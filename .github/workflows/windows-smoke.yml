@@ -33,6 +33,11 @@ jobs:
       WGPU_BACKEND: dx12
       SMOKE_EVIDENCE: ${{ github.workspace }}\smoke-evidence
     steps:
+      # build.rs splits sdk/python/AUTHORING.md on blank LF lines, and Git for
+      # Windows checks text out as CRLF unless told not to.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
