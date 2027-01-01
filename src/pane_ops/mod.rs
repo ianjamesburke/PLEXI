@@ -16,19 +16,18 @@ pub(super) fn apply_initial_cmd(
     close_on_exit: bool,
 ) {
     let shell = settings.shell.clone();
-    let name = std::path::Path::new(&shell)
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let name = crate::host::shell::shell_name(&shell);
     let args: Vec<String> = match name.as_str() {
         "powershell" | "pwsh" => {
-            let mut args = vec!["-NoLogo".to_string()];
-            if !close_on_exit {
-                args.push("-NoExit".into());
+            if close_on_exit {
+                ["-NoLogo", "-Command", cmd].map(String::from).to_vec()
+            } else {
+                // The prompt hook first: the command may never return.
+                let hook = crate::host::reported_cwd::POWERSHELL_PROMPT;
+                ["-NoLogo", "-NoExit", "-Command", &format!("{hook}; {cmd}")]
+                    .map(String::from)
+                    .to_vec()
             }
-            args.extend(["-Command".into(), cmd.into()]);
-            args
         }
         "cmd" => vec![if close_on_exit { "/C" } else { "/K" }.into(), cmd.into()],
         _ => {

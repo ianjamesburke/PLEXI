@@ -10,6 +10,7 @@ mod env_guard_tests;
 pub(crate) mod focus_stack;
 pub mod keys;
 pub mod pane;
+pub(crate) mod reported_cwd;
 pub mod shell;
 pub(crate) mod update_status;
 

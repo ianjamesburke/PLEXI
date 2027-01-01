@@ -122,11 +122,11 @@ mod windows_impl {
         ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FlushFileBuffers, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
         PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe,
+        ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe,
         SetNamedPipeHandleState, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
         PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
@@ -269,24 +269,6 @@ mod windows_impl {
         /// window for a timeout to cover. Recorded as a no-op rather than an
         /// error so callers do not need a `cfg`.
         pub fn set_write_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
-            Ok(())
-        }
-
-        /// End the conversation.
-        ///
-        /// `std::net::Shutdown` has no named-pipe equivalent: the server side
-        /// flushes and disconnects the instance, the client side flushes and
-        /// lets `Drop` close the handle. Either way the peer's next read sees
-        /// EOF, which is the only property callers rely on.
-        pub fn shutdown(&self, _how: std::net::Shutdown) -> io::Result<()> {
-            let handle = self.file.as_raw_handle() as _;
-            // SAFETY: `self.file` owns a live pipe handle for the call's duration.
-            unsafe {
-                FlushFileBuffers(handle);
-                if self.is_server {
-                    DisconnectNamedPipe(handle);
-                }
-            }
             Ok(())
         }
 

@@ -1,72 +1,75 @@
 // Stable IDs are also the [keybindings] names. This table drives config,
 // resolved chords, event dispatch, and command discovery. An explicit palette
 // rank preserves the existing result order when a query does not break ties.
+//
+// A chord after `/` is the default off the Mac. Cmd is Ctrl there, and a plain
+// Ctrl+letter belongs to the shell.
 macro_rules! commands {
     ($emit:ident) => {
         $emit! {
-        quit []: default (cmd(), egui::Key::Q) => Action::Quit, Global, false, false;
+        quit []: default (cmd(), egui::Key::Q) / (cmd_shift(), egui::Key::Q) => Action::Quit, Global, false, false;
             Show("Quit Plexi", "Quit the application using the configured confirmation", "quit exit application");
-        close_pane []: default (cmd(), egui::Key::W) => Action::ClosePane, Global, false, true;
+        close_pane []: default (cmd(), egui::Key::W) / (cmd_shift(), egui::Key::W) => Action::ClosePane, Global, false, true;
             Show("Close pane", "Close the focused pane", "close pane tab"; 43);
-        toggle_command_palette []: default (cmd(), egui::Key::P) => Action::ToggleCommandPalette, Global, true, false;
+        toggle_command_palette []: default (cmd(), egui::Key::P) / (cmd_shift(), egui::Key::P) => Action::ToggleCommandPalette, Global, true, false;
             Except("Command palette", "The palette reserves its own toggle for opening and dismissal.");
-        close_context []: default (cmd_shift(), egui::Key::W) => Action::CloseContext, Global, true, true;
+        close_context []: default (cmd_shift(), egui::Key::W) / (alt_shift(), egui::Key::W) => Action::CloseContext, Global, true, true;
             Show("Close context", "Close the selected context (confirmation required)", "close delete context workspace"; 36);
-        split_vertical []: default (cmd_shift(), egui::Key::D) => Action::SplitDown, Normal, false, false;
+        split_vertical []: default (cmd_shift(), egui::Key::D) / (alt_shift(), egui::Key::D) => Action::SplitDown, Normal, false, false;
             Show("Split down", "Open a new terminal below", "split down terminal pane");
-        split_horizontal []: default (cmd(), egui::Key::D) => Action::SplitRight, Normal, true, false;
+        split_horizontal []: default (cmd(), egui::Key::D) / (cmd_shift(), egui::Key::D) => Action::SplitRight, Normal, true, false;
             Show("Split right", "Open a new terminal to the right", "split right terminal pane");
-        swap_pane_left []: default (cmd_ctrl(), egui::Key::H) => Action::SwapPane(Direction::Left), Normal, true, false;
+        swap_pane_left []: default (cmd_ctrl(), egui::Key::H) / (alt_shift(), egui::Key::ArrowLeft) => Action::SwapPane(Direction::Left), Normal, true, false;
             Show("Swap pane left", "Swap the focused pane with its neighbor left", "move swap pane left");
-        swap_pane_down []: default (cmd_ctrl(), egui::Key::J) => Action::SwapPane(Direction::Down), Normal, true, false;
+        swap_pane_down []: default (cmd_ctrl(), egui::Key::J) / (alt_shift(), egui::Key::ArrowDown) => Action::SwapPane(Direction::Down), Normal, true, false;
             Show("Swap pane down", "Swap the focused pane with its neighbor down", "move swap pane down");
-        swap_pane_up []: default (cmd_ctrl(), egui::Key::K) => Action::SwapPane(Direction::Up), Normal, true, false;
+        swap_pane_up []: default (cmd_ctrl(), egui::Key::K) / (alt_shift(), egui::Key::ArrowUp) => Action::SwapPane(Direction::Up), Normal, true, false;
             Show("Swap pane up", "Swap the focused pane with its neighbor up", "move swap pane up");
-        swap_pane_right []: default (cmd_ctrl(), egui::Key::L) => Action::SwapPane(Direction::Right), Normal, true, false;
+        swap_pane_right []: default (cmd_ctrl(), egui::Key::L) / (alt_shift(), egui::Key::ArrowRight) => Action::SwapPane(Direction::Right), Normal, true, false;
             Show("Swap pane right", "Swap the focused pane with its neighbor right", "move swap pane right");
-        send_pane_left []: default (cmd_ctrl_alt(), egui::Key::H) => Action::SendPane(Direction::Left), Normal, false, false;
+        send_pane_left []: default (cmd_ctrl_alt(), egui::Key::H) / (cmd_alt_shift(), egui::Key::ArrowLeft) => Action::SendPane(Direction::Left), Normal, false, false;
             Show("Send pane left", "Move the focused pane without following it left", "move send pane left");
-        send_pane_down []: default (cmd_ctrl_alt(), egui::Key::J) => Action::SendPane(Direction::Down), Normal, false, false;
+        send_pane_down []: default (cmd_ctrl_alt(), egui::Key::J) / (cmd_alt_shift(), egui::Key::ArrowDown) => Action::SendPane(Direction::Down), Normal, false, false;
             Show("Send pane down", "Move the focused pane without following it down", "move send pane down");
-        send_pane_up []: default (cmd_ctrl_alt(), egui::Key::K) => Action::SendPane(Direction::Up), Normal, false, false;
+        send_pane_up []: default (cmd_ctrl_alt(), egui::Key::K) / (cmd_alt_shift(), egui::Key::ArrowUp) => Action::SendPane(Direction::Up), Normal, false, false;
             Show("Send pane up", "Move the focused pane without following it up", "move send pane up");
-        send_pane_right []: default (cmd_ctrl_alt(), egui::Key::L) => Action::SendPane(Direction::Right), Normal, false, false;
+        send_pane_right []: default (cmd_ctrl_alt(), egui::Key::L) / (cmd_alt_shift(), egui::Key::ArrowRight) => Action::SendPane(Direction::Right), Normal, false, false;
             Show("Send pane right", "Move the focused pane without following it right", "move send pane right");
-        new_tab []: default (cmd(), egui::Key::T) => Action::NewTab, Normal, false, false;
+        new_tab []: default (cmd(), egui::Key::T) / (cmd_shift(), egui::Key::T) => Action::NewTab, Normal, false, false;
             Show("New tab", "Create a new tab in the selected context", "new tab pane terminal"; 39);
-        next_tab []: default (cmd(), egui::Key::CloseBracket) => Action::NextTab, Normal, true, false;
+        next_tab []: default (cmd(), egui::Key::CloseBracket) / (cmd(), egui::Key::Tab) => Action::NextTab, Normal, true, false;
             Show("Next tab", "Focus the next tab", "next tab forward"; 46);
-        prev_tab []: default (cmd(), egui::Key::OpenBracket) => Action::PrevTab, Normal, true, false;
+        prev_tab []: default (cmd(), egui::Key::OpenBracket) / (cmd_shift(), egui::Key::Tab) => Action::PrevTab, Normal, true, false;
             Show("Previous tab", "Focus the previous tab", "previous tab back"; 47);
-        move_context_up []: default (cmd_shift_ctrl(), egui::Key::K) => Action::MoveContextUp, Normal, false, false;
+        move_context_up []: default (cmd_shift_ctrl(), egui::Key::K) / (cmd_alt(), egui::Key::ArrowUp) => Action::MoveContextUp, Normal, false, false;
             Show("Move context up", "Move the active context up in the sidebar", "move reorder context up");
-        move_context_down []: default (cmd_shift_ctrl(), egui::Key::J) => Action::MoveContextDown, Normal, false, false;
+        move_context_down []: default (cmd_shift_ctrl(), egui::Key::J) / (cmd_alt(), egui::Key::ArrowDown) => Action::MoveContextDown, Normal, false, false;
             Show("Move context down", "Move the active context down in the sidebar", "move reorder context down");
-        navigate_left []: default (cmd(), egui::Key::H) => Action::Navigate(Direction::Left), Normal, true, false;
+        navigate_left []: default (cmd(), egui::Key::H) / (alt(), egui::Key::ArrowLeft) => Action::Navigate(Direction::Left), Normal, true, false;
             Show("Focus pane left", "Move focus left", "focus navigate move left");
-        navigate_down []: default (cmd(), egui::Key::J) => Action::Navigate(Direction::Down), Normal, true, false;
+        navigate_down []: default (cmd(), egui::Key::J) / (alt(), egui::Key::ArrowDown) => Action::Navigate(Direction::Down), Normal, true, false;
             Show("Focus pane down", "Move focus down", "focus navigate move down");
-        navigate_up []: default (cmd(), egui::Key::K) => Action::Navigate(Direction::Up), Normal, true, false;
+        navigate_up []: default (cmd(), egui::Key::K) / (alt(), egui::Key::ArrowUp) => Action::Navigate(Direction::Up), Normal, true, false;
             Show("Focus pane up", "Move focus up", "focus navigate move up");
-        navigate_right []: default (cmd(), egui::Key::L) => Action::Navigate(Direction::Right), Normal, true, false;
+        navigate_right []: default (cmd(), egui::Key::L) / (alt(), egui::Key::ArrowRight) => Action::Navigate(Direction::Right), Normal, true, false;
             Show("Focus pane right", "Move focus right", "focus navigate move right");
-        toggle_sidebar []: default (cmd(), egui::Key::B) => Action::ToggleSidebar, Normal, false, false;
+        toggle_sidebar []: default (cmd(), egui::Key::B) / (cmd_shift(), egui::Key::B) => Action::ToggleSidebar, Normal, false, false;
             Show("Toggle sidebar", "Show or hide the context sidebar", "toggle show hide sidebar contexts");
         toggle_zoom []: default (cmd_shift(), egui::Key::Enter) => Action::ToggleZoom, Normal, true, false;
             Show("Zoom pane", "Zoom or restore the selected pane", "zoom restore pane fullscreen"; 44);
-        toggle_shortcuts []: default (cmd(), egui::Key::Slash) => Action::ToggleShortcuts, Normal, false, false;
+        toggle_shortcuts []: default (cmd(), egui::Key::Slash) / (cmd_shift(), egui::Key::H) => Action::ToggleShortcuts, Normal, false, false;
             Show("Keyboard shortcuts", "Show keyboard shortcuts reference", "keyboard shortcuts keybindings help reference cheatsheet"; 16);
-        rename_context []: default (cmd_shift(), egui::Key::R) => Action::RenameContext, Normal, false, false;
+        rename_context []: default (cmd_shift(), egui::Key::R) / (alt_shift(), egui::Key::R) => Action::RenameContext, Normal, false, false;
             Show("Rename context", "Rename the selected context", "rename context workspace"; 35);
-        rename_pane []: default (cmd(), egui::Key::R) => Action::RenamePane, Normal, true, false;
+        rename_pane []: default (cmd(), egui::Key::R) / (cmd_shift(), egui::Key::R) => Action::RenamePane, Normal, true, false;
             Show("Rename pane", "Rename the selected pane", "rename pane tab"; 41);
-        split_down []: default (cmd_shift(), egui::Key::Backslash) => Action::SplitDown, Normal, false, false;
+        split_down []: default (cmd_shift(), egui::Key::Backslash) / (alt_shift(), egui::Key::Minus) => Action::SplitDown, Normal, false, false;
             Except("Split", "A second chord for the same split.");
-        split_right []: default (cmd(), egui::Key::Backslash) => Action::SplitRight, Normal, true, false;
+        split_right []: default (cmd(), egui::Key::Backslash) / (alt_shift(), egui::Key::Equals) => Action::SplitRight, Normal, true, false;
             Except("Split", "A second chord for the same split.");
-        new_context []: default (cmd_shift(), egui::Key::N) => Action::NewContext, Normal, false, false;
+        new_context []: default (cmd_shift(), egui::Key::N) / (alt_shift(), egui::Key::N) => Action::NewContext, Normal, false, false;
             Show("New context", "Create a new context", "new create open context workspace"; 34);
-        new_page_right []: default (cmd(), egui::Key::N) => Action::NewPageRight, Normal, true, false;
+        new_page_right []: default (cmd(), egui::Key::N) / (cmd_shift(), egui::Key::N) => Action::NewPageRight, Normal, true, false;
             Show("New window", "Create a new window in the current context", "new pane page window right"; 40);
         scroll_up []: default (cmd_shift(), egui::Key::ArrowUp) => Action::ScrollUp, Normal, false, false;
             Show("Scroll pane up", "Scroll the focused pane up", "scroll pane terminal up");
@@ -76,7 +79,7 @@ macro_rules! commands {
             Show("Increase text size", "Make the focused pane's text larger", "text size font larger bigger increase pane terminal"; 27);
         decrease_font_size []: default (cmd(), egui::Key::Minus) => Action::DecreasePaneFontSize, Global, true, false;
             Show("Decrease text size", "Make the focused pane's text smaller", "text size font smaller decrease pane terminal"; 28);
-        reset_font_size []: default (cmd_alt(), egui::Key::Num0) => Action::ResetPaneFontSize, Global, true, false;
+        reset_font_size []: default (cmd_alt(), egui::Key::Num0) / (cmd(), egui::Key::Num0) => Action::ResetPaneFontSize, Global, true, false;
             Show("Reset text size", "Restore the focused pane's text size to default", "text size font reset default pane terminal"; 29);
         ui_scale_up []: default (cmd_shift(), egui::Key::Equals) => Action::UiScaleUp, Global, true, false;
             Show("Increase UI scale", "Make the whole interface larger", "ui scale zoom larger bigger increase interface"; 30);

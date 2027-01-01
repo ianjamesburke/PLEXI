@@ -172,8 +172,13 @@ pub(crate) fn build_env() -> HashMap<String, String> {
         env.insert("PATH".into(), pane_path);
     }
 
-    // ZDOTDIR injection for zsh shell integration
     let shell = detect_shell();
+    if shell_name(&shell) == "cmd" {
+        let prompt = super::reported_cwd::cmd_prompt(env.get("PROMPT").map(String::as_str));
+        env.insert("PROMPT".into(), prompt);
+    }
+
+    // ZDOTDIR injection for zsh shell integration
     if shell.ends_with("/zsh") || shell.ends_with("/zsh-5") {
         match ensure_shell_integration() {
             Ok(zdotdir) => {
@@ -318,24 +323,6 @@ fn invoked_exec_basename(pid: u32) -> Option<String> {
     (!base.is_empty()).then(|| base.to_string())
 }
 
-
-#[cfg(target_os = "linux")]
-pub(crate) fn get_pid_argv(pid: u32) -> Option<Vec<String>> {
-    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    Some(
-        bytes
-            .split(|byte| *byte == 0)
-            .filter(|arg| !arg.is_empty())
-            .map(|arg| String::from_utf8_lossy(arg).into_owned())
-            .collect(),
-    )
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn get_pid_argv(pid: u32) -> Option<Vec<String>> {
-    let _ = pid;
-    None
-}
 
 /// Number of live children of `pid`, or why they could not be counted. An
 /// error never means "no children": callers that act on absence must treat it
@@ -627,15 +614,33 @@ fi
     Ok(bashrc_path)
 }
 
+/// The shell's name without its folder or `.exe`, in lower case.
+pub(crate) fn shell_name(shell: &str) -> String {
+    Path::new(shell)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
 pub(crate) fn default_shell_args(shell: &str) -> Vec<String> {
-    if shell.ends_with("/bash") || shell == "bash" {
-        if let Ok(bashrc) = ensure_bash_shell_integration() {
-            return vec![
-                "--rcfile".to_string(),
-                bashrc.to_string_lossy().into_owned(),
-                "-i".to_string(),
-            ];
+    match shell_name(shell).as_str() {
+        "powershell" | "pwsh" => {
+            return ["-NoLogo", "-NoExit", "-Command", super::reported_cwd::POWERSHELL_PROMPT]
+                .map(String::from)
+                .to_vec();
         }
+        "cmd" => return Vec::new(),
+        "bash" if cfg!(unix) => {
+            if let Ok(bashrc) = ensure_bash_shell_integration() {
+                return vec![
+                    "--rcfile".to_string(),
+                    bashrc.to_string_lossy().into_owned(),
+                    "-i".to_string(),
+                ];
+            }
+        }
+        _ => {}
     }
     vec!["-l".to_string()]
 }

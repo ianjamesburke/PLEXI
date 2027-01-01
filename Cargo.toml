@@ -85,6 +85,7 @@ wgpu = { version = "29", default-features = false, features = ["dx12"] }
 # Win32 APIs used by the port:
 #   Threading        — TerminateProcess / OpenProcess (src/app/win.rs)
 #   Pipes + IO       — named-pipe IPC and typed-pipe transport
+#   Security + Environment — the account's own variables (src/host/env.rs)
 #   Storage_FileSystem — CreateFileW / ReadFile / WriteFile on pipe handles
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -92,6 +93,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Pipes",
     "Win32_System_IO",
     "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_System_Environment",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -59,6 +59,7 @@ pub(crate) struct Pane {
     /// The pane closes by itself when its process exits cleanly.
     pub(crate) ephemeral: bool,
     pub(crate) initial_cwd: Option<PathBuf>,
+    reported_cwd: super::reported_cwd::ReportedCwd,
     /// The raw OSC 2 title, tracked even when it does not name the pane.
     pub(crate) pty_title: Option<String>,
     /// Polled once a second by `tick_terminal_activity`.
@@ -110,6 +111,10 @@ impl Pane {
         );
         let initial_cwd = settings.working_directory.clone();
         let program = settings.shell.clone();
+        let reported_cwd = super::reported_cwd::ReportedCwd::default();
+        if cfg!(windows) {
+            settings.byte_tap = Some(reported_cwd.tap());
+        }
         let backend = TerminalBackend::new(id, ctx, tx, settings).map_err(|cause| {
             let error = TerminalSpawnError {
                 pane_id: id,
@@ -133,6 +138,7 @@ impl Pane {
             font_size,
             ephemeral,
             initial_cwd,
+            reported_cwd,
             pty_title: None,
             activity: None,
             last_pty_output_at: None,
@@ -159,7 +165,15 @@ impl Pane {
 
     /// The directory the pane is in now, else the one it started in.
     pub(crate) fn cwd(&self) -> Option<PathBuf> {
-        super::shell::get_pid_cwd(self.backend.child_pid()).or_else(|| self.initial_cwd.clone())
+        super::shell::get_pid_cwd(self.backend.child_pid())
+            .or_else(|| self.reported_cwd.get())
+            .or_else(|| self.initial_cwd.clone())
+    }
+
+    /// The directory the shell is in right now, read afresh; none once it ends.
+    pub(crate) fn current_cwd(&self) -> Option<PathBuf> {
+        super::shell::get_pid_cwd_fresh(self.backend.child_pid())
+            .or_else(|| self.reported_cwd.get())
     }
 
     /// Send bytes to the terminal as if typed.

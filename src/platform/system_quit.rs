@@ -23,6 +23,7 @@ use std::sync::Arc;
 /// parameter of the quit Apple event. AERegistry.h lists its values as
 /// kAEQuitAll, kAEShutDown, kAERestart and kAEReallyLogOut; a quit with no
 /// reason (Dock Quit, a scripted quit) is `Quit`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only AppKit asks"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SystemQuitReason {
     Quit,
@@ -33,6 +34,7 @@ pub(crate) enum SystemQuitReason {
     Other(u32),
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only AppKit asks"))]
 impl SystemQuitReason {
     pub(crate) fn from_code(code: Option<u32>) -> Self {
         match code {
