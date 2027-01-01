@@ -580,6 +580,31 @@ fn conforms(
     Ok(content_type.conformsToType(&parent))
 }
 
+/// Only macOS reports a content type, so no value of this type exists.
+#[cfg(not(target_os = "macos"))]
+enum NoContentType {}
+
+#[cfg(not(target_os = "macos"))]
+impl NoContentType {
+    fn identifier(&self) -> String {
+        match *self {}
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn conforms(content_type: &NoContentType, _type_id: &str) -> Result<bool, String> {
+    match *content_type {}
+}
+
+#[cfg(not(target_os = "macos"))]
+fn with_content_type<T>(
+    _target: &Path,
+    _is_dir: bool,
+    _read: impl FnOnce(&NoContentType) -> Result<T, String>,
+) -> Result<T, String> {
+    Err("content types are read only on macOS".to_string())
+}
+
 /// Run `read` on the UTType the platform reports for the item at `target`.
 #[cfg(target_os = "macos")]
 fn with_content_type<T>(

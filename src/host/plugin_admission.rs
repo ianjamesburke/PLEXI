@@ -669,6 +669,12 @@ fn sweep_abandoned_images(images: &Path) {
     }
 }
 
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    crate::host::pane_liveness::pid_is_alive(pid)
+}
+
+#[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;

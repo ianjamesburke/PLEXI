@@ -1177,7 +1177,12 @@ impl ObservedAgentProcess {
     }
 
     pub(crate) fn has_exited(&self) -> bool {
+        #[cfg(windows)]
+        if !super::pane_liveness::pid_is_alive(self.pid) {
+            return true;
+        }
         // SAFETY: getpgid only reads kernel metadata for the recorded PID.
+        #[cfg(unix)]
         if unsafe { libc::getpgid(self.pid as i32) } < 0
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
         {

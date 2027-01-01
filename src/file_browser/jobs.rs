@@ -9,6 +9,7 @@ use super::copy::{self, ByteCopy};
 use super::{
     rename_no_replace, FileBrowserView, FileOperation, PasteStepError, PASTE_NAME_ATTEMPTS,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::NSString;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -415,6 +416,7 @@ fn by_normalization<'a>(
 
 /// `name` in Unicode normalization form C, by Foundation, which the Mac's
 /// volumes normalize with; a name that is not UTF-8 is left as it is.
+#[cfg(target_os = "macos")]
 fn normalized(name: &OsStr) -> OsString {
     match name.to_str() {
         Some(text) => objc2::rc::autoreleasepool(|_| {
@@ -425,4 +427,10 @@ fn normalized(name: &OsStr) -> OsString {
         .into(),
         None => name.to_os_string(),
     }
+}
+
+/// Other systems' volumes keep a name as it was written.
+#[cfg(not(target_os = "macos"))]
+fn normalized(name: &OsStr) -> OsString {
+    name.to_os_string()
 }

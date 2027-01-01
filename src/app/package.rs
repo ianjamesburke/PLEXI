@@ -42,7 +42,11 @@
 use crate::app::permissions::Capability;
 use crate::app::registry::{PluginManifest, MANIFEST_SCHEMA_VERSION};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
-use cap_std::fs::{Dir, DirEntry, File, FileType, MetadataExt, OpenOptions};
+#[cfg(windows)]
+use cap_fs_ext::MetadataExt;
+#[cfg(unix)]
+use cap_std::fs::MetadataExt;
+use cap_std::fs::{Dir, DirEntry, File, FileType, OpenOptions};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -1031,7 +1035,16 @@ pub(crate) fn capture_package_image(
     fs::create_dir(dest).map_err(|error| image_path_error(dest, error))?;
     let out = Dir::open_ambient_dir(dest, cap_std::ambient_authority())
         .map_err(|error| image_path_error(dest, error))?;
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
+    #[cfg(windows)]
+    let id = |path: &Path| {
+        Dir::open_ambient_dir(path, cap_std::ambient_authority())
+            .and_then(|dir| dir.dir_metadata())
+            .map(|meta| (meta.dev(), meta.ino()))
+            .map_err(|error| image_path_error(path, error))
+    };
+    #[cfg(unix)]
     let id = |path: &Path| {
         fs::metadata(path)
             .map(|meta| (meta.dev(), meta.ino()))

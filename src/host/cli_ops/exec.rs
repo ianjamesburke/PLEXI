@@ -23,6 +23,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -144,6 +145,7 @@ pub struct OpenedExecutable {
     pub identity: ExecutableIdentity,
 }
 
+#[cfg(unix)]
 fn open_nofollow(path: &Path) -> Result<File, ExecError> {
     std::fs::OpenOptions::new()
         .read(true)
@@ -154,6 +156,7 @@ fn open_nofollow(path: &Path) -> Result<File, ExecError> {
 
 /// Open `path` without following a final symlink, check it is a plain
 /// executable regular file, and hash exactly the bytes behind the descriptor.
+#[cfg(unix)]
 pub fn open_and_identify(path: &Path) -> Result<OpenedExecutable, ExecError> {
     let mut file = open_nofollow(path)?;
     let meta = file.metadata().map_err(|e| io("stat", path, e))?;
@@ -226,6 +229,7 @@ pub struct SealedExecutable {
     ino: u64,
 }
 
+#[cfg(unix)]
 fn private_dir(path: &Path) -> Result<(), ExecError> {
     std::fs::create_dir_all(path).map_err(|e| io("create_dir", path, e))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
@@ -233,6 +237,7 @@ fn private_dir(path: &Path) -> Result<(), ExecError> {
 }
 
 /// Hash the file behind `file` from the start.
+#[cfg(unix)]
 fn hash_fd(file: &mut File, path: &Path) -> Result<String, ExecError> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
@@ -246,6 +251,7 @@ fn hash_fd(file: &mut File, path: &Path) -> Result<String, ExecError> {
     Ok(hex(&hasher.finalize()))
 }
 
+#[cfg(unix)]
 impl SealedExecutable {
     pub fn path(&self) -> &Path {
         &self.path
@@ -295,6 +301,7 @@ impl SealedExecutable {
     }
 }
 
+#[cfg(unix)]
 impl OpenedExecutable {
     /// Make the bytes behind this descriptor available as a private copy under
     /// `base`, requiring them to hash to `approved_sha256`. A verified cached
@@ -419,6 +426,34 @@ impl OpenedExecutable {
     }
 }
 
+/// The checks above rest on Unix owners and modes. Until Windows has its own,
+/// no program is admitted there, so nothing is ever sealed or launched.
+#[cfg(windows)]
+const UNSUPPORTED: &str = "approved CLI operations are not supported on Windows";
+
+#[cfg(windows)]
+pub fn open_and_identify(path: &Path) -> Result<OpenedExecutable, ExecError> {
+    Err(refused(path, UNSUPPORTED))
+}
+
+#[cfg(windows)]
+impl SealedExecutable {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn verify(&self) -> Result<(), ExecError> {
+        Err(refused(&self.path, UNSUPPORTED))
+    }
+}
+
+#[cfg(windows)]
+impl OpenedExecutable {
+    pub fn seal(self, _base: &Path, _approved_sha256: &str) -> Result<SealedExecutable, ExecError> {
+        Err(refused(&self.identity.path, UNSUPPORTED))
+    }
+}
+
 /// Bounds the host enforces on one launch.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -512,8 +547,9 @@ pub fn spawn_supervised(spec: LaunchSpec, wake: Wake) -> Result<RunningOperation
     let path = spec.sealed.path().to_path_buf();
     let cancel = Arc::new(AtomicBool::new(false));
     let mut helper = crate::host::env::helper(&path);
+    #[cfg(unix)]
+    helper.arg0(&spec.display_name);
     helper
-        .arg0(&spec.display_name)
         .args(&spec.argv)
         .current_dir(&spec.cwd)
         .env_clear()
@@ -549,8 +585,11 @@ pub fn spawn_supervised(spec: LaunchSpec, wake: Wake) -> Result<RunningOperation
         .spawn(move || {
             let (completion, stdout, stderr) = match started.wait(limits.timeout) {
                 Ok(exited) => {
-                    use std::os::unix::process::ExitStatusExt;
-                    let completion = match (exited.status.code(), exited.status.signal()) {
+                    #[cfg(unix)]
+                    let signal = std::os::unix::process::ExitStatusExt::signal(&exited.status);
+                    #[cfg(windows)]
+                    let signal = None;
+                    let completion = match (exited.status.code(), signal) {
                         (Some(code), _) => Completion::Exited(code),
                         (None, Some(signal)) => Completion::Signaled(signal),
                         (None, None) => Completion::Exited(-1),

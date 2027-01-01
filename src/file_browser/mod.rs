@@ -1,4 +1,5 @@
 mod commands;
+#[cfg_attr(windows, path = "copy_windows.rs")]
 mod copy;
 mod history;
 pub(crate) mod helpers;

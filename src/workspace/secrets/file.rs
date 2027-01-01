@@ -107,6 +107,21 @@ pub struct RenewedWorkspace {
     pub unexported: Vec<String>,
 }
 
+/// How many names the file at `path` has.
+#[cfg(unix)]
+fn link_count(_path: &Path, meta: &std::fs::Metadata) -> Result<u64, String> {
+    Ok(std::os::unix::fs::MetadataExt::nlink(meta))
+}
+
+/// How many names the file at `path` has. Windows answers only on an open file.
+#[cfg(windows)]
+fn link_count(path: &Path, _meta: &std::fs::Metadata) -> Result<u64, String> {
+    std::fs::File::open(path)
+        .and_then(|file| cap_std::fs::File::from_std(file).metadata())
+        .map(|meta| cap_fs_ext::MetadataExt::nlink(&meta))
+        .map_err(|error| format!("read {}: {error}", path.display()))
+}
+
 /// Give the workspace at `root` a new id, keeping the rest of its
 /// `workspace.toml`. Nothing is saved under a new id, so this needs no consent,
 /// and no saved value is moved or removed. The terminal injection list came
@@ -135,7 +150,7 @@ pub fn renew_workspace_id(root: &Path) -> Result<Option<RenewedWorkspace>, Strin
         // It is edited in place, which would reach its other name too.
         Ok(meta)
             if meta.file_type().is_symlink()
-                || std::os::unix::fs::MetadataExt::nlink(&meta) > 1 =>
+                || link_count(&router, &meta)? > 1 =>
         {
             return Err(format!(
                 "{} is a link, so it belongs to another folder too. Replace it with this folder's own file, then rerun.",

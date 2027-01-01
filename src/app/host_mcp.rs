@@ -499,6 +499,36 @@ pub(super) fn stage_event_for_test(
         .unwrap()
 }
 
+#[cfg(unix)]
+fn tcp_peer_connected(stream: &std::net::TcpStream) -> bool {
+    crate::platform::ipc::peer_connected(stream)
+}
+
+/// Windows IPC is a named pipe, so `ipc::peer_connected` does not take a TCP
+/// stream. A short peek answers the same question without consuming data.
+#[cfg(windows)]
+fn tcp_peer_connected(stream: &std::net::TcpStream) -> bool {
+    use std::io::ErrorKind;
+    let previous = stream.read_timeout().ok().flatten();
+    if stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(1)))
+        .is_err()
+    {
+        return false;
+    }
+    let connected = match stream.peek(&mut [0u8; 1]) {
+        Ok(read) => read > 0,
+        Err(error) => matches!(
+            error.kind(),
+            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+        ),
+    };
+    if let Err(error) = stream.set_read_timeout(previous) {
+        log::warn!("host_mcp: could not restore the read timeout: {error}");
+    }
+    connected
+}
+
 fn handle_connection(
     stream: std::net::TcpStream,
     subscribe_tx: &UiMailbox<HostSubscribeRequest>,
@@ -887,7 +917,7 @@ fn tool_subscribe_and_wait(
         // socket peer to independently verify here.
         socket_caller: None,
         cancelled: connection.map(|stream| {
-            Box::new(move || !crate::platform::ipc::peer_connected(&stream))
+            Box::new(move || !tcp_peer_connected(&stream))
                 as Box<dyn Fn() -> bool + Send>
         }),
         reply: reply_tx,

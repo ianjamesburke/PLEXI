@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -175,8 +176,9 @@ impl PiProcess {
             .args(["--session-id", session])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0);
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        command.process_group(0);
         let mut child = command.spawn().map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound && root.is_dir() {
                 "pi_not_installed: Install Pi with npm install -g @earendil-works/pi-coding-agent and put pi on PATH.".into()
@@ -328,12 +330,19 @@ fn stop(child: &mut Child) {
     let pid = child.id();
     // The unreaped leader still owns this process group, so the ID cannot
     // have been recycled. This also stops descendants of a Pi tool.
+    #[cfg(unix)]
     let result = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+    #[cfg(unix)]
     if result != 0 {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::ESRCH) {
             log::warn!("assistant_pi: kill failed pid={pid}: {error}");
         }
+    }
+    // No process group to signal on Windows: a Pi tool's children outlive it.
+    #[cfg(windows)]
+    if let Err(error) = child.kill() {
+        log::warn!("assistant_pi: kill failed pid={pid}: {error}");
     }
     match child.wait() {
         Ok(status) => log::info!("assistant_pi: exited pid={pid} {status}"),
