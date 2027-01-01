@@ -440,9 +440,11 @@ impl TerminalBackend {
                 ..tty::Options::default()
             };
             let inner = tty::new(&options, terminal_size.into(), id)?;
-            // ConPTY exposes no child handle; downstream pid consumers
-            // (lsof / pgrep / busy detection) are Unix-gated in shell.rs.
-            (ReapingPty { inner, exit_status: reaped_exit_status.clone() }, 0)
+            // The host tells a pane's own commands from outside ones by this
+            // pid. Other pid consumers (lsof / pgrep / busy detection) are
+            // Unix-gated in shell.rs.
+            let child_pid = inner.child_watcher().pid().map_or(0, |pid| pid.get());
+            (ReapingPty { inner, exit_status: reaped_exit_status.clone() }, child_pid)
         };
         // No shell exists until the reader runs (`pane_pty`): a failure
         // before that drops `pty` here, which closes its masters and waits

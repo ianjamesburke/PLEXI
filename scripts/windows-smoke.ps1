@@ -1,7 +1,8 @@
 # Prove the terminal core on a real Windows machine, one named step at a time.
 #
 # Usage (PowerShell 7): pwsh scripts/windows-smoke.ps1 -Step host -Binary <plexi.exe>
-# Steps, in order: host, shell, typing, split, quit, restart, screenshot, cleanup.
+# Steps, in order: host, shell, typing, split, caller, quit, restart, screenshot,
+# cleanup.
 # Each step leaves what the next one needs in <Evidence>/state.json. Every step
 # prints the real CLI output and exits 1 on the first claim it cannot prove.
 #
@@ -10,7 +11,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('host', 'shell', 'typing', 'split', 'quit', 'restart', 'screenshot', 'cleanup')]
+    [ValidateSet('host', 'shell', 'typing', 'split', 'caller', 'quit', 'restart', 'screenshot', 'cleanup')]
     [string]$Step,
     [Parameter(Mandatory)][string]$Binary,
     [string]$Evidence = (Join-Path ([IO.Path]::GetTempPath()) 'plexi-windows-smoke')
@@ -293,6 +294,23 @@ function Step-Split {
     $after = @(Log-Tree 'after closing one pane')
     $consoles = { param($tree) @($tree | Where-Object { $_.Name -in 'conhost.exe', 'OpenConsole.exe' }).Count }
     Assert ((& $consoles $after) -lt (& $consoles $before)) "the closed pane's console host is gone ($(& $consoles $before) -> $(& $consoles $after))"
+}
+# The host gives a pane's own commands fewer rights than a terminal outside
+# Plexi, so it must never mistake one for the other.
+function Step-Caller {
+    $one = $state['one']
+    $known = @(Get-Panes | ForEach-Object { "$($_.id)" })
+    $null = Invoke-Plexi @('pane', 'send', $one, "& '$Binary' $($profileArgs -join ' ') pane new --name smoke-inner`r")
+    $deadline = (Get-Date).AddSeconds(15)
+    do {
+        Start-Sleep -Milliseconds 300
+        $inner = @(Get-Panes | Where-Object { "$($_.id)" -notin $known })
+    } while (-not $inner.Count -and (Get-Date) -lt $deadline)
+    Log "pane $one shows:`n$((Read-Pane $one | Where-Object { $_.Trim() } | Select-Object -Last 8 | ForEach-Object { "    | $_" }) -join "`n")"
+    Assert ($inner.Count -eq 1) 'a pane new typed inside a pane opened one pane'
+    Log "opened from inside: $($inner[0] | ConvertTo-Json -Compress -Depth 5)"
+    $null = Invoke-Plexi @('pane', 'close', "$($inner[0].id)")
+    Assert ("$($inner[0].parent_pane_id)" -eq $one) "the host knew the caller was pane $one"
 }
 function Step-Quit {
     # Leave a layout worth restoring: a second pane below, and a moved shell.

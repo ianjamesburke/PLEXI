@@ -65,6 +65,10 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-Item target\debug\plexi.exe | Format-List Name, Length, LastWriteTime
 
+      - name: Windows-only unit tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test --test windows_host_launch --test windows_process_info
+
       - name: Save cargo cache
         if: ${{ !cancelled() }}
         uses: actions/cache/save@v5
@@ -91,6 +95,10 @@ jobs:
       - name: 5. Split panes are independent and close cleanly
         if: ${{ !cancelled() && steps.host.outcome == 'success' }}
         run: scripts\windows-smoke.ps1 -Step split -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
+
+      - name: 5b. A pane's own command is recognised as that pane's
+        if: ${{ !cancelled() && steps.host.outcome == 'success' }}
+        run: scripts\windows-smoke.ps1 -Step caller -Binary target\debug\plexi.exe -Evidence $env:SMOKE_EVIDENCE
 
       - name: 6. Quit leaves no process behind
         if: ${{ !cancelled() && steps.host.outcome == 'success' }}

@@ -143,6 +143,7 @@ wgpu = { version = "29", default-features = false, features = ["dx12"] }
 #   Pipes + IO       — named-pipe IPC and typed-pipe transport
 #   Storage_FileSystem — CreateFileW / ReadFile / WriteFile on pipe handles
 #   Security_Credentials — Credential Manager secret storage
+#   Diagnostics_ToolHelp — parent pids, to identify a command's caller
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
@@ -150,6 +151,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_IO",
     "Win32_Storage_FileSystem",
     "Win32_Security_Credentials",
+    "Win32_System_Diagnostics_ToolHelp",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

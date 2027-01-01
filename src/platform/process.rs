@@ -6,8 +6,9 @@
 //! process the host actually spawned.
 
 /// When a process started, as the kernel reports it, in microseconds since
-/// the Unix epoch (macOS) or clock ticks since boot (Linux). Only equality
-/// between two readings on one machine is meaningful.
+/// the Unix epoch (macOS), clock ticks since boot (Linux) or 100 ns units
+/// since 1601 (Windows). Only equality between two readings on one machine is
+/// meaningful.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProcStart(u64);
 
@@ -76,7 +77,101 @@ pub fn process_info(pid: u32) -> Option<ProcInfo> {
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Windows keeps the parent pid a process was created with even after that
+/// parent exits, and may since have given the pid to another process. Such an
+/// orphan reads parent 0, as macOS hands one to launchd. A parent that is
+/// running but may not be opened keeps its pid, so a walk up the lineage stops
+/// there as a failed lookup and never as a complete one.
+#[cfg(windows)]
+pub fn process_info(pid: u32) -> Option<ProcInfo> {
+    let start = windows_start(pid)?;
+    let parents = windows_parents()?;
+    let created_by = *parents.get(&pid)?;
+    let reused = || windows_start(created_by).is_some_and(|parent| parent > start);
+    let orphaned = !parents.contains_key(&created_by) || reused();
+    Some(ProcInfo {
+        ppid: if orphaned { 0 } else { created_by },
+        start: ProcStart(start),
+    })
+}
+
+/// When the running process `pid` was created.
+#[cfg(windows)]
+fn windows_start(pid: u32) -> Option<u64> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{FILETIME, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE,
+    };
+    // SAFETY: scalar arguments; a null return is checked before any use.
+    let raw =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        log::warn!(
+            "process_info: OpenProcess failed for pid {pid}: {}",
+            std::io::Error::last_os_error()
+        );
+        return None;
+    }
+    // SAFETY: OpenProcess returned a distinct owned handle.
+    let _owned = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+    // An exited process stays readable while anyone holds a handle to it.
+    // SAFETY: `raw` is live for the call; a zero timeout only polls.
+    if unsafe { WaitForSingleObject(raw, 0) } != WAIT_TIMEOUT {
+        return None;
+    }
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: `raw` is live and the four out-params are writable locals.
+    if unsafe { GetProcessTimes(raw, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        log::warn!(
+            "process_info: GetProcessTimes failed for pid {pid}: {}",
+            std::io::Error::last_os_error()
+        );
+        return None;
+    }
+    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// Every running process and the parent pid it was created with.
+#[cfg(windows)]
+fn windows_parents() -> Option<std::collections::HashMap<u32, u32>> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    // SAFETY: scalar arguments; the invalid handle is checked before any use.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        log::warn!(
+            "process_info: process snapshot failed: {}",
+            std::io::Error::last_os_error()
+        );
+        return None;
+    }
+    // SAFETY: the snapshot is a distinct owned handle.
+    let _owned = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+    // SAFETY: zero is valid for every field; dwSize is set as the API requires.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut parents = std::collections::HashMap::new();
+    // SAFETY: `raw` is live and `entry` is an initialized, writable entry.
+    let mut more = unsafe { Process32FirstW(raw, &mut entry) };
+    while more != 0 {
+        parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(raw, &mut entry) };
+    }
+    Some(parents)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn process_info(pid: u32) -> Option<ProcInfo> {
     let _ = pid;
     None
