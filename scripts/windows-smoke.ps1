@@ -24,7 +24,9 @@ New-Item -ItemType Directory -Force $Evidence | Out-Null
 $statePath = Join-Path $Evidence 'state.json'
 $profileArgs = @('--profile', 'winsmoke')
 $profileDir = Join-Path $HOME '.plexi-winsmoke'
-$workRoot = Join-Path $Evidence 'work'
+# Short on purpose: a hosted runner's screen leaves a pane under 50 columns, and
+# a prompt that wraps is hard to recognise.
+$workRoot = Join-Path ([IO.Path]::GetPathRoot($Evidence)) 'smoke'
 # Names of anything a pane may start. conhost/OpenConsole serve the ConPTY.
 $shellNames = @('pwsh.exe', 'powershell.exe', 'cmd.exe', 'conhost.exe', 'OpenConsole.exe')
 
@@ -58,6 +60,8 @@ function Invoke-Plexi([string[]]$Arguments, [int]$TimeoutSecs = 40, [switch]$All
     foreach ($key in @($info.Environment.Keys)) {
         if ($key -like 'PLEXI_*') { $null = $info.Environment.Remove($key) }
     }
+    # Without it `pane new` takes the spawn queue, as if no host were running.
+    if ($state['socket']) { $info.Environment['PLEXI_SOCKET'] = $state['socket'] }
     $process = [Diagnostics.Process]::Start($info)
     $out = $process.StandardOutput.ReadToEndAsync()
     $err = $process.StandardError.ReadToEndAsync()
@@ -92,9 +96,14 @@ function Read-Pane([string]$Pane, [int]$Lines = 60) {
     $reply = Invoke-Plexi @('pane', 'capture', $Pane, '--plain', '--lines', "$Lines") -Quiet
     return @($reply.Out -split "`r?`n")
 }
+# Where each pane sits. Pane ids and titles are not part of the layout.
+function Get-Layout {
+    $reply = Invoke-Plexi @('pane', 'layout')
+    return $reply.Out.Trim()
+}
 function New-Pane([string[]]$Arguments) {
     $reply = Invoke-Plexi (@('pane', 'new') + $Arguments)
-    $id = $reply.Out.Trim()
+    $id = ($reply.Out.Trim() -split "`r?`n")[-1].Trim()
     Assert ($id -match '^\d+$') "pane new returned a pane id ($id)"
     return $id
 }
@@ -124,7 +133,8 @@ function Wait-Prompt([string]$Pane, [int]$TimeoutSecs = 30) {
     $deadline = (Get-Date).AddSeconds($TimeoutSecs)
     do {
         $lines = Read-Pane $Pane
-        if ($lines | Where-Object { $_ -match '^PS .*>\s*$' }) {
+        $last = $lines | Where-Object { $_.Trim() } | Select-Object -Last 1
+        if ($last -match '^PS .*>\s*$') {
             Log "pane $Pane shows:`n$(($lines | Where-Object { $_.Trim() } | ForEach-Object { "    | $_" }) -join "`n")"
             return
         }
@@ -192,6 +202,7 @@ function Start-PlexiHost {
     Assert ($status.ready -eq $true) "host reports ready=true after $([int]((Get-Date) - $started).TotalSeconds)s"
     $running = Get-Process -Id $status.pid
     Assert ($running.Path -eq $Binary) "ready pid $($status.pid) is a live process of the binary under test"
+    $state['socket'] = $status.socket
     $state['hostPid'] = [int]$status.pid
     Save-State
 }
@@ -232,7 +243,7 @@ function Step-Host {
     Log "WGPU_BACKEND=$env:WGPU_BACKEND"
     $version = Invoke-Plexi @('--version')
     Assert ("$($version.Out)$($version.Err)" -match '\d+\.\d+\.\d+') 'plexi.exe runs and prints its version'
-    foreach ($name in 'plexi-smoke-one', 'plexi-smoke-two', 'plexi-smoke-moved') {
+    foreach ($name in 'dir-one', 'dir-two', 'dir-moved') {
         New-Item -ItemType Directory -Force (Join-Path $workRoot $name) | Out-Null
     }
     $state['baseline'] = @(Get-AllProcesses | Where-Object { $_.Name -in $shellNames })
@@ -242,7 +253,7 @@ function Step-Host {
 function Step-Shell {
     $before = @(Get-Panes)
     Log "panes at first launch: $($before | ConvertTo-Json -Compress -Depth 5)"
-    $state['one'] = New-Pane @('--name', 'smoke-one', '--cwd', (Join-Path $workRoot 'plexi-smoke-one'))
+    $state['one'] = New-Pane @('--name', 'smoke-one', '--cwd', (Join-Path $workRoot 'dir-one'))
     Save-State
     Wait-Prompt $state['one']
     $null = Ask-Pane $state['one'] '$PSVersionTable.PSVersion' '\d+\s+\d+\s+\d+.*'
@@ -258,7 +269,7 @@ function Step-Typing {
 }
 function Step-Split {
     $one = $state['one']
-    $two = New-Pane @('--from', $one, '--down', '--name', 'smoke-two', '--cwd', (Join-Path $workRoot 'plexi-smoke-two'))
+    $two = New-Pane @('--from', $one, '--down', '--name', 'smoke-two', '--cwd', (Join-Path $workRoot 'dir-two'))
     Wait-Prompt $two
     $pidOne = Get-ShellPid $one
     $pidTwo = Get-ShellPid $two
@@ -286,16 +297,19 @@ function Step-Split {
 function Step-Quit {
     # Leave a layout worth restoring: a second pane below, and a moved shell.
     $one = $state['one']
-    $two = New-Pane @('--from', $one, '--down', '--name', 'smoke-two', '--cwd', (Join-Path $workRoot 'plexi-smoke-two'))
+    $two = New-Pane @('--from', $one, '--down', '--name', 'smoke-two', '--cwd', (Join-Path $workRoot 'dir-two'))
     $state['two'] = $two
     Wait-Prompt $two
     $state['cwdOne'] = Get-Cwd $one
     $state['cwdTwo'] = Get-Cwd $two
-    Assert ($state['cwdOne'] -eq 'plexi-smoke-one' -and $state['cwdTwo'] -eq 'plexi-smoke-two') 'each shell is in the directory its pane asked for'
+    Assert ($state['cwdOne'] -eq 'dir-one' -and $state['cwdTwo'] -eq 'dir-two') 'each shell is in the directory its pane asked for'
+    # One shell then moves, as people's shells do.
+    $null = Ask-Pane $two "Set-Location '$(Join-Path $workRoot 'dir-moved')'; `"moved:`" + `$?" 'moved:True'
+    $state['cwdTwo'] = Get-Cwd $two
+    Assert ($state['cwdTwo'] -eq 'dir-moved') 'the second shell moved to another directory'
     $state['panes'] = @(Get-Panes)
     Log "panes before quit: $($state['panes'] | ConvertTo-Json -Compress -Depth 5)"
-    $null = Invoke-Plexi @('pane', 'layout') -AllowFailure
-    $state['layout'] = (Invoke-Plexi @('pane', 'layout') -Quiet -AllowFailure).Out
+    $state['layout'] = Get-Layout
     Save-State
     $all = @(Get-AllProcesses)
     $tracked = @(Log-Tree 'before quit') + @($all | Where-Object ProcessId -eq $state['hostPid'])
@@ -319,7 +333,7 @@ function Step-Restart {
     Start-PlexiHost
     $panes = @(Get-Panes)
     Log "panes after restart: $($panes | ConvertTo-Json -Compress -Depth 5)"
-    $null = Invoke-Plexi @('pane', 'layout') -AllowFailure
+    $layout = Get-Layout
     $names = { param($list) (@($list | ForEach-Object { "$($_.name)" }) | Sort-Object) -join ',' }
     Assert ($panes.Count -eq $state['panes'].Count) "the same number of panes came back ($($panes.Count))"
     Assert ((& $names $panes) -eq (& $names $state['panes'])) "the same pane names came back ($(& $names $panes))"
@@ -332,6 +346,8 @@ function Step-Restart {
         $found[$key] = Get-Cwd $state[$key]
     }
     Save-State
+    Log "layout before: $($state['layout'])"
+    Log "layout after:  $layout"
     Log "working directories: one=$($found['one']) two=$($found['two'])"
     Assert ($found['one'] -eq $state['cwdOne']) "smoke-one is back in $($state['cwdOne'])"
     Assert ($found['two'] -eq $state['cwdTwo']) "smoke-two is back in $($state['cwdTwo'])"
